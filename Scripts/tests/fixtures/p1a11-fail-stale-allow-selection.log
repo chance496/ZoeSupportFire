@@ -1,0 +1,5 @@
+[2026-08-01 21:00:00.0000000] [Lua] ZSF|level=INFO|event=zoe_observer_state|to=PARTY_ZOE_DEPLOYED
+[2026-08-01 21:00:00.1000000] [Lua] ZSF|level=INFO|event=target_candidate_observed|target_address=9101|candidate_presence_epoch=1|canonical_source=zoe_native_action|canonical_route=current_action.TargetActor|target_class=MockEnemy|all_sources=zoe_native_action/current_action.TargetActor
+[2026-08-01 21:00:00.2000000] [Lua] ZSF|level=INFO|event=target_verdict|target_address=9101|candidate_presence_epoch=1|canonical_source=zoe_native_action|canonical_route=current_action.TargetActor|verdict=ALLOW|reason=VALID_ENEMY|active=true|dead=false|friend=false|enemy=true
+[2026-08-01 21:00:00.3000000] [Lua] ZSF|level=INFO|event=target_verdict|target_address=9101|candidate_presence_epoch=1|canonical_source=zoe_native_action|canonical_route=current_action.TargetActor|verdict=DENY|reason=FRIEND|active=true|dead=false|friend=true|enemy=false
+[2026-08-01 21:00:00.4000000] [Lua] ZSF|level=INFO|event=target_selected|target_address=9101|candidate_presence_epoch=1|target_epoch=1|canonical_source=zoe_native_action|canonical_route=current_action.TargetActor

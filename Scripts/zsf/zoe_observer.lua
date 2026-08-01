@@ -305,6 +305,7 @@ function ZoeObserver:read_zoe_handle(handle, slot_index)
     local key = tostring(address.value)
 
     local actor_address = nil
+    local actor_reference = nil
     local active_flag = nil
     local actor = self.ue:method(handle, "TryGetIndividualActor", nil)
     if self:observe_result("actor_lookup_" .. slot_index, actor)
@@ -318,6 +319,7 @@ function ZoeObserver:read_zoe_handle(handle, slot_index)
                 actor_address_result
             ) then
                 actor_address = tostring(actor_address_result.value)
+                actor_reference = actor.value
                 local active = self.ue:method(
                     actor.value,
                     "GetActiveActorFlag",
@@ -335,6 +337,7 @@ function ZoeObserver:read_zoe_handle(handle, slot_index)
 
     return {
         active_flag = active_flag,
+        actor = actor_reference,
         actor_address = actor_address,
         handle_address = key,
         slot = slot_index,
@@ -385,8 +388,17 @@ function ZoeObserver:commit_observation(seen)
         })
     end
 
-    self.handles = seen
-    self.root.zoe.handles = seen
+    local stored = {}
+    for key, observation in pairs(seen) do
+        stored[key] = {
+            active_flag = observation.active_flag,
+            actor_address = observation.actor_address,
+            handle_address = observation.handle_address,
+            slot = observation.slot,
+        }
+    end
+    self.handles = stored
+    self.root.zoe.handles = stored
     self.root.zoe.handle_count = #keys
     self.root.zoe.primary_handle = primary_handle
     self.root.zoe.actor_address = actor_address
@@ -447,6 +459,7 @@ function ZoeObserver:commit_observation(seen)
             { evidence = "active_actor_flag_false" }
         )
     end
+    return primary
 end
 
 function ZoeObserver:scan()
@@ -519,9 +532,14 @@ function ZoeObserver:scan()
             end
         end
     end
-    self:commit_observation(seen)
+    local primary = self:commit_observation(seen)
     return Result.ok(
-        self.root.zoe.handle_count,
+        {
+            controller = controller.value,
+            holder = holder.value,
+            trainer = trainer.value,
+            zoe_actor = primary and primary.actor or nil,
+        },
         "observation_complete",
         "zoe_observer_scan"
     )

@@ -9,6 +9,7 @@ Tools/UAssetWriter/obj/
 TestResults/
 .zsf-test/
 *.log
+!Scripts/tests/fixtures/*.log
 *.tmp
 *.bak
 

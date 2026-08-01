@@ -22,6 +22,14 @@ local function new_root(generation, logger)
         teardown_complete = false,
         logger = logger,
         capabilities = {},
+        features = {
+            automatic_revive_enabled = false,
+            combat_control_enabled = false,
+            combat_observation_enabled = true,
+            helicopter_enabled = false,
+            mounting_enabled = false,
+            weapon_control_enabled = false,
+        },
         zoe = {
             state = "WAITING_FOR_WORLD",
             handles = {},
@@ -46,11 +54,16 @@ local function new_root(generation, logger)
     end
 
     function root:make_token(action_id)
-        return {
+        local token = {
             runtime_generation = self.runtime_generation,
             actor_generation = self.actor_generation,
             action_id = action_id,
         }
+        if type(self.combat) == "table" then
+            token.target_epoch = self.combat.target_epoch
+            token.target_address = self.combat.selected_target_address or "none"
+        end
+        return token
     end
 
     function root:validate_token(token)
@@ -69,13 +82,33 @@ local function new_root(generation, logger)
         if type(token.action_id) ~= "number" then
             return Result.err("action_id_missing", "action id is missing", "validate_token")
         end
+        if token.target_epoch ~= nil then
+            if type(self.combat) ~= "table"
+                or token.target_epoch ~= self.combat.target_epoch
+            then
+                return Result.err(
+                    "stale_target_epoch",
+                    "target epoch differs",
+                    "validate_token"
+                )
+            end
+            local current_address = self.combat.selected_target_address or "none"
+            if token.target_address ~= current_address then
+                return Result.err(
+                    "stale_target_address",
+                    "target address differs",
+                    "validate_token"
+                )
+            end
+        end
         return Result.ok(true, "token_current", "validate_token")
     end
 
-    function root:bind(actions, hooks, observer)
+    function root:bind(actions, hooks, observer, combat_observer)
         self.actions = actions
         self.hooks = hooks
         self.observer = observer
+        self.combat_observer = combat_observer
     end
 
     function root:status()
@@ -88,9 +121,38 @@ local function new_root(generation, logger)
             action_count = registry_count(self.actions),
             actor_generation = self.actor_generation,
             active = self.active,
+            automatic_revive_enabled = self.features.automatic_revive_enabled,
+            combat_control_enabled = self.features.combat_control_enabled,
+            combat_observation_enabled = self.features.combat_observation_enabled,
+            combat_state = self.combat and self.combat.state or "UNAVAILABLE",
+            gameplay_mutation_count = self.combat
+                and self.combat.gameplay_mutation_count or 0,
+            helicopter_enabled = self.features.helicopter_enabled,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
+            mounting_enabled = self.features.mounting_enabled,
+            observer_action_count = registry_count(self.actions),
             registration_count = registry_count(self.hooks),
             runtime_generation = self.runtime_generation,
+            selected_target_address = self.combat
+                and self.combat.selected_target_address or "none",
+            selected_target_presence_epoch = self.combat
+                and self.combat.selected_target_presence_epoch or "none",
+            selected_target_route = self.combat
+                and self.combat.selected_target_route or "none",
+            selected_target_source = self.combat
+                and self.combat.selected_target_source or "none",
+            target_action_id = self.combat
+                and self.combat.target_action_id or "none",
+            target_actor_generation = self.combat
+                and self.combat.target_actor_generation or "none",
+            target_epoch = self.combat and self.combat.target_epoch or 0,
+            target_verdict = self.combat
+                and self.combat.target_verdict or "UNKNOWN",
+            target_runtime_generation = self.combat
+                and self.combat.target_runtime_generation or "none",
+            verdict_reason = self.combat
+                and self.combat.verdict_reason or "NOT_OBSERVED",
+            weapon_control_enabled = self.features.weapon_control_enabled,
             zoe_deployment_active = deployment_active,
             zoe_deployment_baseline_committed = self.zoe
                 and self.zoe.deployment_baseline_committed == true,
@@ -113,6 +175,11 @@ local function new_root(generation, logger)
         local results = {}
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
+        end
+        if self.combat_observer then
+            results[#results + 1] = self.combat_observer:clear(
+                reason or "teardown"
+            )
         end
         if self.observer then
             results[#results + 1] = self.observer:clear(reason or "teardown")

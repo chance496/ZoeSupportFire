@@ -93,6 +93,19 @@ function UE:method(object, method_name, validator, ...)
     )
 end
 
+function UE:member(object, member_name, validator)
+    if object == nil then
+        return Result.err("object_missing", member_name, "ue_member")
+    end
+    return Result.call(
+        "ue_member:" .. member_name,
+        function()
+            return object[member_name]
+        end,
+        validator
+    )
+end
+
 function UE:method_object(object, method_name, ...)
     local dispatched = self:method(object, method_name, nil, ...)
     if not dispatched.ok then
@@ -127,6 +140,13 @@ end
 
 function UE:address(object)
     return self:method(object, "GetAddress", non_nil)
+end
+
+function UE:unwrap_once(value)
+    if value == nil then
+        return Result.err("object_missing", "value is nil", "ue_unwrap_once")
+    end
+    return self:method(value, "get", non_nil)
 end
 
 function UE:text(value)

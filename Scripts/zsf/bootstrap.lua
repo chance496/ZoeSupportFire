@@ -2,6 +2,7 @@ local Api = require("zsf.api")
 local AsyncRegistry = require("zsf.async_registry")
 local Capabilities = require("zsf.capabilities")
 local Commands = require("zsf.commands")
+local CombatObserver = require("zsf.combat.observer")
 local Diagnostics = require("zsf.diagnostics")
 local HookRegistry = require("zsf.hook_registry")
 local Logger = require("zsf.logger")
@@ -42,8 +43,11 @@ function Bootstrap.start(options)
     root.capabilities = Capabilities.probe(api, logger)
     local hooks = HookRegistry.new(root, api, logger)
     local actions = AsyncRegistry.new(root, api, logger)
-    local observer = ZoeObserver.new(root, UE.new(api), logger)
-    root:bind(actions, hooks, observer)
+    local ue = UE.new(api)
+    local observer = ZoeObserver.new(root, ue, logger)
+    local combat_observer = CombatObserver.new(root, ue, logger)
+    root:bind(actions, hooks, observer, combat_observer)
+    combat_observer:start()
 
     local schedule_observation
     schedule_observation = function(delay_ms)
@@ -53,9 +57,22 @@ function Bootstrap.start(options)
         local action_id = root:next_action_id()
         local token = root:make_token(action_id)
         return actions:schedule(OBSERVATION_KEY, delay_ms, token, function()
+            local combat_token = combat_observer:validate_callback_token(token)
+            if not combat_token.ok then
+                logger:result("DEBUG", "combat_callback_noop", combat_token, {
+                    action_id = token.action_id,
+                })
+                return Result.ok(false, "stale_combat_token_noop", "observer_tick")
+            end
             local scan_result = observer:scan()
             if not scan_result.ok then
                 logger:result("ERROR", "zoe_observation_failed", scan_result)
+            end
+            local context = type(scan_result.value) == "table"
+                and scan_result.value or nil
+            local combat_result = combat_observer:observe(context, token)
+            if not combat_result.ok then
+                logger:result("ERROR", "combat_observer_tick_failed", combat_result)
             end
             if root.active == true then
                 local next_result = schedule_observation(OBSERVATION_INTERVAL_MS)
@@ -63,7 +80,10 @@ function Bootstrap.start(options)
                     logger:result("ERROR", "observer_reschedule_failed", next_result)
                 end
             end
-            return scan_result
+            return Result.combine("observer_tick", {
+                scan_result,
+                combat_result,
+            })
         end)
     end
 
@@ -72,10 +92,12 @@ function Bootstrap.start(options)
             return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
         end
         local clear_result = actions:clear("reset")
+        local combat_result = combat_observer:clear("reset")
         local observer_result = observer:clear("reset")
         self:advance_actor_generation()
         observer.state = "WAITING_FOR_WORLD"
         self.zoe.state = "WAITING_FOR_WORLD"
+        local combat_start = combat_observer:start()
 
         local schedule_result = Result.ok(false, "observer_disabled", "runtime_reset")
         if self.capabilities.mandatory_ready == true then
@@ -83,7 +105,9 @@ function Bootstrap.start(options)
         end
         local combined = Result.combine("runtime_reset", {
             clear_result,
+            combat_result,
             observer_result,
+            combat_start,
             schedule_result,
         })
         logger:result(
@@ -114,8 +138,15 @@ function Bootstrap.start(options)
 
     Diagnostics.log_status(root, logger, "startup")
     logger:emit("INFO", "runtime_started", {
+        automatic_revive_enabled = false,
+        combat_control_enabled = false,
+        combat_observation_enabled = true,
         gameplay_enabled = false,
-        p0_observation_only = true,
+        helicopter_enabled = false,
+        mounting_enabled = false,
+        p0_observation_only = false,
+        p1a_observation_only = true,
+        weapon_control_enabled = false,
     })
     return Result.ok(root, "runtime_started", "bootstrap")
 end

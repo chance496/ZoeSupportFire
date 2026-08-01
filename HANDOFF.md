@@ -1,6 +1,6 @@
-# ZoeSupportFire P0 handoff
+# ZoeSupportFire P1A handoff
 
-This tree implements P0 only: a loadable, observable UE4SS Lua foundation. All combat, spawning, helicopter, mounting, input, camera, movement, visibility, collision, and native-data work is intentionally disabled.
+P0 is closed at commit `b162fce` and annotated tag `p0-foundation-validated`. The current branch implements P1A only: read-only native combat-target observation and strict fail-closed verdicts. Weapon control, native AI commands, spawning, helicopter, mounting, input, camera, movement, visibility, collision, automatic revive, and native-data changes remain disabled.
 
 ## Rollback point
 
@@ -86,14 +86,62 @@ PARTY_ZOE_RECALLED
 
 Actor address `1837044429760` and `actor_generation=1` remained stable throughout. The checker reported `matched=5 required=5`, `initial_expected=RECALLED`, `initial_committed=RECALLED`, `unexpected_prefix_states=0`, no observation/evidence failures, no INFO polling spam, and `P0_COLDSTART PASS` with exit 0. Manual gameplay safety was PASS: no forced combat, weapon creation, revive, helicopter, camera, visibility, movement, or collision mutation occurred. All 13 deployed Lua hashes and all 34 protected source/active/Workshop records still matched after exit.
 
-P0 runtime foundation is now live-validated PASS. P1 remains intentionally unstarted until the next reviewed instruction.
+P0 runtime foundation is now live-validated PASS.
+
+## P1A read-only target observation
+
+P1A adds four acyclic modules under `Scripts/zsf/combat/`: the legal observation-state machine, deterministic native candidate collection, strict tri-state safety evaluation, and the lifecycle-connected observer. Candidate priority is `trainer`, `active_party_pal`, then `zoe_native_action`. Only current native action evidence is read; P1A does not scan the world, use reticle/nearest-target acquisition, write native target fields, or remember a missing target.
+
+An ALLOW verdict requires a valid and stable address, a complete party-identity scan, exact `active=true`, exact `dead=false`, exact `friend=false`, and exact `enemy=true`. Missing, failed, nil, non-boolean, conflicting, or unstable evidence is UNKNOWN. Trainer, Zoe, the active party Pal, inactive targets, dead targets, friends, and neutrals are DENY. A selected target stores only address/source plus runtime generation, Zoe actor generation, target epoch, and the selecting observer action ID; no target UObject is retained between ticks.
+
+Runtime status explicitly reports `combat_observation_enabled=true` while `combat_control_enabled`, `weapon_control_enabled`, `automatic_revive_enabled`, `helicopter_enabled`, and `mounting_enabled` remain false. `gameplay_mutation_count` is initialized to and required to remain zero. The shared delayed observation callback validates runtime generation, actor generation, action ID, target epoch, and selected address.
+
+`Tools/Test-P0.ps1` now allocates a unique process/GUID workspace. `Tools/Test-P0-Concurrency.ps1` proves two simultaneous validation runs use distinct workspaces and both pass. `Tools/Test-P1A.ps1` runs that concurrency regression, the full P0 regression, the P1A mock suite, Lua 5.4 parsing, protected-call ownership, global-root and forbidden-mutation scans, PowerShell AST parsing, committed target-log fixtures, and the release audit. `Tools/Test-P1A-TargetLog.ps1` returns PASS, FAIL, or UNKNOWN and never treats an unperformed combat sequence or absent native candidate as PASS.
+
+### Failed live-log episode audit (2026-08-01 19:15 build)
+
+The preserved failed log is `Archive/P1ALive/20260801-191536-p1a-target-observation/UE4SS.p1a-full.log` (SHA-256 `D0826FF88C28D69EDD915DC938324B2BAAD62D8A7F31EBE00D04444C16242396`). That build did not log `candidate_presence_epoch` or the selected route, so those fields are explicitly unavailable rather than inferred. All selected sources were `zoe_native_action`; `route=not_logged` below is an evidence limitation. A different stable address observed by the native routes is classified as `TRUE_TARGET_SWITCH`, while the four DEAD classifications are backed by a same-address `DENY DEAD` immediately before clear even though the old runtime logged the wrong placeholder-derived clear reason.
+
+| target epoch | address | presence epoch | selected | cleared | seconds | clear evidence | source/route | next selection same address | seconds to later same address | classification |
+|---:|---:|---|---|---|---:|---|---|---|---:|---|
+| 1 | 1495502987360 | unavailable | 19:35:44.077 | 19:35:47.216 | 3.139 | DENY DEAD; runtime mislabeled `verdict_INVALID_OR_UNSTABLE_ADDRESS` | zoe_native_action/not_logged | no | - | DEAD |
+| 3 | 1492133568672 | unavailable | 19:36:29.235 | 19:36:31.357 | 2.122 | DENY DEAD; runtime mislabeled `verdict_INVALID_OR_UNSTABLE_ADDRESS` | zoe_native_action/not_logged | no | - | DEAD |
+| 5 | 1490690842848 | unavailable | 19:36:49.299 | 19:36:53.504 | 4.205 | DENY DEAD; runtime mislabeled `verdict_INVALID_OR_UNSTABLE_ADDRESS` | zoe_native_action/not_logged | no | - | DEAD |
+| 7 | 1493486510176 | unavailable | 19:36:55.623 | 19:37:03.027 | 7.404 | different stable address selected | zoe_native_action/not_logged | no | 16.896 | TRUE_TARGET_SWITCH |
+| 9 | 1492132483120 | unavailable | 19:37:03.027 | 19:37:11.486 | 8.458 | different stable address selected | zoe_native_action/not_logged | no | - | TRUE_TARGET_SWITCH |
+| 11 | 1491029520400 | unavailable | 19:37:11.486 | 19:37:19.923 | 8.437 | different stable address selected | zoe_native_action/not_logged | no | 12.652 | TRUE_TARGET_SWITCH |
+| 13 | 1493486510176 | unavailable | 19:37:19.923 | 19:37:20.977 | 1.054 | `zoe_not_deployed` | zoe_native_action/not_logged | no | - | ZOE_RECALL |
+| 15 | 1491029520400 | unavailable | 19:37:32.575 | 19:37:35.742 | 3.167 | `zoe_not_deployed` | zoe_native_action/not_logged | yes, after redeploy | 1.056 | ZOE_RECALL |
+| 17 | 1491029520400 | unavailable | 19:37:36.798 | 19:37:42.084 | 5.286 | different stable address selected | zoe_native_action/not_logged | no | 2.105 | TRUE_TARGET_SWITCH |
+| 19 | 1490698539120 | unavailable | 19:37:42.084 | 19:37:44.189 | 2.105 | different stable address selected | zoe_native_action/not_logged | no | 1.056 | TRUE_TARGET_SWITCH |
+| 21 | 1491029520400 | unavailable | 19:37:44.189 | 19:37:45.245 | 1.055 | different stable address selected | zoe_native_action/not_logged | no | 8.439 | TRUE_TARGET_SWITCH |
+| 23 | 1490698539120 | unavailable | 19:37:45.245 | 19:37:48.448 | 3.203 | different stable address selected | zoe_native_action/not_logged | no | - | TRUE_TARGET_SWITCH |
+| 25 | 1490824720400 | unavailable | 19:37:48.448 | 19:37:53.684 | 5.236 | different stable address selected | zoe_native_action/not_logged | no | - | TRUE_TARGET_SWITCH |
+| 27 | 1491029520400 | unavailable | 19:37:53.684 | 19:37:54.746 | 1.063 | `zoe_not_deployed` | zoe_native_action/not_logged | no | - | ZOE_RECALL |
+| 29 | 1497467351184 | unavailable | 19:38:32.770 | 19:38:58.023 | 25.253 | DENY DEAD; runtime mislabeled `verdict_INVALID_OR_UNSTABLE_ADDRESS` | zoe_native_action/not_logged | no | - | DEAD |
+
+Audit totals are `DEAD=4`, `ZOE_RECALL=3`, `TRUE_TARGET_SWITCH=8`, and all other classifications zero. No same-address selection occurred twice without an intervening clear. The rapid same-address recurrence at epochs 15→17 followed an actual recall/redeploy and is not route-instability churn. The failed build nevertheless had two confirmed runtime defects: addressless route placeholders were admitted as candidates and could overwrite DEAD clear reasons, and it selected the first newly observed ALLOW address without first preserving an already-selected ALLOW address still present in the complete route set.
+
+P1A.1 separates source+route observations from stable candidates. Only a valid UObject whose address is stable across two reads can enter the candidate set. Stable candidates are deduplicated after all routes are probed, carry a monotonic `candidate_presence_epoch`, and keep deterministic canonical route metadata. Addressless route results remain DEBUG change-only diagnostics and never receive safety verdicts. The selected target is evaluated first and retained while it remains currently present and ALLOW; there is no grace period or remembered target.
+
+The corrected checker is chronological and episode-aware. It rejects consecutive unchanged route/candidate/verdict records, unknown-address candidate records, selection without an ALLOW verdict for the same presence epoch, duplicate selection without clear, mismatched clear identity, DEAD clear without DENY DEAD, and rapid same-address reselection after an instability clear. It does not reject a legitimate repeated verdict in a later presence epoch.
+
+### Validated P1A.1 live run (2026-08-01 20:35 build)
+
+The authenticated full log is preserved locally as `Archive/P1ALive/20260801-203253-p1a11-route-identity/UE4SS.p1a11-full.log` (SHA-256 `DD911EF299C3842E9245231CF4E299197D777C66627216920293FBE39EEA41C0`). `Tools/Test-P1A-TargetLog.ps1` reported PASS for the performed sequence and manual gameplay observation. It parsed 2,267 physical lines and 269 ZSF records over 28.85 minutes: 9 selected episodes, 9 matching clears, 4 DEAD clears, 2 recall clears, 3 native-evidence-loss clears, no unclassified episode, and zero rapid same-address reselections. Route, candidate, and verdict change-only duplicate violations were all zero; every candidate had an address and all 13 presence epochs were valid.
+
+The first isolated hostile stayed selected for 16.700 seconds and cleared only after an exact same-address `DENY DEAD`. During the second live boundary, target epoch 8 stayed selected for 20.844 seconds and cleared as `zoe_not_deployed` when Zoe was recalled while the target was alive. A neutral Pal was observed for more than five seconds without Zoe attacking or moving toward it. Later player defeat and manual respawn were native gameplay after the required recall boundary; `automatic_revive_enabled=false` remained logged and no Lua revive occurred.
+
+Startup reported mandatory capabilities ready, `combat_observation_enabled=true`, and every gameplay-control flag false. The log contained no bootstrap/load error, stack trace, nil-call error, unhandled error, or prohibited gameplay API name. All 17 deployed runtime Lua files still matched source SHA-256 after exit. All 35 pre-deployment Pak, PalSchema, Info.json, and Workshop records matched byte-for-byte after the run.
+
+P1A is live-validated and closed. P1B weapon generation/attachment and P1C firing remain intentionally unstarted.
 
 ## Local validation
 
 Run `Tools/Test-P0.ps1` with Lua 5.4 `luac` and `lua` paths. Pass `-LuaCompiler` and `-LuaInterpreter`, or set `ZSF_LUA54_LUAC` and `ZSF_LUA54_LUA`. Missing tools and non-5.4 versions are actionable failures, never skipped. The harness parses every Lua file, inspects bytecode for implicit global writes, enforces protected-call ownership and the P0 gameplay API denylist, verifies the archive, compares Paks/PalSchema with the archive, and runs dependency-free mock UE4SS tests.
 
-`Tools/Test-Release.ps1` invokes the P0 harness and additionally checks version/package metadata, the release file layout, development-only artifacts, approved Pak hash and entries, exact PalSchema files/hashes, and native data semantics. Its default source projection treats `Scripts/tests` as source-only. Before publication, pass the actual staging directory with `-ReleaseRoot`; strict staging mode rejects tests, Tools, Archive, Git metadata, build output, logs, and other development-only artifacts. Use `-CheckDeployedCopies` only after intentionally deploying the same P0 candidate.
+`Tools/Test-P1A.ps1` is the current aggregate validator. `Tools/Test-Release.ps1` invokes the P0 regression harness and additionally checks version/package metadata, the release file layout, development-only artifacts, approved Pak hash and entries, exact PalSchema files/hashes, and native data semantics. Its default source projection treats `Scripts/tests` as source-only. Before publication, pass the actual staging directory with `-ReleaseRoot`; strict staging mode rejects tests, Tools, Archive, Git metadata, build output, logs, and other development-only artifacts. Use `-CheckDeployedCopies` only after intentionally deploying the same candidate.
 
 Run `Tools/Test-P0-ColdStartLog.ps1 -LogPath <UE4SS.log> -SequenceStatus PERFORMED -ManualGameplayObservation PASS -InitialExpectedState RECALLED` only after the documented recalled-save summon/recall sequence and a separate manual gameplay-safety observation. Use `DEPLOYED` only for a test whose observed initial save state is deployed. Without the sequence and manual evidence inputs, the checker returns `UNKNOWN` rather than inferring gameplay safety from absent API strings.
 
-Mock results are not in-game evidence. The P0.3 cold-start provides the required live lifecycle evidence in addition to the load, logger, capability, controller-dispatch, and manual safety evidence. Initial-baseline accuracy, the exact active-flag/state sequence, and the strengthened cold-start checker all pass, so P0 runtime closure is complete; P1 remains intentionally unstarted pending review.
+Mock results are not in-game evidence. The P0.3 cold-start provides the required P0 lifecycle evidence in addition to the load, logger, capability, controller-dispatch, and manual safety evidence. P0 is complete. The authenticated P1A.1 combat run and corrected chronological checker close P1A. P1B and P1C remain intentionally unstarted.

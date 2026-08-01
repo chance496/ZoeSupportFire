@@ -38,6 +38,7 @@ end
 
 function MockUE4SS.new(options)
     local settings = options or {}
+    local combat = settings.combat or {}
     local state = {
         commands = {},
         delayed = {},
@@ -47,6 +48,14 @@ function MockUE4SS.new(options)
         active_flag_calls = 0,
         actor_available = settings.actor_available ~= false,
         world_ready = settings.world_ready ~= false,
+        target_active = combat.target_active ~= false,
+        target_dead = combat.target_dead == true,
+        target_enemy = combat.target_enemy ~= false,
+        target_friend = combat.target_friend == true,
+        target_present = combat.target_present == true,
+        route = combat.route,
+        route_values = combat.route_values or {},
+        route_values_enabled = combat.route_values ~= nil,
     }
     if state.active_flag == nil then
         state.active_flag = settings.deployed ~= false
@@ -102,6 +111,9 @@ function MockUE4SS.new(options)
         elseif active_flag_member ~= "missing" then
             error("unsupported mock active_flag_member: " .. active_flag_member)
         end
+        function actor:GetController()
+            return state.zoe_controller
+        end
         return actor
     end
     local actor = make_actor(settings.actor_address or 9001)
@@ -129,6 +141,9 @@ function MockUE4SS.new(options)
     function holder:GetOtomoIndividualHandle(slot_index)
         if slot_index == 0 and settings.party_zoe ~= false then
             return handle
+        end
+        if slot_index == 1 then
+            return state.active_party_handle
         end
         return nil
     end
@@ -189,13 +204,277 @@ function MockUE4SS.new(options)
         error("unsupported mock controller_member: " .. controller_member)
     end
 
+    local function evidence(mode, value, label)
+        if mode == "throws" then
+            error("mock " .. label .. " dispatch failure")
+        elseif mode == "nil_return" then
+            return nil
+        elseif mode == "nonboolean" then
+            return label
+        end
+        return value
+    end
+
+    state.target_address = combat.target_address or 9101
+    state.target_address_reads = 0
+    state.target_address_change_at = combat.target_address_change_at
+    state.target_address_changed = combat.target_address_changed or 9102
+    local target_parameter = object()
+    local dead_mode = combat.dead_mode or "function"
+    if dead_mode ~= "missing" then
+        function target_parameter:IsDead()
+            return evidence(dead_mode, state.target_dead, "dead")
+        end
+    end
+
+    local target = typed_object(
+        "PalCharacter /Mock/Target",
+        "Class /Script/Pal.PalCharacter",
+        {}
+    )
+    function target:GetAddress()
+        state.target_address_reads = state.target_address_reads + 1
+        if state.target_address_change_at ~= nil
+            and state.target_address_reads >= state.target_address_change_at
+        then
+            return state.target_address_changed
+        end
+        return state.target_address
+    end
+    local target_active_mode = combat.active_mode or "function"
+    if target_active_mode ~= "missing" then
+        function target:GetActiveActorFlag()
+            return evidence(
+                target_active_mode,
+                state.target_active,
+                "active"
+            )
+        end
+    end
+    local parameter_mode = combat.parameter_mode or "function"
+    if parameter_mode ~= "missing" then
+        function target:GetCharacterParameterComponent()
+            if parameter_mode == "throws" then
+                error("mock parameter dispatch failure")
+            elseif parameter_mode == "nil_return" then
+                return nil
+            elseif parameter_mode == "component_missing" then
+                return nil
+            end
+            return target_parameter
+        end
+    end
+
+    local parameter_component_class = object()
+    function parameter_component_class:GetAddress()
+        return 7301
+    end
+    function target:GetComponentByClass(class_value)
+        if class_value == parameter_component_class
+            and parameter_mode ~= "component_missing"
+        then
+            return target_parameter
+        end
+        return nil
+    end
+
+    local utility = object()
+    local friend_mode = combat.friend_mode or "function"
+    local enemy_mode = combat.enemy_mode or "function"
+    if friend_mode ~= "missing" then
+        function utility:IsFriend()
+            return evidence(friend_mode, state.target_friend, "friend")
+        end
+    end
+    if enemy_mode ~= "missing" then
+        function utility:IsEnemy()
+            return evidence(enemy_mode, state.target_enemy, "enemy")
+        end
+    end
+    local utility_class = object()
+    function utility_class:GetCDO()
+        return utility
+    end
+
+    local candidate_sources = combat.candidate_sources or {}
+    local unstable_target = object()
+    local owner_actions = {}
+    local owner_controllers = {}
+
+    local function configured_route_value(source, route)
+        if state.route_values_enabled == true then
+            local routes = state.route_values[source] or {}
+            local configured = routes[route]
+            if configured == true or configured == "target" then
+                return target
+            elseif configured == "unstable" then
+                return unstable_target
+            elseif configured == false or configured == "none" then
+                return nil
+            elseif configured ~= nil then
+                return configured
+            end
+            return nil
+        end
+        if state.target_present ~= true or candidate_sources[source] ~= true then
+            return nil
+        end
+        if route == "current_action.TargetActor"
+            and (state.route == nil or state.route == "target_member")
+        then
+            return target
+        end
+        if route == "current_action.FindTrainerKillEnemy"
+            and state.route == "trainer_enemy"
+        then
+            return target
+        end
+        if route == "current_action.CombatModule.GetTargetActor"
+            and state.route == "combat_module"
+        then
+            return target
+        end
+        return nil
+    end
+
+    local function make_action(source, action_route)
+        local action = typed_object(
+            "PalAIAction /Mock/" .. source .. "/" .. action_route,
+            "Class /Script/Pal.PalAIActionBase",
+            {}
+        )
+        action.TargetActor = nil
+        function action:FindTrainerKillEnemy()
+            return configured_route_value(
+                source,
+                action_route .. ".FindTrainerKillEnemy"
+            )
+        end
+        local combat_module = object()
+        function combat_module:GetTargetActor()
+            return configured_route_value(
+                source,
+                action_route .. ".CombatModule.GetTargetActor"
+            )
+        end
+        action.CombatModule = combat_module
+        return action
+    end
+
+    local function make_action_component(source)
+        local current = make_action(source, "current_action")
+        local top = make_action(source, "top_action")
+        local component = object()
+        function component:GetCurrentAction_BP()
+            return current
+        end
+        function component:GetCurrentTopParentAction_BP()
+            return top
+        end
+        owner_actions[source] = {
+            current_action = current,
+            top_action = top,
+        }
+        return component
+    end
+
+    local trainer_action_component = make_action_component("trainer")
+    local zoe_action_component = make_action_component("zoe_native_action")
+    local active_action_component = make_action_component("active_party_pal")
+    function controller:GetAIActionComponent()
+        return trainer_action_component
+    end
+    controller.R1AttackTarget = nil
+    owner_controllers.trainer = controller
+
+    local zoe_controller = object({ address = 6201 })
+    function zoe_controller:GetAddress()
+        return self.address
+    end
+    function zoe_controller:GetAIActionComponent()
+        return zoe_action_component
+    end
+    zoe_controller.R1AttackTarget = nil
+    state.zoe_controller = zoe_controller
+    owner_controllers.zoe_native_action = zoe_controller
+
+    local active_party_actor = typed_object(
+        "PalCharacter /Mock/ActivePartyPal",
+        "Class /Script/Pal.PalCharacter",
+        { address = 9201 }
+    )
+    function active_party_actor:GetAddress()
+        return self.address
+    end
+    function active_party_actor:GetActiveActorFlag()
+        return true
+    end
+    local active_controller = object({ address = 6202 })
+    function active_controller:GetAddress()
+        return self.address
+    end
+    function active_controller:GetAIActionComponent()
+        return active_action_component
+    end
+    active_controller.R1AttackTarget = nil
+    owner_controllers.active_party_pal = active_controller
+    function active_party_actor:GetController()
+        return active_controller
+    end
+
+    if combat.include_active_party_pal == true then
+        local active_character_id = object()
+        function active_character_id:ToString()
+            return "SheepBall"
+        end
+        local active_parameter = object()
+        function active_parameter:GetCharacterID()
+            return active_character_id
+        end
+        local active_handle = object({ address = 8002 })
+        function active_handle:GetAddress()
+            return self.address
+        end
+        function active_handle:TryGetIndividualParameter()
+            return active_parameter
+        end
+        function active_handle:TryGetIndividualActor()
+            return active_party_actor
+        end
+        state.active_party_handle = active_handle
+    end
+
+    function state:update_target_routes()
+        for source, actions in pairs(owner_actions) do
+            for _, action_route in ipairs({ "current_action", "top_action" }) do
+                actions[action_route].TargetActor = configured_route_value(
+                    source,
+                    action_route .. ".TargetActor"
+                )
+            end
+            owner_controllers[source].R1AttackTarget = configured_route_value(
+                source,
+                "controller.R1AttackTarget"
+            )
+        end
+    end
+    state:update_target_routes()
+
     state.objects = {
+        active_party_actor = active_party_actor,
+        active_party_controller = active_controller,
         actor = actor,
         controller = controller,
         handle = handle,
         holder = holder,
         invalid_controller = invalid_controller,
+        pal_utility = utility,
+        pal_utility_class = utility_class,
+        parameter_component = target_parameter,
+        parameter_component_class = parameter_component_class,
+        target = target,
         trainer = trainer,
+        zoe_controller = zoe_controller,
     }
 
     function state:set_active_flag(value)
@@ -218,6 +497,48 @@ function MockUE4SS.new(options)
         local replacement = make_actor(address)
         self.objects.actor = replacement
         return replacement
+    end
+
+    function state:set_target_present(value)
+        self.target_present = value == true
+        self:update_target_routes()
+    end
+
+    function state:set_route(route)
+        self.route = route
+        self.route_values_enabled = false
+        self:update_target_routes()
+    end
+
+    function state:set_route_value(source, route, value)
+        self.route_values_enabled = true
+        self.route_values[source] = self.route_values[source] or {}
+        self.route_values[source][route] = value
+        self:update_target_routes()
+    end
+
+    function state:clear_route_values()
+        self.route_values_enabled = true
+        self.route_values = {}
+        self:update_target_routes()
+    end
+
+    function state:set_target_active(value)
+        self.target_active = value
+    end
+
+    function state:set_target_dead(value)
+        self.target_dead = value
+    end
+
+    function state:set_target_relation(friend, enemy)
+        self.target_friend = friend
+        self.target_enemy = enemy
+    end
+
+    function state:set_target_address_change_at(read_count, changed_address)
+        self.target_address_change_at = read_count
+        self.target_address_changed = changed_address or self.target_address_changed
     end
 
     local api = {}
@@ -243,6 +564,16 @@ function MockUE4SS.new(options)
     function api.StaticFindObject(path)
         if path:find("BP_OtomoPalHolderComponent", 1, true) then
             return holder_class
+        end
+        if path == "/Script/Pal.PalUtility"
+            and combat.pal_utility_missing ~= true
+        then
+            return utility_class
+        end
+        if path == "/Script/Pal.PalCharacterParameterComponent"
+            and combat.parameter_class_missing ~= true
+        then
+            return parameter_component_class
         end
         return nil
     end

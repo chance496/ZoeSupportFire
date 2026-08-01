@@ -21,6 +21,10 @@ $expectedRuntimeFiles = @(
     'zsf/bootstrap.lua',
     'zsf/capabilities.lua',
     'zsf/commands.lua',
+    'zsf/combat/candidates.lua',
+    'zsf/combat/observer.lua',
+    'zsf/combat/safety.lua',
+    'zsf/combat/state.lua',
     'zsf/diagnostics.lua',
     'zsf/hook_registry.lua',
     'zsf/logger.lua',
@@ -31,7 +35,8 @@ $expectedRuntimeFiles = @(
 )
 $expectedTestFiles = @(
     'tests/mock_ue4ss.lua',
-    'tests/run.lua'
+    'tests/run.lua',
+    'tests/run_p1a.lua'
 )
 $expectedPalSchemaFiles = @(
     'raw/human_parameter.json',
