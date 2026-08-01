@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$LuaCompiler,
-    [string]$LuaInterpreter
+    [string]$LuaInterpreter,
+    [switch]$AllowP1C0Observation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,7 +88,8 @@ try {
     & $testP0 `
         -LuaCompiler $LuaCompiler `
         -LuaInterpreter $LuaInterpreter `
-        -AllowP1BWeaponPreparation
+        -AllowP1BWeaponPreparation `
+        -AllowP1C0Observation:$AllowP1C0Observation
     if ($LASTEXITCODE -ne 0) {
         Add-Failure "P0 regression exited with $LASTEXITCODE"
     } else {
@@ -99,6 +101,7 @@ try {
         -LuaCompiler $LuaCompiler `
         -LuaInterpreter $LuaInterpreter `
         -AllowP1BWeaponPreparation `
+        -AllowP1C0Observation:$AllowP1C0Observation `
         -SkipConcurrency `
         -SkipReleaseAudit
     if ($LASTEXITCODE -ne 0) {
@@ -200,6 +203,14 @@ try {
         'SetActorEnableCollision', 'SetCollisionEnabled', 'SetCollisionProfile',
         'SetCollisionResponse', 'Recoil', 'Blur', 'WeaponDamage'
     )
+    if ($AllowP1C0Observation) {
+        $forbiddenPatterns = @(
+            $forbiddenPatterns | Where-Object {
+                $_ -notin @('PullTrigger', 'ReleaseTrigger', 'SetShootingHold')
+            }
+        )
+        Write-Output 'P1B_CHECK INFO milestone_compatibility=P1C0_OBSERVATION_ONLY'
+    }
     $before = $failures.Count
     foreach ($file in $runtimeFiles) {
         foreach ($pattern in $forbiddenPatterns) {

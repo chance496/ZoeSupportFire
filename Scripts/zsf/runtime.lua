@@ -36,11 +36,14 @@ local function new_root(generation, logger)
             mounting_enabled = false,
             reload_control_enabled = false,
             runtime_mode = "P1A_TARGET_OBSERVATION_ONLY",
+            native_ai_suppression_enabled = false,
+            trigger_audit_enabled = false,
             weapon_control_enabled = false,
             weapon_equip_enabled = false,
             weapon_fire_enabled = false,
             weapon_generation_enabled = false,
             weapon_preparation_enabled = false,
+            weapon_preparation_policy = "DISABLED",
         },
         zoe = {
             state = "WAITING_FOR_WORLD",
@@ -121,13 +124,15 @@ local function new_root(generation, logger)
         hooks,
         observer,
         combat_observer,
-        weapon_preparation
+        weapon_preparation,
+        trigger_audit
     )
         self.actions = actions
         self.hooks = hooks
         self.observer = observer
         self.combat_observer = combat_observer
         self.weapon_preparation = weapon_preparation
+        self.trigger_audit = trigger_audit
     end
 
     function root:status()
@@ -159,11 +164,14 @@ local function new_root(generation, logger)
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
             movement_control_enabled = self.features.movement_control_enabled,
+            native_ai_suppression_enabled =
+                self.features.native_ai_suppression_enabled,
             observer_action_count = registry_count(self.actions),
             registration_count = registry_count(self.hooks),
             reload_control_enabled = self.features.reload_control_enabled,
             runtime_generation = self.runtime_generation,
             runtime_mode = self.features.runtime_mode,
+            trigger_audit_enabled = self.features.trigger_audit_enabled,
             selected_target_address = self.combat
                 and self.combat.selected_target_address or "none",
             selected_target_presence_epoch = self.combat
@@ -205,6 +213,34 @@ local function new_root(generation, logger)
             weapon_generation_requests = self.weapon
                 and self.weapon.generation_requests or 0,
             weapon_preparation_enabled = self.features.weapon_preparation_enabled,
+            weapon_preparation_policy = self.features.weapon_preparation_policy,
+            fire_audit_state = self.fire_audit
+                and self.fire_audit.state or "UNAVAILABLE",
+            fire_episode_id = self.fire_audit
+                and self.fire_audit.active_episode
+                and self.fire_audit.active_episode.id or "none",
+            native_fire_episodes = self.fire_audit
+                and self.fire_audit.completed_episodes or 0,
+            matching_trigger_entries = self.fire_audit
+                and self.fire_audit.matching_trigger_entries or 0,
+            matching_release_entries = self.fire_audit
+                and self.fire_audit.matching_release_entries or 0,
+            observed_shots = self.fire_audit
+                and self.fire_audit.observed_shots or 0,
+            ownership_result = self.fire_audit
+                and self.fire_audit.ownership_result or "UNKNOWN",
+            post_stop_shot_violations = self.fire_audit
+                and self.fire_audit.post_stop_shot_violations or 0,
+            quiet_baseline_shots = self.fire_audit
+                and self.fire_audit.quiet_baseline_shots or 0,
+            quiet_baseline_trigger_entries = self.fire_audit
+                and self.fire_audit.quiet_baseline_trigger_entries or 0,
+            recall_stop_episodes = self.fire_audit
+                and self.fire_audit.recall_stop_episodes or 0,
+            target_dead_stop_episodes = self.fire_audit
+                and self.fire_audit.target_dead_stop_episodes or 0,
+            unrelated_trigger_events_ignored = self.fire_audit
+                and self.fire_audit.unrelated_trigger_events_ignored or 0,
             weapon_readiness_path = self.weapon
                 and self.weapon.readiness_path or "none",
             weapon_state = self.weapon and self.weapon.state or "UNAVAILABLE",
@@ -230,6 +266,11 @@ local function new_root(generation, logger)
         local results = {}
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
+        end
+        if self.trigger_audit then
+            results[#results + 1] = self.trigger_audit:clear(
+                reason or "teardown"
+            )
         end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear(

@@ -3,6 +3,7 @@ local AsyncRegistry = require("zsf.async_registry")
 local Capabilities = require("zsf.capabilities")
 local Commands = require("zsf.commands")
 local CombatObserver = require("zsf.combat.observer")
+local TriggerAudit = require("zsf.combat.trigger_audit")
 local WeaponPreparation = require("zsf.combat.weapon_preparation")
 local Diagnostics = require("zsf.diagnostics")
 local HookRegistry = require("zsf.hook_registry")
@@ -34,6 +35,16 @@ function Bootstrap.start(options)
     if weapon_preparation_enabled == nil then
         weapon_preparation_enabled = true
     end
+    local trigger_audit_enabled = settings.trigger_audit_enabled
+    if trigger_audit_enabled == nil then
+        trigger_audit_enabled = weapon_preparation_enabled
+    end
+    if trigger_audit_enabled then
+        weapon_preparation_enabled = true
+    end
+    local preparation_policy = trigger_audit_enabled
+        and WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY
+        or WeaponPreparation.POLICIES.ALLOW_PREPARATION_MUTATIONS
 
     root.features.aim_control_enabled = false
     root.features.aiming_enabled = false
@@ -41,20 +52,31 @@ function Bootstrap.start(options)
     root.features.combat_control_enabled = false
     root.features.combat_observation_enabled = true
     root.features.gameplay_enabled = weapon_preparation_enabled
-    root.features.gameplay_scope = weapon_preparation_enabled
-        and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY"
+        and not trigger_audit_enabled
+    root.features.gameplay_scope = trigger_audit_enabled
+        and "OBSERVATION_ONLY"
+        or (weapon_preparation_enabled
+            and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
     root.features.firing_enabled = false
     root.features.helicopter_enabled = false
     root.features.movement_control_enabled = false
     root.features.mounting_enabled = false
     root.features.reload_control_enabled = false
-    root.features.runtime_mode = weapon_preparation_enabled
-        and "P1B_WEAPON_PREPARATION_ONLY" or "P1A_TARGET_OBSERVATION_ONLY"
+    root.features.runtime_mode = trigger_audit_enabled
+        and "P1C0_TRIGGER_OWNERSHIP_AUDIT"
+        or (weapon_preparation_enabled
+            and "P1B_WEAPON_PREPARATION_ONLY"
+            or "P1A_TARGET_OBSERVATION_ONLY")
+    root.features.native_ai_suppression_enabled = false
+    root.features.trigger_audit_enabled = trigger_audit_enabled
     root.features.weapon_control_enabled = false
     root.features.weapon_equip_enabled = weapon_preparation_enabled
+        and not trigger_audit_enabled
     root.features.weapon_fire_enabled = false
     root.features.weapon_generation_enabled = weapon_preparation_enabled
+        and not trigger_audit_enabled
     root.features.weapon_preparation_enabled = weapon_preparation_enabled
+    root.features.weapon_preparation_policy = preparation_policy
 
     logger:set_context_provider(function()
         return {
@@ -72,17 +94,32 @@ function Bootstrap.start(options)
     local ue = UE.new(api)
     local observer = ZoeObserver.new(root, ue, logger)
     local combat_observer = CombatObserver.new(root, ue, logger)
-    local weapon_preparation = WeaponPreparation.new(root, ue, logger)
+    local weapon_preparation = WeaponPreparation.new(root, ue, logger, {
+        policy = preparation_policy,
+    })
+    local trigger_audit = TriggerAudit.new(root, ue, hooks, logger)
     root:bind(
         actions,
         hooks,
         observer,
         combat_observer,
-        weapon_preparation
+        weapon_preparation,
+        trigger_audit
     )
     combat_observer:start()
     if weapon_preparation_enabled then
         weapon_preparation:start()
+    end
+    local trigger_start = Result.ok(
+        false,
+        "trigger_audit_disabled",
+        "bootstrap"
+    )
+    if trigger_audit_enabled then
+        trigger_start = trigger_audit:start()
+        if not trigger_start.ok then
+            logger:result("ERROR", "trigger_audit_start_failed", trigger_start)
+        end
     end
 
     local schedule_observation
@@ -112,6 +149,21 @@ function Bootstrap.start(options)
             local combat_result = combat_observer:observe(context, token)
             if not combat_result.ok then
                 logger:result("ERROR", "combat_observer_tick_failed", combat_result)
+            end
+            local trigger_result = Result.ok(
+                false,
+                "trigger_audit_disabled",
+                "observer_tick"
+            )
+            if trigger_audit_enabled then
+                trigger_result = trigger_audit:observe(context)
+                if not trigger_result.ok then
+                    logger:result(
+                        "ERROR",
+                        "trigger_audit_tick_failed",
+                        trigger_result
+                    )
+                end
             end
             local weapon_result = Result.ok(
                 false,
@@ -146,6 +198,7 @@ function Bootstrap.start(options)
             return Result.combine("observer_tick", {
                 scan_result,
                 combat_result,
+                trigger_result,
                 weapon_result,
             })
         end)
@@ -156,6 +209,7 @@ function Bootstrap.start(options)
             return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
         end
         local clear_result = actions:clear("reset")
+        local trigger_reset = trigger_audit:reset("reset")
         local weapon_clear = weapon_preparation:clear("reset")
         local combat_result = combat_observer:clear("reset")
         local observer_result = observer:clear("reset")
@@ -178,6 +232,7 @@ function Bootstrap.start(options)
         end
         local combined = Result.combine("runtime_reset", {
             clear_result,
+            trigger_reset,
             weapon_clear,
             combat_result,
             observer_result,
@@ -218,7 +273,7 @@ function Bootstrap.start(options)
         automatic_revive_enabled = false,
         combat_control_enabled = false,
         combat_observation_enabled = true,
-        gameplay_enabled = weapon_preparation_enabled,
+        gameplay_enabled = root.features.gameplay_enabled,
         gameplay_scope = root.features.gameplay_scope,
         firing_enabled = false,
         helicopter_enabled = false,
@@ -226,14 +281,19 @@ function Bootstrap.start(options)
         mounting_enabled = false,
         p0_observation_only = false,
         p1a_observation_only = not weapon_preparation_enabled,
-        p1b_weapon_preparation_only = weapon_preparation_enabled,
+        p1b_weapon_preparation_only = weapon_preparation_enabled
+            and not trigger_audit_enabled,
+        p1c0_trigger_ownership_audit = trigger_audit_enabled,
         reload_control_enabled = false,
         runtime_mode = root.features.runtime_mode,
+        native_ai_suppression_enabled = false,
+        trigger_audit_enabled = trigger_audit_enabled,
         weapon_control_enabled = false,
-        weapon_equip_enabled = weapon_preparation_enabled,
+        weapon_equip_enabled = root.features.weapon_equip_enabled,
         weapon_fire_enabled = false,
-        weapon_generation_enabled = weapon_preparation_enabled,
+        weapon_generation_enabled = root.features.weapon_generation_enabled,
         weapon_preparation_enabled = weapon_preparation_enabled,
+        weapon_preparation_policy = preparation_policy,
     })
     return Result.ok(root, "runtime_started", "bootstrap")
 end

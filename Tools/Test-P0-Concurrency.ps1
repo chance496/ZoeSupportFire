@@ -2,7 +2,8 @@
 param(
     [string]$LuaCompiler,
     [string]$LuaInterpreter,
-    [switch]$AllowP1BWeaponPreparation
+    [switch]$AllowP1BWeaponPreparation,
+    [switch]$AllowP1C0Observation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +58,9 @@ try {
         }
         if ($AllowP1BWeaponPreparation) {
             $arguments += '-AllowP1BWeaponPreparation'
+        }
+        if ($AllowP1C0Observation) {
+            $arguments += '-AllowP1C0Observation'
         }
         $process = Start-Process `
             -FilePath 'powershell.exe' `

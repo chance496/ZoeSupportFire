@@ -36,14 +36,24 @@ local function ufunction_proxy(callback)
     })
 end
 
+local function wrapped_parameter(value)
+    local wrapper = object()
+    function wrapper:get()
+        return value
+    end
+    return wrapper
+end
+
 function MockUE4SS.new(options)
     local settings = options or {}
     local combat = settings.combat or {}
+    local trigger_settings = settings.trigger_audit or {}
     local weapon_settings = settings.weapon or {}
     local state = {
         commands = {},
         delayed = {},
         hooks = {},
+        hook_registration_counts = {},
         next_handle = 100,
         active_flag = settings.active_flag,
         active_flag_calls = 0,
@@ -60,6 +70,10 @@ function MockUE4SS.new(options)
         weapon_change_requests = 0,
         weapon_equip_requests = 0,
         weapon_generation_requests = 0,
+        shooter_firing = trigger_settings.shooter_firing == true,
+        shooter_hold = trigger_settings.shooter_hold == true,
+        shooter_request_pull = trigger_settings.shooter_request_pull == true,
+        shooter_shooting_hold = trigger_settings.shooter_shooting_hold == true,
     }
     if state.active_flag == nil then
         state.active_flag = settings.deployed ~= false
@@ -129,6 +143,10 @@ function MockUE4SS.new(options)
     function shooter:GetAddress()
         return self.address
     end
+    shooter.bIsShooting = state.shooter_firing
+    shooter.bIsRequestPullTrigger = state.shooter_request_pull
+    shooter.bIsHoldTrigger = state.shooter_hold
+    shooter.bIsShootingHold = state.shooter_shooting_hold
     if weapon_settings.shooter_route ~= "missing" then
         function shooter:GetHasWeapon()
             if weapon_settings.shooter_route == "throws" then
@@ -682,6 +700,21 @@ function MockUE4SS.new(options)
         end
     end
 
+    function state:set_fire_state(firing, request_pull, hold, shooting_hold)
+        self.shooter_firing = firing == true
+        self.shooter_request_pull = request_pull == true
+        self.shooter_hold = hold == true
+        self.shooter_shooting_hold = shooting_hold == true
+        self.objects.shooter.bIsShooting = self.shooter_firing
+        self.objects.shooter.bIsRequestPullTrigger = self.shooter_request_pull
+        self.objects.shooter.bIsHoldTrigger = self.shooter_hold
+        self.objects.shooter.bIsShootingHold = self.shooter_shooting_hold
+    end
+
+    function state:make_weapon(address, weapon_type, identity_mode)
+        return make_weapon(address, weapon_type or 3, identity_mode)
+    end
+
     function state:set_target_present(value)
         self.target_present = value == true
         self:update_target_routes()
@@ -745,6 +778,19 @@ function MockUE4SS.new(options)
         return nil
     end
     function api.StaticFindObject(path)
+        if path == "/Script/Pal.PalShooterComponent:PullTrigger"
+            or path == "/Script/Pal.PalShooterComponent:ReleaseTrigger"
+            or path == "/Script/Pal.PalShooterComponent:SetShootingHold"
+            or path == "/Script/Pal.PalShooterComponent:OnShootBullet"
+            or path == "/Script/Pal.PalMonsterEquipWeaponBase:ShootOneBullet"
+        then
+            if trigger_settings.missing_paths ~= nil
+                and trigger_settings.missing_paths[path] == true
+            then
+                return nil
+            end
+            return object({ path = path })
+        end
         if path:find("BP_OtomoPalHolderComponent", 1, true) then
             return holder_class
         end
@@ -774,6 +820,8 @@ function MockUE4SS.new(options)
             before = before,
             before_id = before_id,
         }
+        state.hook_registration_counts[path] =
+            (state.hook_registration_counts[path] or 0) + 1
         return before_id, after_id
     end
     function api.UnregisterHook(path)
@@ -812,6 +860,23 @@ function MockUE4SS.new(options)
         assert(action ~= nil, "mock action is not registered")
         self.delayed[action_handle] = nil
         return action.callback()
+    end
+
+
+    function state:invoke_hook(path, phase, receiver, ...)
+        local hook = self.hooks[path]
+        assert(hook ~= nil, "mock hook is not registered: " .. tostring(path))
+        local callback = phase == "after" and hook.after or hook.before
+        assert(callback ~= nil, "mock hook phase is unavailable: " .. tostring(phase))
+        local arguments = table.pack(...)
+        local wrapped = {}
+        for index = 1, arguments.n do
+            wrapped[index] = wrapped_parameter(arguments[index])
+        end
+        return callback(
+            wrapped_parameter(receiver),
+            table.unpack(wrapped, 1, arguments.n)
+        )
     end
 
     return api, state

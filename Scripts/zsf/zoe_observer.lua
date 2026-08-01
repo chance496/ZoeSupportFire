@@ -410,10 +410,12 @@ function ZoeObserver:commit_observation(seen)
         and primary.active_flag ~= nil
     then
         local evidence_signature = table.concat({
+            tostring(self.root.runtime_generation),
             primary_handle,
             actor_address,
             tostring(self.root.actor_generation),
             tostring(primary.active_flag),
+            DEPLOYMENT_ROUTE,
         }, ":")
         if self.last_deployment_evidence_signature ~= evidence_signature then
             self.last_deployment_evidence_signature = evidence_signature

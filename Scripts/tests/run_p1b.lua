@@ -61,6 +61,7 @@ local function new_runtime(options)
         sink = function(line)
             logs[#logs + 1] = line
         end,
+        trigger_audit_enabled = false,
         weapon_preparation_enabled = true,
     })
     assert_true(started.ok, "P1B bootstrap")

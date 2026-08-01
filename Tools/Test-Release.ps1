@@ -22,9 +22,12 @@ $expectedRuntimeFiles = @(
     'zsf/capabilities.lua',
     'zsf/commands.lua',
     'zsf/combat/candidates.lua',
+    'zsf/combat/fire_audit_state.lua',
     'zsf/combat/observer.lua',
     'zsf/combat/safety.lua',
+    'zsf/combat/shot_evidence.lua',
     'zsf/combat/state.lua',
+    'zsf/combat/trigger_audit.lua',
     'zsf/combat/weapon_identity.lua',
     'zsf/combat/weapon_preparation.lua',
     'zsf/combat/weapon_state.lua',
@@ -41,6 +44,7 @@ $expectedTestFiles = @(
     'tests/run.lua',
     'tests/run_p1a.lua'
     'tests/run_p1b.lua'
+    'tests/run_p1c0.lua'
 )
 $expectedPalSchemaFiles = @(
     'raw/human_parameter.json',
@@ -170,7 +174,8 @@ Write-Output 'RELEASE_CHECK invoking=Test-P0.ps1'
 & $testP0 `
     -LuaCompiler $LuaCompiler `
     -LuaInterpreter $LuaInterpreter `
-    -AllowP1BWeaponPreparation
+    -AllowP1BWeaponPreparation `
+    -AllowP1C0Observation
 $p0Exit = $LASTEXITCODE
 if ($p0Exit -ne 0) {
     Write-Output "RELEASE_AUDIT FAIL p0_exit=$p0Exit"

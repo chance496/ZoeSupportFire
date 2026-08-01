@@ -2,7 +2,8 @@
 param(
     [string]$LuaCompiler,
     [string]$LuaInterpreter,
-    [switch]$AllowP1BWeaponPreparation
+    [switch]$AllowP1BWeaponPreparation,
+    [switch]$AllowP1C0Observation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -183,6 +184,12 @@ if ($AllowP1BWeaponPreparation) {
         }
     )
     Write-Output 'CHECK INFO milestone_compatibility=P1B_WEAPON_PREPARATION_ONLY'
+}
+if ($AllowP1C0Observation) {
+    $forbiddenPatterns = @(
+        $forbiddenPatterns | Where-Object { $_ -ne 'PullTrigger' }
+    )
+    Write-Output 'CHECK INFO milestone_compatibility=P1C0_OBSERVATION_ONLY'
 }
 $failureCountBefore = $failures.Count
 foreach ($file in $runtimeFiles) {

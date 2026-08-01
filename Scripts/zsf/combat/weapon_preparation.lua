@@ -11,6 +11,11 @@ local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 local ASSAULT_RIFLE_TYPE = 3
 local MAX_WAIT_SAMPLES = 5
 
+WeaponPreparation.POLICIES = {
+    ADOPT_EXISTING_ONLY = "ADOPT_EXISTING_ONLY",
+    ALLOW_PREPARATION_MUTATIONS = "ALLOW_PREPARATION_MUTATIONS",
+}
+
 local function object_reference(status, route, extra)
     local reference = extra or {}
     reference.route = route
@@ -18,7 +23,8 @@ local function object_reference(status, route, extra)
     return reference
 end
 
-function WeaponPreparation.new(root, ue, logger)
+function WeaponPreparation.new(root, ue, logger, options)
+    local settings = options or {}
     return setmetatable({
         active = false,
         actor = nil,
@@ -27,6 +33,8 @@ function WeaponPreparation.new(root, ue, logger)
         last_component_signature = nil,
         last_weapon_signature = nil,
         logger = logger,
+        policy = settings.policy
+            or WeaponPreparation.POLICIES.ALLOW_PREPARATION_MUTATIONS,
         root = root,
         shooter = nil,
         shooter_class = nil,
@@ -43,6 +51,7 @@ function WeaponPreparation:start()
         exact_identity_route = "PalWeaponBase.WeaponType",
         generator_reference_route = "PalNPCWeaponGenerator.WeaponActorBP",
         shooter_reference_route = "PalShooterComponent.GetHasWeapon",
+        weapon_preparation_policy = self.policy,
         watchdog_samples = MAX_WAIT_SAMPLES,
     })
     return Result.ok(true, "weapon_preparation_started", "weapon_preparation_start")
@@ -402,6 +411,9 @@ function WeaponPreparation:reset_verification()
 end
 
 function WeaponPreparation:request_generation(preexisting_address)
+    if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
+        return self.state:fail("ADOPT_EXISTING_ONLY_GENERATION_BLOCKED")
+    end
     local weapon = self.root.weapon
     if weapon.generation_requests >= 1 then
         return self.state:fail("GENERATION_ALREADY_REQUESTED")
@@ -448,6 +460,9 @@ function WeaponPreparation:request_generation(preexisting_address)
 end
 
 function WeaponPreparation:request_equip(reference, readiness_path)
+    if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
+        return self.state:fail("ADOPT_EXISTING_ONLY_EQUIP_BLOCKED")
+    end
     local weapon = self.root.weapon
     if weapon.change_requests >= 1 or weapon.equip_requests >= 1 then
         return self.state:fail("EQUIP_ALREADY_REQUESTED")
@@ -648,6 +663,9 @@ function WeaponPreparation:inspect()
     end
     if generator_ref.status == "ABSENT" then
         self:reset_verification()
+        if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
+            return self.state:fail("ADOPT_EXISTING_ONLY_WEAPON_ABSENT")
+        end
         if weapon.generation_requests == 0 then
             return self:request_generation(nil)
         end
@@ -661,6 +679,9 @@ function WeaponPreparation:inspect()
     local identity = generator_ref.identity
     if identity.status ~= ID.ASSAULT_RIFLE then
         self:reset_verification()
+        if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
+            return self.state:fail("ADOPT_EXISTING_ONLY_EXACT_RIFLE_UNAVAILABLE")
+        end
         if weapon.generation_requests == 0 then
             if identity.status == ID.WRONG_TYPE then
                 return self:request_generation(generator_ref.address)
@@ -698,6 +719,9 @@ function WeaponPreparation:inspect()
     self:reset_verification()
     if weapon.state == S.READY then
         return self.state:fail("READY_REFERENCE_CHANGED")
+    end
+    if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
+        return self.state:fail("ADOPT_EXISTING_ONLY_REFERENCE_MISMATCH")
     end
     if weapon.change_requests == 0 and weapon.equip_requests == 0 then
         local path = weapon.generation_requests > 0

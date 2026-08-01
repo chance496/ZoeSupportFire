@@ -35,6 +35,39 @@ local function sorted_keys(map)
     return keys
 end
 
+local function canonical_route_matrix(route_observations)
+    local entries = {}
+    for _, record in ipairs(route_observations or {}) do
+        local route_name = record.channel
+            or (tostring(record.source) .. "|" .. tostring(record.route))
+        local exact_path = record.exact_ufunction_path
+            or record.ufunction_path
+            or "none"
+        local support_state = record.supported
+        if support_state == nil then
+            support_state = record.status ~= Candidates.ROUTE_STATUSES.DISPATCH_ERROR
+        end
+        entries[#entries + 1] = table.concat({
+            tostring(route_name),
+            tostring(exact_path),
+            support_state and "supported" or "unsupported",
+            record.countable == true and "countable" or "non_countable",
+            tostring(record.status or "unknown"),
+            tostring(record.error_code or "none"),
+        }, ":")
+    end
+    table.sort(entries)
+    return table.concat(entries, ",")
+end
+
+local function boundary_probe_signature(root, payload)
+    return table.concat({
+        tostring(root.runtime_generation),
+        tostring(#(payload.candidates or {})),
+        canonical_route_matrix(payload.route_observations),
+    }, "|")
+end
+
 function CombatObserver.new(root, ue, logger)
     return setmetatable({
         root = root,
@@ -47,7 +80,7 @@ function CombatObserver.new(root, ue, logger)
         route_cache = {},
         verdict_cache = {},
         next_presence_epoch = 0,
-        empty_boundary_active = false,
+        last_boundary_probe_signature = nil,
         last_failure = nil,
         started = false,
     }, CombatObserver)
@@ -162,7 +195,6 @@ function CombatObserver:reset_observation_caches(reset_epoch)
     self.presence_by_address = {}
     self.route_cache = {}
     self.verdict_cache = {}
-    self.empty_boundary_active = false
     if reset_epoch == true then
         self.next_presence_epoch = 0
     end
@@ -292,18 +324,17 @@ function CombatObserver:observe(context, callback_token)
     end
     local current = self:update_presence(payload.candidates)
 
+    local boundary_signature = boundary_probe_signature(self.root, payload)
     if #payload.candidates == 0 then
-        if self.empty_boundary_active ~= true then
-            self.empty_boundary_active = true
+        if self.last_boundary_probe_signature ~= boundary_signature then
             self.logger:emit("INFO", "native_candidate_boundary_probe", {
                 candidate_count = 0,
                 route_count = #(payload.route_observations or {}),
                 route_matrix = payload.route_matrix or "unavailable",
             })
         end
-    else
-        self.empty_boundary_active = false
     end
+    self.last_boundary_probe_signature = boundary_signature
 
     local evaluation_order = {}
     local selected_address = self.root.combat.selected_target_address
@@ -426,6 +457,7 @@ function CombatObserver:clear(reason)
     -- per-runtime epoch monotonic so an address cannot reuse an earlier
     -- presence identity after reset; a brand-new runtime gets a new observer.
     self:reset_observation_caches(false)
+    self.last_boundary_probe_signature = nil
     self.last_failure = nil
     self.started = false
     return self.state:dormant(reason or "clear")

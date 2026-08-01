@@ -3,6 +3,7 @@ param(
     [string]$LuaCompiler,
     [string]$LuaInterpreter,
     [switch]$AllowP1BWeaponPreparation,
+    [switch]$AllowP1C0Observation,
     [switch]$SkipConcurrency,
     [switch]$SkipReleaseAudit
 )
@@ -83,7 +84,8 @@ try {
         & $testConcurrency `
             -LuaCompiler $LuaCompiler `
             -LuaInterpreter $LuaInterpreter `
-            -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation
+            -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation `
+            -AllowP1C0Observation:$AllowP1C0Observation
         if ($LASTEXITCODE -ne 0) {
             Add-Failure "concurrency regression exited with $LASTEXITCODE"
         } else {
@@ -97,7 +99,8 @@ try {
     & $testP0 `
         -LuaCompiler $LuaCompiler `
         -LuaInterpreter $LuaInterpreter `
-        -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation
+        -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation `
+        -AllowP1C0Observation:$AllowP1C0Observation
     if ($LASTEXITCODE -ne 0) {
         Add-Failure "P0 regression exited with $LASTEXITCODE"
     } else {

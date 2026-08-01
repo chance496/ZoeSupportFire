@@ -34,6 +34,7 @@ function CombatState.new(root, logger)
     root.combat = {
         state = CombatState.STATES.DORMANT,
         selected_target_address = nil,
+        selected_target_object = nil,
         selected_target_presence_epoch = nil,
         selected_target_route = nil,
         selected_target_source = nil,
@@ -45,6 +46,9 @@ function CombatState.new(root, logger)
         gameplay_mutation_count = 0,
         target_runtime_generation = nil,
         observer_scan_count = 0,
+        last_cleared_reason = nil,
+        last_cleared_target_address = nil,
+        last_cleared_target_epoch = nil,
     }
     return state
 end
@@ -123,12 +127,16 @@ function CombatState:select_target(candidate, action_id)
     end
     self.root.combat.target_epoch = self.root.combat.target_epoch + 1
     self.root.combat.selected_target_address = address
+    self.root.combat.selected_target_object = candidate.target
     self.root.combat.selected_target_presence_epoch = presence_epoch
     self.root.combat.selected_target_route = route
     self.root.combat.selected_target_source = source
     self.root.combat.target_action_id = action_id
     self.root.combat.target_actor_generation = self.root.actor_generation
     self.root.combat.target_runtime_generation = self.root.runtime_generation
+    self.root.combat.last_cleared_reason = nil
+    self.root.combat.last_cleared_target_address = nil
+    self.root.combat.last_cleared_target_epoch = nil
     self.logger:emit("INFO", "target_selected", {
         candidate_presence_epoch = presence_epoch,
         canonical_route = route,
@@ -156,7 +164,11 @@ function CombatState:clear_target(reason)
     local prior_presence_epoch =
         self.root.combat.selected_target_presence_epoch
     local prior_target_epoch = self.root.combat.target_epoch
+    self.root.combat.last_cleared_reason = reason or "unspecified"
+    self.root.combat.last_cleared_target_address = prior_address
+    self.root.combat.last_cleared_target_epoch = prior_target_epoch
     self.root.combat.selected_target_address = nil
+    self.root.combat.selected_target_object = nil
     self.root.combat.selected_target_presence_epoch = nil
     self.root.combat.selected_target_route = nil
     self.root.combat.selected_target_source = nil
