@@ -1,11 +1,47 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$LuaCompiler,
+    [string]$LuaInterpreter,
+    [string]$ReleaseRoot,
+    [switch]$CheckDeployedCopies
+)
 
 $ErrorActionPreference = 'Stop'
-$expectedVersion = '0.2.5'
+$sourceRoot = Split-Path -Parent $PSScriptRoot
+$archiveRoot = Join-Path $sourceRoot 'Archive\0.2.6-prototype'
+$testP0 = Join-Path $PSScriptRoot 'Test-P0.ps1'
+$failures = [System.Collections.Generic.List[string]]::new()
 $expectedPackageName = 'ZoeSupportFire'
 $expectedPakName = 'ZoeSupportFire_Native_P.pak'
-$expectedPakSha256 = '274E8AE76CC706802222B7D308D418259C97E0792208F25A16BD03C38ACDEEF2'
+
+$expectedRuntimeFiles = @(
+    'main.lua',
+    'zsf/api.lua',
+    'zsf/async_registry.lua',
+    'zsf/bootstrap.lua',
+    'zsf/capabilities.lua',
+    'zsf/commands.lua',
+    'zsf/diagnostics.lua',
+    'zsf/hook_registry.lua',
+    'zsf/logger.lua',
+    'zsf/result.lua',
+    'zsf/runtime.lua',
+    'zsf/ue.lua',
+    'zsf/zoe_observer.lua'
+)
+$expectedTestFiles = @(
+    'tests/mock_ue4ss.lua',
+    'tests/run.lua'
+)
+$expectedPalSchemaFiles = @(
+    'raw/human_parameter.json',
+    'raw/partner_skill.json',
+    'raw/partner_skill_icon.json',
+    'raw/partner_skill_parameter.json',
+    'raw/partner_skill_text.json',
+    'translations/global/zoe_support_fire.json',
+    'translations/ko/zoe_support_fire.json'
+)
 $expectedPakEntries = @(
     'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillDescText_Common.uasset',
     'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillDescText_Common.uexp',
@@ -24,335 +60,412 @@ $expectedPakEntries = @(
     'Pal/Content/Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uasset',
     'Pal/Content/Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uexp'
 )
-$expectedPalSchemaFiles = @(
-    'raw/human_parameter.json',
-    'raw/partner_skill.json',
-    'raw/partner_skill_icon.json',
-    'raw/partner_skill_parameter.json',
-    'raw/partner_skill_text.json',
-    'translations/global/zoe_support_fire.json',
-    'translations/ko/zoe_support_fire.json'
-)
-
-$sourceRoot = Split-Path -Parent $PSScriptRoot
-$modsRoot = Split-Path -Parent (Split-Path -Parent $sourceRoot)
-$gameRoot = Split-Path -Parent $modsRoot
-$steamAppsRoot = Split-Path -Parent (Split-Path -Parent $gameRoot)
-$workshopRoot = Join-Path $steamAppsRoot 'workshop\content\1623730\3774098973'
-$activeLuaRoot = Join-Path $modsRoot 'NativeMods\UE4SS\Mods\ZoeSupportFire'
-$activePalSchemaRoot = Join-Path $modsRoot 'NativeMods\UE4SS\Mods\PalSchema\mods\ZoeSupportFire'
-$activePakRoot = Join-Path $gameRoot 'Pal\Content\Paks'
-$repak = Join-Path $modsRoot 'Tools\repak\repak.exe'
-$failures = [System.Collections.Generic.List[string]]::new()
 
 function Add-Failure {
     param([string]$Message)
     $failures.Add($Message)
-}
-
-function Require-Path {
-    param([string]$Path, [string]$Label)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        Add-Failure "$Label is missing: $Path"
-        return $false
-    }
-    return $true
+    Write-Output "RELEASE_CHECK FAIL $Message"
 }
 
 function Get-Sha256 {
     param([string]$Path)
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
 
-function Get-RelativeJsonFiles {
-    param([string]$Root)
-    if (-not (Test-Path -LiteralPath $Root)) {
+function Get-RelativeFiles {
+    param(
+        [string]$Root,
+        [string]$Filter = '*'
+    )
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
         return @()
     }
     return @(
-        Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.json' |
-            ForEach-Object {
-                $_.FullName.Substring($Root.Length + 1).Replace('\', '/')
-            } |
+        Get-ChildItem -LiteralPath $Root -File -Recurse -Filter $Filter |
+            ForEach-Object { $_.FullName.Substring($Root.Length + 1).Replace('\', '/') } |
             Sort-Object
     )
 }
 
-function Assert-SameHash {
-    param([string[]]$Paths, [string]$Label)
-    $existing = @($Paths | Where-Object { Test-Path -LiteralPath $_ })
-    if ($existing.Count -ne $Paths.Count) {
+function Assert-FileSet {
+    param(
+        [string[]]$Expected,
+        [string[]]$Actual,
+        [string]$Label
+    )
+    $difference = @(Compare-Object @($Expected | Sort-Object) @($Actual | Sort-Object))
+    if ($difference.Count -ne 0) {
+        $details = @($difference | ForEach-Object { "$($_.SideIndicator)$($_.InputObject)" })
+        Add-Failure "$Label file set differs: $($details -join ', ')"
+        return
+    }
+    Write-Output "RELEASE_CHECK PASS file_set label=$Label files=$($Actual.Count)"
+}
+
+function Read-Json {
+    param(
+        [string]$Path,
+        [string]$Label
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Add-Failure "$Label is missing: $Path"
+        return $null
+    }
+    try {
+        return Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json
+    }
+    catch {
+        Add-Failure "$Label is invalid JSON: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Assert-HashMatches {
+    param(
+        [string]$ExpectedPath,
+        [string]$ActualPath,
+        [string]$Label
+    )
+    if (-not (Test-Path -LiteralPath $ExpectedPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $ActualPath -PathType Leaf)) {
         Add-Failure "$Label cannot be compared because a file is missing"
         return
     }
-    $hashes = @($existing | ForEach-Object { Get-Sha256 $_ } | Select-Object -Unique)
-    if ($hashes.Count -ne 1) {
-        Add-Failure "$Label hashes differ: $($hashes -join ', ')"
+    $expectedHash = Get-Sha256 $ExpectedPath
+    $actualHash = Get-Sha256 $ActualPath
+    if ($expectedHash -ne $actualHash) {
+        Add-Failure "$Label hash differs: expected=$expectedHash actual=$actualHash"
+        return
+    }
+    Write-Output "RELEASE_CHECK PASS hash label=$Label sha256=$actualHash"
+}
+
+function Assert-TreeMatches {
+    param(
+        [string]$ExpectedRoot,
+        [string]$ActualRoot,
+        [string]$Label,
+        [string[]]$ExpectedFiles
+    )
+    $actualFiles = Get-RelativeFiles $ActualRoot
+    Assert-FileSet -Expected $ExpectedFiles -Actual $actualFiles -Label $Label
+    foreach ($relativePath in $ExpectedFiles) {
+        Assert-HashMatches `
+            -ExpectedPath (Join-Path $ExpectedRoot $relativePath) `
+            -ActualPath (Join-Path $ActualRoot $relativePath) `
+            -Label "$Label/$relativePath"
     }
 }
 
-function Assert-Json {
-    param([string]$Path)
-    try {
-        Get-Content -LiteralPath $Path -Raw -Encoding utf8 |
-            ConvertFrom-Json | Out-Null
-    }
-    catch {
-        Add-Failure "Invalid JSON: $Path ($($_.Exception.Message))"
+Write-Output 'RELEASE_CHECK invoking=Test-P0.ps1'
+& $testP0 -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
+$p0Exit = $LASTEXITCODE
+if ($p0Exit -ne 0) {
+    Write-Output "RELEASE_AUDIT FAIL p0_exit=$p0Exit"
+    exit $p0Exit
+}
+Write-Output 'RELEASE_CHECK PASS p0_suite'
+
+$sourceInfoPath = Join-Path $sourceRoot 'Info.json'
+$sourceInfo = Read-Json -Path $sourceInfoPath -Label 'source Info.json'
+if ($null -eq $sourceInfo) {
+    Write-Output 'RELEASE_AUDIT FAIL failures=1'
+    exit 1
+}
+$expectedVersion = [string]$sourceInfo.Version
+if ($expectedVersion -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+    Add-Failure "Info.json Version is not a semantic version: $expectedVersion"
+}
+
+$candidateRoot = $sourceRoot
+$sourceMode = $true
+if ($ReleaseRoot) {
+    if (-not (Test-Path -LiteralPath $ReleaseRoot -PathType Container)) {
+        Add-Failure "ReleaseRoot is missing: $ReleaseRoot"
+    } else {
+        $candidateRoot = (Resolve-Path -LiteralPath $ReleaseRoot).Path
+        $sourceMode = $candidateRoot -eq (Resolve-Path -LiteralPath $sourceRoot).Path
     }
 }
 
-$sourceInfo = Join-Path $sourceRoot 'Info.json'
-$workshopInfo = Join-Path $workshopRoot 'Info.json'
-$sourceThumbnail = Join-Path $sourceRoot 'thumbnail.png'
-$workshopThumbnail = Join-Path $workshopRoot 'thumbnail.png'
-$sourceLua = Join-Path $sourceRoot 'Scripts\main.lua'
-$activeLua = Join-Path $activeLuaRoot 'Scripts\main.lua'
-$workshopLua = Join-Path $workshopRoot 'Scripts\main.lua'
-$sourceReadme = Join-Path $sourceRoot 'README_KO.txt'
-$activeReadme = Join-Path $activeLuaRoot 'README_KO.txt'
-$workshopReadme = Join-Path $workshopRoot 'README_KO.txt'
-$sourcePalSchema = Join-Path $sourceRoot 'PalSchema'
-$workshopPalSchema = Join-Path $workshopRoot 'PalSchema'
-$sourcePak = Join-Path (Join-Path $sourceRoot 'Paks') $expectedPakName
-$activePak = Join-Path $activePakRoot $expectedPakName
-$workshopPak = Join-Path (Join-Path $workshopRoot 'Paks') $expectedPakName
+$candidateInfoPath = Join-Path $candidateRoot 'Info.json'
+$metadataFailureCount = $failures.Count
+$candidateInfo = Read-Json -Path $candidateInfoPath -Label 'candidate Info.json'
+if ($null -ne $candidateInfo) {
+    if ([string]$candidateInfo.Version -ne $expectedVersion) {
+        Add-Failure "candidate version $($candidateInfo.Version) differs from source version $expectedVersion"
+    }
+    if ([string]$candidateInfo.PackageName -ne $expectedPackageName) {
+        Add-Failure "candidate package name must be $expectedPackageName"
+    }
+    if ($candidateInfo.DebugMode -ne $false) {
+        Add-Failure 'candidate DebugMode must be false'
+    }
+    if ([string]$candidateInfo.Thumbnail -ne 'thumbnail.png') {
+        Add-Failure 'candidate Thumbnail must be thumbnail.png'
+    }
+    if (-not $candidateInfo.MinRevision -or [int]$candidateInfo.MinRevision -le 0) {
+        Add-Failure 'candidate MinRevision must be a positive integer'
+    }
 
-$requiredPaths = @(
-    @($sourceInfo, 'source Info.json'),
-    @($workshopInfo, 'Workshop Info.json'),
-    @($sourceThumbnail, 'source thumbnail'),
-    @($workshopThumbnail, 'Workshop thumbnail'),
-    @($sourceLua, 'source Lua'),
-    @($activeLua, 'active Lua'),
-    @($workshopLua, 'Workshop Lua'),
-    @($sourceReadme, 'source README'),
-    @($activeReadme, 'active README'),
-    @($workshopReadme, 'Workshop README'),
-    @($sourcePak, 'source Pak'),
-    @($activePak, 'active Pak'),
-    @($workshopPak, 'Workshop Pak'),
-    @($repak, 'repak')
+    $dependencies = @($candidateInfo.Dependencies | ForEach-Object { [string]$_ } | Sort-Object)
+    Assert-FileSet `
+        -Expected @('PalSchema', 'UE4SSExperimentalPW') `
+        -Actual $dependencies `
+        -Label 'dependency'
+
+    $actualRules = @(
+        $candidateInfo.InstallRule | ForEach-Object {
+            $targets = @($_.Targets | ForEach-Object { [string]$_ }) -join ','
+            "$($_.Type):$targets"
+        }
+    )
+    Assert-FileSet `
+        -Expected @('Lua:./Scripts', 'Paks:./Paks/', 'PalSchema:./PalSchema/') `
+        -Actual $actualRules `
+        -Label 'install_rule'
+}
+
+foreach ($requiredPath in @(
+    'Info.json',
+    'README_KO.txt',
+    'thumbnail.png',
+    'Scripts/main.lua',
+    "Paks/$expectedPakName"
+)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $candidateRoot $requiredPath) -PathType Leaf)) {
+        Add-Failure "required package file is missing: $requiredPath"
+    }
+}
+if ($failures.Count -eq $metadataFailureCount) {
+    Write-Output "RELEASE_CHECK PASS metadata version=$expectedVersion package=$expectedPackageName"
+}
+
+$candidateScripts = Join-Path $candidateRoot 'Scripts'
+$actualLuaFiles = Get-RelativeFiles -Root $candidateScripts -Filter '*.lua'
+if ($sourceMode) {
+    $sourceTestFiles = @($actualLuaFiles | Where-Object { $_ -like 'tests/*' })
+    Assert-FileSet -Expected $expectedTestFiles -Actual $sourceTestFiles -Label 'source_test'
+    $actualLuaFiles = @($actualLuaFiles | Where-Object { $_ -notlike 'tests/*' })
+    Write-Output "RELEASE_CHECK PASS development_source_exclusion path=Scripts/tests files=$($sourceTestFiles.Count)"
+}
+Assert-FileSet -Expected $expectedRuntimeFiles -Actual $actualLuaFiles -Label 'runtime_lua'
+
+$developmentPatterns = @(
+    '(^|/)(Archive|Assets|Tools|tests|TestResults|\.zsf-test|\.git)(/|$)',
+    '(^|/)(AGENTS\.md|HANDOFF\.md|RECOVERY_PLAN\.md|TEST_MATRIX\.md|\.gitignore)$',
+    '\.(bak|tmp|log|pdb|ilk|obj|pyc|csproj|sln)$',
+    '(^|/)__pycache__(/|$)'
 )
-foreach ($required in $requiredPaths) {
-    Require-Path -Path $required[0] -Label $required[1] | Out-Null
-}
-
-foreach ($jsonRoot in @($sourcePalSchema, $activePalSchemaRoot, $workshopPalSchema)) {
-    foreach ($jsonFile in Get-RelativeJsonFiles $jsonRoot) {
-        Assert-Json (Join-Path $jsonRoot $jsonFile)
-    }
-}
-foreach ($infoPath in @($sourceInfo, $workshopInfo)) {
-    if (Test-Path -LiteralPath $infoPath) {
-        Assert-Json $infoPath
-        $info = Get-Content -LiteralPath $infoPath -Raw -Encoding utf8 |
-            ConvertFrom-Json
-        if ($info.Version -ne $expectedVersion) {
-            Add-Failure "$infoPath has version $($info.Version), expected $expectedVersion"
-        }
-        if ($info.PackageName -ne $expectedPackageName) {
-            Add-Failure "$infoPath has package name $($info.PackageName)"
-        }
-        if ($info.DebugMode -ne $false) {
-            Add-Failure "$infoPath must have DebugMode=false"
-        }
-        if ($info.Thumbnail -ne 'thumbnail.png') {
-            Add-Failure "$infoPath must reference thumbnail.png"
+if (-not $sourceMode) {
+    $candidateRelativeFiles = Get-RelativeFiles $candidateRoot
+    foreach ($relativePath in $candidateRelativeFiles) {
+        foreach ($pattern in $developmentPatterns) {
+            if ($relativePath -match $pattern) {
+                Add-Failure "development-only release artifact: $relativePath"
+                break
+            }
         }
     }
+    $allowedTopLevel = @(
+        '.workshop.json', 'Info.json', 'Paks', 'PalSchema',
+        'README_KO.txt', 'Scripts', 'thumbnail.png'
+    )
+    $actualTopLevel = @(
+        Get-ChildItem -LiteralPath $candidateRoot -Force |
+            ForEach-Object { $_.Name }
+    )
+    foreach ($entry in $actualTopLevel) {
+        if ($entry -notin $allowedTopLevel) {
+            Add-Failure "unexpected release-root entry: $entry"
+        }
+    }
+} else {
+    Write-Output 'RELEASE_CHECK PASS development_artifact_policy mode=source_projection staging_roots_are_strict'
 }
 
-Assert-SameHash @($sourceLua, $activeLua, $workshopLua) 'Lua copies'
-Assert-SameHash @($sourceReadme, $activeReadme, $workshopReadme) 'README copies'
-Assert-SameHash @($sourceThumbnail, $workshopThumbnail) 'thumbnail copies'
-Assert-SameHash @($sourcePak, $activePak, $workshopPak) 'Pak copies'
-if ((Test-Path -LiteralPath $sourcePak) -and
-    (Get-Sha256 $sourcePak) -ne $expectedPakSha256) {
-    Add-Failure 'source Pak hash does not match the approved 0.2.5 boarding-text build'
-}
-
-$sourcePaks = @(
-    Get-ChildItem -LiteralPath (Join-Path $sourceRoot 'Paks') -File -Filter '*.pak'
+$archivePak = Join-Path $archiveRoot "Paks\$expectedPakName"
+$candidatePakRoot = Join-Path $candidateRoot 'Paks'
+$candidatePaks = @(
+    Get-ChildItem -LiteralPath $candidatePakRoot -File -Filter '*.pak' -ErrorAction SilentlyContinue
 )
-if ($sourcePaks.Count -ne 1 -or $sourcePaks[0].Name -ne $expectedPakName) {
-    Add-Failure 'source Paks must contain exactly ZoeSupportFire_Native_P.pak'
-}
-$workshopPaks = @(
-    Get-ChildItem -LiteralPath (Join-Path $workshopRoot 'Paks') -File -Filter '*.pak'
-)
-if ($workshopPaks.Count -ne 1 -or $workshopPaks[0].Name -ne $expectedPakName) {
-    Add-Failure 'Workshop Paks must contain exactly ZoeSupportFire_Native_P.pak'
+if ($candidatePaks.Count -ne 1 -or $candidatePaks[0].Name -ne $expectedPakName) {
+    Add-Failure "Paks must contain exactly $expectedPakName"
+} else {
+    Assert-HashMatches -ExpectedPath $archivePak -ActualPath $candidatePaks[0].FullName -Label 'approved Pak'
 }
 
-$expectedPalSchemaFiles = @($expectedPalSchemaFiles | Sort-Object)
-foreach ($palSchemaRoot in @($sourcePalSchema, $activePalSchemaRoot, $workshopPalSchema)) {
-    $actual = Get-RelativeJsonFiles $palSchemaRoot
-    $difference = @(Compare-Object $expectedPalSchemaFiles $actual)
-    if ($difference.Count -ne 0) {
-        Add-Failure "PalSchema file set differs at $palSchemaRoot"
-    }
-}
+$candidatePalSchema = Join-Path $candidateRoot 'PalSchema'
+$archivePalSchema = Join-Path $archiveRoot 'PalSchema'
+Assert-TreeMatches `
+    -ExpectedRoot $archivePalSchema `
+    -ActualRoot $candidatePalSchema `
+    -Label 'PalSchema' `
+    -ExpectedFiles $expectedPalSchemaFiles
 foreach ($relativePath in $expectedPalSchemaFiles) {
-    Assert-SameHash @(
-        (Join-Path $sourcePalSchema $relativePath),
-        (Join-Path $activePalSchemaRoot $relativePath),
-        (Join-Path $workshopPalSchema $relativePath)
-    ) "PalSchema $relativePath"
+    Read-Json `
+        -Path (Join-Path $candidatePalSchema $relativePath) `
+        -Label "PalSchema/$relativePath" | Out-Null
 }
 
-$partnerSkillPath = Join-Path $sourcePalSchema 'raw\partner_skill.json'
-$humanParameterPath = Join-Path $sourcePalSchema 'raw\human_parameter.json'
-$partnerTextPath = Join-Path $sourcePalSchema 'raw\partner_skill_text.json'
-$globalTextPath = Join-Path $sourcePalSchema 'translations\global\zoe_support_fire.json'
-$koreanTextPath = Join-Path $sourcePalSchema 'translations\ko\zoe_support_fire.json'
-if (Test-Path -LiteralPath $partnerSkillPath) {
-    $partnerSkill = Get-Content -LiteralPath $partnerSkillPath -Raw -Encoding utf8 |
-        ConvertFrom-Json
+$partnerSkill = Read-Json `
+    -Path (Join-Path $candidatePalSchema 'raw\partner_skill.json') `
+    -Label 'partner_skill.json'
+if ($null -ne $partnerSkill) {
     $partnerRow = $partnerSkill.DT_PartnerSkill.ZoeSupportFire
     if ($partnerRow.EffectTime -ne 0 -or $partnerRow.CoolDownTime -ne 0) {
-        Add-Failure 'partner-skill data still has a duration or cooldown'
+        Add-Failure 'partner-skill duration and cooldown must both be zero'
     }
 }
-if (Test-Path -LiteralPath $humanParameterPath) {
-    $humanParameter = Get-Content -LiteralPath $humanParameterPath -Raw -Encoding utf8 |
-        ConvertFrom-Json
+
+$humanParameter = Read-Json `
+    -Path (Join-Path $candidatePalSchema 'raw\human_parameter.json') `
+    -Label 'human_parameter.json'
+if ($null -ne $humanParameter) {
     foreach ($tableName in @('DT_PalHumanParameter_Common', 'DT_PalHumanParameter')) {
         $row = $humanParameter.$tableName.GrassBoss
         if ($row.OverridePartnerSkillNameTextID -ne 'PARTNERSKILL_ZoeSupportFire' -or
             $row.OverridePartnerSkillDescTextID -ne 'PARTNERSKILL_ZoeSupportFire') {
-            Add-Failure "$tableName does not use the ZoeSupportFire text IDs"
+            Add-Failure "$tableName does not use ZoeSupportFire text IDs"
         }
     }
 }
-if (Test-Path -LiteralPath $partnerTextPath) {
-    $partnerText = Get-Content -LiteralPath $partnerTextPath -Raw -Encoding utf8 |
-        ConvertFrom-Json
-    if ($partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
+
+$partnerText = Read-Json `
+    -Path (Join-Path $candidatePalSchema 'raw\partner_skill_text.json') `
+    -Label 'partner_skill_text.json'
+if ($null -ne $partnerText -and
+    $partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
         'Helicopter Boarding Request') {
-        Add-Failure 'raw English partner-skill name is stale'
-    }
-    if ($partnerText.DT_SkillNameText.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        (-join @([char]0xD5EC, [char]0xAE30, ' ', [char]0xD0D1, [char]0xC2B9, ' ', [char]0xC694, [char]0xCCAD))) {
-        Add-Failure 'raw Korean partner-skill name is stale'
-    }
+    Add-Failure 'raw English partner-skill name is stale'
 }
-if (Test-Path -LiteralPath $globalTextPath) {
-    $globalText = Get-Content -LiteralPath $globalTextPath -Raw -Encoding utf8 |
-        ConvertFrom-Json
-    if ($globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
-        'Helicopter Boarding Request') {
-        Add-Failure 'global translated partner-skill name is stale'
-    }
-}
-if (Test-Path -LiteralPath $koreanTextPath) {
-    $koreanText = Get-Content -LiteralPath $koreanTextPath -Raw -Encoding utf8 |
-        ConvertFrom-Json
-    $expectedKoreanName = -join @(
-        [char]0xD5EC,
-        [char]0xAE30,
-        ' ',
-        [char]0xD0D1,
-        [char]0xC2B9,
-        ' ',
-        [char]0xC694,
-        [char]0xCCAD
-    )
-    if ($koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
+$expectedKoreanName = -join @(
+    [char]0xD5EC,
+    [char]0xAE30,
+    ' ',
+    [char]0xD0D1,
+    [char]0xC2B9,
+    ' ',
+    [char]0xC694,
+    [char]0xCCAD
+)
+if ($null -ne $partnerText -and
+    $partnerText.DT_SkillNameText.PARTNERSKILL_ZoeSupportFire.TextData -ne
         $expectedKoreanName) {
-        Add-Failure 'Korean translated partner-skill name is stale'
-    }
+    Add-Failure 'raw Korean partner-skill name is stale'
+}
+$globalText = Read-Json `
+    -Path (Join-Path $candidatePalSchema 'translations\global\zoe_support_fire.json') `
+    -Label 'global translation'
+if ($null -ne $globalText -and
+    $globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
+        'Helicopter Boarding Request') {
+    Add-Failure 'global partner-skill name is stale'
+}
+$koreanText = Read-Json `
+    -Path (Join-Path $candidatePalSchema 'translations\ko\zoe_support_fire.json') `
+    -Label 'Korean translation'
+if ($null -ne $koreanText -and
+    $koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
+        $expectedKoreanName) {
+    Add-Failure 'Korean translated partner-skill name is stale'
 }
 
-if (Test-Path -LiteralPath $sourceLua) {
-    $luaText = Get-Content -LiteralPath $sourceLua -Raw -Encoding utf8
-    $forbiddenLuaPatterns = @(
-        ':StartGliding\s*\(',
-        ':OnStartGliding\s*\(',
-        ':OnRep_IsGliding\s*\(',
-        ':SetGliderVisibility\s*\(',
-        'GeneralAnimationParameter',
-        'Key\.F10',
-        'temporary_f10'
-    )
-    foreach ($pattern in $forbiddenLuaPatterns) {
-        if ($luaText -match $pattern) {
-            Add-Failure "Lua contains forbidden runtime pattern: $pattern"
-        }
-    }
-    $requiredLuaPatterns = @(
-        'OnLongPressedCoopButton',
-        'GetInputKeyTimeDown',
-        'IsInputKeyDown',
-        'WasInputKeyJustPressed',
-        'SetViewTargetWithBlend',
-        'ReturnToBallEmissive',
-        'LeftMouseButton',
-        'RightMouseButton',
-        'LeftShift',
-        'maintain_zoe_auto_revive',
-        'throw_grenade',
-        'launch_missile_barrage',
-        'get_cached_helicopter_weapon',
-        'PARTNER_SKILL_DISPLAY_NAME'
-    )
-    foreach ($pattern in $requiredLuaPatterns) {
-        if ($luaText -notmatch [regex]::Escape($pattern)) {
-            Add-Failure "Lua is missing required system: $pattern"
-        }
-    }
-}
-
-if (Test-Path -LiteralPath $sourceReadme) {
-    $readmeText = Get-Content -LiteralPath $sourceReadme -Raw -Encoding utf8
-    $secondsSuffix = [char]0xCD08
-    $obsoleteCallName = -join @(
-        [char]0xBB34,
-        [char]0xC7A5,
-        [char]0xD5EC,
-        [char]0xAE30,
-        ' ',
-        [char]0xD638,
-        [char]0xCD9C
-    )
-    foreach ($staleText in @(
-        "28$secondsSuffix",
-        "75$secondsSuffix",
-        $obsoleteCallName
-    )) {
-        if ($readmeText.Contains($staleText)) {
-            Add-Failure "README still contains obsolete text: $staleText"
-        }
-    }
-}
-
-if ((Test-Path -LiteralPath $repak) -and (Test-Path -LiteralPath $sourcePak)) {
-    $actualPakEntries = @(& $repak list $sourcePak | Sort-Object)
+$modsRoot = Split-Path -Parent (Split-Path -Parent $sourceRoot)
+$repak = Join-Path $modsRoot 'Tools\repak\repak.exe'
+if (-not (Test-Path -LiteralPath $repak -PathType Leaf)) {
+    Add-Failure "repak is required for Pak entry verification: $repak"
+} elseif ($candidatePaks.Count -eq 1) {
+    $actualPakEntries = @(& $repak list $candidatePaks[0].FullName | Sort-Object)
     if ($LASTEXITCODE -ne 0) {
-        Add-Failure 'repak could not list the source Pak'
+        Add-Failure "repak list exited with $LASTEXITCODE"
+    } else {
+        Assert-FileSet -Expected $expectedPakEntries -Actual $actualPakEntries -Label 'Pak_entry'
     }
-    else {
-        $pakDifference = @(
-            Compare-Object ($expectedPakEntries | Sort-Object) $actualPakEntries
-        )
-        if ($pakDifference.Count -ne 0) {
-            Add-Failure 'Pak entry set differs from the required 16 assets'
+}
+
+$readmePath = Join-Path $candidateRoot 'README_KO.txt'
+if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
+    $readme = Get-Content -LiteralPath $readmePath -Raw -Encoding utf8
+    foreach ($staleText in @(
+        '0.2.5',
+        'zsf_capabilities',
+        ((-join @([char]0xBB34, [char]0xC7A5, [char]0xD5EC, [char]0xAE30, ' ', [char]0xD638, [char]0xCD9C))),
+        ((-join @('28', [char]0xCD08))),
+        ((-join @('75', [char]0xCD08)))
+    )) {
+        if ($readme.Contains($staleText)) {
+            Add-Failure "README contains stale release text: $staleText"
         }
     }
+    foreach ($requiredText in @(
+        'zsf.status', 'zsf.reset', 'zsf.dumpcaps',
+        'ZSF_LUA54_LUAC', 'ZSF_LUA54_LUA'
+    )) {
+        if (-not $readme.Contains($requiredText)) {
+            Add-Failure "README is missing required P0 text: $requiredText"
+        }
+    }
+}
+
+$thumbnailPath = Join-Path $candidateRoot 'thumbnail.png'
+if (Test-Path -LiteralPath $thumbnailPath -PathType Leaf) {
+    $baselineThumbnailBlob = git -C $sourceRoot rev-parse 'prototype-0.2.6:thumbnail.png'
+    $candidateThumbnailBlob = git -C $sourceRoot hash-object $thumbnailPath
+    if ($LASTEXITCODE -ne 0 -or $baselineThumbnailBlob -ne $candidateThumbnailBlob) {
+        Add-Failure 'thumbnail.png differs from the prototype baseline'
+    } else {
+        Write-Output "RELEASE_CHECK PASS thumbnail_blob=$candidateThumbnailBlob"
+    }
+}
+
+if ($CheckDeployedCopies) {
+    $gameRoot = Split-Path -Parent $modsRoot
+    $steamAppsRoot = Split-Path -Parent (Split-Path -Parent $gameRoot)
+    $workshopRoot = Join-Path $steamAppsRoot 'workshop\content\1623730\3774098973'
+    $activeLuaRoot = Join-Path $modsRoot 'NativeMods\UE4SS\Mods\ZoeSupportFire'
+    $activePalSchema = Join-Path $modsRoot 'NativeMods\UE4SS\Mods\PalSchema\mods\ZoeSupportFire'
+    $activePak = Join-Path $gameRoot "Pal\Content\Paks\$expectedPakName"
+
+    Assert-TreeMatches `
+        -ExpectedRoot $candidateScripts `
+        -ActualRoot (Join-Path $activeLuaRoot 'Scripts') `
+        -Label 'active runtime Lua' `
+        -ExpectedFiles $expectedRuntimeFiles
+    Assert-TreeMatches `
+        -ExpectedRoot $candidateScripts `
+        -ActualRoot (Join-Path $workshopRoot 'Scripts') `
+        -Label 'Workshop runtime Lua' `
+        -ExpectedFiles $expectedRuntimeFiles
+    if ($candidatePaks.Count -eq 1) {
+        Assert-HashMatches -ExpectedPath $candidatePaks[0].FullName -ActualPath $activePak -Label 'active Pak'
+        Assert-HashMatches `
+            -ExpectedPath $candidatePaks[0].FullName `
+            -ActualPath (Join-Path $workshopRoot "Paks\$expectedPakName") `
+            -Label 'Workshop Pak'
+    }
+    Assert-TreeMatches `
+        -ExpectedRoot $candidatePalSchema `
+        -ActualRoot $activePalSchema `
+        -Label 'active PalSchema' `
+        -ExpectedFiles $expectedPalSchemaFiles
+    Assert-TreeMatches `
+        -ExpectedRoot $candidatePalSchema `
+        -ActualRoot (Join-Path $workshopRoot 'PalSchema') `
+        -Label 'Workshop PalSchema' `
+        -ExpectedFiles $expectedPalSchemaFiles
+    Write-Output 'RELEASE_CHECK deployment_comparison=enabled'
+} else {
+    Write-Output 'RELEASE_CHECK deployment_comparison=skipped reason=not_requested'
 }
 
 if ($failures.Count -gt 0) {
-    Write-Host "ZoeSupportFire $expectedVersion release audit FAILED" -ForegroundColor Red
-    foreach ($failure in $failures) {
-        Write-Host " - $failure" -ForegroundColor Red
-    }
+    Write-Output "RELEASE_AUDIT FAIL version=$expectedVersion failures=$($failures.Count)"
     exit 1
 }
 
-$luaHash = Get-Sha256 $sourceLua
-$pakHash = Get-Sha256 $sourcePak
-Write-Host "ZoeSupportFire $expectedVersion release audit PASSED" -ForegroundColor Green
-Write-Host "Lua SHA-256: $luaHash"
-Write-Host "Pak SHA-256: $pakHash"
-Write-Host "Pak entries: $($expectedPakEntries.Count)"
-Write-Host "PalSchema JSON files: $($expectedPalSchemaFiles.Count)"
+$pakHash = Get-Sha256 (Join-Path $candidatePakRoot $expectedPakName)
+Write-Output "RELEASE_AUDIT PASS version=$expectedVersion package=$expectedPackageName"
+Write-Output "RELEASE_AUDIT Pak_SHA256=$pakHash entries=$($expectedPakEntries.Count)"
+Write-Output "RELEASE_AUDIT PalSchema_files=$($expectedPalSchemaFiles.Count) runtime_lua_files=$($expectedRuntimeFiles.Count)"
+exit 0

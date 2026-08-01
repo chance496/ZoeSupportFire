@@ -1,0 +1,557 @@
+local Result = require("zsf.result")
+
+local ZoeObserver = {}
+ZoeObserver.__index = ZoeObserver
+
+local HOLDER_CLASS = "/Game/Pal/Blueprint/Component/OtomoHolder/"
+    .. "BP_OtomoPalHolderComponent.BP_OtomoPalHolderComponent_C"
+local ZOE_CHARACTER_ID = "GrassBoss"
+local DEPLOYMENT_ROUTE = "active_actor_flag"
+local INITIAL_BASELINE_REQUIRED_SAMPLES = 2
+local INITIAL_BASELINE_WARNING_SCANS = 10
+
+local function non_nil(value)
+    return value ~= nil, "expected a value"
+end
+
+local function boolean(value)
+    return type(value) == "boolean", "expected an exact boolean"
+end
+
+function ZoeObserver.new(root, ue, logger)
+    return setmetatable({
+        root = root,
+        ue = ue,
+        logger = logger,
+        handles = {},
+        holder_class = nil,
+        last_failures = {},
+        last_deployment_evidence_signature = nil,
+        controller_address = nil,
+        controller_probe_emitted = false,
+        controller_route_emitted = false,
+        initial_baseline_committed = false,
+        initial_baseline_warning_emitted = false,
+        initial_baseline_wait_scans = 0,
+        initial_candidate_active = nil,
+        initial_candidate_count = 0,
+        initial_candidate_identity = nil,
+        scan_count = 0,
+        state = "WAITING_FOR_WORLD",
+    }, ZoeObserver)
+end
+
+function ZoeObserver:reset_initial_candidate(reset_interval)
+    self.initial_candidate_active = nil
+    self.initial_candidate_count = 0
+    self.initial_candidate_identity = nil
+    if reset_interval == true then
+        self.initial_baseline_wait_scans = 0
+        self.initial_baseline_warning_emitted = false
+    end
+end
+
+function ZoeObserver:reset_initial_baseline(reason)
+    self:reset_initial_candidate(true)
+    self.initial_baseline_committed = false
+    self.root.zoe.deployment_active = nil
+    self.root.zoe.deployment_baseline_committed = false
+    self.root.zoe.deployment_baseline_reset_reason = reason
+end
+
+function ZoeObserver:track_initial_baseline(primary, actor_address)
+    local active_flag = primary.active_flag
+    local identity = table.concat({
+        primary.handle_address,
+        actor_address,
+        tostring(self.root.actor_generation),
+    }, ":")
+
+    self.initial_baseline_wait_scans = self.initial_baseline_wait_scans + 1
+    if self.initial_candidate_identity == identity
+        and self.initial_candidate_active == active_flag
+    then
+        self.initial_candidate_count = self.initial_candidate_count + 1
+    else
+        self.initial_candidate_identity = identity
+        self.initial_candidate_active = active_flag
+        self.initial_candidate_count = 1
+    end
+
+    self.logger:emit("INFO", "zoe_initial_deployment_candidate", {
+        active_flag = active_flag,
+        actor_address = actor_address,
+        actor_generation = self.root.actor_generation,
+        consecutive_samples = self.initial_candidate_count,
+        handle_address = primary.handle_address,
+        required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
+        route = DEPLOYMENT_ROUTE,
+    })
+
+    if self.initial_candidate_count >= INITIAL_BASELINE_REQUIRED_SAMPLES then
+        local state = active_flag
+            and "PARTY_ZOE_DEPLOYED" or "PARTY_ZOE_RECALLED"
+        self.initial_baseline_committed = true
+        self.root.zoe.deployment_active = active_flag
+        self.root.zoe.deployment_baseline_committed = true
+        self.root.zoe.deployment_baseline_reset_reason = nil
+        self.logger:emit(
+            "INFO",
+            "zoe_initial_deployment_baseline_committed",
+            {
+                active_flag = active_flag,
+                actor_address = actor_address,
+                actor_generation = self.root.actor_generation,
+                consecutive_samples = self.initial_candidate_count,
+                handle_address = primary.handle_address,
+                required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
+                route = DEPLOYMENT_ROUTE,
+                state = state,
+            }
+        )
+        self:reset_initial_candidate(false)
+        self:transition(
+            state,
+            "initial_active_actor_flag_baseline",
+            { evidence = "initial_active_actor_flag_baseline" }
+        )
+        return true
+    end
+
+    if self.initial_baseline_wait_scans >= INITIAL_BASELINE_WARNING_SCANS
+        and self.initial_baseline_warning_emitted ~= true
+    then
+        self.initial_baseline_warning_emitted = true
+        self.logger:emit("WARN", "zoe_initial_deployment_baseline_unstable", {
+            diagnostic_interval_scans = INITIAL_BASELINE_WARNING_SCANS,
+            observed_scans = self.initial_baseline_wait_scans,
+            required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
+            route = DEPLOYMENT_ROUTE,
+        })
+    end
+
+    self.root.zoe.deployment_active = nil
+    self.root.zoe.deployment_baseline_committed = false
+    self:transition(
+        "WAITING_FOR_INITIAL_DEPLOYMENT_BASELINE",
+        "initial_active_actor_flag_unstable"
+    )
+    return false
+end
+
+function ZoeObserver:observe_deployment_result(stage, result)
+    if result.ok then
+        self.last_failures[stage] = nil
+        return true
+    end
+
+    local signature = table.concat({
+        result.code or "unknown",
+        result.operation or "unknown",
+        result.message or "none",
+    }, ":")
+    if self.last_failures[stage] ~= signature then
+        self.last_failures[stage] = signature
+        self.logger:result(
+            "ERROR",
+            "zoe_deployment_evidence_unavailable",
+            result,
+            {
+                route = DEPLOYMENT_ROUTE,
+                stage = stage,
+            }
+        )
+    end
+    return false
+end
+
+function ZoeObserver:emit_controller_probe(trainer, controller)
+    if self.controller_probe_emitted then
+        return
+    end
+    self.controller_probe_emitted = true
+
+    local trainer_info = self.ue:describe_object(trainer)
+    local member_info = self.ue:describe_member(trainer, "GetController")
+    local controller_info = self.ue:describe_object(
+        controller.ok and controller.value or nil
+    )
+    self.logger:emit("INFO", "zoe_controller_probe", {
+        controller_address = controller_info.address,
+        controller_class = controller_info.class,
+        controller_full_name = controller_info.full_name,
+        controller_valid = controller_info.valid,
+        member_lua_type = member_info.lua_type,
+        member_present = member_info.present,
+        member_ue_type = member_info.ue_type,
+        member_valid = member_info.valid,
+        result_code = controller.code,
+        result_ok = controller.ok,
+        result_verified = controller.verified,
+        trainer_address = trainer_info.address,
+        trainer_class = trainer_info.class,
+        trainer_full_name = trainer_info.full_name,
+        trainer_valid = trainer_info.valid,
+    })
+end
+
+function ZoeObserver:emit_controller_route(controller)
+    if self.controller_route_emitted then
+        return
+    end
+    self.controller_route_emitted = true
+    local controller_info = self.ue:describe_object(controller)
+    self.logger:emit("INFO", "zoe_controller_discovery", {
+        controller_address = controller_info.address,
+        controller_class = controller_info.class,
+        controller_full_name = controller_info.full_name,
+        route = "ufunction",
+    })
+end
+
+function ZoeObserver:observe_result(stage, result)
+    if result.ok then
+        self.last_failures[stage] = nil
+        return true
+    end
+    if result.code == "verification_failed"
+        or result.code == "object_missing"
+        or result.code == "object_invalid"
+    then
+        return false
+    end
+
+    local signature = table.concat({
+        result.code or "unknown",
+        result.operation or "unknown",
+        result.message or "none",
+    }, ":")
+    if self.last_failures[stage] ~= signature then
+        self.last_failures[stage] = signature
+        self.logger:result("ERROR", "zoe_observation_call_failed", result, {
+            stage = stage,
+        })
+    end
+    return false
+end
+
+function ZoeObserver:transition(state, reason, fields)
+    if self.state == state then
+        return
+    end
+    local previous = self.state
+    self.state = state
+    self.root.zoe.state = state
+    local details = fields or {}
+    details.from = previous
+    details.reason = reason
+    details.to = state
+    self.logger:emit("INFO", "zoe_observer_state", details)
+end
+
+function ZoeObserver:get_holder_class()
+    if self.holder_class ~= nil then
+        local valid = self.ue:is_valid(self.holder_class)
+        if self:observe_result("cached_holder_class", valid) then
+            return Result.ok(
+                self.holder_class,
+                "cached_holder_class",
+                "get_holder_class"
+            )
+        end
+        self.holder_class = nil
+    end
+
+    local found = self.ue:static_find(HOLDER_CLASS)
+    if found.ok then
+        self.holder_class = found.value
+    end
+    return found
+end
+
+function ZoeObserver:read_zoe_handle(handle, slot_index)
+    local valid = self.ue:is_valid(handle)
+    if not self:observe_result("handle_valid_" .. slot_index, valid) then
+        return nil
+    end
+
+    local parameter = self.ue:method(
+        handle,
+        "TryGetIndividualParameter",
+        non_nil
+    )
+    if not self:observe_result("parameter_" .. slot_index, parameter) then
+        return nil
+    end
+    local character_id = self.ue:method(
+        parameter.value,
+        "GetCharacterID",
+        non_nil
+    )
+    if not self:observe_result("character_id_" .. slot_index, character_id) then
+        return nil
+    end
+    local text = self.ue:text(character_id.value)
+    if not self:observe_result("character_text_" .. slot_index, text)
+        or text.value ~= ZOE_CHARACTER_ID
+    then
+        return nil
+    end
+
+    local address = self.ue:address(handle)
+    if not self:observe_result("handle_address_" .. slot_index, address) then
+        return nil
+    end
+    local key = tostring(address.value)
+
+    local actor_address = nil
+    local active_flag = nil
+    local actor = self.ue:method(handle, "TryGetIndividualActor", nil)
+    if self:observe_result("actor_lookup_" .. slot_index, actor)
+        and actor.value ~= nil
+    then
+        local actor_valid = self.ue:is_valid(actor.value)
+        if self:observe_result("actor_valid_" .. slot_index, actor_valid) then
+            local actor_address_result = self.ue:address(actor.value)
+            if self:observe_result(
+                "actor_address_" .. slot_index,
+                actor_address_result
+            ) then
+                actor_address = tostring(actor_address_result.value)
+                local active = self.ue:method(
+                    actor.value,
+                    "GetActiveActorFlag",
+                    boolean
+                )
+                if self:observe_deployment_result(
+                    "deployment_active_flag_" .. slot_index,
+                    active
+                ) then
+                    active_flag = active.value
+                end
+            end
+        end
+    end
+
+    return {
+        active_flag = active_flag,
+        actor_address = actor_address,
+        handle_address = key,
+        slot = slot_index,
+    }
+end
+
+function ZoeObserver:commit_observation(seen)
+    for key, observation in pairs(seen) do
+        if self.handles[key] == nil then
+            self.logger:emit("INFO", "zoe_party_handle_observed", {
+                actor_address = observation.actor_address or "none",
+                handle_address = key,
+                slot = observation.slot,
+            })
+        end
+    end
+    for key, previous in pairs(self.handles) do
+        if seen[key] == nil then
+            self.logger:emit("INFO", "zoe_party_handle_lost", {
+                handle_address = key,
+                slot = previous.slot,
+            })
+        end
+    end
+
+    local keys = {}
+    for key in pairs(seen) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    local primary = keys[1] and seen[keys[1]] or nil
+    local primary_handle = primary and primary.handle_address or nil
+    local actor_address = primary and primary.actor_address or nil
+    local handle_changed = self.root.zoe.primary_handle ~= primary_handle
+    local actor_changed = self.root.zoe.actor_address ~= actor_address
+    if handle_changed or actor_changed then
+        self:reset_initial_baseline(
+            actor_changed and "actor_address_changed" or "party_handle_changed"
+        )
+    end
+
+    if actor_changed then
+        local actor_generation = self.root:advance_actor_generation()
+        self.logger:emit("INFO", "zoe_actor_generation_changed", {
+            actor_address = actor_address or "none",
+            actor_generation = actor_generation,
+            handle_address = primary_handle or "none",
+        })
+    end
+
+    self.handles = seen
+    self.root.zoe.handles = seen
+    self.root.zoe.handle_count = #keys
+    self.root.zoe.primary_handle = primary_handle
+    self.root.zoe.actor_address = actor_address
+    self.root.zoe.deployment_route = actor_address ~= nil
+        and DEPLOYMENT_ROUTE or nil
+
+    if primary ~= nil
+        and actor_address ~= nil
+        and primary.active_flag ~= nil
+    then
+        local evidence_signature = table.concat({
+            primary_handle,
+            actor_address,
+            tostring(self.root.actor_generation),
+            tostring(primary.active_flag),
+        }, ":")
+        if self.last_deployment_evidence_signature ~= evidence_signature then
+            self.last_deployment_evidence_signature = evidence_signature
+            self.logger:emit("INFO", "zoe_deployment_evidence", {
+                active_flag = primary.active_flag,
+                actor_address = actor_address,
+                actor_generation = self.root.actor_generation,
+                handle_address = primary_handle,
+                route = DEPLOYMENT_ROUTE,
+            })
+        end
+    else
+        self.last_deployment_evidence_signature = nil
+    end
+
+    if #keys == 0 then
+        self:reset_initial_baseline("party_handle_unavailable")
+        self:transition("NO_PARTY_ZOE", "scan_complete")
+    elseif actor_address == nil then
+        self:reset_initial_baseline("actor_unavailable")
+        self:transition("WAITING_FOR_ACTOR", "actor_unavailable")
+    elseif primary.active_flag == nil then
+        self:reset_initial_candidate(true)
+        self.root.zoe.deployment_active = nil
+        self:transition(
+            "WAITING_FOR_DEPLOYMENT_EVIDENCE",
+            "active_actor_flag_unknown"
+        )
+    elseif self.initial_baseline_committed ~= true then
+        self:track_initial_baseline(primary, actor_address)
+    elseif primary.active_flag == true then
+        self.root.zoe.deployment_active = true
+        self:transition(
+            "PARTY_ZOE_DEPLOYED",
+            "active_actor_flag_true",
+            { evidence = "active_actor_flag_true" }
+        )
+    elseif primary.active_flag == false then
+        self.root.zoe.deployment_active = false
+        self:transition(
+            "PARTY_ZOE_RECALLED",
+            "active_actor_flag_false",
+            { evidence = "active_actor_flag_false" }
+        )
+    end
+end
+
+function ZoeObserver:scan()
+    self.scan_count = self.scan_count + 1
+    local trainer = self.ue:find_first("PalPlayerCharacter")
+    if not self:observe_result("trainer", trainer) then
+        self.controller_address = nil
+        self:reset_initial_baseline("world_unavailable")
+        self:transition("WAITING_FOR_WORLD", trainer.code)
+        return Result.ok(false, "world_not_ready", "zoe_observer_scan")
+    end
+
+    local controller = self.ue:method_object(
+        trainer.value,
+        "GetController"
+    )
+    self:emit_controller_probe(trainer.value, controller)
+    if not self:observe_result("controller", controller) then
+        self.controller_address = nil
+        self:reset_initial_baseline("controller_unavailable")
+        self:transition("WAITING_FOR_CONTROLLER", controller.code)
+        return Result.ok(false, "controller_not_ready", "zoe_observer_scan")
+    end
+    self:emit_controller_route(controller.value)
+
+    local controller_address = self.ue:address(controller.value)
+    if not self:observe_result("controller_address", controller_address) then
+        self.controller_address = nil
+        self:reset_initial_baseline("controller_address_unavailable")
+        self:transition("WAITING_FOR_CONTROLLER", controller_address.code)
+        return Result.ok(false, "controller_not_ready", "zoe_observer_scan")
+    end
+    local controller_key = tostring(controller_address.value)
+    if self.controller_address ~= controller_key then
+        self.controller_address = controller_key
+        self:reset_initial_baseline("controller_changed")
+    end
+
+    local holder_class = self:get_holder_class()
+    if not self:observe_result("holder_class", holder_class) then
+        self:reset_initial_candidate(true)
+        self:transition("WAITING_FOR_HOLDER_CLASS", holder_class.code)
+        return Result.ok(false, "holder_class_not_ready", "zoe_observer_scan")
+    end
+    local holder = self.ue:method_object(
+        controller.value,
+        "GetComponentByClass",
+        holder_class.value
+    )
+    if not self:observe_result("holder", holder) then
+        self:reset_initial_candidate(true)
+        self:transition("WAITING_FOR_HOLDER", holder.code)
+        return Result.ok(false, "holder_not_ready", "zoe_observer_scan")
+    end
+
+    local seen = {}
+    for slot_index = 0, 4 do
+        local handle = self.ue:method(
+            holder.value,
+            "GetOtomoIndividualHandle",
+            nil,
+            slot_index
+        )
+        if self:observe_result("slot_" .. slot_index, handle)
+            and handle.value ~= nil
+        then
+            local observation = self:read_zoe_handle(handle.value, slot_index)
+            if observation ~= nil then
+                seen[observation.handle_address] = observation
+            end
+        end
+    end
+    self:commit_observation(seen)
+    return Result.ok(
+        self.root.zoe.handle_count,
+        "observation_complete",
+        "zoe_observer_scan"
+    )
+end
+
+function ZoeObserver:clear(reason)
+    self.handles = {}
+    self.holder_class = nil
+    self.last_failures = {}
+    self.last_deployment_evidence_signature = nil
+    self.controller_address = nil
+    self.initial_baseline_committed = false
+    self.initial_baseline_warning_emitted = false
+    self.initial_baseline_wait_scans = 0
+    self.initial_candidate_active = nil
+    self.initial_candidate_count = 0
+    self.initial_candidate_identity = nil
+    self.root.zoe = {
+        state = "STOPPED",
+        handles = {},
+        handle_count = 0,
+        primary_handle = nil,
+        actor_address = nil,
+        deployment_active = nil,
+        deployment_baseline_committed = false,
+        deployment_baseline_reset_reason = reason or "clear",
+        deployment_route = nil,
+    }
+    self.state = "STOPPED"
+    return Result.ok(reason or "clear", "observer_cleared", "zoe_observer_clear")
+end
+
+return ZoeObserver
