@@ -76,6 +76,22 @@ function Assert-TreeMatchesArchive {
     }
 }
 
+$testRunId = '{0}-{1}' -f $PID, [Guid]::NewGuid().ToString('N')
+$testRunRoot = [System.IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot (Join-Path '.zsf-test' $testRunId))
+)
+$safePrefix = [System.IO.Path]::GetFullPath($sourceRoot).TrimEnd('\') + '\'
+if (-not $testRunRoot.StartsWith(
+    $safePrefix,
+    [System.StringComparison]::OrdinalIgnoreCase
+)) {
+    throw "Unsafe test workspace path: $testRunRoot"
+}
+New-Item -ItemType Directory -Path $testRunRoot -Force | Out-Null
+Write-Output "CHECK INFO test_workspace id=$testRunId"
+
+$finalExitCode = 1
+try {
 $LuaCompiler = Resolve-Tool `
     -Explicit $LuaCompiler `
     -EnvironmentName 'ZSF_LUA54_LUAC' `
@@ -214,9 +230,8 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
 }
 
 $restoreRoot = [System.IO.Path]::GetFullPath(
-    (Join-Path $sourceRoot '.zsf-test\manifest-restore')
+    (Join-Path $testRunRoot 'manifest-restore')
 )
-$safePrefix = [System.IO.Path]::GetFullPath($sourceRoot).TrimEnd('\') + '\'
 if (-not $restoreRoot.StartsWith($safePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Unsafe restore test path: $restoreRoot"
 }
@@ -268,7 +283,7 @@ try {
 
 $coldStartChecker = Join-Path $PSScriptRoot 'Test-P0-ColdStartLog.ps1'
 $coldStartTestRoot = [System.IO.Path]::GetFullPath(
-    (Join-Path $sourceRoot '.zsf-test\coldstart-checker')
+    (Join-Path $testRunRoot 'coldstart-checker')
 )
 if (-not $coldStartTestRoot.StartsWith(
     $safePrefix,
@@ -418,9 +433,15 @@ try {
 
 if ($failures.Count -gt 0) {
     Write-Output "P0_ACCEPTANCE FAIL failures=$($failures.Count)"
-    exit 1
+    $finalExitCode = 1
+} else {
+    Write-Output "P0_ACCEPTANCE PASS lua_files=$($luaFiles.Count)"
+    Write-Output 'A01=PASS A02=PASS A03=PASS A04=PASS A05=PASS A09=PASS'
+    $finalExitCode = 0
 }
-
-Write-Output "P0_ACCEPTANCE PASS lua_files=$($luaFiles.Count)"
-Write-Output 'A01=PASS A02=PASS A03=PASS A04=PASS A05=PASS A09=PASS'
-exit 0
+} finally {
+    if (Test-Path -LiteralPath $testRunRoot) {
+        Remove-Item -LiteralPath $testRunRoot -Recurse -Force
+    }
+}
+exit $finalExitCode
