@@ -1,0 +1,17 @@
+# Immutable local rollback snapshots
+Archive/
+
+# Generated build output
+Tools/UAssetWriter/bin/
+Tools/UAssetWriter/obj/
+
+# Local validation output
+TestResults/
+.zsf-test/
+*.log
+*.tmp
+*.bak
+
+# OS metadata
+Thumbs.db
+.DS_Store

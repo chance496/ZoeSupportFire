@@ -1,0 +1,38 @@
+{
+  "ModName": "Zoe Tactical Support",
+  "PackageName": "ZoeSupportFire",
+  "Thumbnail": "thumbnail.png",
+  "Version": "0.2.6",
+  "DebugMode": false,
+  "MinRevision": 82182,
+  "Author": "chance",
+  "Dependencies": [
+    "PalSchema",
+    "UE4SSExperimentalPW"
+  ],
+  "Tags": [
+    "PalSchema",
+    "UE4SS",
+    "Gameplay"
+  ],
+  "InstallRule": [
+    {
+      "Type": "Lua",
+      "Targets": [
+        "./Scripts"
+      ]
+    },
+    {
+      "Type": "PalSchema",
+      "Targets": [
+        "./PalSchema/"
+      ]
+    },
+    {
+      "Type": "Paks",
+      "Targets": [
+        "./Paks/"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "DT_PalHumanParameter_Common": {
+    "GrassBoss": {
+      "OverridePartnerSkillNameTextID": "PARTNERSKILL_ZoeSupportFire",
+      "OverridePartnerSkillDescTextID": "PARTNERSKILL_ZoeSupportFire"
+    }
+  },
+  "DT_PalHumanParameter": {
+    "GrassBoss": {
+      "OverridePartnerSkillNameTextID": "PARTNERSKILL_ZoeSupportFire",
+      "OverridePartnerSkillDescTextID": "PARTNERSKILL_ZoeSupportFire"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "DT_SkillNameText_Common": {
+    "PARTNERSKILL_ZoeSupportFire": "Helicopter Boarding Request"
+  },
+  "DT_SkillDescText_Common": {
+    "PARTNERSKILL_ZoeSupportFire": "While Zoe is deployed, combat automatically calls an armed helicopter from outside view. Hold F to call it for boarding or to dismount. Zoe and the player are absorbed into it as light and hidden while an external camera shows the helicopter. Use WASD to fly, Space/Ctrl to climb or descend, Shift to boost, left-click for the minigun, right-click to aim, and E for non-homing rockets. Its level follows Zoe."
+  }
+}

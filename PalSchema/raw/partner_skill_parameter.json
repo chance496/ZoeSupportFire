@@ -1,0 +1,19 @@
+{
+  "DT_PartnerSkillParameter": {
+    "ZoeSupportFire": {
+      "RestrictionItems": [],
+      "ActiveSkill": {
+        "SkillName": "ZoeSupportFire",
+        "WazaID": "EPalWazaID::Weapon_Use",
+        "bIdlelCostDecreaseEveryFrame": false,
+        "bIsExecSkillContinuation": false,
+        "bIsOneShotRideAction": false,
+        "ActiveSkill_MainValue_Overview_EditorOnly": "None",
+        "IsRidingActiveSkillNotWeapon": false,
+        "RidingActiveSkillNotWeaponCondition": "EPalRidingActiveSkillNotWeaponCondition::None",
+        "bIsToggleRidingActiveSkillNotWeapon": false
+      },
+      "PassiveSkills": []
+    }
+  }
+}
