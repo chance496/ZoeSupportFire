@@ -25,6 +25,9 @@ $expectedRuntimeFiles = @(
     'zsf/combat/observer.lua',
     'zsf/combat/safety.lua',
     'zsf/combat/state.lua',
+    'zsf/combat/weapon_identity.lua',
+    'zsf/combat/weapon_preparation.lua',
+    'zsf/combat/weapon_state.lua',
     'zsf/diagnostics.lua',
     'zsf/hook_registry.lua',
     'zsf/logger.lua',
@@ -37,6 +40,7 @@ $expectedTestFiles = @(
     'tests/mock_ue4ss.lua',
     'tests/run.lua',
     'tests/run_p1a.lua'
+    'tests/run_p1b.lua'
 )
 $expectedPalSchemaFiles = @(
     'raw/human_parameter.json',
@@ -163,7 +167,10 @@ function Assert-TreeMatches {
 }
 
 Write-Output 'RELEASE_CHECK invoking=Test-P0.ps1'
-& $testP0 -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
+& $testP0 `
+    -LuaCompiler $LuaCompiler `
+    -LuaInterpreter $LuaInterpreter `
+    -AllowP1BWeaponPreparation
 $p0Exit = $LASTEXITCODE
 if ($p0Exit -ne 0) {
     Write-Output "RELEASE_AUDIT FAIL p0_exit=$p0Exit"

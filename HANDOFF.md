@@ -1,6 +1,6 @@
-# ZoeSupportFire P1A handoff
+# ZoeSupportFire P1B handoff
 
-P0 is closed at commit `b162fce` and annotated tag `p0-foundation-validated`. The current branch implements P1A only: read-only native combat-target observation and strict fail-closed verdicts. Weapon control, native AI commands, spawning, helicopter, mounting, input, camera, movement, visibility, collision, automatic revive, and native-data changes remain disabled.
+P0 is closed at commit `b162fce` and annotated tag `p0-foundation-validated`. P1A is closed at commit `8a355b77c96278083df4ef011e5d847ed6eaf7f9` and annotated tag `p1a-target-observation-validated`. The current `p1b-assault-readiness` branch completes P1B: exact assault-rifle discovery, bounded preparation, and observable readiness. Its validated closure tag is `p1b-assault-readiness-validated`. Firing, aiming, reload control, native AI target/attack commands, spawning or destroying actors, other weapons, helicopter, mounting, input, camera, movement, visibility, collision, automatic revive, and native-data changes remain disabled.
 
 ## Rollback point
 
@@ -134,14 +134,51 @@ The first isolated hostile stayed selected for 16.700 seconds and cleared only a
 
 Startup reported mandatory capabilities ready, `combat_observation_enabled=true`, and every gameplay-control flag false. The log contained no bootstrap/load error, stack trace, nil-call error, unhandled error, or prohibited gameplay API name. All 17 deployed runtime Lua files still matched source SHA-256 after exit. All 35 pre-deployment Pak, PalSchema, Info.json, and Workshop records matched byte-for-byte after the run.
 
-P1A is live-validated and closed. P1B weapon generation/attachment and P1C firing remain intentionally unstarted.
+P1A is live-validated and closed.
+
+## P1B exact assault-rifle preparation candidate
+
+P1B is deliberately narrower than combat control. It may inspect the native generator and shooter components, adopt an already-ready exact assault rifle without mutation, or make at most one `GenerateWeapn(3, true)`, one `ChangeWeapon(exact_weapon, true)`, and one `EquipWeapon()` request per weapon action. Those three requests are the only approved P1B gameplay mutations. Dispatch is logged separately from verified completion and is never reported as readiness.
+
+The installed UE4SS object dump provides the exact native contract used by this candidate:
+
+- line 49,367: `/Script/Pal.PalWeaponBase:WeaponType`
+- lines 51,772-51,780: `/Script/Pal.PalNPCWeaponGenerator:WeaponActorBP`, `GenerateWeapn(EPalWeaponType, bool)`, and `EquipWeapon()`
+- lines 58,049-58,076: `/Script/Pal.PalShooterComponent:GetHasWeapon()` returning `PalWeaponBase` and `ChangeWeapon(PalWeaponBase, bool)`
+- line 99,894: `EPalWeaponType::AssaultRifle [v: 3]`
+
+`weapon_identity.lua` fails closed unless it can verify a valid object, a stable address, full object/class names, and that exact enum identity. Fuzzy names and a requested Lua type are not identity evidence. `weapon_state.lua` owns the legal state sequence: `DORMANT`, `WAITING_FOR_COMPONENTS`, `WAITING_FOR_QUIET_WINDOW`, `INSPECTING_EXISTING`, `REQUESTING_GENERATION`, `WAITING_FOR_WEAPON_ACTOR`, `REQUESTING_EQUIP`, `VERIFYING_READY`, `READY`, and `FAILED`. `weapon_preparation.lua` owns component discovery, the three bounded requests, two-sample readiness, action cancellation, and structured evidence.
+
+The only preparation paths are `ADOPTED_EXISTING`, `EQUIPPED_EXISTING`, and `GENERATED_AND_EQUIPPED`. READY requires two consecutive complete samples with the same runtime generation, Zoe actor generation, weapon action ID, exact weapon address and identity, matching generator and shooter references, and deployed state. Any selected P1A target blocks mutations. Candidate appearance, loss, or target-route changes do not trigger generation or re-equipping after readiness.
+
+P1B reuses the centrally registered observer action rather than adding an untracked timer. Every callback validates runtime generation, actor generation, observer action ID, weapon action ID, expected generator address, and expected weapon address when applicable. Recall, actor replacement, world loss, fast-travel teardown, and runtime teardown cancel the action, clear retained references, and return the state machine to `DORMANT`; the Lua layer never destroys a weapon actor. Generation and equipment are polled from observable component references with a bounded watchdog. No fixed delay is treated as success and a failed deployment is not retried automatically.
+
+Runtime status for this candidate is `runtime_mode=P1B_WEAPON_PREPARATION_ONLY`, `gameplay_enabled=true`, and `gameplay_scope=WEAPON_PREPARATION_ONLY`. Combat observation, weapon preparation, generation, and equip capabilities are enabled. Combat control, firing, aiming, reload control, movement control, automatic revive, helicopter, and mounting remain false. Approved and unexpected gameplay mutations are reported separately; `unexpected_gameplay_mutation_count` must remain zero.
+
+Dependency-free validation passes 27 P1B mock cases in addition to the P0 and P1A regressions. Mock evidence remains distinct from the live result below.
+
+### Validated P1B live run (2026-08-01)
+
+Only `Scripts/main.lua` and the 19 runtime modules under `Scripts/zsf/` were deployed after backing up the active 18-file Scripts tree at `Archive/P1BLive/20260801-220528-p1b-assault-readiness/pre-deploy-active-mod/Scripts/`. Source and active SHA-256 values matched for all 20 deployed Lua files. `Scripts/tests` was absent from the active mod. Pak, PalSchema, Info state, and Workshop protection covered 33 records with zero pre/post mismatches.
+
+The run started from a fully stopped game and a recalled Zoe. After a five-second recalled boundary, Zoe was summoned and observed quietly for ten seconds, recalled for five seconds, resummoned and observed for nine seconds, then fast-travelled while READY. The post-travel recalled boundary was observed for another five seconds, followed by a normal save, return to title, and game exit. No player combat was used as the primary test.
+
+The complete log is `Archive/P1BLive/20260801-220528-p1b-assault-readiness/UE4SS.p1b-full.log`, 167,631 bytes, SHA-256 `9ADB57A7E1F30695EFDD2F61D9DE8667E509541503884F780C39A1965BE2449A`. It contains 2,075 physical lines and 77 ZSF records. `Tools/Test-P1B-WeaponLog.ps1` returned PASS for the performed sequence and manual observation.
+
+Live discovery verified the native component routes and exact metadata. The generator was `BP_NPCWeaponGenerator_GrassBoss_C` at address `2172629251328`; the shooter was `/Script/Pal.PalShooterComponent` at address `2178055474624`. Both independent weapon references reported the same `BP_AssaultRifle_NPC_GrassBoss_C` at address `2175061059632` with exact `EPalWeaponType::AssaultRifle(3)` identity and complete full object/class names.
+
+Weapon actions 1 and 2 each produced consecutive readiness samples `1,2` and one READY event through `ADOPTED_EXISTING`. The weapon address stayed identical across recall/resummon. Generation, change, and equip requests were all zero, so no dispatch-only request was mistaken for completion. There was one manual-recall cancellation and one fast-travel cancellation, each with pending action count zero and unexpected mutation count zero. Palworld recalled Zoe before the travel world became unavailable, so the second cancellation correctly carried `reason=zoe_not_deployed`; the later `WAITING_FOR_WORLD` event supplies the correlated travel boundary.
+
+Manual safety observation passed: Zoe displayed one assault rifle and did not fire, force aim, reload, move toward ambient neutral Pals, create a second visible weapon, revive, spawn a helicopter, change the camera, hide the player or Zoe, or mutate player movement/collision. After exit, all 20 deployed Lua hashes and all 33 protected source/active/Workshop records still matched. P1B is live-validated and closed. The `EQUIPPED_EXISTING` and `GENERATED_AND_EQUIPPED` mutation paths remain dependency-free Mock evidence because this native Zoe already supplied an exact equipped assault rifle; no unnecessary mutation was forced merely to exercise those paths.
 
 ## Local validation
 
 Run `Tools/Test-P0.ps1` with Lua 5.4 `luac` and `lua` paths. Pass `-LuaCompiler` and `-LuaInterpreter`, or set `ZSF_LUA54_LUAC` and `ZSF_LUA54_LUA`. Missing tools and non-5.4 versions are actionable failures, never skipped. The harness parses every Lua file, inspects bytecode for implicit global writes, enforces protected-call ownership and the P0 gameplay API denylist, verifies the archive, compares Paks/PalSchema with the archive, and runs dependency-free mock UE4SS tests.
 
-`Tools/Test-P1A.ps1` is the current aggregate validator. `Tools/Test-Release.ps1` invokes the P0 regression harness and additionally checks version/package metadata, the release file layout, development-only artifacts, approved Pak hash and entries, exact PalSchema files/hashes, and native data semantics. Its default source projection treats `Scripts/tests` as source-only. Before publication, pass the actual staging directory with `-ReleaseRoot`; strict staging mode rejects tests, Tools, Archive, Git metadata, build output, logs, and other development-only artifacts. Use `-CheckDeployedCopies` only after intentionally deploying the same candidate.
+`Tools/Test-P1B.ps1` is the current aggregate validator. It invokes P0 and P1A in P1B compatibility mode, runs the P1B mocks and log-checker fixtures, checks the exact mutation allowlist and full P1B denylist, parses all Lua and PowerShell files, and invokes the release audit. `Tools/Test-Release.ps1` invokes the P0 regression harness and additionally checks version/package metadata, the release file layout, development-only artifacts, approved Pak hash and entries, exact PalSchema files/hashes, and native data semantics. Its default source projection treats `Scripts/tests` as source-only. Before publication, pass the actual staging directory with `-ReleaseRoot`; strict staging mode rejects tests, Tools, Archive, Git metadata, build output, logs, and other development-only artifacts. Use `-CheckDeployedCopies` only after intentionally deploying the same candidate.
 
 Run `Tools/Test-P0-ColdStartLog.ps1 -LogPath <UE4SS.log> -SequenceStatus PERFORMED -ManualGameplayObservation PASS -InitialExpectedState RECALLED` only after the documented recalled-save summon/recall sequence and a separate manual gameplay-safety observation. Use `DEPLOYED` only for a test whose observed initial save state is deployed. Without the sequence and manual evidence inputs, the checker returns `UNKNOWN` rather than inferring gameplay safety from absent API strings.
 
-Mock results are not in-game evidence. The P0.3 cold-start provides the required P0 lifecycle evidence in addition to the load, logger, capability, controller-dispatch, and manual safety evidence. P0 is complete. The authenticated P1A.1 combat run and corrected chronological checker close P1A. P1B and P1C remain intentionally unstarted.
+Run `Tools/Test-P1B-WeaponLog.ps1 -LogPath <UE4SS.log> -SequenceStatus PERFORMED -ManualGameplayObservation PASS` only after the documented recalled-save, quiet summon, neutral observation, recall/resummon, and fast-travel sequence. Without both explicit evidence inputs the checker returns `UNKNOWN` rather than treating absent forbidden strings as safety proof.
+
+Mock results are not in-game evidence. The P0.3 cold-start provides the required P0 lifecycle evidence in addition to the load, logger, capability, controller-dispatch, and manual safety evidence. P0 is complete. The authenticated P1A.1 combat run and corrected chronological checker close P1A. The authenticated P1B readiness run, exact identity/reference evidence, lifecycle cancellation evidence, and manual safety observation close P1B. P1C remains intentionally unstarted.

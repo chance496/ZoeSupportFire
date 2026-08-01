@@ -39,6 +39,7 @@ end
 function MockUE4SS.new(options)
     local settings = options or {}
     local combat = settings.combat or {}
+    local weapon_settings = settings.weapon or {}
     local state = {
         commands = {},
         delayed = {},
@@ -56,6 +57,9 @@ function MockUE4SS.new(options)
         route = combat.route,
         route_values = combat.route_values or {},
         route_values_enabled = combat.route_values ~= nil,
+        weapon_change_requests = 0,
+        weapon_equip_requests = 0,
+        weapon_generation_requests = 0,
     }
     if state.active_flag == nil then
         state.active_flag = settings.deployed ~= false
@@ -64,6 +68,141 @@ function MockUE4SS.new(options)
     local holder_class = object({ address = 7001 })
     function holder_class:GetAddress()
         return self.address
+    end
+
+    local shooter_class = object({ address = 7002 })
+    function shooter_class:GetAddress()
+        return self.address
+    end
+
+    local function make_weapon(address, weapon_type, identity_mode)
+        local full_name = "BP_AssaultRifleBase_C /Mock/Weapon_"
+            .. tostring(address)
+        local class_name = "BlueprintGeneratedClass "
+            .. "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase."
+            .. "BP_AssaultRifleBase_C"
+        if weapon_type ~= 3 then
+            full_name = "BP_Shotgun_NPC_C /Mock/Weapon_" .. tostring(address)
+            class_name = "BlueprintGeneratedClass "
+                .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_Shotgun_NPC."
+                .. "BP_Shotgun_NPC_C"
+        end
+        local weapon = typed_object(full_name, class_name, { address = address })
+        if identity_mode == "missing_full_name" then
+            function weapon:GetFullName()
+                return nil
+            end
+        elseif identity_mode == "missing_class_name" then
+            local class_object = weapon:GetClass()
+            function class_object:GetFullName()
+                return nil
+            end
+        end
+        function weapon:GetAddress()
+            return self.address
+        end
+        if identity_mode ~= "missing" then
+            weapon.WeaponType = identity_mode == "unknown"
+                and "MockUnknownWeaponType" or weapon_type
+        end
+        return weapon
+    end
+
+    local initial_weapon = nil
+    if weapon_settings.generator_weapon ~= nil then
+        local initial_type = weapon_settings.generator_weapon_type or 3
+        initial_weapon = make_weapon(
+            weapon_settings.generator_weapon_address or 9301,
+            initial_type,
+            weapon_settings.generator_identity_mode
+        )
+    end
+    state.generator_weapon = initial_weapon
+    state.shooter_weapon = weapon_settings.shooter_weapon == "generator"
+        and initial_weapon or nil
+
+    local shooter = typed_object(
+        "PalShooterComponent /Mock/ZoeShooter",
+        "Class /Script/Pal.PalShooterComponent",
+        { address = 9401 }
+    )
+    function shooter:GetAddress()
+        return self.address
+    end
+    if weapon_settings.shooter_route ~= "missing" then
+        function shooter:GetHasWeapon()
+            if weapon_settings.shooter_route == "throws" then
+                error("mock GetHasWeapon failure")
+            end
+            return state.shooter_weapon
+        end
+    end
+    if weapon_settings.shooter_member_route == true then
+        shooter.HasWeapon = state.shooter_weapon
+    elseif weapon_settings.shooter_member_unavailable == true then
+        shooter.HasWeapon = {}
+    end
+    function shooter:ChangeWeapon(weapon_value, skip_check)
+        state.weapon_change_requests = state.weapon_change_requests + 1
+        state.last_change_weapon = weapon_value
+        state.last_change_skip_check = skip_check
+        if weapon_settings.change_throws == true then
+            error("mock ChangeWeapon failure")
+        end
+        if weapon_settings.change_updates_reference ~= false then
+            state.shooter_weapon = weapon_value
+            if weapon_settings.shooter_member_route == true then
+                self.HasWeapon = weapon_value
+            end
+        end
+    end
+
+    local generator = typed_object(
+        "PalNPCWeaponGenerator /Mock/ZoeWeaponGenerator",
+        "Class /Script/Pal.PalNPCWeaponGenerator",
+        { address = 9501 }
+    )
+    function generator:GetAddress()
+        return self.address
+    end
+    generator.WeaponActorBP = initial_weapon
+    function generator:GenerateWeapn(weapon_type, default_equip)
+        state.weapon_generation_requests = state.weapon_generation_requests + 1
+        state.last_generated_weapon_type = weapon_type
+        state.last_generated_default_equip = default_equip
+        if weapon_settings.generation_throws == true then
+            error("mock GenerateWeapn failure")
+        end
+        if weapon_settings.generate_immediately == true then
+            local generated_type = weapon_settings.generated_weapon_type or 3
+            local generated = make_weapon(
+                weapon_settings.generated_weapon_address or 9302,
+                generated_type,
+                weapon_settings.generated_identity_mode
+            )
+            state.generator_weapon = generated
+            self.WeaponActorBP = generated
+            if default_equip == true
+                and weapon_settings.generation_auto_equips == true
+            then
+                state.shooter_weapon = generated
+                if weapon_settings.shooter_member_route == true then
+                    shooter.HasWeapon = generated
+                end
+            end
+        end
+    end
+    function generator:EquipWeapon()
+        state.weapon_equip_requests = state.weapon_equip_requests + 1
+        if weapon_settings.equip_throws == true then
+            error("mock EquipWeapon failure")
+        end
+        if weapon_settings.equip_updates_reference == true then
+            state.shooter_weapon = state.generator_weapon
+            if weapon_settings.shooter_member_route == true then
+                shooter.HasWeapon = state.shooter_weapon
+            end
+        end
     end
 
     local character_id = object()
@@ -113,6 +252,17 @@ function MockUE4SS.new(options)
         end
         function actor:GetController()
             return state.zoe_controller
+        end
+        function actor:GetComponentByClass(class_value)
+            if class_value == shooter_class
+                and weapon_settings.shooter_missing ~= true
+            then
+                return shooter
+            end
+            return nil
+        end
+        if weapon_settings.generator_missing ~= true then
+            actor.WeaponGenerator = generator
         end
         return actor
     end
@@ -465,6 +615,7 @@ function MockUE4SS.new(options)
         active_party_controller = active_controller,
         actor = actor,
         controller = controller,
+        generator = generator,
         handle = handle,
         holder = holder,
         invalid_controller = invalid_controller,
@@ -474,6 +625,9 @@ function MockUE4SS.new(options)
         parameter_component_class = parameter_component_class,
         target = target,
         trainer = trainer,
+        shooter = shooter,
+        shooter_class = shooter_class,
+        weapon = initial_weapon,
         zoe_controller = zoe_controller,
     }
 
@@ -497,6 +651,35 @@ function MockUE4SS.new(options)
         local replacement = make_actor(address)
         self.objects.actor = replacement
         return replacement
+    end
+
+    function state:set_generator_weapon(
+        weapon_type,
+        address,
+        identity_mode
+    )
+        if weapon_type == nil then
+            self.generator_weapon = nil
+            self.objects.generator.WeaponActorBP = nil
+            self.objects.weapon = nil
+            return nil
+        end
+        local replacement = make_weapon(
+            address or 9302,
+            weapon_type,
+            identity_mode
+        )
+        self.generator_weapon = replacement
+        self.objects.generator.WeaponActorBP = replacement
+        self.objects.weapon = replacement
+        return replacement
+    end
+
+    function state:set_shooter_weapon(weapon_value)
+        self.shooter_weapon = weapon_value
+        if weapon_settings.shooter_member_route == true then
+            self.objects.shooter.HasWeapon = weapon_value
+        end
     end
 
     function state:set_target_present(value)
@@ -574,6 +757,9 @@ function MockUE4SS.new(options)
             and combat.parameter_class_missing ~= true
         then
             return parameter_component_class
+        end
+        if path == "/Script/Pal.PalShooterComponent" then
+            return shooter_class
         end
         return nil
     end

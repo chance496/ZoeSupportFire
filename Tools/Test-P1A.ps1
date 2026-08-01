@@ -1,7 +1,10 @@
 [CmdletBinding()]
 param(
     [string]$LuaCompiler,
-    [string]$LuaInterpreter
+    [string]$LuaInterpreter,
+    [switch]$AllowP1BWeaponPreparation,
+    [switch]$SkipConcurrency,
+    [switch]$SkipReleaseAudit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,18 +78,26 @@ New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 
 $finalExit = 1
 try {
-    Write-Output 'P1A_CHECK invoking=Test-P0-Concurrency.ps1'
-    & $testConcurrency `
-        -LuaCompiler $LuaCompiler `
-        -LuaInterpreter $LuaInterpreter
-    if ($LASTEXITCODE -ne 0) {
-        Add-Failure "concurrency regression exited with $LASTEXITCODE"
+    if (-not $SkipConcurrency) {
+        Write-Output 'P1A_CHECK invoking=Test-P0-Concurrency.ps1'
+        & $testConcurrency `
+            -LuaCompiler $LuaCompiler `
+            -LuaInterpreter $LuaInterpreter `
+            -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation
+        if ($LASTEXITCODE -ne 0) {
+            Add-Failure "concurrency regression exited with $LASTEXITCODE"
+        } else {
+            Write-Output 'P1A_CHECK PASS isolated_validation_concurrency'
+        }
     } else {
-        Write-Output 'P1A_CHECK PASS isolated_validation_concurrency'
+        Write-Output 'P1A_CHECK INFO concurrency=skipped reason=sequential_P1B_acceptance'
     }
 
     Write-Output 'P1A_CHECK invoking=Test-P0.ps1'
-    & $testP0 -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
+    & $testP0 `
+        -LuaCompiler $LuaCompiler `
+        -LuaInterpreter $LuaInterpreter `
+        -AllowP1BWeaponPreparation:$AllowP1BWeaponPreparation
     if ($LASTEXITCODE -ne 0) {
         Add-Failure "P0 regression exited with $LASTEXITCODE"
     } else {
@@ -145,6 +156,14 @@ try {
         'SetActorHiddenInGame', 'SetMovementMode', 'SetActorEnableCollision',
         'SetCollisionEnabled', 'SetCollisionProfile', 'SetCollisionResponse'
     )
+    if ($AllowP1BWeaponPreparation) {
+        $forbiddenCalls = @(
+            $forbiddenCalls | Where-Object {
+                $_ -notin @('GenerateWeapn', 'ChangeWeapon')
+            }
+        )
+        Write-Output 'P1A_CHECK INFO milestone_compatibility=P1B_WEAPON_PREPARATION_ONLY'
+    }
     $failureCountBefore = $failures.Count
     foreach ($file in $runtimeFiles) {
         foreach ($call in $forbiddenCalls) {
@@ -259,12 +278,16 @@ try {
         Write-Output 'P1A_CHECK PASS target_log_checker pass_fail_unknown_contract'
     }
 
-    Write-Output 'P1A_CHECK invoking=Test-Release.ps1'
-    & $testRelease -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
-    if ($LASTEXITCODE -ne 0) {
-        Add-Failure "release audit exited with $LASTEXITCODE"
+    if (-not $SkipReleaseAudit) {
+        Write-Output 'P1A_CHECK invoking=Test-Release.ps1'
+        & $testRelease -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
+        if ($LASTEXITCODE -ne 0) {
+            Add-Failure "release audit exited with $LASTEXITCODE"
+        } else {
+            Write-Output 'P1A_CHECK PASS release_layout_consistency'
+        }
     } else {
-        Write-Output 'P1A_CHECK PASS release_layout_consistency'
+        Write-Output 'P1A_CHECK INFO release_audit=skipped reason=owned_by_P1B_suite'
     }
 
     if ($failures.Count -eq 0) {

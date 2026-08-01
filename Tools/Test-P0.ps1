@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$LuaCompiler,
-    [string]$LuaInterpreter
+    [string]$LuaInterpreter,
+    [switch]$AllowP1BWeaponPreparation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -175,6 +176,14 @@ $forbiddenPatterns = @(
     'SetCollisionProfile',
     'SetCollisionResponse'
 )
+if ($AllowP1BWeaponPreparation) {
+    $forbiddenPatterns = @(
+        $forbiddenPatterns | Where-Object {
+            $_ -notin @('GenerateWeapn', 'ChangeWeapon')
+        }
+    )
+    Write-Output 'CHECK INFO milestone_compatibility=P1B_WEAPON_PREPARATION_ONLY'
+}
 $failureCountBefore = $failures.Count
 foreach ($file in $runtimeFiles) {
     foreach ($pattern in $forbiddenPatterns) {

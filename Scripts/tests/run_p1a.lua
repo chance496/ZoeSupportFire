@@ -126,6 +126,7 @@ local function new_runtime(combat_options)
     local started = Bootstrap.start({
         api = api,
         environment = environment,
+        weapon_preparation_enabled = false,
         sink = function(line)
             logs[#logs + 1] = line
         end,

@@ -23,12 +23,24 @@ local function new_root(generation, logger)
         logger = logger,
         capabilities = {},
         features = {
+            aim_control_enabled = false,
+            aiming_enabled = false,
             automatic_revive_enabled = false,
             combat_control_enabled = false,
             combat_observation_enabled = true,
+            gameplay_enabled = false,
+            gameplay_scope = "OBSERVATION_ONLY",
+            firing_enabled = false,
             helicopter_enabled = false,
+            movement_control_enabled = false,
             mounting_enabled = false,
+            reload_control_enabled = false,
+            runtime_mode = "P1A_TARGET_OBSERVATION_ONLY",
             weapon_control_enabled = false,
+            weapon_equip_enabled = false,
+            weapon_fire_enabled = false,
+            weapon_generation_enabled = false,
+            weapon_preparation_enabled = false,
         },
         zoe = {
             state = "WAITING_FOR_WORLD",
@@ -104,11 +116,18 @@ local function new_root(generation, logger)
         return Result.ok(true, "token_current", "validate_token")
     end
 
-    function root:bind(actions, hooks, observer, combat_observer)
+    function root:bind(
+        actions,
+        hooks,
+        observer,
+        combat_observer,
+        weapon_preparation
+    )
         self.actions = actions
         self.hooks = hooks
         self.observer = observer
         self.combat_observer = combat_observer
+        self.weapon_preparation = weapon_preparation
     end
 
     function root:status()
@@ -121,18 +140,30 @@ local function new_root(generation, logger)
             action_count = registry_count(self.actions),
             actor_generation = self.actor_generation,
             active = self.active,
+            aim_control_enabled = self.features.aim_control_enabled,
+            aiming_enabled = self.features.aiming_enabled,
+            approved_weapon_mutation_count = self.weapon
+                and self.weapon.approved_weapon_mutation_count or 0,
             automatic_revive_enabled = self.features.automatic_revive_enabled,
             combat_control_enabled = self.features.combat_control_enabled,
             combat_observation_enabled = self.features.combat_observation_enabled,
             combat_state = self.combat and self.combat.state or "UNAVAILABLE",
-            gameplay_mutation_count = self.combat
-                and self.combat.gameplay_mutation_count or 0,
+            gameplay_enabled = self.features.gameplay_enabled,
+            gameplay_mutation_count = (self.weapon
+                and self.weapon.approved_weapon_mutation_count or 0)
+                + (self.weapon
+                    and self.weapon.unexpected_gameplay_mutation_count or 0),
+            gameplay_scope = self.features.gameplay_scope,
+            firing_enabled = self.features.firing_enabled,
             helicopter_enabled = self.features.helicopter_enabled,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
+            movement_control_enabled = self.features.movement_control_enabled,
             observer_action_count = registry_count(self.actions),
             registration_count = registry_count(self.hooks),
+            reload_control_enabled = self.features.reload_control_enabled,
             runtime_generation = self.runtime_generation,
+            runtime_mode = self.features.runtime_mode,
             selected_target_address = self.combat
                 and self.combat.selected_target_address or "none",
             selected_target_presence_epoch = self.combat
@@ -152,7 +183,31 @@ local function new_root(generation, logger)
                 and self.combat.target_runtime_generation or "none",
             verdict_reason = self.combat
                 and self.combat.verdict_reason or "NOT_OBSERVED",
+            unexpected_gameplay_mutation_count = self.weapon
+                and self.weapon.unexpected_gameplay_mutation_count or 0,
+            weapon_action_id = self.weapon
+                and self.weapon.weapon_action_id or "none",
+            weapon_action_pending_count = self.weapon
+                and self.weapon.weapon_action_id ~= nil
+                and self.weapon.state ~= "DORMANT"
+                and self.weapon.state ~= "READY"
+                and self.weapon.state ~= "FAILED" and 1 or 0,
+            weapon_address = self.weapon
+                and self.weapon.weapon_address or "none",
+            weapon_change_requests = self.weapon
+                and self.weapon.change_requests or 0,
             weapon_control_enabled = self.features.weapon_control_enabled,
+            weapon_equip_enabled = self.features.weapon_equip_enabled,
+            weapon_equip_requests = self.weapon
+                and self.weapon.equip_requests or 0,
+            weapon_fire_enabled = self.features.weapon_fire_enabled,
+            weapon_generation_enabled = self.features.weapon_generation_enabled,
+            weapon_generation_requests = self.weapon
+                and self.weapon.generation_requests or 0,
+            weapon_preparation_enabled = self.features.weapon_preparation_enabled,
+            weapon_readiness_path = self.weapon
+                and self.weapon.readiness_path or "none",
+            weapon_state = self.weapon and self.weapon.state or "UNAVAILABLE",
             zoe_deployment_active = deployment_active,
             zoe_deployment_baseline_committed = self.zoe
                 and self.zoe.deployment_baseline_committed == true,
@@ -175,6 +230,11 @@ local function new_root(generation, logger)
         local results = {}
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
+        end
+        if self.weapon_preparation then
+            results[#results + 1] = self.weapon_preparation:clear(
+                reason or "teardown"
+            )
         end
         if self.combat_observer then
             results[#results + 1] = self.combat_observer:clear(
