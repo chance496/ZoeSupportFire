@@ -22,6 +22,11 @@ end
 
 local function new_runtime(overrides)
     local api, mock = RuntimeMock.new(overrides)
+    mock.world_inventory_requests = 0
+    api.FindAllOf = function()
+        mock.world_inventory_requests = mock.world_inventory_requests + 1
+        error("removed blast inventory interface must not be called")
+    end
     local logs = {}
     local started = Bootstrap.start({
         api = api,
@@ -81,6 +86,7 @@ do
     local status = root:status()
     assert_equal(mock.weapon_generation_requests, 1, "D08 generation")
     assert_equal(mock.last_generated_weapon_type, 1, "D08 ThrowObject enum")
+    assert_equal(mock.world_inventory_requests, 0, "blast inventory deleted")
     assert_equal(status.weapon_director_state, "GRENADE_READY", "D08 state")
     assert_equal(status.weapon_director_owner_count, 0, "D08 owner released")
     assert_equal(status.weapon_director_last_terminal, "COMPLETED", "D08 terminal")
@@ -94,12 +100,16 @@ end
 do
     local root, mock = new_runtime({
         distance_m = 20,
-        grenade = { actor_relation = "hostile", actor_distance_m = 5 },
+        grenade = { actor_relation = "friendly", actor_distance_m = 5 },
     })
     ticks(root, mock, 8)
-    assert_equal(mock.last_generated_weapon_type, 1, "D08 hostile cluster enum")
-    assert_equal(root:status().weapon_director_state, "GRENADE_READY", "D08 cluster")
-    assert_true(root:teardown("hostile_cluster").ok, "cluster teardown")
+    assert_equal(mock.last_generated_weapon_type, 1, "proximity scan deleted enum")
+    assert_equal(
+        root:status().weapon_director_state,
+        "GRENADE_READY",
+        "proximity scan deleted"
+    )
+    assert_true(root:teardown("proximity_scan_deleted").ok, "cleanup teardown")
 end
 
 do
@@ -118,12 +128,7 @@ do
 end
 
 for label, grenade in pairs({
-    friendly_blast = { actor_relation = "friendly" },
-    neutral_blast = { actor_relation = "neutral" },
     trajectory = { trajectory_clear = false },
-    unknown_actor = { actor_relation = "unknown" },
-    inventory = { inventory_missing = true },
-    trainer_blast = { trainer_distance_m = 5 },
 }) do
     local root, mock = new_runtime({ distance_m = 20, grenade = grenade })
     ticks(root, mock, 8)
@@ -235,5 +240,5 @@ io.write(
     "A06=true A08=true A09=true D01=true D02=true D03=true D04=true ",
     "D05=true D06=true D08=true D10=true target_death_cancel=true ",
     "target_change_cancel=true safety_change_cancel=true range_loss_cancel=true ",
-    "owner_max=1 rocket_unsupported=true firing=false\n"
+    "owner_max=1 blast_actor_selection_blocking_deleted=true firing=false\n"
 )

@@ -121,16 +121,6 @@ local function explicit_explosive_safety(context, config)
     then
         return false, "UNSAFE_SELF_DISTANCE"
     end
-    if context.blast_region_clear ~= true then
-        return false, context.blast_region_clear == false
-            and "PROTECTED_ACTOR_IN_BLAST_REGION"
-            or "BLAST_REGION_SAFETY_UNKNOWN"
-    end
-    if context.unknown_actor_clear ~= true then
-        return false, context.unknown_actor_clear == false
-            and "UNKNOWN_ACTOR_IN_BLAST_REGION"
-            or "UNKNOWN_ACTOR_SAFETY_UNKNOWN"
-    end
     if context.trajectory_clear ~= true then
         return false, context.trajectory_clear == false
             and "TRAJECTORY_UNSAFE"

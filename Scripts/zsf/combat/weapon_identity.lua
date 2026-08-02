@@ -6,6 +6,7 @@ WeaponIdentity.__index = WeaponIdentity
 WeaponIdentity.STATUS = {
     ASSAULT_RIFLE = "ASSAULT_RIFLE",
     GRENADE = "GRENADE",
+    ROCKET_LAUNCHER = "ROCKET_LAUNCHER",
     SHOTGUN = "SHOTGUN",
     SNIPER_RIFLE = "SNIPER_RIFLE",
     WRONG_TYPE = "WRONG_TYPE",
@@ -17,18 +18,24 @@ local EXACT_ENUMS = {
     ["3"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["4"] = WeaponIdentity.STATUS.SHOTGUN,
     ["5"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
+    ["6"] = WeaponIdentity.STATUS.ROCKET_LAUNCHER,
     ["AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
+    ["RocketLauncher"] = WeaponIdentity.STATUS.ROCKET_LAUNCHER,
     ["EPalWeaponType::AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["EPalWeaponType::ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["EPalWeaponType::Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["EPalWeaponType::SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
+    ["EPalWeaponType::RocketLauncher"] =
+        WeaponIdentity.STATUS.ROCKET_LAUNCHER,
     ["EPalWeaponType.AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["EPalWeaponType.ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["EPalWeaponType.Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["EPalWeaponType.SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
+    ["EPalWeaponType.RocketLauncher"] =
+        WeaponIdentity.STATUS.ROCKET_LAUNCHER,
 }
 
 local EXACT_IDENTITY = {
@@ -38,6 +45,8 @@ local EXACT_IDENTITY = {
     [WeaponIdentity.STATUS.SHOTGUN] = "EPalWeaponType::Shotgun(4)",
     [WeaponIdentity.STATUS.SNIPER_RIFLE] =
         "EPalWeaponType::SniperRifle(5)",
+    [WeaponIdentity.STATUS.ROCKET_LAUNCHER] =
+        "EPalWeaponType::RocketLauncher(6)",
 }
 
 local function non_nil(value)

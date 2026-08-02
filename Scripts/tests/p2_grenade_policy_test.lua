@@ -34,7 +34,6 @@ end
 local function safe_input(distance, current)
     return {
         alive = true,
-        blast_region_clear = true,
         current_weapon = current,
         distance_m = distance,
         explosive = true,
@@ -50,7 +49,6 @@ local function safe_input(distance, current)
         target_verdict = "ALLOW",
         trajectory_clear = true,
         unknown = false,
-        unknown_actor_clear = true,
     }
 end
 
@@ -76,8 +74,8 @@ assert_equal(
 )
 assert_equal(
     identity:normalize_weapon_type("EPalWeaponType::RocketLauncher").value.status,
-    WeaponIdentity.STATUS.WRONG_TYPE,
-    "rocket remains unsupported"
+    WeaponIdentity.STATUS.ROCKET_LAUNCHER,
+    "rocket identity remains supported"
 )
 
 local valid1 = Policy.evaluate(safe_input(20, W.ASSAULT_RIFLE), initial)
@@ -116,9 +114,6 @@ for label, mutate in pairs({
     target_identity = function(input) input.stable = false end,
     grenade_identity = function(input) input.grenade_identity = "UNKNOWN" end,
     self_distance = function(input) input.self_distance_clear = false end,
-    blast = function(input) input.blast_region_clear = false end,
-    blast_unknown = function(input) input.blast_region_clear = nil end,
-    unknown_actor = function(input) input.unknown_actor_clear = false end,
     trajectory = function(input) input.trajectory_clear = false end,
     trajectory_unknown = function(input) input.trajectory_clear = nil end,
 }) do
@@ -145,5 +140,6 @@ io.write(
     "P2_GRENADE_POLICY_TEST PASS ",
     "A07=true A08=true D01=true D02=true D03=true D04=true D08=true D10=true ",
     "identity=EPalWeaponType::ThrowObject(1) entry_m=13-27 exit_m=12-28 ",
-    "self_min_m=9 dwell_samples=2 cooldown_samples=3 fail_closed=true\n"
+    "self_min_m=9 dwell_samples=2 cooldown_samples=3 ",
+    "blast_actor_selection_blocking_deleted=true fail_closed_target_path=true\n"
 )

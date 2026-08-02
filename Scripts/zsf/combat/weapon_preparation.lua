@@ -35,6 +35,12 @@ WeaponPreparation.REQUESTS = {
         status = ID.SNIPER_RIFLE,
         weapon_type = 5,
     },
+    ROCKET_LAUNCHER = {
+        identity = "EPalWeaponType::RocketLauncher(6)",
+        key = "ROCKET_LAUNCHER",
+        status = ID.ROCKET_LAUNCHER,
+        weapon_type = 6,
+    },
 }
 
 WeaponPreparation.POLICIES = {
@@ -89,7 +95,7 @@ end
 function WeaponPreparation:start()
     self.active = true
     self.logger:emit("INFO", "weapon_preparation_started", {
-        approved_weapon_types = "1,3,4,5",
+        approved_weapon_types = "1,3,4,5,6",
         exact_identity_route = "PalWeaponBase.WeaponType",
         generator_reference_route = "PalNPCWeaponGenerator.WeaponActorBP",
         shooter_reference_route = "PalShooterComponent.GetHasWeapon",
