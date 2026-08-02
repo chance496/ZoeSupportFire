@@ -115,6 +115,13 @@ function HookRegistry:register_hook(key, path, before, after)
 
     local guarded_before = guard("before", before)
     local guarded_after = guard("after", after)
+    if guarded_before == nil and guarded_after ~= nil then
+        -- UE4SS requires the pre-callback position to contain a Lua function
+        -- even when a caller only needs the post-hook.
+        guarded_before = guard("before_bridge", function()
+            return nil
+        end)
+    end
     local handles = nil
     return self:register_resource(
         key,

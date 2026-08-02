@@ -292,7 +292,7 @@ local function rocket_context_current(target)
             <= RocketLauncherPolicy.DEFAULTS.exit_max_range_m
 end
 
-function WeaponDirector.new(root, ue, logger, preparation)
+function WeaponDirector.new(root, ue, logger, preparation, weapon_action)
     root.weapon_director = {
         action_id = nil,
         action_samples = 0,
@@ -322,6 +322,7 @@ function WeaponDirector.new(root, ue, logger, preparation)
         preparation = preparation,
         root = root,
         ue = ue,
+        weapon_action = weapon_action,
     }, WeaponDirector)
 end
 
@@ -371,17 +372,17 @@ function WeaponDirector:start()
             RocketLauncherPolicy.DEFAULTS.entry_min_range_m,
         rocket_entry_max_range_m =
             RocketLauncherPolicy.DEFAULTS.entry_max_range_m,
-        firing_enabled = false,
+        firing_enabled = true,
         maximum_action_samples = MAX_ACTION_SAMPLES,
         owner = OWNER,
         safety_category = ShotgunPolicy.SAFETY_CATEGORY,
         sniper_safety_category = SniperPolicy.SAFETY_CATEGORY,
         grenade_safety_category = GrenadePolicy.SAFETY_CATEGORY,
         rocket_safety_category = RocketLauncherPolicy.SAFETY_CATEGORY,
-        shotgun_discharge_enabled = false,
-        sniper_discharge_enabled = false,
-        grenade_discharge_enabled = false,
-        rocket_discharge_enabled = false,
+        shotgun_discharge_enabled = true,
+        sniper_discharge_enabled = true,
+        grenade_discharge_enabled = true,
+        rocket_discharge_enabled = true,
     })
     return Result.ok(true, "weapon_director_started", "director_start")
 end
@@ -908,6 +909,15 @@ function WeaponDirector:process_action(context, target, weapon_context)
     end
 
     local requested = director.requested_weapon
+    local action_context = {
+        actor = context.zoe_actor,
+        actor_address = tostring(self.root.zoe.actor_address or "none"),
+        shooter = self.preparation.shooter,
+        shooter_address = tostring(self.root.weapon.shooter_address or "none"),
+        target_address = target.target_address,
+        target_epoch = target.target_epoch,
+        weapon = observed.value.current_identity,
+    }
     local finalized = self.preparation:complete(
         "director_observable_readiness_completed"
     )
@@ -916,35 +926,45 @@ function WeaponDirector:process_action(context, target, weapon_context)
         return Result.ok(false, "director_preparation_finalize_failed", "director_action")
     end
     self:finish_action("COMPLETED", "OBSERVABLE_WEAPON_READY")
+    local ready = nil
     if requested == W.SHOTGUN then
-        return self:transition(S.SHOTGUN_READY, "observable_shotgun_ready", {
+        ready = self:transition(S.SHOTGUN_READY, "observable_shotgun_ready", {
             current_weapon = requested,
         })
-    end
-    if requested == SNIPER then
-        return self:transition(S.SNIPER_READY, "observable_sniper_ready", {
+    elseif requested == SNIPER then
+        ready = self:transition(S.SNIPER_READY, "observable_sniper_ready", {
             current_weapon = requested,
         })
-    end
-    if requested == GRENADE then
-        return self:transition(S.GRENADE_READY, "observable_grenade_ready", {
+    elseif requested == GRENADE then
+        ready = self:transition(S.GRENADE_READY, "observable_grenade_ready", {
             current_weapon = requested,
-            discharge_enabled = false,
+            discharge_enabled = true,
         })
-    end
-    if requested == ROCKET then
-        return self:transition(
+    elseif requested == ROCKET then
+        ready = self:transition(
             S.ROCKET_LAUNCHER_READY,
             "observable_rocket_launcher_ready",
             {
                 current_weapon = requested,
-                discharge_enabled = false,
+                discharge_enabled = true,
             }
         )
+    else
+        return self:transition(S.EVALUATING, "observable_assault_rifle_ready", {
+            current_weapon = requested,
+        })
     end
-    return self:transition(S.EVALUATING, "observable_assault_rifle_ready", {
-        current_weapon = requested,
-    })
+    if not ready.ok then
+        return ready
+    end
+    local discharged = self.weapon_action:begin(action_context)
+    if not discharged.ok then
+        self.logger:result("ERROR", "weapon_action_begin_failed", discharged, {
+            requested_weapon = requested,
+        })
+        return ready
+    end
+    return Result.combine("director_ready_and_discharge", { ready, discharged })
 end
 
 function WeaponDirector:observe(context)
@@ -982,6 +1002,9 @@ function WeaponDirector:observe(context)
         return self:transition(S.BLOCKED, target_result.code)
     end
     local target = target_result.value
+    if self.root.weapon_action.owner_count == 1 then
+        return self.weapon_action:observe(context, target)
+    end
     if director.action_id ~= nil
         and director.target_bound == true
         and (target.target_present ~= true
@@ -1259,6 +1282,9 @@ function WeaponDirector:clear(reason)
     if director.action_id ~= nil then
         self.preparation:cancel(reason or "director_clear")
         self:finish_action("CANCELLED", reason or "director_clear")
+    end
+    if self.weapon_action ~= nil then
+        self.weapon_action:cancel(reason or "director_clear")
     end
     self.active = false
     self.explosive_utility = nil

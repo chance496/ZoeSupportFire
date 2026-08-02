@@ -42,6 +42,8 @@ local function new_root(generation, logger)
             weapon_fire_enabled = false,
             weapon_generation_enabled = false,
             weapon_director_enabled = false,
+            weapon_action_enabled = false,
+            explosive_damage_protection_enabled = false,
             weapon_preparation_enabled = false,
             weapon_preparation_policy = "DISABLED",
         },
@@ -135,7 +137,7 @@ local function new_root(generation, logger)
 
         self.features.gameplay_enabled = preparation_enabled
         self.features.gameplay_scope = director_enabled
-            and "P2_MULTI_WEAPON_DIRECTOR_SELECTION_ONLY"
+            and "P2_INTEGRATED_WEAPON_DIRECTOR"
             or (preparation_enabled
                 and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
         self.features.runtime_mode = director_enabled
@@ -143,11 +145,15 @@ local function new_root(generation, logger)
             or (preparation_enabled
                 and "P1B_WEAPON_PREPARATION_ONLY"
                 or "P1A_TARGET_OBSERVATION_ONLY")
-        self.features.combat_control_enabled = false
+        self.features.combat_control_enabled = director_enabled
+        self.features.firing_enabled = director_enabled
         self.features.weapon_control_enabled = director_enabled
         self.features.weapon_director_enabled = director_enabled
+        self.features.weapon_action_enabled = director_enabled
+        self.features.explosive_damage_protection_enabled = director_enabled
         self.features.weapon_equip_enabled = preparation_enabled
         self.features.weapon_generation_enabled = preparation_enabled
+        self.features.weapon_fire_enabled = director_enabled
         self.features.weapon_preparation_enabled = preparation_enabled
         if preparation_enabled == true
             and type(preparation_policy) ~= "string"
@@ -174,6 +180,9 @@ local function new_root(generation, logger)
         self.combat_observer = bound.combat_observer
         self.weapon_preparation = bound.weapon_preparation
         self.weapon_director_service = bound.weapon_director
+        self.weapon_action_service = bound.weapon_action
+        self.explosive_damage_protection_service =
+            bound.explosive_damage_protection
         self.observation_interval_ms = bound.observation_interval_ms or 1000
         self.observation_key = bound.observation_key or "zoe_party_observer"
         return Result.ok(true, "services_bound", "runtime_bind")
@@ -183,6 +192,13 @@ local function new_root(generation, logger)
         local results = { self.combat_observer:start() }
         if self.features.weapon_preparation_enabled == true then
             results[#results + 1] = self.weapon_preparation:start()
+        end
+        if self.features.explosive_damage_protection_enabled == true then
+            results[#results + 1] =
+                self.explosive_damage_protection_service:start()
+        end
+        if self.features.weapon_action_enabled == true then
+            results[#results + 1] = self.weapon_action_service:start()
         end
         if self.features.weapon_director_enabled == true then
             results[#results + 1] = self.weapon_director_service:start()
@@ -299,6 +315,13 @@ local function new_root(generation, logger)
             results[#results + 1] =
                 self.weapon_director_service:clear("reset")
         end
+        if self.weapon_action_service then
+            results[#results + 1] = self.weapon_action_service:clear("reset")
+        end
+        if self.explosive_damage_protection_service then
+            results[#results + 1] =
+                self.explosive_damage_protection_service:clear("reset")
+        end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear("reset")
         end
@@ -346,6 +369,17 @@ local function new_root(generation, logger)
                     and self.weapon.unexpected_gameplay_mutation_count or 0),
             gameplay_scope = self.features.gameplay_scope,
             firing_enabled = self.features.firing_enabled,
+            explosive_damage_protection_enabled =
+                self.features.explosive_damage_protection_enabled,
+            explosive_damage_protection_armed =
+                self.explosive_damage_protection
+                and self.explosive_damage_protection.armed == true,
+            explosive_damage_protected_event_count =
+                self.explosive_damage_protection
+                and self.explosive_damage_protection.protected_event_count or 0,
+            explosive_damage_hostile_passthrough_count =
+                self.explosive_damage_protection
+                and self.explosive_damage_protection.hostile_passthrough_count or 0,
             helicopter_enabled = self.features.helicopter_enabled,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
@@ -385,6 +419,22 @@ local function new_root(generation, logger)
                 and self.weapon.state ~= "DORMANT"
                 and self.weapon.state ~= "READY"
                 and self.weapon.state ~= "FAILED" and 1 or 0,
+            discharge_action_id = self.weapon_action
+                and self.weapon_action.action_id or "none",
+            discharge_action_owner = self.weapon_action
+                and self.weapon_action.owner or "none",
+            discharge_action_owner_count = self.weapon_action
+                and self.weapon_action.owner_count or 0,
+            discharge_action_state = self.weapon_action
+                and self.weapon_action.state or "UNAVAILABLE",
+            discharge_action_last_terminal = self.weapon_action
+                and self.weapon_action.last_terminal or "UNAVAILABLE",
+            discharge_pull_requests = self.weapon_action
+                and self.weapon_action.pull_requests or 0,
+            discharge_release_requests = self.weapon_action
+                and self.weapon_action.release_requests or 0,
+            discharge_shot_events = self.weapon_action
+                and self.weapon_action.shot_events or 0,
             weapon_address = self.weapon
                 and self.weapon.weapon_address or "none",
             weapon_change_requests = self.weapon
@@ -407,6 +457,7 @@ local function new_root(generation, logger)
             weapon_equip_requests = self.weapon
                 and self.weapon.equip_requests or 0,
             weapon_fire_enabled = self.features.weapon_fire_enabled,
+            weapon_action_enabled = self.features.weapon_action_enabled,
             weapon_generation_enabled = self.features.weapon_generation_enabled,
             weapon_generation_requests = self.weapon
                 and self.weapon.generation_requests or 0,
@@ -441,6 +492,17 @@ local function new_root(generation, logger)
         if self.weapon_director_service then
             results[#results + 1] =
                 self.weapon_director_service:clear(reason or "teardown")
+        end
+        if self.weapon_action_service then
+            results[#results + 1] = self.weapon_action_service:clear(
+                reason or "teardown"
+            )
+        end
+        if self.explosive_damage_protection_service then
+            results[#results + 1] =
+                self.explosive_damage_protection_service:clear(
+                    reason or "teardown"
+                )
         end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear(

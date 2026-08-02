@@ -4,12 +4,15 @@ local Capabilities = require("zsf.capabilities")
 local Commands = require("zsf.commands")
 local CombatObserver = require("zsf.combat.observer")
 local Diagnostics = require("zsf.diagnostics")
+local ExplosiveDamageProtection =
+    require("zsf.combat.explosive_damage_protection")
 local HookRegistry = require("zsf.hook_registry")
 local Logger = require("zsf.logger")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
 local WeaponDirector = require("zsf.combat.weapon_director")
+local WeaponAction = require("zsf.combat.weapon_action")
 local WeaponPreparation = require("zsf.combat.weapon_preparation")
 local ZoeObserver = require("zsf.zoe_observer")
 
@@ -56,11 +59,26 @@ function Bootstrap.start(options)
     local preparation = WeaponPreparation.new(root, ue, logger, {
         policy = root.features.weapon_preparation_policy,
     })
+    local damage_protection = ExplosiveDamageProtection.new(
+        root,
+        ue,
+        logger,
+        hooks
+    )
+    local weapon_action = WeaponAction.new(
+        root,
+        ue,
+        logger,
+        hooks,
+        damage_protection
+    )
+    damage_protection:bind_action(weapon_action)
     local director = WeaponDirector.new(
         root,
         ue,
         logger,
-        preparation
+        preparation,
+        weapon_action
     )
     root:bind({
         actions = actions,
@@ -70,6 +88,8 @@ function Bootstrap.start(options)
         observation_key = OBSERVATION_KEY,
         observer = observer,
         weapon_director = director,
+        weapon_action = weapon_action,
+        explosive_damage_protection = damage_protection,
         weapon_preparation = preparation,
     })
 
@@ -96,7 +116,7 @@ function Bootstrap.start(options)
     Diagnostics.log_status(root, logger, "startup")
     logger:emit("INFO", "runtime_started", {
         combat_control_enabled = root.features.combat_control_enabled,
-        firing_enabled = false,
+        firing_enabled = root.features.firing_enabled,
         gameplay_scope = root.features.gameplay_scope,
         helicopter_enabled = false,
         movement_control_enabled = false,
@@ -106,7 +126,7 @@ function Bootstrap.start(options)
         runtime_mode = root.features.runtime_mode,
         weapon_control_enabled = root.features.weapon_control_enabled,
         weapon_director_enabled = root.features.weapon_director_enabled,
-        weapon_fire_enabled = false,
+        weapon_fire_enabled = root.features.weapon_fire_enabled,
         weapon_preparation_enabled =
             root.features.weapon_preparation_enabled,
         weapon_preparation_policy =
