@@ -6,6 +6,7 @@ WeaponIdentity.__index = WeaponIdentity
 WeaponIdentity.STATUS = {
     ASSAULT_RIFLE = "ASSAULT_RIFLE",
     SHOTGUN = "SHOTGUN",
+    SNIPER_RIFLE = "SNIPER_RIFLE",
     WRONG_TYPE = "WRONG_TYPE",
     UNKNOWN = "UNKNOWN",
 }
@@ -13,18 +14,24 @@ WeaponIdentity.STATUS = {
 local EXACT_ENUMS = {
     ["3"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["4"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["5"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["EPalWeaponType::AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["EPalWeaponType::Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["EPalWeaponType::SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["EPalWeaponType.AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["EPalWeaponType.Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["EPalWeaponType.SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
 }
 
 local EXACT_IDENTITY = {
     [WeaponIdentity.STATUS.ASSAULT_RIFLE] =
         "EPalWeaponType::AssaultRifle(3)",
     [WeaponIdentity.STATUS.SHOTGUN] = "EPalWeaponType::Shotgun(4)",
+    [WeaponIdentity.STATUS.SNIPER_RIFLE] =
+        "EPalWeaponType::SniperRifle(5)",
 }
 
 local function non_nil(value)

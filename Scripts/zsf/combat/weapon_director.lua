@@ -1,5 +1,6 @@
 local Result = require("zsf.result")
 local ShotgunPolicy = require("zsf.combat.shotgun_policy")
+local SniperPolicy = require("zsf.combat.sniper_policy")
 local WeaponIdentity = require("zsf.combat.weapon_identity")
 local WeaponPreparation = require("zsf.combat.weapon_preparation")
 local WeaponState = require("zsf.combat.weapon_state")
@@ -14,6 +15,9 @@ WeaponDirector.STATES = {
     REQUESTING_SHOTGUN = "REQUESTING_SHOTGUN",
     WAITING_FOR_SHOTGUN_READY = "WAITING_FOR_SHOTGUN_READY",
     SHOTGUN_READY = "SHOTGUN_READY",
+    REQUESTING_SNIPER = "REQUESTING_SNIPER",
+    WAITING_FOR_SNIPER_READY = "WAITING_FOR_SNIPER_READY",
+    SNIPER_READY = "SNIPER_READY",
     ACTION_ACTIVE = "ACTION_ACTIVE",
     RECOVERING = "RECOVERING",
     BLOCKED = "BLOCKED",
@@ -22,11 +26,24 @@ WeaponDirector.STATES = {
 local S = WeaponDirector.STATES
 local W = ShotgunPolicy.WEAPONS
 local D = ShotgunPolicy.DECISIONS
+local SNIPER = SniperPolicy.WEAPONS.SNIPER_RIFLE
 local ID = WeaponIdentity.STATUS
 local PREP = WeaponPreparation.REQUESTS
 local PREP_STATES = WeaponState.STATES
 local MAX_ACTION_SAMPLES = 8
 local OWNER = "WEAPON_DIRECTOR"
+local POLICY_SHOTGUN = "SHOTGUN_POLICY"
+local POLICY_SNIPER = "SNIPER_POLICY"
+
+local DIRECT_FIRE_ROUTES = {
+    ["current_action.TargetActor"] = true,
+    ["current_action.CombatModule.GetTargetActor"] = true,
+    ["current_action.FindTrainerKillEnemy"] = true,
+    ["top_action.TargetActor"] = true,
+    ["top_action.CombatModule.GetTargetActor"] = true,
+    ["top_action.FindTrainerKillEnemy"] = true,
+    ["controller.R1AttackTarget"] = true,
+}
 
 WeaponDirector.MAX_ACTION_SAMPLES = MAX_ACTION_SAMPLES
 WeaponDirector.OWNER = OWNER
@@ -37,6 +54,9 @@ local ALLOWED = {
         [S.DORMANT] = true,
         [S.WAITING_FOR_STABLE_CONTEXT] = true,
         [S.REQUESTING_SHOTGUN] = true,
+        [S.REQUESTING_SNIPER] = true,
+        [S.SHOTGUN_READY] = true,
+        [S.SNIPER_READY] = true,
         [S.ACTION_ACTIVE] = true,
         [S.BLOCKED] = true,
     },
@@ -44,7 +64,9 @@ local ALLOWED = {
         [S.DORMANT] = true,
         [S.EVALUATING] = true,
         [S.REQUESTING_SHOTGUN] = true,
+        [S.REQUESTING_SNIPER] = true,
         [S.SHOTGUN_READY] = true,
+        [S.SNIPER_READY] = true,
         [S.ACTION_ACTIVE] = true,
         [S.RECOVERING] = true,
         [S.BLOCKED] = true,
@@ -65,6 +87,27 @@ local ALLOWED = {
         [S.DORMANT] = true,
         [S.EVALUATING] = true,
         [S.WAITING_FOR_STABLE_CONTEXT] = true,
+        [S.REQUESTING_SNIPER] = true,
+        [S.ACTION_ACTIVE] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.REQUESTING_SNIPER] = {
+        [S.DORMANT] = true,
+        [S.WAITING_FOR_SNIPER_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.WAITING_FOR_SNIPER_READY] = {
+        [S.DORMANT] = true,
+        [S.SNIPER_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.SNIPER_READY] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.WAITING_FOR_STABLE_CONTEXT] = true,
+        [S.REQUESTING_SHOTGUN] = true,
         [S.ACTION_ACTIVE] = true,
         [S.BLOCKED] = true,
     },
@@ -96,6 +139,9 @@ local function weapon_name(status, generator_status)
     if status == ID.SHOTGUN then
         return W.SHOTGUN
     end
+    if status == ID.SNIPER_RIFLE then
+        return SNIPER
+    end
     if generator_status == "ABSENT" then
         return W.NONE
     end
@@ -109,7 +155,20 @@ local function request_for(weapon)
     if weapon == W.ASSAULT_RIFLE then
         return PREP.ASSAULT_RIFLE
     end
+    if weapon == SNIPER then
+        return PREP.SNIPER_RIFLE
+    end
     return nil
+end
+
+local function target_signature(root)
+    local combat = root.combat or {}
+    return table.concat({
+        tostring(combat.target_epoch or "none"),
+        tostring(combat.selected_target_address or "none"),
+        tostring(combat.selected_target_source or "none"),
+        tostring(combat.selected_target_route or "none"),
+    }, ":")
 end
 
 function WeaponDirector.new(root, ue, logger, preparation)
@@ -124,11 +183,14 @@ function WeaponDirector.new(root, ue, logger, preparation)
         owner = nil,
         owner_count = 0,
         policy_state = ShotgunPolicy.initial_state(),
+        sniper_policy_state = SniperPolicy.initial_state(),
+        requested_policy = nil,
         requested_weapon = nil,
         state = S.DORMANT,
         target_address = nil,
         target_epoch = nil,
         token = nil,
+        target_bound = false,
     }
     return setmetatable({
         active = false,
@@ -175,11 +237,15 @@ function WeaponDirector:start()
     self.logger:emit("INFO", "weapon_director_started", {
         close_range_m = ShotgunPolicy.DEFAULTS.close_range_m,
         exit_range_m = ShotgunPolicy.DEFAULTS.exit_range_m,
+        sniper_entry_range_m = SniperPolicy.DEFAULTS.entry_range_m,
+        sniper_exit_range_m = SniperPolicy.DEFAULTS.exit_range_m,
         firing_enabled = false,
         maximum_action_samples = MAX_ACTION_SAMPLES,
         owner = OWNER,
         safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        sniper_safety_category = SniperPolicy.SAFETY_CATEGORY,
         shotgun_discharge_enabled = false,
+        sniper_discharge_enabled = false,
     })
     return Result.ok(true, "weapon_director_started", "director_start")
 end
@@ -247,6 +313,8 @@ function WeaponDirector:target_context()
             target_signature = "none",
             target_verdict = combat and combat.target_verdict or "UNKNOWN",
             unknown = true,
+            direct_fire_context_clear = false,
+            protected_region_clear = false,
         }, "director_no_target", "director_target_context")
     end
     if combat.target_runtime_generation ~= self.root.runtime_generation
@@ -296,19 +364,23 @@ function WeaponDirector:target_context()
         )
     end
     local allowed = combat.target_verdict == "ALLOW"
+    local route = tostring(combat.selected_target_route or "none")
+    local direct_fire_context_clear = allowed
+        and DIRECT_FIRE_ROUTES[route] == true
     return Result.ok({
         alive = allowed,
         distance_m = distance.value / 100.0,
+        direct_fire_context_clear = direct_fire_context_clear,
         friendly = false,
         hostile = allowed,
         neutral = false,
+        protected_region_clear = allowed,
         stable = true,
         target = target,
         target_address = tostring(first.value),
         target_epoch = combat.target_epoch,
         target_present = true,
-        target_signature = tostring(combat.target_epoch)
-            .. ":" .. tostring(first.value),
+        target_signature = target_signature(self.root),
         target_verdict = combat.target_verdict,
         unknown = not allowed,
     }, "director_target_observed", "director_target_context")
@@ -342,14 +414,14 @@ function WeaponDirector:validate_action_token(target)
             "validate_director_action"
         )
     end
-    if director.requested_weapon == W.SHOTGUN then
+    if director.target_bound == true then
         if target.target_present ~= true
             or token.target_epoch ~= target.target_epoch
             or token.target_address ~= target.target_address
         then
             return Result.err(
                 "director_action_target_changed",
-                "shotgun action target differs",
+                "target-bound weapon action target differs",
                 "validate_director_action"
             )
         end
@@ -363,13 +435,15 @@ function WeaponDirector:clear_action_fields()
     director.action_samples = 0
     director.owner = nil
     director.owner_count = 0
+    director.requested_policy = nil
     director.requested_weapon = nil
     director.target_address = nil
     director.target_epoch = nil
     director.token = nil
+    director.target_bound = false
 end
 
-function WeaponDirector:begin_action(weapon, target)
+function WeaponDirector:begin_action(weapon, target, policy_family)
     local director = self.root.weapon_director
     if director.action_id ~= nil or director.owner_count ~= 0 then
         return Result.err(
@@ -390,17 +464,21 @@ function WeaponDirector:begin_action(weapon, target)
     director.action_samples = 0
     director.owner = OWNER
     director.owner_count = 1
+    director.requested_policy = policy_family
     director.requested_weapon = weapon
     director.target_address = target.target_address
     director.target_epoch = target.target_epoch
     director.token = self:make_action_token(target)
+    director.target_bound = weapon == W.SHOTGUN or weapon == SNIPER
     self.logger:emit("INFO", "weapon_director_action_started", {
         action_id = director.action_id,
         owner = OWNER,
         owner_count = director.owner_count,
         requested_identity = request.identity,
         requested_weapon = weapon,
-        safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        safety_category = policy_family == POLICY_SNIPER
+                and SniperPolicy.SAFETY_CATEGORY
+            or ShotgunPolicy.SAFETY_CATEGORY,
         target_address = target.target_address or "none",
         target_epoch = target.target_epoch or "none",
     })
@@ -410,14 +488,22 @@ end
 function WeaponDirector:finish_action(terminal, reason)
     local director = self.root.weapon_director
     local action_id = director.action_id
+    local requested_policy = director.requested_policy
     local requested = director.requested_weapon
     director.last_terminal = terminal
     if terminal == "COMPLETED" then
         director.completed_actions = director.completed_actions + 1
-        director.policy_state = ShotgunPolicy.after_completion(
-            director.policy_state,
-            requested
-        )
+        if requested_policy == POLICY_SNIPER then
+            director.sniper_policy_state = SniperPolicy.after_completion(
+                director.sniper_policy_state,
+                requested
+            )
+        else
+            director.policy_state = ShotgunPolicy.after_completion(
+                director.policy_state,
+                requested
+            )
+        end
     else
         director.cancelled_actions = director.cancelled_actions + 1
     end
@@ -442,12 +528,7 @@ function WeaponDirector:cancel_action(reason, block_target, terminal)
     self:finish_action(terminal or "CANCELLED", reason)
     if block_target == true then
         director.blocked_reason = reason
-        director.blocked_target_signature = tostring(
-            self.root.combat and self.root.combat.target_epoch or "none"
-        ) .. ":" .. tostring(
-            self.root.combat
-                and self.root.combat.selected_target_address or "none"
-        )
+        director.blocked_target_signature = target_signature(self.root)
         self:transition(S.BLOCKED, reason)
     else
         self:transition(S.EVALUATING, reason)
@@ -461,6 +542,23 @@ function WeaponDirector:process_action(context, target, weapon_context)
     if not current.ok then
         self:cancel_action(current.code, false)
         return Result.ok(false, "director_action_cancelled", "director_action")
+    end
+    if director.requested_weapon == SNIPER then
+        local sniper_context_current = target.target_present == true
+            and target.target_verdict == "ALLOW"
+            and target.alive == true
+            and target.hostile == true
+            and target.friendly == false
+            and target.neutral == false
+            and target.unknown == false
+            and target.stable == true
+            and target.direct_fire_context_clear == true
+            and target.protected_region_clear == true
+            and type(target.distance_m) == "number"
+            and target.distance_m > SniperPolicy.DEFAULTS.exit_range_m
+        if not sniper_context_current then
+            return self:cancel_action("SNIPER_CONTEXT_LOST", false)
+        end
     end
     if weapon_context.busy == true then
         return Result.ok(false, "director_action_waiting_for_quiet", "director_action")
@@ -522,6 +620,11 @@ function WeaponDirector:process_action(context, target, weapon_context)
             current_weapon = requested,
         })
     end
+    if requested == SNIPER then
+        return self:transition(S.SNIPER_READY, "observable_sniper_ready", {
+            current_weapon = requested,
+        })
+    end
     return self:transition(S.EVALUATING, "observable_assault_rifle_ready", {
         current_weapon = requested,
     })
@@ -563,7 +666,7 @@ function WeaponDirector:observe(context)
     end
     local target = target_result.value
     if director.action_id ~= nil
-        and director.requested_weapon == W.SHOTGUN
+        and director.target_bound == true
         and (target.target_present ~= true
             or target.target_address ~= director.target_address
             or target.target_epoch ~= director.target_epoch)
@@ -583,8 +686,6 @@ function WeaponDirector:observe(context)
         if director.state == S.BLOCKED then
             self:transition(S.EVALUATING, "blocked_target_changed")
         end
-    elseif director.state == S.BLOCKED then
-        self:transition(S.EVALUATING, "safety_context_recovered")
     end
 
     local weapon_context = self.preparation:inspect_context(context.zoe_actor)
@@ -602,27 +703,50 @@ function WeaponDirector:observe(context)
         weapon_context.value.current_identity,
         weapon_context.value.shooter.status
     )
-    local policy = ShotgunPolicy.evaluate({
+    local common_policy_input = {
         alive = target.alive,
         current_weapon = current_weapon,
         distance_m = target.distance_m,
+        direct_fire_context_clear = target.direct_fire_context_clear,
         explosive = false,
         friendly = target.friendly,
         hostile = target.hostile,
         neutral = target.neutral,
-        safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        protected_region_clear = target.protected_region_clear,
         stable = target.stable,
         target_present = target.target_present,
         target_signature = target.target_signature,
         target_verdict = target.target_verdict,
         unknown = target.unknown,
-    }, director.policy_state)
-    director.policy_state = policy.state
-    self.logger:emit("DEBUG", "shotgun_policy_decision", {
+    }
+    local use_sniper_policy = current_weapon == SNIPER
+        or (target.target_present == true
+            and type(target.distance_m) == "number"
+            and target.distance_m > SniperPolicy.DEFAULTS.exit_range_m)
+    local policy_family = POLICY_SHOTGUN
+    local policy = nil
+    if use_sniper_policy then
+        common_policy_input.safety_category = SniperPolicy.SAFETY_CATEGORY
+        policy = SniperPolicy.evaluate(
+            common_policy_input,
+            director.sniper_policy_state
+        )
+        director.sniper_policy_state = policy.state
+        policy_family = POLICY_SNIPER
+    else
+        common_policy_input.safety_category = ShotgunPolicy.SAFETY_CATEGORY
+        policy = ShotgunPolicy.evaluate(
+            common_policy_input,
+            director.policy_state
+        )
+        director.policy_state = policy.state
+    end
+    self.logger:emit("DEBUG", "weapon_policy_decision", {
         current_weapon = current_weapon,
         decision = policy.decision,
         desired_weapon = policy.desired_weapon,
         distance_m = target.distance_m or "unknown",
+        policy_family = policy_family,
         reason = policy.reason,
         target_address = target.target_address or "none",
     })
@@ -630,9 +754,21 @@ function WeaponDirector:observe(context)
     if policy.decision == D.BLOCKED then
         return self:transition(S.BLOCKED, policy.reason)
     end
+    if director.state == S.BLOCKED then
+        local recovered = self:transition(
+            S.EVALUATING,
+            "policy_context_recovered"
+        )
+        if not recovered.ok then
+            return recovered
+        end
+    end
     if policy.decision == D.KEEP then
         if current_weapon == W.SHOTGUN and target.target_present == true then
             return self:transition(S.SHOTGUN_READY, policy.reason)
+        end
+        if current_weapon == SNIPER and target.target_present == true then
+            return self:transition(S.SNIPER_READY, policy.reason)
         end
         return self:transition(S.EVALUATING, policy.reason)
     end
@@ -661,13 +797,25 @@ function WeaponDirector:observe(context)
         if not requesting.ok then
             return requesting
         end
+    elseif policy.desired_weapon == SNIPER then
+        local requesting = self:transition(
+            S.REQUESTING_SNIPER,
+            policy.reason
+        )
+        if not requesting.ok then
+            return requesting
+        end
     else
         local active = self:transition(S.ACTION_ACTIVE, policy.reason)
         if not active.ok then
             return active
         end
     end
-    local begun = self:begin_action(policy.desired_weapon, target)
+    local begun = self:begin_action(
+        policy.desired_weapon,
+        target,
+        policy_family
+    )
     if not begun.ok then
         return begun
     end
@@ -675,6 +823,14 @@ function WeaponDirector:observe(context)
         local waiting = self:transition(
             S.WAITING_FOR_SHOTGUN_READY,
             "shotgun_action_serialized"
+        )
+        if not waiting.ok then
+            return waiting
+        end
+    elseif policy.desired_weapon == SNIPER then
+        local waiting = self:transition(
+            S.WAITING_FOR_SNIPER_READY,
+            "sniper_action_serialized"
         )
         if not waiting.ok then
             return waiting
@@ -694,6 +850,7 @@ function WeaponDirector:clear(reason)
     director.blocked_reason = nil
     director.blocked_target_signature = nil
     director.policy_state = ShotgunPolicy.initial_state()
+    director.sniper_policy_state = SniperPolicy.initial_state()
     if director.state ~= S.DORMANT then
         return self:transition(S.DORMANT, reason or "director_clear")
     end
