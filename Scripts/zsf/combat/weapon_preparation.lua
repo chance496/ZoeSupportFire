@@ -8,8 +8,22 @@ WeaponPreparation.__index = WeaponPreparation
 local S = WeaponState.STATES
 local ID = WeaponIdentity.STATUS
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
-local ASSAULT_RIFLE_TYPE = 3
 local MAX_WAIT_SAMPLES = 5
+
+WeaponPreparation.REQUESTS = {
+    ASSAULT_RIFLE = {
+        identity = "EPalWeaponType::AssaultRifle(3)",
+        key = "ASSAULT_RIFLE",
+        status = ID.ASSAULT_RIFLE,
+        weapon_type = 3,
+    },
+    SHOTGUN = {
+        identity = "EPalWeaponType::Shotgun(4)",
+        key = "SHOTGUN",
+        status = ID.SHOTGUN,
+        weapon_type = 4,
+    },
+}
 
 WeaponPreparation.POLICIES = {
     ADOPT_EXISTING_ONLY = "ADOPT_EXISTING_ONLY",
@@ -21,6 +35,22 @@ local function object_reference(status, route, extra)
     reference.route = route
     reference.status = status
     return reference
+end
+
+local function exact_boolean(value)
+    return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function request_or_default(request)
+    local selected = request or WeaponPreparation.REQUESTS.ASSAULT_RIFLE
+    if type(selected) ~= "table"
+        or type(selected.weapon_type) ~= "number"
+        or type(selected.status) ~= "string"
+        or type(selected.identity) ~= "string"
+    then
+        return nil
+    end
+    return selected
 end
 
 function WeaponPreparation.new(root, ue, logger, options)
@@ -47,7 +77,7 @@ end
 function WeaponPreparation:start()
     self.active = true
     self.logger:emit("INFO", "weapon_preparation_started", {
-        approved_weapon_type = ASSAULT_RIFLE_TYPE,
+        approved_weapon_types = "3,4",
         exact_identity_route = "PalWeaponBase.WeaponType",
         generator_reference_route = "PalNPCWeaponGenerator.WeaponActorBP",
         shooter_reference_route = "PalShooterComponent.GetHasWeapon",
@@ -102,12 +132,45 @@ function WeaponPreparation:clear(reason)
     return cancelled
 end
 
+function WeaponPreparation:complete(reason)
+    local weapon = self.root.weapon
+    if weapon.state ~= S.READY or weapon.weapon_action_id == nil then
+        return Result.err(
+            "weapon_preparation_not_ready",
+            tostring(weapon.state),
+            "weapon_preparation_complete"
+        )
+    end
+    local action_id = weapon.weapon_action_id
+    local requested_identity = weapon.requested_identity
+    local requested_weapon_type = weapon.requested_weapon_type
+    self:clear_cached_objects()
+    local dormant = self.state:dormant(
+        reason or "observable_readiness_completed"
+    )
+    if not dormant.ok then
+        return dormant
+    end
+    self.logger:emit("INFO", "weapon_preparation_terminal", {
+        requested_identity = requested_identity,
+        requested_weapon_type = requested_weapon_type,
+        terminal = "COMPLETED",
+        weapon_action_id = action_id,
+    })
+    return Result.ok(
+        true,
+        "weapon_preparation_completed",
+        "weapon_preparation_complete"
+    )
+end
+
 function WeaponPreparation:decorate_callback_token(token)
     if type(token) ~= "table" then
         return token
     end
     local weapon = self.root.weapon
     token.weapon_action_id = weapon.weapon_action_id
+    token.requested_weapon_type = weapon.requested_weapon_type
     token.expected_generator_address = weapon.expected_generator_address
     token.expected_weapon_address = weapon.expected_weapon_address
     return token
@@ -148,6 +211,13 @@ function WeaponPreparation:validate_callback_token(token)
         return Result.err(
             "stale_weapon_action",
             "weapon action id differs",
+            "validate_weapon_callback_token"
+        )
+    end
+    if token.requested_weapon_type ~= weapon.requested_weapon_type then
+        return Result.err(
+            "stale_requested_weapon_type",
+            "requested weapon type differs",
             "validate_weapon_callback_token"
         )
     end
@@ -323,6 +393,65 @@ function WeaponPreparation:discover_components(actor)
     }, "weapon_components_ready", "weapon_components")
 end
 
+function WeaponPreparation:inspect_context(actor)
+    local valid = self.ue:is_valid(actor)
+    if not valid.ok then
+        return Result.err(
+            "weapon_actor_invalid",
+            valid.message or valid.code,
+            "weapon_context"
+        )
+    end
+    local components = self:discover_components(actor)
+    if not components.ok then
+        return components
+    end
+    local generator_result = self:read_generator_weapon()
+    local shooter_result = self:read_shooter_weapon()
+    if not generator_result.ok or not shooter_result.ok then
+        return Result.err(
+            "weapon_reference_observation_failed",
+            "generator or shooter reference could not be observed",
+            "weapon_context"
+        )
+    end
+
+    local generator_ref = generator_result.value
+    local shooter_ref = shooter_result.value
+    local current_identity = ID.UNKNOWN
+    if shooter_ref.status == "PRESENT"
+        and type(shooter_ref.identity) == "table"
+    then
+        current_identity = shooter_ref.identity.status
+    end
+    local shooting = self.ue:method(
+        self.shooter,
+        "IsShooting",
+        exact_boolean
+    )
+    local reloading = self.ue:method(
+        self.shooter,
+        "IsReloading",
+        exact_boolean
+    )
+    if not shooting.ok or not reloading.ok then
+        return Result.err(
+            "weapon_busy_state_unknown",
+            "IsShooting and IsReloading must both be observable booleans",
+            "weapon_context",
+            { reloading = reloading, shooting = shooting }
+        )
+    end
+    return Result.ok({
+        busy = shooting.value == true or reloading.value == true,
+        current_identity = current_identity,
+        generator = generator_ref,
+        reloading = reloading.value,
+        shooter = shooter_ref,
+        shooting = shooting.value,
+    }, "weapon_context_observed", "weapon_context")
+end
+
 function WeaponPreparation:observe_reference_object(object, route)
     if object == nil then
         return Result.ok(
@@ -415,12 +544,23 @@ function WeaponPreparation:request_generation(preexisting_address)
         return self.state:fail("ADOPT_EXISTING_ONLY_GENERATION_BLOCKED")
     end
     local weapon = self.root.weapon
+    local requested_type = weapon.requested_weapon_type
+    local requested_identity = weapon.requested_identity
+    if type(requested_type) ~= "number"
+        or type(requested_identity) ~= "string"
+    then
+        return self.state:fail("REQUESTED_WEAPON_INVALID")
+    end
     if weapon.generation_requests >= 1 then
         return self.state:fail("GENERATION_ALREADY_REQUESTED")
     end
     local transitioned = self.state:transition(
         S.REQUESTING_GENERATION,
-        "exact_assault_rifle_absent"
+        "exact_requested_weapon_absent",
+        {
+            requested_identity = requested_identity,
+            requested_weapon_type = requested_type,
+        }
     )
     if not transitioned.ok then
         return transitioned
@@ -434,7 +574,7 @@ function WeaponPreparation:request_generation(preexisting_address)
         self.generator,
         "GenerateWeapn",
         nil,
-        ASSAULT_RIFLE_TYPE,
+        requested_type,
         true
     )
     self.logger:emit(dispatched.ok and "INFO" or "ERROR", "weapon_generation_request", {
@@ -443,7 +583,8 @@ function WeaponPreparation:request_generation(preexisting_address)
         dispatch_ok = dispatched.ok,
         preexisting_weapon_address = preexisting_address or "none",
         request_dispatched = dispatched.ok,
-        target_weapon_type = ASSAULT_RIFLE_TYPE,
+        requested_identity = requested_identity,
+        target_weapon_type = requested_type,
         verification_status = "REQUEST_DISPATCH_ONLY",
         unexpected_gameplay_mutation_count =
             weapon.unexpected_gameplay_mutation_count,
@@ -464,13 +605,19 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         return self.state:fail("ADOPT_EXISTING_ONLY_EQUIP_BLOCKED")
     end
     local weapon = self.root.weapon
+    local requested_type = weapon.requested_weapon_type
+    local requested_identity = weapon.requested_identity
     if weapon.change_requests >= 1 or weapon.equip_requests >= 1 then
         return self.state:fail("EQUIP_ALREADY_REQUESTED")
     end
     local transitioned = self.state:transition(
         S.REQUESTING_EQUIP,
-        "verified_assault_rifle_observed",
-        { weapon_address = reference.address }
+        "verified_requested_weapon_observed",
+        {
+            requested_identity = requested_identity,
+            requested_weapon_type = requested_type,
+            weapon_address = reference.address,
+        }
     )
     if not transitioned.ok then
         return transitioned
@@ -491,7 +638,8 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         actor_generation = weapon.actor_generation,
         dispatch_code = changed.code,
         dispatch_ok = changed.ok,
-        target_weapon_type = ASSAULT_RIFLE_TYPE,
+        requested_identity = requested_identity,
+        target_weapon_type = requested_type,
         verification_status = "REQUEST_DISPATCH_ONLY",
         unexpected_gameplay_mutation_count =
             weapon.unexpected_gameplay_mutation_count,
@@ -510,7 +658,8 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         actor_generation = weapon.actor_generation,
         dispatch_code = equipped.code,
         dispatch_ok = equipped.ok,
-        target_weapon_type = ASSAULT_RIFLE_TYPE,
+        requested_identity = requested_identity,
+        target_weapon_type = requested_type,
         verification_status = "REQUEST_DISPATCH_ONLY",
         unexpected_gameplay_mutation_count =
             weapon.unexpected_gameplay_mutation_count,
@@ -537,6 +686,7 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
         tostring(generator_ref.address),
         tostring(shooter_ref.address),
         tostring(identity.identity),
+        tostring(weapon.requested_weapon_type),
     }, "|")
     if weapon.state == S.READY then
         if weapon.ready_signature == signature then
@@ -567,6 +717,8 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
             consecutive_complete_samples = weapon.verification_consecutive,
             generator_reference_address = generator_ref.address,
             identity = identity.identity,
+            requested_identity = weapon.requested_identity,
+            requested_weapon_type = weapon.requested_weapon_type,
             readiness_epoch = weapon.readiness_epoch,
             readiness_path = weapon.readiness_path,
             required_complete_samples = 2,
@@ -593,6 +745,8 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
         generation_requests = weapon.generation_requests,
         generator_reference_address = generator_ref.address,
         identity = identity.identity,
+        requested_identity = weapon.requested_identity,
+        requested_weapon_type = weapon.requested_weapon_type,
         readiness_path = weapon.readiness_path,
         shooter_reference_address = shooter_ref.address,
         unexpected_gameplay_mutation_count =
@@ -677,13 +831,15 @@ function WeaponPreparation:inspect()
     weapon.weapon_address = generator_ref.address
     weapon.expected_weapon_address = generator_ref.address
     local identity = generator_ref.identity
-    if identity.status ~= ID.ASSAULT_RIFLE then
+    if identity.status ~= weapon.requested_status then
         self:reset_verification()
         if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
-            return self.state:fail("ADOPT_EXISTING_ONLY_EXACT_RIFLE_UNAVAILABLE")
+            return self.state:fail(
+                "ADOPT_EXISTING_ONLY_EXACT_REQUESTED_WEAPON_UNAVAILABLE"
+            )
         end
         if weapon.generation_requests == 0 then
-            if identity.status == ID.WRONG_TYPE then
+            if identity.status ~= ID.UNKNOWN then
                 return self:request_generation(generator_ref.address)
             end
             return self.state:fail("UNKNOWN_WEAPON_IDENTITY")
@@ -691,7 +847,7 @@ function WeaponPreparation:inspect()
         if weapon.preexisting_weapon_address == generator_ref.address then
             return self:wait_or_fail("WEAPON_ACTOR_NOT_OBSERVED")
         end
-        if identity.status == ID.WRONG_TYPE then
+        if identity.status ~= ID.UNKNOWN then
             return self.state:fail("GENERATED_WEAPON_WRONG_TYPE")
         end
         return self.state:fail("UNKNOWN_WEAPON_IDENTITY")
@@ -773,7 +929,7 @@ function WeaponPreparation:leave_quiet_window()
     )
 end
 
-function WeaponPreparation:observe(context)
+function WeaponPreparation:observe(context, request)
     if self.active ~= true or self.root.active ~= true then
         return self:cancel("runtime_inactive")
     end
@@ -800,6 +956,14 @@ function WeaponPreparation:observe(context)
 
     local actor_address = tostring(self.root.zoe.actor_address or "none")
     local weapon = self.root.weapon
+    local requested = request_or_default(request)
+    if requested == nil then
+        return Result.err(
+            "weapon_request_invalid",
+            "requested weapon descriptor is invalid",
+            "weapon_preparation"
+        )
+    end
     if weapon.weapon_action_id ~= nil
         and (weapon.actor_generation ~= self.root.actor_generation
             or weapon.actor_address ~= actor_address)
@@ -807,8 +971,18 @@ function WeaponPreparation:observe(context)
         self:cancel("actor_generation_changed")
         weapon = self.root.weapon
     end
+    if weapon.weapon_action_id ~= nil
+        and weapon.requested_weapon_type ~= requested.weapon_type
+    then
+        self:cancel("requested_weapon_changed")
+        weapon = self.root.weapon
+    end
     if weapon.weapon_action_id == nil then
-        local begun = self.state:begin(self.root.actor_generation, actor_address)
+        local begun = self.state:begin(
+            self.root.actor_generation,
+            actor_address,
+            requested
+        )
         if not begun.ok then
             return begun
         end
@@ -817,14 +991,22 @@ function WeaponPreparation:observe(context)
         return Result.ok(false, "weapon_action_failed", "weapon_preparation")
     end
 
-    if self.root.combat ~= nil
+    if request == nil
+        and self.root.combat ~= nil
         and self.root.combat.selected_target_address ~= nil
     then
         return self:enter_quiet_window()
     end
-    local left_quiet = self:leave_quiet_window()
-    if not left_quiet.ok then
-        return left_quiet
+    if request == nil then
+        local left_quiet = self:leave_quiet_window()
+        if not left_quiet.ok then
+            return left_quiet
+        end
+    elseif self.root.weapon.state == S.WAITING_FOR_QUIET_WINDOW then
+        local resumed = self:leave_quiet_window()
+        if not resumed.ok then
+            return resumed
+        end
     end
 
     local components = self:discover_components(actor)

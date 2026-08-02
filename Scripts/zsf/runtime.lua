@@ -41,6 +41,7 @@ local function new_root(generation, logger)
             weapon_equip_enabled = false,
             weapon_fire_enabled = false,
             weapon_generation_enabled = false,
+            weapon_director_enabled = false,
             weapon_preparation_enabled = false,
             weapon_preparation_policy = "DISABLED",
         },
@@ -118,18 +119,206 @@ local function new_root(generation, logger)
         return Result.ok(true, "token_current", "validate_token")
     end
 
-    function root:bind(
-        actions,
-        hooks,
-        observer,
-        combat_observer,
-        weapon_preparation
-    )
-        self.actions = actions
-        self.hooks = hooks
-        self.observer = observer
-        self.combat_observer = combat_observer
-        self.weapon_preparation = weapon_preparation
+    function root:configure_features(settings, preparation_policy)
+        local options = settings or {}
+        local preparation_enabled = options.weapon_preparation_enabled
+        if preparation_enabled == nil then
+            preparation_enabled = true
+        end
+        local director_enabled = options.weapon_director_enabled
+        if director_enabled == nil then
+            director_enabled = options.weapon_preparation_enabled == nil
+                and preparation_enabled
+        end
+        director_enabled = director_enabled == true
+            and preparation_enabled == true
+
+        self.features.gameplay_enabled = preparation_enabled
+        self.features.gameplay_scope = director_enabled
+            and "SHOTGUN_WEAPON_DIRECTOR_SELECTION_ONLY"
+            or (preparation_enabled
+                and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
+        self.features.runtime_mode = director_enabled
+            and "P2_SHOTGUN_WEAPON_DIRECTOR"
+            or (preparation_enabled
+                and "P1B_WEAPON_PREPARATION_ONLY"
+                or "P1A_TARGET_OBSERVATION_ONLY")
+        self.features.combat_control_enabled = false
+        self.features.weapon_control_enabled = director_enabled
+        self.features.weapon_director_enabled = director_enabled
+        self.features.weapon_equip_enabled = preparation_enabled
+        self.features.weapon_generation_enabled = preparation_enabled
+        self.features.weapon_preparation_enabled = preparation_enabled
+        if preparation_enabled == true
+            and type(preparation_policy) ~= "string"
+        then
+            return Result.err(
+                "weapon_preparation_policy_missing",
+                "enabled preparation requires an explicit policy",
+                "runtime_features"
+            )
+        end
+        self.features.weapon_preparation_policy = preparation_enabled
+            and preparation_policy or "DISABLED"
+        return Result.ok({
+            director_enabled = director_enabled,
+            preparation_enabled = preparation_enabled,
+        }, "features_configured", "runtime_features")
+    end
+
+    function root:bind(services)
+        local bound = services or {}
+        self.actions = bound.actions
+        self.hooks = bound.hooks
+        self.observer = bound.observer
+        self.combat_observer = bound.combat_observer
+        self.weapon_preparation = bound.weapon_preparation
+        self.weapon_director_service = bound.weapon_director
+        self.observation_interval_ms = bound.observation_interval_ms or 1000
+        self.observation_key = bound.observation_key or "zoe_party_observer"
+        return Result.ok(true, "services_bound", "runtime_bind")
+    end
+
+    function root:start_services()
+        local results = { self.combat_observer:start() }
+        if self.features.weapon_preparation_enabled == true then
+            results[#results + 1] = self.weapon_preparation:start()
+        end
+        if self.features.weapon_director_enabled == true then
+            results[#results + 1] = self.weapon_director_service:start()
+        end
+        return Result.combine("runtime_start_services", results)
+    end
+
+    function root:observe_tick(token)
+        local scan_result = self.observer:scan()
+        if not scan_result.ok then
+            self.logger:result("ERROR", "zoe_observation_failed", scan_result)
+        end
+        local context = type(scan_result.value) == "table"
+            and scan_result.value or nil
+        local combat_result = self.combat_observer:observe(context, token)
+        if not combat_result.ok then
+            self.logger:result(
+                "ERROR",
+                "combat_observer_tick_failed",
+                combat_result
+            )
+        end
+
+        local weapon_result = Result.ok(
+            false,
+            "weapon_preparation_disabled",
+            "observer_tick"
+        )
+        if self.features.weapon_director_enabled == true then
+            local current =
+                self.weapon_director_service:validate_callback_token(token)
+            if current.ok then
+                weapon_result = self.weapon_director_service:observe(context)
+            else
+                self.logger:result(
+                    "DEBUG",
+                    "weapon_director_callback_noop",
+                    current
+                )
+                weapon_result = Result.ok(
+                    false,
+                    "stale_director_callback_noop",
+                    "observer_tick"
+                )
+            end
+        elseif self.features.weapon_preparation_enabled == true then
+            local current = self.weapon_preparation:validate_callback_token(token)
+            if current.ok then
+                weapon_result = self.weapon_preparation:observe(context)
+            else
+                weapon_result = self.weapon_preparation:callback_noop(current)
+            end
+        end
+        if not weapon_result.ok then
+            self.logger:result("ERROR", "weapon_tick_failed", weapon_result)
+        end
+
+        local schedule_result = Result.ok(
+            false,
+            "runtime_inactive",
+            "observer_reschedule"
+        )
+        if self.active == true then
+            schedule_result = self:schedule_observation(
+                self.observation_interval_ms
+            )
+            if not schedule_result.ok then
+                self.logger:result(
+                    "ERROR",
+                    "observer_reschedule_failed",
+                    schedule_result
+                )
+            end
+        end
+        return Result.combine("observer_tick", {
+            scan_result,
+            combat_result,
+            weapon_result,
+            schedule_result,
+        })
+    end
+
+    function root:schedule_observation(delay_ms)
+        if self.active ~= true then
+            return Result.err(
+                "runtime_inactive",
+                "cannot schedule",
+                "schedule_observation"
+            )
+        end
+        local action_id = self:next_action_id()
+        local token = self:make_token(action_id)
+        if self.features.weapon_director_enabled == true then
+            self.weapon_director_service:decorate_callback_token(token)
+        elseif self.features.weapon_preparation_enabled == true then
+            self.weapon_preparation:decorate_callback_token(token)
+        end
+        return self.actions:schedule(
+            self.observation_key,
+            delay_ms,
+            token,
+            function()
+                return self:observe_tick(token)
+            end
+        )
+    end
+
+    function root:reset(reason)
+        if self.active ~= true then
+            return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
+        end
+        local results = { self.actions:clear("reset") }
+        if self.weapon_director_service then
+            results[#results + 1] =
+                self.weapon_director_service:clear("reset")
+        end
+        if self.weapon_preparation then
+            results[#results + 1] = self.weapon_preparation:clear("reset")
+        end
+        results[#results + 1] = self.combat_observer:clear("reset")
+        results[#results + 1] = self.observer:clear("reset")
+        self:advance_actor_generation()
+        self.observer.state = "WAITING_FOR_WORLD"
+        self.zoe.state = "WAITING_FOR_WORLD"
+        results[#results + 1] = self:start_services()
+        if self.capabilities.mandatory_ready == true then
+            results[#results + 1] = self:schedule_observation(0)
+        end
+        local combined = Result.combine("runtime_reset", results)
+        self.logger:result(
+            combined.ok and "INFO" or "ERROR",
+            "runtime_reset",
+            combined,
+            { reason = reason or "unspecified" }
+        )
+        return combined
     end
 
     function root:status()
@@ -201,6 +390,19 @@ local function new_root(generation, logger)
             weapon_change_requests = self.weapon
                 and self.weapon.change_requests or 0,
             weapon_control_enabled = self.features.weapon_control_enabled,
+            weapon_director_action_id = self.weapon_director
+                and self.weapon_director.action_id or "none",
+            weapon_director_enabled = self.features.weapon_director_enabled,
+            weapon_director_last_terminal = self.weapon_director
+                and self.weapon_director.last_terminal or "UNAVAILABLE",
+            weapon_director_owner = self.weapon_director
+                and self.weapon_director.owner or "none",
+            weapon_director_owner_count = self.weapon_director
+                and self.weapon_director.owner_count or 0,
+            weapon_director_requested_weapon = self.weapon_director
+                and self.weapon_director.requested_weapon or "none",
+            weapon_director_state = self.weapon_director
+                and self.weapon_director.state or "UNAVAILABLE",
             weapon_equip_enabled = self.features.weapon_equip_enabled,
             weapon_equip_requests = self.weapon
                 and self.weapon.equip_requests or 0,
@@ -235,6 +437,10 @@ local function new_root(generation, logger)
         local results = {}
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
+        end
+        if self.weapon_director_service then
+            results[#results + 1] =
+                self.weapon_director_service:clear(reason or "teardown")
         end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear(

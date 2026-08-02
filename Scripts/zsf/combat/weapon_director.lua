@@ -1,0 +1,707 @@
+local Result = require("zsf.result")
+local ShotgunPolicy = require("zsf.combat.shotgun_policy")
+local WeaponIdentity = require("zsf.combat.weapon_identity")
+local WeaponPreparation = require("zsf.combat.weapon_preparation")
+local WeaponState = require("zsf.combat.weapon_state")
+
+local WeaponDirector = {}
+WeaponDirector.__index = WeaponDirector
+
+WeaponDirector.STATES = {
+    DORMANT = "DORMANT",
+    EVALUATING = "EVALUATING",
+    WAITING_FOR_STABLE_CONTEXT = "WAITING_FOR_STABLE_CONTEXT",
+    REQUESTING_SHOTGUN = "REQUESTING_SHOTGUN",
+    WAITING_FOR_SHOTGUN_READY = "WAITING_FOR_SHOTGUN_READY",
+    SHOTGUN_READY = "SHOTGUN_READY",
+    ACTION_ACTIVE = "ACTION_ACTIVE",
+    RECOVERING = "RECOVERING",
+    BLOCKED = "BLOCKED",
+}
+
+local S = WeaponDirector.STATES
+local W = ShotgunPolicy.WEAPONS
+local D = ShotgunPolicy.DECISIONS
+local ID = WeaponIdentity.STATUS
+local PREP = WeaponPreparation.REQUESTS
+local PREP_STATES = WeaponState.STATES
+local MAX_ACTION_SAMPLES = 8
+local OWNER = "WEAPON_DIRECTOR"
+
+WeaponDirector.MAX_ACTION_SAMPLES = MAX_ACTION_SAMPLES
+WeaponDirector.OWNER = OWNER
+
+local ALLOWED = {
+    [S.DORMANT] = { [S.EVALUATING] = true },
+    [S.EVALUATING] = {
+        [S.DORMANT] = true,
+        [S.WAITING_FOR_STABLE_CONTEXT] = true,
+        [S.REQUESTING_SHOTGUN] = true,
+        [S.ACTION_ACTIVE] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.WAITING_FOR_STABLE_CONTEXT] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.REQUESTING_SHOTGUN] = true,
+        [S.SHOTGUN_READY] = true,
+        [S.ACTION_ACTIVE] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.REQUESTING_SHOTGUN] = {
+        [S.DORMANT] = true,
+        [S.WAITING_FOR_SHOTGUN_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.WAITING_FOR_SHOTGUN_READY] = {
+        [S.DORMANT] = true,
+        [S.SHOTGUN_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.SHOTGUN_READY] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.WAITING_FOR_STABLE_CONTEXT] = true,
+        [S.ACTION_ACTIVE] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.ACTION_ACTIVE] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.RECOVERING] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.BLOCKED] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+    },
+}
+
+local function exact_number(value)
+    return type(value) == "number", "expected a number"
+end
+
+local function weapon_name(status, generator_status)
+    if status == ID.ASSAULT_RIFLE then
+        return W.ASSAULT_RIFLE
+    end
+    if status == ID.SHOTGUN then
+        return W.SHOTGUN
+    end
+    if generator_status == "ABSENT" then
+        return W.NONE
+    end
+    return "UNKNOWN"
+end
+
+local function request_for(weapon)
+    if weapon == W.SHOTGUN then
+        return PREP.SHOTGUN
+    end
+    if weapon == W.ASSAULT_RIFLE then
+        return PREP.ASSAULT_RIFLE
+    end
+    return nil
+end
+
+function WeaponDirector.new(root, ue, logger, preparation)
+    root.weapon_director = {
+        action_id = nil,
+        action_samples = 0,
+        blocked_reason = nil,
+        blocked_target_signature = nil,
+        cancelled_actions = 0,
+        completed_actions = 0,
+        last_terminal = "NONE",
+        owner = nil,
+        owner_count = 0,
+        policy_state = ShotgunPolicy.initial_state(),
+        requested_weapon = nil,
+        state = S.DORMANT,
+        target_address = nil,
+        target_epoch = nil,
+        token = nil,
+    }
+    return setmetatable({
+        active = false,
+        logger = logger,
+        preparation = preparation,
+        root = root,
+        ue = ue,
+    }, WeaponDirector)
+end
+
+function WeaponDirector:transition(next_state, reason, fields)
+    local director = self.root.weapon_director
+    local current = director.state
+    if current == next_state then
+        return Result.ok(false, "director_state_unchanged", "director_transition")
+    end
+    if ALLOWED[current] == nil or ALLOWED[current][next_state] ~= true then
+        return Result.err(
+            "illegal_director_transition",
+            tostring(current) .. " -> " .. tostring(next_state),
+            "director_transition"
+        )
+    end
+    director.state = next_state
+    local details = fields or {}
+    details.action_id = director.action_id or "none"
+    details.from = current
+    details.owner = director.owner or "none"
+    details.reason = reason or "unspecified"
+    details.to = next_state
+    self.logger:emit("INFO", "weapon_director_state_transition", details)
+    return Result.ok(true, "director_state_changed", "director_transition")
+end
+
+function WeaponDirector:start()
+    if self.active == true then
+        return Result.ok(false, "weapon_director_already_started", "director_start")
+    end
+    self.active = true
+    local transitioned = self:transition(S.EVALUATING, "director_started")
+    if not transitioned.ok then
+        return transitioned
+    end
+    self.logger:emit("INFO", "weapon_director_started", {
+        close_range_m = ShotgunPolicy.DEFAULTS.close_range_m,
+        exit_range_m = ShotgunPolicy.DEFAULTS.exit_range_m,
+        firing_enabled = false,
+        maximum_action_samples = MAX_ACTION_SAMPLES,
+        owner = OWNER,
+        safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        shotgun_discharge_enabled = false,
+    })
+    return Result.ok(true, "weapon_director_started", "director_start")
+end
+
+function WeaponDirector:decorate_callback_token(token)
+    local director = self.root.weapon_director
+    token.director_action_id = director.action_id
+    token.director_owner = director.owner
+    return token
+end
+
+function WeaponDirector:validate_callback_token(token)
+    if type(token) ~= "table" then
+        return Result.err(
+            "director_token_missing",
+            "callback token is missing",
+            "validate_director_callback"
+        )
+    end
+    if token.runtime_generation ~= self.root.runtime_generation then
+        return Result.err(
+            "stale_runtime_generation",
+            "runtime generation differs",
+            "validate_director_callback"
+        )
+    end
+    if token.actor_generation ~= self.root.actor_generation then
+        return Result.err(
+            "stale_actor_generation",
+            "actor generation differs",
+            "validate_director_callback"
+        )
+    end
+    local director = self.root.weapon_director
+    if token.director_action_id ~= director.action_id then
+        return Result.err(
+            "stale_director_action",
+            "director action id differs",
+            "validate_director_callback"
+        )
+    end
+    if token.director_owner ~= director.owner then
+        return Result.err(
+            "stale_director_owner",
+            "director owner differs",
+            "validate_director_callback"
+        )
+    end
+    return Result.ok(true, "director_callback_current", "validate_director_callback")
+end
+
+function WeaponDirector:target_context()
+    local combat = self.root.combat
+    if type(combat) ~= "table"
+        or combat.selected_target_address == nil
+        or combat.selected_target_object == nil
+    then
+        return Result.ok({
+            alive = false,
+            friendly = false,
+            hostile = false,
+            neutral = false,
+            stable = true,
+            target_present = false,
+            target_signature = "none",
+            target_verdict = combat and combat.target_verdict or "UNKNOWN",
+            unknown = true,
+        }, "director_no_target", "director_target_context")
+    end
+    if combat.target_runtime_generation ~= self.root.runtime_generation
+        or combat.target_actor_generation ~= self.root.actor_generation
+    then
+        return Result.err(
+            "stale_target_generation",
+            "selected target generation differs",
+            "director_target_context"
+        )
+    end
+    local target = combat.selected_target_object
+    local valid = self.ue:is_valid(target)
+    if not valid.ok then
+        return Result.err(
+            "director_target_invalid",
+            valid.message or valid.code,
+            "director_target_context"
+        )
+    end
+    local first = self.ue:address(target)
+    local second = self.ue:address(target)
+    if not first.ok or not second.ok
+        or tostring(first.value) ~= tostring(second.value)
+        or tostring(first.value) ~= tostring(combat.selected_target_address)
+    then
+        return Result.err(
+            "director_target_changed",
+            "selected target address is unstable",
+            "director_target_context"
+        )
+    end
+    local actor = self.root.weapon_director_actor
+    if actor == nil then
+        return Result.err(
+            "director_actor_missing",
+            "deployed Zoe actor is unavailable",
+            "director_target_context"
+        )
+    end
+    local distance = self.ue:method(actor, "GetDistanceTo", exact_number, target)
+    if not distance.ok or distance.value < 0 then
+        return Result.err(
+            "director_distance_unknown",
+            distance.message or distance.code,
+            "director_target_context"
+        )
+    end
+    local allowed = combat.target_verdict == "ALLOW"
+    return Result.ok({
+        alive = allowed,
+        distance_m = distance.value / 100.0,
+        friendly = false,
+        hostile = allowed,
+        neutral = false,
+        stable = true,
+        target = target,
+        target_address = tostring(first.value),
+        target_epoch = combat.target_epoch,
+        target_present = true,
+        target_signature = tostring(combat.target_epoch)
+            .. ":" .. tostring(first.value),
+        target_verdict = combat.target_verdict,
+        unknown = not allowed,
+    }, "director_target_observed", "director_target_context")
+end
+
+function WeaponDirector:make_action_token(target)
+    local director = self.root.weapon_director
+    local token = self.root:make_token(director.action_id)
+    token.director_action_id = director.action_id
+    token.director_owner = OWNER
+    token.target_epoch = target.target_epoch
+    token.target_address = target.target_address
+    return token
+end
+
+function WeaponDirector:validate_action_token(target)
+    local director = self.root.weapon_director
+    local token = director.token
+    local current = self.root:validate_token(token)
+    if not current.ok then
+        return current
+    end
+    if token.director_action_id ~= director.action_id
+        or token.director_owner ~= director.owner
+        or director.owner ~= OWNER
+        or director.owner_count ~= 1
+    then
+        return Result.err(
+            "director_action_owner_changed",
+            "action id or owner differs",
+            "validate_director_action"
+        )
+    end
+    if director.requested_weapon == W.SHOTGUN then
+        if target.target_present ~= true
+            or token.target_epoch ~= target.target_epoch
+            or token.target_address ~= target.target_address
+        then
+            return Result.err(
+                "director_action_target_changed",
+                "shotgun action target differs",
+                "validate_director_action"
+            )
+        end
+    end
+    return Result.ok(true, "director_action_current", "validate_director_action")
+end
+
+function WeaponDirector:clear_action_fields()
+    local director = self.root.weapon_director
+    director.action_id = nil
+    director.action_samples = 0
+    director.owner = nil
+    director.owner_count = 0
+    director.requested_weapon = nil
+    director.target_address = nil
+    director.target_epoch = nil
+    director.token = nil
+end
+
+function WeaponDirector:begin_action(weapon, target)
+    local director = self.root.weapon_director
+    if director.action_id ~= nil or director.owner_count ~= 0 then
+        return Result.err(
+            "director_action_already_active",
+            tostring(director.action_id),
+            "director_action_begin"
+        )
+    end
+    local request = request_for(weapon)
+    if request == nil then
+        return Result.err(
+            "director_weapon_unsupported",
+            tostring(weapon),
+            "director_action_begin"
+        )
+    end
+    director.action_id = self.root:next_action_id()
+    director.action_samples = 0
+    director.owner = OWNER
+    director.owner_count = 1
+    director.requested_weapon = weapon
+    director.target_address = target.target_address
+    director.target_epoch = target.target_epoch
+    director.token = self:make_action_token(target)
+    self.logger:emit("INFO", "weapon_director_action_started", {
+        action_id = director.action_id,
+        owner = OWNER,
+        owner_count = director.owner_count,
+        requested_identity = request.identity,
+        requested_weapon = weapon,
+        safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        target_address = target.target_address or "none",
+        target_epoch = target.target_epoch or "none",
+    })
+    return Result.ok(director.action_id, "director_action_started", "director_action_begin")
+end
+
+function WeaponDirector:finish_action(terminal, reason)
+    local director = self.root.weapon_director
+    local action_id = director.action_id
+    local requested = director.requested_weapon
+    director.last_terminal = terminal
+    if terminal == "COMPLETED" then
+        director.completed_actions = director.completed_actions + 1
+        director.policy_state = ShotgunPolicy.after_completion(
+            director.policy_state,
+            requested
+        )
+    else
+        director.cancelled_actions = director.cancelled_actions + 1
+    end
+    self.logger:emit("INFO", "weapon_director_action_terminal", {
+        action_id = action_id or "none",
+        owner = director.owner or "none",
+        owner_count_after = 0,
+        reason = reason,
+        requested_weapon = requested or "none",
+        terminal = terminal,
+    })
+    self:clear_action_fields()
+end
+
+function WeaponDirector:cancel_action(reason, block_target, terminal)
+    local director = self.root.weapon_director
+    if director.action_id == nil then
+        return Result.ok(false, "director_action_not_active", "director_cancel")
+    end
+    local preparation = self.preparation:cancel(reason)
+    local recovering = self:transition(S.RECOVERING, reason)
+    self:finish_action(terminal or "CANCELLED", reason)
+    if block_target == true then
+        director.blocked_reason = reason
+        director.blocked_target_signature = tostring(
+            self.root.combat and self.root.combat.target_epoch or "none"
+        ) .. ":" .. tostring(
+            self.root.combat
+                and self.root.combat.selected_target_address or "none"
+        )
+        self:transition(S.BLOCKED, reason)
+    else
+        self:transition(S.EVALUATING, reason)
+    end
+    return Result.combine("director_cancel", { preparation, recovering })
+end
+
+function WeaponDirector:process_action(context, target, weapon_context)
+    local director = self.root.weapon_director
+    local current = self:validate_action_token(target)
+    if not current.ok then
+        self:cancel_action(current.code, false)
+        return Result.ok(false, "director_action_cancelled", "director_action")
+    end
+    if weapon_context.busy == true then
+        return Result.ok(false, "director_action_waiting_for_quiet", "director_action")
+    end
+
+    director.action_samples = director.action_samples + 1
+    if director.action_samples > MAX_ACTION_SAMPLES then
+        self:cancel_action(
+            "WEAPON_PREPARATION_TIMED_OUT",
+            true,
+            "TIMED_OUT"
+        )
+        return Result.ok(false, "director_action_timed_out", "director_action")
+    end
+    local request = request_for(director.requested_weapon)
+    local prepared = self.preparation:observe(context, request)
+    if not prepared.ok or self.root.weapon.state == PREP_STATES.FAILED then
+        local failure_reason = self.root.weapon.failure_reason
+            or prepared.code
+            or "WEAPON_PREPARATION_FAILED"
+        local terminal = failure_reason:find("NOT_OBSERVED", 1, true)
+                and "TIMED_OUT"
+            or failure_reason:find("TIMEOUT", 1, true)
+                and "TIMED_OUT"
+            or "FAILED"
+        self:cancel_action(
+            failure_reason,
+            true,
+            terminal
+        )
+        return Result.ok(false, "director_action_failed_closed", "director_action")
+    end
+    if self.root.weapon.state ~= PREP_STATES.READY then
+        return Result.ok(false, "director_action_pending", "director_action")
+    end
+
+    local observed = self.preparation:inspect_context(context.zoe_actor)
+    if not observed.ok then
+        self:cancel_action("READY_IDENTITY_UNAVAILABLE", true, "FAILED")
+        return Result.ok(false, "director_ready_identity_failed", "director_action")
+    end
+    local expected = request.status
+    if observed.value.current_identity ~= expected then
+        self:cancel_action("READY_IDENTITY_MISMATCH", true, "FAILED")
+        return Result.ok(false, "director_ready_identity_mismatch", "director_action")
+    end
+
+    local requested = director.requested_weapon
+    local finalized = self.preparation:complete(
+        "director_observable_readiness_completed"
+    )
+    if not finalized.ok then
+        self:cancel_action("PREPARATION_FINALIZATION_FAILED", true, "FAILED")
+        return Result.ok(false, "director_preparation_finalize_failed", "director_action")
+    end
+    self:finish_action("COMPLETED", "OBSERVABLE_WEAPON_READY")
+    if requested == W.SHOTGUN then
+        return self:transition(S.SHOTGUN_READY, "observable_shotgun_ready", {
+            current_weapon = requested,
+        })
+    end
+    return self:transition(S.EVALUATING, "observable_assault_rifle_ready", {
+        current_weapon = requested,
+    })
+end
+
+function WeaponDirector:observe(context)
+    local director = self.root.weapon_director
+    if self.active ~= true or self.root.active ~= true then
+        return self:clear("runtime_inactive")
+    end
+    if self.root.zoe.state ~= "PARTY_ZOE_DEPLOYED"
+        or self.root.zoe.deployment_baseline_committed ~= true
+        or self.root.zoe.deployment_active ~= true
+        or type(context) ~= "table"
+        or context.zoe_actor == nil
+    then
+        if director.action_id ~= nil then
+            self:cancel_action("zoe_not_deployed", false)
+        end
+        if director.state ~= S.DORMANT then
+            return self:transition(S.DORMANT, "zoe_not_deployed")
+        end
+        return Result.ok(false, "director_dormant", "director_observe")
+    end
+    self.root.weapon_director_actor = context.zoe_actor
+    if director.state == S.DORMANT then
+        local evaluating = self:transition(S.EVALUATING, "zoe_deployed")
+        if not evaluating.ok then
+            return evaluating
+        end
+    end
+
+    local target_result = self:target_context()
+    if not target_result.ok then
+        if director.action_id ~= nil then
+            self:cancel_action(target_result.code, false)
+        end
+        return self:transition(S.BLOCKED, target_result.code)
+    end
+    local target = target_result.value
+    if director.action_id ~= nil
+        and director.requested_weapon == W.SHOTGUN
+        and (target.target_present ~= true
+            or target.target_address ~= director.target_address
+            or target.target_epoch ~= director.target_epoch)
+    then
+        return self:cancel_action("TARGET_CANCELLED_OR_CHANGED", false)
+    end
+
+    if director.blocked_target_signature ~= nil then
+        if target.target_signature == director.blocked_target_signature then
+            if director.state ~= S.BLOCKED then
+                self:transition(S.BLOCKED, director.blocked_reason)
+            end
+            return Result.ok(false, "director_target_remains_blocked", "director_observe")
+        end
+        director.blocked_reason = nil
+        director.blocked_target_signature = nil
+        if director.state == S.BLOCKED then
+            self:transition(S.EVALUATING, "blocked_target_changed")
+        end
+    elseif director.state == S.BLOCKED then
+        self:transition(S.EVALUATING, "safety_context_recovered")
+    end
+
+    local weapon_context = self.preparation:inspect_context(context.zoe_actor)
+    if not weapon_context.ok then
+        if director.action_id ~= nil then
+            self:cancel_action(weapon_context.code, true)
+        end
+        return self:transition(S.BLOCKED, weapon_context.code)
+    end
+    if director.action_id ~= nil then
+        return self:process_action(context, target, weapon_context.value)
+    end
+
+    local current_weapon = weapon_name(
+        weapon_context.value.current_identity,
+        weapon_context.value.shooter.status
+    )
+    local policy = ShotgunPolicy.evaluate({
+        alive = target.alive,
+        current_weapon = current_weapon,
+        distance_m = target.distance_m,
+        explosive = false,
+        friendly = target.friendly,
+        hostile = target.hostile,
+        neutral = target.neutral,
+        safety_category = ShotgunPolicy.SAFETY_CATEGORY,
+        stable = target.stable,
+        target_present = target.target_present,
+        target_signature = target.target_signature,
+        target_verdict = target.target_verdict,
+        unknown = target.unknown,
+    }, director.policy_state)
+    director.policy_state = policy.state
+    self.logger:emit("DEBUG", "shotgun_policy_decision", {
+        current_weapon = current_weapon,
+        decision = policy.decision,
+        desired_weapon = policy.desired_weapon,
+        distance_m = target.distance_m or "unknown",
+        reason = policy.reason,
+        target_address = target.target_address or "none",
+    })
+
+    if policy.decision == D.BLOCKED then
+        return self:transition(S.BLOCKED, policy.reason)
+    end
+    if policy.decision == D.KEEP then
+        if current_weapon == W.SHOTGUN and target.target_present == true then
+            return self:transition(S.SHOTGUN_READY, policy.reason)
+        end
+        return self:transition(S.EVALUATING, policy.reason)
+    end
+    if policy.decision == D.WAIT_DWELL
+        or policy.decision == D.WAIT_COOLDOWN
+        or weapon_context.value.busy == true
+    then
+        return self:transition(S.WAITING_FOR_STABLE_CONTEXT, policy.reason, {
+            reloading = weapon_context.value.reloading,
+            shooting = weapon_context.value.shooting,
+        })
+    end
+    if policy.decision ~= D.SELECT then
+        return Result.err(
+            "director_policy_decision_unknown",
+            tostring(policy.decision),
+            "director_observe"
+        )
+    end
+
+    if policy.desired_weapon == W.SHOTGUN then
+        local requesting = self:transition(
+            S.REQUESTING_SHOTGUN,
+            policy.reason
+        )
+        if not requesting.ok then
+            return requesting
+        end
+    else
+        local active = self:transition(S.ACTION_ACTIVE, policy.reason)
+        if not active.ok then
+            return active
+        end
+    end
+    local begun = self:begin_action(policy.desired_weapon, target)
+    if not begun.ok then
+        return begun
+    end
+    if policy.desired_weapon == W.SHOTGUN then
+        local waiting = self:transition(
+            S.WAITING_FOR_SHOTGUN_READY,
+            "shotgun_action_serialized"
+        )
+        if not waiting.ok then
+            return waiting
+        end
+    end
+    return self:process_action(context, target, weapon_context.value)
+end
+
+function WeaponDirector:clear(reason)
+    local director = self.root.weapon_director
+    if director.action_id ~= nil then
+        self.preparation:cancel(reason or "director_clear")
+        self:finish_action("CANCELLED", reason or "director_clear")
+    end
+    self.active = false
+    self.root.weapon_director_actor = nil
+    director.blocked_reason = nil
+    director.blocked_target_signature = nil
+    director.policy_state = ShotgunPolicy.initial_state()
+    if director.state ~= S.DORMANT then
+        return self:transition(S.DORMANT, reason or "director_clear")
+    end
+    return Result.ok(false, "director_already_dormant", "director_clear")
+end
+
+function WeaponDirector.allowed_transitions()
+    return ALLOWED
+end
+
+return WeaponDirector

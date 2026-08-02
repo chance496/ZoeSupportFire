@@ -92,6 +92,9 @@ local function clear_action_fields(weapon)
     weapon.preexisting_weapon_address = nil
     weapon.quiet_resume_state = nil
     weapon.ready_signature = nil
+    weapon.requested_identity = nil
+    weapon.requested_status = nil
+    weapon.requested_weapon_type = nil
     weapon.failure_reason = nil
     weapon.generation_requests = 0
     weapon.change_requests = 0
@@ -142,7 +145,7 @@ function WeaponState:transition(next_state, reason, fields)
     return Result.ok(true, "weapon_state_changed", "weapon_state_transition")
 end
 
-function WeaponState:begin(actor_generation, actor_address)
+function WeaponState:begin(actor_generation, actor_address, request)
     local weapon = self.root.weapon
     if weapon.state ~= S.DORMANT then
         return Result.err(
@@ -156,9 +159,18 @@ function WeaponState:begin(actor_generation, actor_address)
     weapon.weapon_action_id = weapon.action_sequence
     weapon.actor_generation = actor_generation
     weapon.actor_address = actor_address
+    local requested = request or {}
+    weapon.requested_identity = requested.identity
+        or "EPalWeaponType::AssaultRifle(3)"
+    weapon.requested_status = requested.status or "ASSAULT_RIFLE"
+    weapon.requested_weapon_type = requested.weapon_type or 3
     local transitioned = self:transition(
         S.WAITING_FOR_COMPONENTS,
-        "zoe_deployed"
+        "weapon_request_started",
+        {
+            requested_identity = weapon.requested_identity,
+            requested_weapon_type = weapon.requested_weapon_type,
+        }
     )
     if not transitioned.ok then
         clear_action_fields(weapon)
@@ -184,6 +196,8 @@ function WeaponState:fail(reason, fields)
         change_requests = weapon.change_requests,
         equip_requests = weapon.equip_requests,
         reason = reason,
+        requested_identity = weapon.requested_identity or "none",
+        requested_weapon_type = weapon.requested_weapon_type or "none",
         weapon_action_id = weapon.weapon_action_id or "none",
     })
     return Result.ok(

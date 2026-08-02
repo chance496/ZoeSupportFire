@@ -5,15 +5,26 @@ WeaponIdentity.__index = WeaponIdentity
 
 WeaponIdentity.STATUS = {
     ASSAULT_RIFLE = "ASSAULT_RIFLE",
+    SHOTGUN = "SHOTGUN",
     WRONG_TYPE = "WRONG_TYPE",
     UNKNOWN = "UNKNOWN",
 }
 
-local EXACT_ASSAULT_ENUMS = {
-    ["3"] = true,
-    ["AssaultRifle"] = true,
-    ["EPalWeaponType::AssaultRifle"] = true,
-    ["EPalWeaponType.AssaultRifle"] = true,
+local EXACT_ENUMS = {
+    ["3"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["4"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["EPalWeaponType::AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["EPalWeaponType::Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+    ["EPalWeaponType.AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["EPalWeaponType.Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
+}
+
+local EXACT_IDENTITY = {
+    [WeaponIdentity.STATUS.ASSAULT_RIFLE] =
+        "EPalWeaponType::AssaultRifle(3)",
+    [WeaponIdentity.STATUS.SHOTGUN] = "EPalWeaponType::Shotgun(4)",
 }
 
 local function non_nil(value)
@@ -86,11 +97,11 @@ function WeaponIdentity:normalize_weapon_type(value)
     end
     if type(value) == "number" then
         local raw = tostring(value)
+        local status = EXACT_ENUMS[raw]
         return Result.ok({
-            exact = value == 3,
+            exact = status ~= nil,
             raw = raw,
-            status = value == 3
-                and self.STATUS.ASSAULT_RIFLE or self.STATUS.WRONG_TYPE,
+            status = status or self.STATUS.WRONG_TYPE,
         }, "numeric_weapon_type", "normalize_weapon_type")
     end
 
@@ -112,12 +123,13 @@ function WeaponIdentity:normalize_weapon_type(value)
     end
 
     local raw = tostring(converted.value)
-    if EXACT_ASSAULT_ENUMS[raw] == true then
+    local exact_status = EXACT_ENUMS[raw]
+    if exact_status ~= nil then
         return Result.ok({
             exact = true,
             raw = raw,
-            status = self.STATUS.ASSAULT_RIFLE,
-        }, "exact_assault_enum", "normalize_weapon_type")
+            status = exact_status,
+        }, "exact_supported_enum", "normalize_weapon_type")
     end
     if raw:match("^%-?%d+$") ~= nil then
         return Result.ok({
@@ -198,13 +210,13 @@ function WeaponIdentity:observe(weapon)
         return normalized
     end
     local type_evidence = normalized.value
+    local exact_identity = EXACT_IDENTITY[type_evidence.status]
     return Result.ok({
         address = address.value,
         class = class_name.value,
         exact = type_evidence.exact,
         full_name = full_name.value,
-        identity = type_evidence.exact
-            and "EPalWeaponType::AssaultRifle(3)" or type_evidence.raw,
+        identity = exact_identity or type_evidence.raw,
         status = type_evidence.status,
         weapon_type = type_evidence.raw,
     }, "weapon_identity_observed", "weapon_identity_observe")
