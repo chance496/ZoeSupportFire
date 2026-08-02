@@ -135,11 +135,11 @@ local function new_root(generation, logger)
 
         self.features.gameplay_enabled = preparation_enabled
         self.features.gameplay_scope = director_enabled
-            and "SHOTGUN_WEAPON_DIRECTOR_SELECTION_ONLY"
+            and "P2_MULTI_WEAPON_DIRECTOR_SELECTION_ONLY"
             or (preparation_enabled
                 and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
         self.features.runtime_mode = director_enabled
-            and "P2_SHOTGUN_WEAPON_DIRECTOR"
+            and "P2_MULTI_WEAPON_DIRECTOR"
             or (preparation_enabled
                 and "P1B_WEAPON_PREPARATION_ONLY"
                 or "P1A_TARGET_OBSERVATION_ONLY")

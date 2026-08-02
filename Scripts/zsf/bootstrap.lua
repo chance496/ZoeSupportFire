@@ -25,6 +25,9 @@ function Bootstrap.start(options)
     local settings = options or {}
     local environment = settings.environment or _G
     local api = settings.api or Api.capture(environment)
+    if api.FindAllOf == nil then
+        api.FindAllOf = environment.FindAllOf
+    end
     local logger = Logger.new(
         settings.sink or default_sink,
         settings.log_level or "INFO"

@@ -11,6 +11,12 @@ local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 local MAX_WAIT_SAMPLES = 5
 
 WeaponPreparation.REQUESTS = {
+    GRENADE = {
+        identity = "EPalWeaponType::ThrowObject(1)",
+        key = "GRENADE",
+        status = ID.GRENADE,
+        weapon_type = 1,
+    },
     ASSAULT_RIFLE = {
         identity = "EPalWeaponType::AssaultRifle(3)",
         key = "ASSAULT_RIFLE",
@@ -83,7 +89,7 @@ end
 function WeaponPreparation:start()
     self.active = true
     self.logger:emit("INFO", "weapon_preparation_started", {
-        approved_weapon_types = "3,4,5",
+        approved_weapon_types = "1,3,4,5",
         exact_identity_route = "PalWeaponBase.WeaponType",
         generator_reference_route = "PalNPCWeaponGenerator.WeaponActorBP",
         shooter_reference_route = "PalShooterComponent.GetHasWeapon",

@@ -5,6 +5,7 @@ WeaponIdentity.__index = WeaponIdentity
 
 WeaponIdentity.STATUS = {
     ASSAULT_RIFLE = "ASSAULT_RIFLE",
+    GRENADE = "GRENADE",
     SHOTGUN = "SHOTGUN",
     SNIPER_RIFLE = "SNIPER_RIFLE",
     WRONG_TYPE = "WRONG_TYPE",
@@ -12,21 +13,26 @@ WeaponIdentity.STATUS = {
 }
 
 local EXACT_ENUMS = {
+    ["1"] = WeaponIdentity.STATUS.GRENADE,
     ["3"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
     ["4"] = WeaponIdentity.STATUS.SHOTGUN,
     ["5"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["EPalWeaponType::AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["EPalWeaponType::ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["EPalWeaponType::Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["EPalWeaponType::SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
     ["EPalWeaponType.AssaultRifle"] = WeaponIdentity.STATUS.ASSAULT_RIFLE,
+    ["EPalWeaponType.ThrowObject"] = WeaponIdentity.STATUS.GRENADE,
     ["EPalWeaponType.Shotgun"] = WeaponIdentity.STATUS.SHOTGUN,
     ["EPalWeaponType.SniperRifle"] = WeaponIdentity.STATUS.SNIPER_RIFLE,
 }
 
 local EXACT_IDENTITY = {
+    [WeaponIdentity.STATUS.GRENADE] = "EPalWeaponType::ThrowObject(1)",
     [WeaponIdentity.STATUS.ASSAULT_RIFLE] =
         "EPalWeaponType::AssaultRifle(3)",
     [WeaponIdentity.STATUS.SHOTGUN] = "EPalWeaponType::Shotgun(4)",

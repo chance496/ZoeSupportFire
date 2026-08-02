@@ -1,4 +1,5 @@
 local Result = require("zsf.result")
+local GrenadePolicy = require("zsf.combat.grenade_policy")
 local ShotgunPolicy = require("zsf.combat.shotgun_policy")
 local SniperPolicy = require("zsf.combat.sniper_policy")
 local WeaponIdentity = require("zsf.combat.weapon_identity")
@@ -18,6 +19,9 @@ WeaponDirector.STATES = {
     REQUESTING_SNIPER = "REQUESTING_SNIPER",
     WAITING_FOR_SNIPER_READY = "WAITING_FOR_SNIPER_READY",
     SNIPER_READY = "SNIPER_READY",
+    REQUESTING_GRENADE = "REQUESTING_GRENADE",
+    WAITING_FOR_GRENADE_READY = "WAITING_FOR_GRENADE_READY",
+    GRENADE_READY = "GRENADE_READY",
     ACTION_ACTIVE = "ACTION_ACTIVE",
     RECOVERING = "RECOVERING",
     BLOCKED = "BLOCKED",
@@ -27,6 +31,7 @@ local S = WeaponDirector.STATES
 local W = ShotgunPolicy.WEAPONS
 local D = ShotgunPolicy.DECISIONS
 local SNIPER = SniperPolicy.WEAPONS.SNIPER_RIFLE
+local GRENADE = GrenadePolicy.WEAPONS.GRENADE
 local ID = WeaponIdentity.STATUS
 local PREP = WeaponPreparation.REQUESTS
 local PREP_STATES = WeaponState.STATES
@@ -34,6 +39,10 @@ local MAX_ACTION_SAMPLES = 8
 local OWNER = "WEAPON_DIRECTOR"
 local POLICY_SHOTGUN = "SHOTGUN_POLICY"
 local POLICY_SNIPER = "SNIPER_POLICY"
+local POLICY_GRENADE = "GRENADE_POLICY"
+local PAL_UTILITY_CLASS = "/Script/Pal.PalUtility"
+local GRENADE_BLAST_RADIUS_CM =
+    GrenadePolicy.DEFAULTS.minimum_self_distance_m * 100.0
 
 local DIRECT_FIRE_ROUTES = {
     ["current_action.TargetActor"] = true,
@@ -55,8 +64,10 @@ local ALLOWED = {
         [S.WAITING_FOR_STABLE_CONTEXT] = true,
         [S.REQUESTING_SHOTGUN] = true,
         [S.REQUESTING_SNIPER] = true,
+        [S.REQUESTING_GRENADE] = true,
         [S.SHOTGUN_READY] = true,
         [S.SNIPER_READY] = true,
+        [S.GRENADE_READY] = true,
         [S.ACTION_ACTIVE] = true,
         [S.BLOCKED] = true,
     },
@@ -65,8 +76,10 @@ local ALLOWED = {
         [S.EVALUATING] = true,
         [S.REQUESTING_SHOTGUN] = true,
         [S.REQUESTING_SNIPER] = true,
+        [S.REQUESTING_GRENADE] = true,
         [S.SHOTGUN_READY] = true,
         [S.SNIPER_READY] = true,
+        [S.GRENADE_READY] = true,
         [S.ACTION_ACTIVE] = true,
         [S.RECOVERING] = true,
         [S.BLOCKED] = true,
@@ -88,6 +101,7 @@ local ALLOWED = {
         [S.EVALUATING] = true,
         [S.WAITING_FOR_STABLE_CONTEXT] = true,
         [S.REQUESTING_SNIPER] = true,
+        [S.REQUESTING_GRENADE] = true,
         [S.ACTION_ACTIVE] = true,
         [S.BLOCKED] = true,
     },
@@ -108,6 +122,28 @@ local ALLOWED = {
         [S.EVALUATING] = true,
         [S.WAITING_FOR_STABLE_CONTEXT] = true,
         [S.REQUESTING_SHOTGUN] = true,
+        [S.REQUESTING_GRENADE] = true,
+        [S.ACTION_ACTIVE] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.REQUESTING_GRENADE] = {
+        [S.DORMANT] = true,
+        [S.WAITING_FOR_GRENADE_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.WAITING_FOR_GRENADE_READY] = {
+        [S.DORMANT] = true,
+        [S.GRENADE_READY] = true,
+        [S.RECOVERING] = true,
+        [S.BLOCKED] = true,
+    },
+    [S.GRENADE_READY] = {
+        [S.DORMANT] = true,
+        [S.EVALUATING] = true,
+        [S.WAITING_FOR_STABLE_CONTEXT] = true,
+        [S.REQUESTING_SHOTGUN] = true,
+        [S.REQUESTING_SNIPER] = true,
         [S.ACTION_ACTIVE] = true,
         [S.BLOCKED] = true,
     },
@@ -132,6 +168,14 @@ local function exact_number(value)
     return type(value) == "number", "expected a number"
 end
 
+local function exact_boolean(value)
+    return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function object_list(value)
+    return type(value) == "table", "expected a UObject list"
+end
+
 local function weapon_name(status, generator_status)
     if status == ID.ASSAULT_RIFLE then
         return W.ASSAULT_RIFLE
@@ -141,6 +185,9 @@ local function weapon_name(status, generator_status)
     end
     if status == ID.SNIPER_RIFLE then
         return SNIPER
+    end
+    if status == ID.GRENADE then
+        return GRENADE
     end
     if generator_status == "ABSENT" then
         return W.NONE
@@ -158,6 +205,9 @@ local function request_for(weapon)
     if weapon == SNIPER then
         return PREP.SNIPER_RIFLE
     end
+    if weapon == GRENADE then
+        return PREP.GRENADE
+    end
     return nil
 end
 
@@ -171,6 +221,24 @@ local function target_signature(root)
     }, ":")
 end
 
+local function grenade_context_current(target)
+    return target.target_present == true
+        and target.target_verdict == "ALLOW"
+        and target.alive == true
+        and target.hostile == true
+        and target.friendly == false
+        and target.neutral == false
+        and target.unknown == false
+        and target.stable == true
+        and target.grenade_blast_region_clear == true
+        and target.grenade_self_distance_clear == true
+        and target.grenade_trajectory_clear == true
+        and target.grenade_unknown_actor_clear == true
+        and type(target.distance_m) == "number"
+        and target.distance_m >= GrenadePolicy.DEFAULTS.exit_min_range_m
+        and target.distance_m <= GrenadePolicy.DEFAULTS.exit_max_range_m
+end
+
 function WeaponDirector.new(root, ue, logger, preparation)
     root.weapon_director = {
         action_id = nil,
@@ -182,6 +250,7 @@ function WeaponDirector.new(root, ue, logger, preparation)
         last_terminal = "NONE",
         owner = nil,
         owner_count = 0,
+        grenade_policy_state = GrenadePolicy.initial_state(),
         policy_state = ShotgunPolicy.initial_state(),
         sniper_policy_state = SniperPolicy.initial_state(),
         requested_policy = nil,
@@ -194,6 +263,7 @@ function WeaponDirector.new(root, ue, logger, preparation)
     }
     return setmetatable({
         active = false,
+        grenade_utility = nil,
         logger = logger,
         preparation = preparation,
         root = root,
@@ -239,13 +309,19 @@ function WeaponDirector:start()
         exit_range_m = ShotgunPolicy.DEFAULTS.exit_range_m,
         sniper_entry_range_m = SniperPolicy.DEFAULTS.entry_range_m,
         sniper_exit_range_m = SniperPolicy.DEFAULTS.exit_range_m,
+        grenade_entry_min_range_m =
+            GrenadePolicy.DEFAULTS.entry_min_range_m,
+        grenade_entry_max_range_m =
+            GrenadePolicy.DEFAULTS.entry_max_range_m,
         firing_enabled = false,
         maximum_action_samples = MAX_ACTION_SAMPLES,
         owner = OWNER,
         safety_category = ShotgunPolicy.SAFETY_CATEGORY,
         sniper_safety_category = SniperPolicy.SAFETY_CATEGORY,
+        grenade_safety_category = GrenadePolicy.SAFETY_CATEGORY,
         shotgun_discharge_enabled = false,
         sniper_discharge_enabled = false,
+        grenade_discharge_enabled = false,
     })
     return Result.ok(true, "weapon_director_started", "director_start")
 end
@@ -297,7 +373,226 @@ function WeaponDirector:validate_callback_token(token)
     return Result.ok(true, "director_callback_current", "validate_director_callback")
 end
 
-function WeaponDirector:target_context()
+function WeaponDirector:get_grenade_utility()
+    if self.grenade_utility ~= nil then
+        local current = self.ue:is_valid(self.grenade_utility)
+        if current.ok then
+            return Result.ok(
+                self.grenade_utility,
+                "cached_grenade_utility",
+                "grenade_safety_utility"
+            )
+        end
+        self.grenade_utility = nil
+    end
+    local utility_class = self.ue:static_find(PAL_UTILITY_CLASS)
+    if not utility_class.ok then
+        return utility_class
+    end
+    local utility = self.ue:method_object(utility_class.value, "GetCDO")
+    if not utility.ok then
+        return utility
+    end
+    self.grenade_utility = utility.value
+    return Result.ok(
+        utility.value,
+        "grenade_utility_ready",
+        "grenade_safety_utility"
+    )
+end
+
+function WeaponDirector:grenade_safety_context(context, target, target_address, distance_m)
+    local safety = {
+        blast_region_clear = nil,
+        reason = "EXPLOSIVE_SAFETY_NOT_EVALUATED",
+        self_distance_clear = nil,
+        trajectory_clear = nil,
+        unknown_actor_clear = nil,
+    }
+    if type(distance_m) ~= "number"
+        or distance_m < GrenadePolicy.DEFAULTS.exit_min_range_m
+        or distance_m > GrenadePolicy.DEFAULTS.exit_max_range_m
+    then
+        safety.reason = "OUTSIDE_GRENADE_SAFETY_RANGE"
+        return safety
+    end
+    safety.self_distance_clear =
+        distance_m >= GrenadePolicy.DEFAULTS.minimum_self_distance_m
+    if safety.self_distance_clear ~= true then
+        safety.reason = "UNSAFE_SELF_DISTANCE"
+        return safety
+    end
+    if type(context) ~= "table"
+        or context.trainer == nil
+        or context.zoe_actor == nil
+    then
+        safety.reason = "PROTECTED_OWNER_CONTEXT_UNKNOWN"
+        return safety
+    end
+
+    local trainer_distance = self.ue:method(
+        context.trainer,
+        "GetDistanceTo",
+        exact_number,
+        target
+    )
+    if not trainer_distance.ok or trainer_distance.value < 0 then
+        safety.reason = "TRAINER_BLAST_DISTANCE_UNKNOWN"
+        return safety
+    end
+    if trainer_distance.value < GRENADE_BLAST_RADIUS_CM then
+        safety.blast_region_clear = false
+        safety.unknown_actor_clear = true
+        safety.reason = "TRAINER_IN_BLAST_REGION"
+        return safety
+    end
+
+    local utility = self:get_grenade_utility()
+    if not utility.ok then
+        safety.reason = "EXPLOSIVE_RELATION_UTILITY_UNKNOWN"
+        return safety
+    end
+    local trajectory = self.ue:method(
+        utility.value,
+        "LineTraceToTarget_ForAIAttack",
+        exact_boolean,
+        context.zoe_actor,
+        target,
+        60.0
+    )
+    if not trajectory.ok then
+        safety.reason = "TRAJECTORY_SAFETY_UNKNOWN"
+        return safety
+    end
+    safety.trajectory_clear = trajectory.value == true
+    if safety.trajectory_clear ~= true then
+        safety.reason = "TRAJECTORY_UNSAFE"
+        return safety
+    end
+
+    local find_all = self.ue.api and self.ue.api.FindAllOf or nil
+    if type(find_all) ~= "function" then
+        safety.reason = "BLAST_REGION_INVENTORY_UNAVAILABLE"
+        return safety
+    end
+    local actors = Result.call(
+        "grenade_find_all_characters",
+        function()
+            return find_all("PalCharacter")
+        end,
+        object_list
+    )
+    if not actors.ok then
+        safety.reason = "BLAST_REGION_INVENTORY_UNAVAILABLE"
+        return safety
+    end
+
+    local zoe_address = self.ue:address(context.zoe_actor)
+    local trainer_address = self.ue:address(context.trainer)
+    if not zoe_address.ok or not trainer_address.ok then
+        safety.reason = "PROTECTED_OWNER_ADDRESS_UNKNOWN"
+        return safety
+    end
+    local zoe_key = tostring(zoe_address.value)
+    local trainer_key = tostring(trainer_address.value)
+    local seen = {}
+    for _, candidate in pairs(actors.value) do
+        if candidate ~= nil then
+            local valid = self.ue:is_valid(candidate)
+            local first = valid.ok and self.ue:address(candidate) or nil
+            local second = valid.ok and self.ue:address(candidate) or nil
+            if not valid.ok or first == nil or second == nil
+                or not first.ok or not second.ok
+                or tostring(first.value) ~= tostring(second.value)
+            then
+                safety.reason = "BLAST_REGION_ACTOR_UNKNOWN"
+                return safety
+            end
+            local address = tostring(first.value)
+            if seen[address] ~= true then
+                seen[address] = true
+                if address ~= tostring(target_address)
+                    and address ~= zoe_key
+                    and address ~= trainer_key
+                then
+                    local active = self.ue:method(
+                        candidate,
+                        "GetActiveActorFlag",
+                        exact_boolean
+                    )
+                    if not active.ok then
+                        safety.reason = "BLAST_REGION_ACTOR_STATE_UNKNOWN"
+                        return safety
+                    end
+                    if active.value == true then
+                        local candidate_distance = self.ue:method(
+                            candidate,
+                            "GetDistanceTo",
+                            exact_number,
+                            target
+                        )
+                        if not candidate_distance.ok
+                            or candidate_distance.value < 0
+                        then
+                            safety.reason = "BLAST_REGION_DISTANCE_UNKNOWN"
+                            return safety
+                        end
+                        if candidate_distance.value < GRENADE_BLAST_RADIUS_CM then
+                            local friendly = self.ue:method(
+                                utility.value,
+                                "IsFriend",
+                                exact_boolean,
+                                context.trainer,
+                                candidate
+                            )
+                            local hostile = self.ue:method(
+                                utility.value,
+                                "IsEnemy",
+                                exact_boolean,
+                                context.trainer,
+                                candidate
+                            )
+                            if not friendly.ok or not hostile.ok then
+                                safety.reason = "BLAST_REGION_RELATION_UNKNOWN"
+                                return safety
+                            end
+                            if friendly.value ~= false
+                                or hostile.value ~= true
+                            then
+                                safety.blast_region_clear = false
+                                safety.unknown_actor_clear =
+                                    friendly.value == true
+                                        or (friendly.value == false
+                                            and hostile.value == false)
+                                safety.reason = friendly.value == true
+                                        and "FRIENDLY_IN_BLAST_REGION"
+                                    or (friendly.value == false
+                                            and hostile.value == false)
+                                        and "NEUTRAL_IN_BLAST_REGION"
+                                    or "UNKNOWN_ACTOR_IN_BLAST_REGION"
+                                return safety
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local final_target = self.ue:address(target)
+    if not final_target.ok
+        or tostring(final_target.value) ~= tostring(target_address)
+    then
+        safety.reason = "TARGET_CHANGED_DURING_EXPLOSIVE_SAFETY"
+        return safety
+    end
+    safety.blast_region_clear = true
+    safety.unknown_actor_clear = true
+    safety.reason = "EXPLOSIVE_SAFETY_CLEAR"
+    return safety
+end
+
+function WeaponDirector:target_context(context)
     local combat = self.root.combat
     if type(combat) ~= "table"
         or combat.selected_target_address == nil
@@ -315,6 +610,10 @@ function WeaponDirector:target_context()
             unknown = true,
             direct_fire_context_clear = false,
             protected_region_clear = false,
+            grenade_blast_region_clear = nil,
+            grenade_self_distance_clear = nil,
+            grenade_trajectory_clear = nil,
+            grenade_unknown_actor_clear = nil,
         }, "director_no_target", "director_target_context")
     end
     if combat.target_runtime_generation ~= self.root.runtime_generation
@@ -367,6 +666,12 @@ function WeaponDirector:target_context()
     local route = tostring(combat.selected_target_route or "none")
     local direct_fire_context_clear = allowed
         and DIRECT_FIRE_ROUTES[route] == true
+    local grenade_safety = self:grenade_safety_context(
+        context,
+        target,
+        tostring(first.value),
+        distance.value / 100.0
+    )
     return Result.ok({
         alive = allowed,
         distance_m = distance.value / 100.0,
@@ -375,6 +680,11 @@ function WeaponDirector:target_context()
         hostile = allowed,
         neutral = false,
         protected_region_clear = allowed,
+        grenade_blast_region_clear = grenade_safety.blast_region_clear,
+        grenade_self_distance_clear = grenade_safety.self_distance_clear,
+        grenade_trajectory_clear = grenade_safety.trajectory_clear,
+        grenade_unknown_actor_clear = grenade_safety.unknown_actor_clear,
+        grenade_safety_reason = grenade_safety.reason,
         stable = true,
         target = target,
         target_address = tostring(first.value),
@@ -469,7 +779,9 @@ function WeaponDirector:begin_action(weapon, target, policy_family)
     director.target_address = target.target_address
     director.target_epoch = target.target_epoch
     director.token = self:make_action_token(target)
-    director.target_bound = weapon == W.SHOTGUN or weapon == SNIPER
+    director.target_bound = weapon == W.SHOTGUN
+        or weapon == SNIPER
+        or weapon == GRENADE
     self.logger:emit("INFO", "weapon_director_action_started", {
         action_id = director.action_id,
         owner = OWNER,
@@ -478,6 +790,8 @@ function WeaponDirector:begin_action(weapon, target, policy_family)
         requested_weapon = weapon,
         safety_category = policy_family == POLICY_SNIPER
                 and SniperPolicy.SAFETY_CATEGORY
+            or policy_family == POLICY_GRENADE
+                and GrenadePolicy.SAFETY_CATEGORY
             or ShotgunPolicy.SAFETY_CATEGORY,
         target_address = target.target_address or "none",
         target_epoch = target.target_epoch or "none",
@@ -496,6 +810,11 @@ function WeaponDirector:finish_action(terminal, reason)
         if requested_policy == POLICY_SNIPER then
             director.sniper_policy_state = SniperPolicy.after_completion(
                 director.sniper_policy_state,
+                requested
+            )
+        elseif requested_policy == POLICY_GRENADE then
+            director.grenade_policy_state = GrenadePolicy.after_completion(
+                director.grenade_policy_state,
                 requested
             )
         else
@@ -559,6 +878,11 @@ function WeaponDirector:process_action(context, target, weapon_context)
         if not sniper_context_current then
             return self:cancel_action("SNIPER_CONTEXT_LOST", false)
         end
+    end
+    if director.requested_weapon == GRENADE
+        and not grenade_context_current(target)
+    then
+        return self:cancel_action("GRENADE_SAFETY_OR_CONTEXT_LOST", false)
     end
     if weapon_context.busy == true then
         return Result.ok(false, "director_action_waiting_for_quiet", "director_action")
@@ -625,6 +949,12 @@ function WeaponDirector:process_action(context, target, weapon_context)
             current_weapon = requested,
         })
     end
+    if requested == GRENADE then
+        return self:transition(S.GRENADE_READY, "observable_grenade_ready", {
+            current_weapon = requested,
+            discharge_enabled = false,
+        })
+    end
     return self:transition(S.EVALUATING, "observable_assault_rifle_ready", {
         current_weapon = requested,
     })
@@ -657,7 +987,7 @@ function WeaponDirector:observe(context)
         end
     end
 
-    local target_result = self:target_context()
+    local target_result = self:target_context(context)
     if not target_result.ok then
         if director.action_id ~= nil then
             self:cancel_action(target_result.code, false)
@@ -719,13 +1049,48 @@ function WeaponDirector:observe(context)
         target_verdict = target.target_verdict,
         unknown = target.unknown,
     }
+    common_policy_input.blast_region_clear =
+        target.grenade_blast_region_clear
+    common_policy_input.grenade_identity = GrenadePolicy.EXACT_IDENTITY
+    common_policy_input.self_distance_clear =
+        target.grenade_self_distance_clear
+    common_policy_input.trajectory_clear =
+        target.grenade_trajectory_clear
+    common_policy_input.unknown_actor_clear =
+        target.grenade_unknown_actor_clear
+    local grenade_safety_explicit =
+        target.grenade_blast_region_clear == false
+        or target.grenade_self_distance_clear == false
+        or target.grenade_trajectory_clear == false
+        or target.grenade_unknown_actor_clear == false
+        or (target.grenade_blast_region_clear == true
+            and target.grenade_self_distance_clear == true
+            and target.grenade_trajectory_clear == true
+            and target.grenade_unknown_actor_clear == true)
+    local use_grenade_policy = current_weapon == GRENADE
+        or (grenade_safety_explicit
+            and target.target_present == true
+            and type(target.distance_m) == "number"
+            and target.distance_m
+                >= GrenadePolicy.DEFAULTS.exit_min_range_m
+            and target.distance_m
+                <= GrenadePolicy.DEFAULTS.exit_max_range_m)
     local use_sniper_policy = current_weapon == SNIPER
         or (target.target_present == true
             and type(target.distance_m) == "number"
             and target.distance_m > SniperPolicy.DEFAULTS.exit_range_m)
     local policy_family = POLICY_SHOTGUN
     local policy = nil
-    if use_sniper_policy then
+    if use_grenade_policy then
+        common_policy_input.safety_category = GrenadePolicy.SAFETY_CATEGORY
+        common_policy_input.explosive = true
+        policy = GrenadePolicy.evaluate(
+            common_policy_input,
+            director.grenade_policy_state
+        )
+        director.grenade_policy_state = policy.state
+        policy_family = POLICY_GRENADE
+    elseif use_sniper_policy then
         common_policy_input.safety_category = SniperPolicy.SAFETY_CATEGORY
         policy = SniperPolicy.evaluate(
             common_policy_input,
@@ -770,6 +1135,9 @@ function WeaponDirector:observe(context)
         if current_weapon == SNIPER and target.target_present == true then
             return self:transition(S.SNIPER_READY, policy.reason)
         end
+        if current_weapon == GRENADE and target.target_present == true then
+            return self:transition(S.GRENADE_READY, policy.reason)
+        end
         return self:transition(S.EVALUATING, policy.reason)
     end
     if policy.decision == D.WAIT_DWELL
@@ -805,6 +1173,14 @@ function WeaponDirector:observe(context)
         if not requesting.ok then
             return requesting
         end
+    elseif policy.desired_weapon == GRENADE then
+        local requesting = self:transition(
+            S.REQUESTING_GRENADE,
+            policy.reason
+        )
+        if not requesting.ok then
+            return requesting
+        end
     else
         local active = self:transition(S.ACTION_ACTIVE, policy.reason)
         if not active.ok then
@@ -835,6 +1211,14 @@ function WeaponDirector:observe(context)
         if not waiting.ok then
             return waiting
         end
+    elseif policy.desired_weapon == GRENADE then
+        local waiting = self:transition(
+            S.WAITING_FOR_GRENADE_READY,
+            "grenade_action_serialized"
+        )
+        if not waiting.ok then
+            return waiting
+        end
     end
     return self:process_action(context, target, weapon_context.value)
 end
@@ -846,11 +1230,13 @@ function WeaponDirector:clear(reason)
         self:finish_action("CANCELLED", reason or "director_clear")
     end
     self.active = false
+    self.grenade_utility = nil
     self.root.weapon_director_actor = nil
     director.blocked_reason = nil
     director.blocked_target_signature = nil
     director.policy_state = ShotgunPolicy.initial_state()
     director.sniper_policy_state = SniperPolicy.initial_state()
+    director.grenade_policy_state = GrenadePolicy.initial_state()
     if director.state ~= S.DORMANT then
         return self:transition(S.DORMANT, reason or "director_clear")
     end
