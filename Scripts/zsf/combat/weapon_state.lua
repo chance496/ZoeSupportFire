@@ -83,6 +83,7 @@ local function clear_action_fields(weapon)
     weapon.actor_generation = nil
     weapon.actor_address = nil
     weapon.expected_generator_address = nil
+    weapon.expected_class_fragment = nil
     weapon.expected_weapon_address = nil
     weapon.generator_address = nil
     weapon.shooter_address = nil
@@ -164,6 +165,7 @@ function WeaponState:begin(actor_generation, actor_address, request)
         or "EPalWeaponType::AssaultRifle(3)"
     weapon.requested_status = requested.status or "ASSAULT_RIFLE"
     weapon.requested_weapon_type = requested.weapon_type or 3
+    weapon.expected_class_fragment = requested.expected_class_fragment
     local transitioned = self:transition(
         S.WAITING_FOR_COMPONENTS,
         "weapon_request_started",

@@ -19,6 +19,9 @@ Candidates.SOURCE_PRIORITY = {
 }
 
 Candidates.ROUTE_PRIORITY = {
+    "otomo_default.FindTrainerBattleEnemy",
+    "otomo_controller.AttackForEnemy",
+    "npc_otomo.FindTrainerKillEnemy",
     "current_action.TargetActor",
     "current_action.CombatModule.GetTargetActor",
     "current_action.FindTrainerKillEnemy",
@@ -301,6 +304,23 @@ function Candidates:read_action_routes(
         return
     end
 
+    self:read_action_object_routes(
+        route_observations,
+        candidates_by_address,
+        action,
+        source,
+        action_route
+    )
+end
+
+function Candidates:read_action_object_routes(
+    route_observations,
+    candidates_by_address,
+    action,
+    source,
+    action_route
+)
+
     self:add_observation(
         route_observations,
         candidates_by_address,
@@ -369,6 +389,72 @@ function Candidates:read_action_routes(
             self.ue:method(action, "FindTrainerKillEnemy", nil)
         )
     )
+end
+
+function Candidates:observe_selected_action(action)
+    local action_result = Result.ok(
+        action,
+        "selected_action_context",
+        "observe_selected_action"
+    )
+    local stable_action = self:object_from_result(action_result)
+    if stable_action == nil then
+        return Result.err(
+            "selected_action_unstable",
+            "selected native action is not a stable UObject",
+            "observe_selected_action"
+        )
+    end
+
+    local candidates_by_address = {}
+    local route_observations = {}
+    self:read_action_object_routes(
+        route_observations,
+        candidates_by_address,
+        stable_action,
+        "zoe_native_action",
+        "current_action"
+    )
+
+    local collected = {}
+    for _, candidate in pairs(candidates_by_address) do
+        table.sort(candidate.all_sources, function(left, right)
+            local left_source, left_route = left:match("^([^/]+)/(.+)$")
+            local right_source, right_route = right:match("^([^/]+)/(.+)$")
+            local left_key = priority_key(left_source, left_route)
+            local right_key = priority_key(right_source, right_route)
+            if left_key == right_key then
+                return left < right
+            end
+            return left_key < right_key
+        end)
+        local canonical = candidate.all_sources[1]
+        candidate.canonical_source, candidate.canonical_route =
+            canonical:match("^([^/]+)/(.+)$")
+        candidate.source = candidate.canonical_source
+        candidate.route = candidate.canonical_route
+        collected[#collected + 1] = candidate
+    end
+    table.sort(collected, function(left, right)
+        local left_key = priority_key(
+            left.canonical_source,
+            left.canonical_route
+        )
+        local right_key = priority_key(
+            right.canonical_source,
+            right.canonical_route
+        )
+        if left_key == right_key then
+            return tostring(left.target_address)
+                < tostring(right.target_address)
+        end
+        return left_key < right_key
+    end)
+
+    return Result.ok({
+        candidates = collected,
+        route_observations = route_observations,
+    }, "selected_action_observed", "observe_selected_action")
 end
 
 function Candidates:add_owner_statuses(

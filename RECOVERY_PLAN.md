@@ -108,17 +108,20 @@ DORMANT
   -> READY
 ```
 
-Special actions (`GRENADE`, `ROCKET`, `DODGE`) are exclusive states, not boolean flags layered on top of another action. A transition cancels the previous action token.
+Special actions (`MISSILE_LAUNCHER`, `DODGE`) are exclusive states, not boolean flags layered on top of another action. A transition cancels the previous action token.
 
 Recommended policy:
 
 - Native AI may own target acquisition and pathing.
-- The custom combat controller owns weapon switching and firing while active.
-- Never let both native attack execution and manual trigger control fire the weapon at the same time.
-- Start with assault rifle only. Add shotgun, then sniper, then grenade, then rocket in separate milestones.
-- Store distance thresholds in meters and convert to Unreal centimeters at one boundary.
-- Add hysteresis and minimum dwell time so Zoe does not switch repeatedly near a threshold.
-- Explosive safety must fail closed. If enemy/friendly status, line of sight, or ally distance cannot be verified, do not fire.
+- The custom combat controller owns weapon switching and special-weapon firing while active. Palworld native AI owns assault-rifle firing.
+- Never let both native attack execution and manual trigger control fire the same weapon at the same time.
+- P2 weapon selection uses only the assault rifle and multi-guided missile launcher. A newly validated combat target requests the missile first; native AI owns assault-rifle fire between missile actions. Grenade, shotgun, and sniper weapon requests are disabled.
+- Start an internal absolute cooldown of exactly 10 seconds when the automatic missile action is reserved. After expiry, a still-valid safe combat target may request the next missile action.
+- Explosive actions use the selected enemy without ally/neutral proximity,
+  self-distance, line-of-sight, trajectory, projectile-path, or impact-region gates.
+- Each hit on deployed Zoe independently samples a 50% pre-damage dodge. A
+  successful sample must observe native rolling before zeroing the hit and must
+  spawn an NPC frag-grenade bullet near Zoe toward the attacker.
 
 ### 4.2 Helicopter
 
@@ -222,21 +225,37 @@ Gate:
 
 ### P2 — Weapon director
 
-Add one weapon at a time:
+Current P2 weapon policy:
 
-1. shotgun;
-2. sniper rifle;
-3. grenade;
-4. rocket launcher.
+1. use only the assault rifle and the verified `BP_MultiGuidedMissileLauncher_NPC` (`EPalWeaponType::MissileLauncher(14)`);
+2. when combat first exposes a validated safe enemy target and the internal cooldown is ready, reserve the missile as Zoe's first custom weapon action;
+3. in the `AttackForEnemy` pre-hook, after the initial enemy target is validated, reserve the verified multi-guided launcher immediately and pulse it once per observed shot at a 450 ms cadence until exactly four missile shots are observed;
+4. do not re-evaluate target identity, death, angle, or path after the first observed shot;
+5. start a 10-second internal cooldown when the missile action is reserved, restore the assault rifle afterward, and automatically request the next safe missile action when the cooldown expires;
+6. leave assault-rifle firing and accuracy entirely to Palworld native AI;
+7. do not add or modify active skills, learned skills, equipped skill slots, PalSchema data, or save data;
+8. disable grenade, shotgun, and sniper weapon selection and firing;
+9. observe Zoe-owned ordinary companion target-search and attack-command boundaries (plus the NPC-follow boundary) so native AI combat can start the first missile action without active-skill or save-data changes.
+10. at the Zoe-owned attack-command post-boundary, synchronously reserve the missile transition; if native assault fire has started, release its trigger and re-observe the quiet state before changing weapons;
+11. independently sample every incoming hit at 50%; on success, preempt other action owners, observe `RollingAction(14)`, ignore that hit, and directly launch an NPC frag-grenade bullet from near Zoe toward the attacker.
 
 Gate for each weapon:
 
 - deterministic selection in unit tests;
 - one active action only;
 - completion is observed or bounded by a timeout with recovery;
-- no switch thrashing;
-- no friendly/neutral explosive use;
-- target death during an action cancels safely.
+- exact 10-second cooldown deadline from automatic missile reservation and no overlapping actions;
+- exactly four observed missile shots per action, one trigger pull/release per observed shot;
+- zero grenade generation or firing from default AI;
+- the first safe custom weapon action at combat start is the missile volley;
+- cooldown expiry automatically permits another safe missile action;
+- no active-skill hook, Waza interruption, skill-list injection, PalSchema dependency, or save mutation;
+- no custom friendly-fire override or blast-radius selection block;
+- no explosive ally/neutral, self-distance, trajectory, projectile-path, or
+  impact-region gate;
+- 50% dodge selection occurs before damage mutation, and only an observed
+  rolling action may zero damage and launch the counter grenade;
+- target death or target-route loss before the first shot cancels safely; after the first observed shot, the accepted 450 ms pulse-driven four-shot volley completes without further target checks.
 
 ### P3 — Partner-skill helicopter support, no mounting
 

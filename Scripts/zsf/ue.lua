@@ -75,6 +75,22 @@ function UE:static_find(path)
     return found
 end
 
+function UE:load_asset(path)
+    if type(self.api.LoadAsset) ~= "function" then
+        return Result.err("load_asset_unavailable", path, "load_asset")
+    end
+    return Result.call(
+        "load_asset:" .. path,
+        function()
+            self.api.LoadAsset(path)
+            return true
+        end,
+        function(value)
+            return value == true, "asset load dispatch failed"
+        end
+    )
+end
+
 function UE:method(object, method_name, validator, ...)
     if object == nil then
         return Result.err("object_missing", method_name, "ue_method")

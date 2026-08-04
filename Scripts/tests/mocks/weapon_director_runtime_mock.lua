@@ -24,7 +24,6 @@ function WeaponDirectorRuntimeMock.options(overrides)
         change_updates_reference = true,
         equip_updates_reference = true,
         generated_weapon_address = 9302,
-        generated_weapon_type = 4,
         generation_auto_equips = true,
         generate_immediately = true,
         generator_weapon = true,
@@ -33,6 +32,7 @@ function WeaponDirectorRuntimeMock.options(overrides)
         shooter_weapon = "generator",
     }, settings.weapon)
     return {
+        active_skill = settings.active_skill,
         active_flag = settings.active_flag,
         actor_available = settings.actor_available,
         combat = combat,
@@ -67,12 +67,6 @@ function WeaponDirectorRuntimeMock.new(overrides)
     function state:set_weapon_busy(shooting, reloading)
         self.director_shooting = shooting == true
         self.director_reloading = reloading == true
-    end
-
-    function state:complete_shotgun_generation(address)
-        local generated = self:set_generator_weapon(4, address or 9302)
-        self:set_shooter_weapon(generated)
-        return generated
     end
 
     return api, state

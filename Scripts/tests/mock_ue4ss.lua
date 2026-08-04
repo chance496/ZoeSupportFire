@@ -46,6 +46,7 @@ end
 
 function MockUE4SS.new(options)
     local settings = options or {}
+    local active_skill_settings = settings.active_skill or {}
     local combat = settings.combat or {}
     local trigger_settings = settings.trigger_audit or {}
     local weapon_settings = settings.weapon or {}
@@ -57,6 +58,22 @@ function MockUE4SS.new(options)
         next_handle = 100,
         active_flag = settings.active_flag,
         active_flag_calls = 0,
+        active_skill_cooldown_restarts = 0,
+        active_skill_native_cancel_requests = 0,
+        active_skill_native_interrupt_requests = 0,
+        active_skill_native_action_sequence = 0,
+        active_skill_slot_index = active_skill_settings.slot_index or 1,
+        active_skill_waza = active_skill_settings.waza_id or 153,
+        add_equip_waza_requests = 0,
+        add_equip_waza_direct_requests = 0,
+        add_equip_waza_server_requests = 0,
+        direct_mastered_waza_writes = 0,
+        master_registration_requests = 0,
+        on_rep_save_parameter_requests = 0,
+        skill_swap_mastered_append_requests = 0,
+        skill_swap_refresh_requests = 0,
+        skill_swap_boundary_loaded =
+            active_skill_settings.skill_swap_boundary_loaded ~= false,
         actor_available = settings.actor_available ~= false,
         world_ready = settings.world_ready ~= false,
         target_active = combat.target_active ~= false,
@@ -70,11 +87,30 @@ function MockUE4SS.new(options)
         weapon_change_requests = 0,
         weapon_equip_requests = 0,
         weapon_generation_requests = 0,
+        generated_weapon_types = {},
         shooter_firing = trigger_settings.shooter_firing == true,
         shooter_hold = trigger_settings.shooter_hold == true,
         shooter_request_pull = trigger_settings.shooter_request_pull == true,
         shooter_shooting_hold = trigger_settings.shooter_shooting_hold == true,
     }
+    state.equip_waza = {}
+    for _, value in ipairs(active_skill_settings.equipped_waza or {}) do
+        state.equip_waza[#state.equip_waza + 1] = value
+    end
+    state.mastered_waza = {}
+    local mastered_values = active_skill_settings.mastered_waza
+    if mastered_values == nil then
+        mastered_values = { 153 }
+    end
+    for _, value in ipairs(mastered_values) do
+        state.mastered_waza[#state.mastered_waza + 1] = value
+    end
+    state.secondary_mastered_waza = {}
+    for _, value in ipairs(active_skill_settings.secondary_mastered_waza or {}) do
+        state.secondary_mastered_waza[
+            #state.secondary_mastered_waza + 1
+        ] = value
+    end
     if state.active_flag == nil then
         state.active_flag = settings.deployed ~= false
     end
@@ -95,13 +131,40 @@ function MockUE4SS.new(options)
         local class_name = "BlueprintGeneratedClass "
             .. "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase."
             .. "BP_AssaultRifleBase_C"
-        if weapon_type ~= 3 then
+        if weapon_type == 1 then
+            full_name = "BP_ThrowWeapon_FragGrenade_NPC_C /Mock/Weapon_"
+                .. tostring(address)
+            class_name = "BlueprintGeneratedClass "
+                .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/"
+                .. "BP_ThrowWeapon_FragGrenade_NPC."
+                .. "BP_ThrowWeapon_FragGrenade_NPC_C"
+        elseif weapon_type == 14 then
+            full_name = "BP_MultiGuidedMissileLauncher_NPC_C /Mock/Weapon_"
+                .. tostring(address)
+            class_name = "BlueprintGeneratedClass "
+                .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/"
+                .. "BP_MultiGuidedMissileLauncher_NPC."
+                .. "BP_MultiGuidedMissileLauncher_NPC_C"
+            if identity_mode == "missile_wrong_class" then
+                full_name = "BP_GuidedMissileLauncher_NPC_C /Mock/Weapon_"
+                    .. tostring(address)
+                class_name = "BlueprintGeneratedClass "
+                    .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/"
+                    .. "BP_GuidedMissileLauncher_NPC."
+                    .. "BP_GuidedMissileLauncher_NPC_C"
+            end
+        elseif weapon_type ~= 3 then
             full_name = "BP_Shotgun_NPC_C /Mock/Weapon_" .. tostring(address)
             class_name = "BlueprintGeneratedClass "
                 .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_Shotgun_NPC."
                 .. "BP_Shotgun_NPC_C"
         end
         local weapon = typed_object(full_name, class_name, { address = address })
+        weapon.IsOverrideTargetRayCastMaxDegree = false
+        weapon.OverrideTargetRayCastMaxDegree = 3.0
+        weapon.RecoilPitchTotalMax = 8.0
+        weapon.RecoilPowerRate = 1.0
+        weapon.RecoilYawRange = 4.0
         if identity_mode == "missing_full_name" then
             function weapon:GetFullName()
                 return nil
@@ -147,6 +210,9 @@ function MockUE4SS.new(options)
     shooter.bIsRequestPullTrigger = state.shooter_request_pull
     shooter.bIsHoldTrigger = state.shooter_hold
     shooter.bIsShootingHold = state.shooter_shooting_hold
+    shooter.CurrentBulletBlurRate = 1.0
+    shooter.IsUseBlurUpdate = true
+    shooter.RapidFireBlur = 1.0
     if weapon_settings.shooter_route ~= "missing" then
         function shooter:GetHasWeapon()
             if weapon_settings.shooter_route == "throws" then
@@ -187,12 +253,15 @@ function MockUE4SS.new(options)
     function generator:GenerateWeapn(weapon_type, default_equip)
         state.weapon_generation_requests = state.weapon_generation_requests + 1
         state.last_generated_weapon_type = weapon_type
+        state.generated_weapon_types[#state.generated_weapon_types + 1] =
+            weapon_type
         state.last_generated_default_equip = default_equip
         if weapon_settings.generation_throws == true then
             error("mock GenerateWeapn failure")
         end
         if weapon_settings.generate_immediately == true then
-            local generated_type = weapon_settings.generated_weapon_type or 3
+            local generated_type = weapon_settings.generated_weapon_type
+                or weapon_type
             local generated = make_weapon(
                 weapon_settings.generated_weapon_address or 9302,
                 generated_type,
@@ -286,14 +355,206 @@ function MockUE4SS.new(options)
     end
     local actor = make_actor(settings.actor_address or 9001)
 
-    local parameter = object()
+    local parameter = object({ address = 8201 })
+    function parameter:GetAddress()
+        return self.address
+    end
     function parameter:GetCharacterID()
         return character_id
     end
+    function parameter:GetLevel()
+        return active_skill_settings.level or 39
+    end
+    local equip_waza = object()
+    function equip_waza:GetArrayNum()
+        return #state.equip_waza
+    end
+    function equip_waza:ForEach(callback)
+        for index, value in ipairs(state.equip_waza) do
+            callback(index - 1, wrapped_parameter(value))
+        end
+    end
+    function parameter:GetEquipWaza()
+        if active_skill_settings.equip_waza_return == "lua_table" then
+            local values = {}
+            for index, value in ipairs(state.equip_waza) do
+                values[index] = value
+            end
+            return values
+        end
+        if active_skill_settings.equip_waza_return == "direct" then
+            return equip_waza
+        end
+        return wrapped_parameter(equip_waza)
+    end
+    local mastered_waza = object()
+    function mastered_waza:GetArrayNum()
+        return #state.mastered_waza
+    end
+    function mastered_waza:ForEach(callback)
+        for index, value in ipairs(state.mastered_waza) do
+            callback(index - 1, wrapped_parameter(value))
+        end
+    end
+    function parameter:GetMasteredWaza()
+        if active_skill_settings.mastered_waza_return == "lua_table" then
+            local values = {}
+            for index, value in ipairs(state.mastered_waza) do
+                values[index] = value
+            end
+            return values
+        end
+        if active_skill_settings.mastered_waza_return == "direct" then
+            return mastered_waza
+        end
+        return wrapped_parameter(mastered_waza)
+    end
+    setmetatable(mastered_waza, {
+        __newindex = function(_, index, value)
+            state.direct_mastered_waza_writes =
+                state.direct_mastered_waza_writes + 1
+            if index ~= #state.mastered_waza + 1 or value ~= 153 then
+                error("mock MasteredWaza append argument mismatch")
+            end
+            state.mastered_waza[index] =
+                active_skill_settings.master_write_observable ~= false
+                and value or 0
+        end,
+    })
+    parameter.SaveParameter = object({ MasteredWaza = mastered_waza })
+    function parameter:OnRep_SaveParameter()
+        state.on_rep_save_parameter_requests =
+            state.on_rep_save_parameter_requests + 1
+        if active_skill_settings.on_rep_throws == true then
+            error("mock OnRep_SaveParameter failure")
+        end
+    end
+    function parameter:AddEquipWaza(value)
+        state.add_equip_waza_requests = state.add_equip_waza_requests + 1
+        state.add_equip_waza_direct_requests =
+            state.add_equip_waza_direct_requests + 1
+        if active_skill_settings.add_throws == true then
+            error("mock AddEquipWaza failure")
+        end
+        if active_skill_settings.add_observable ~= false then
+            for _, equipped in ipairs(state.equip_waza) do
+                if equipped == value then
+                    return
+                end
+            end
+            state.equip_waza[#state.equip_waza + 1] = value
+        end
+    end
+
+    local active_skill_slots = object()
+    function active_skill_slots:GetWazaType(slot_index)
+        if slot_index == state.active_skill_slot_index then
+            return state.active_skill_waza
+        end
+        return 0
+    end
+    function active_skill_slots:RestartCoolTime(slot_index)
+        if active_skill_settings.cooldown_throws == true then
+            error("mock RestartCoolTime failure")
+        end
+        if slot_index == state.active_skill_slot_index then
+            state.active_skill_cooldown_restarts =
+                state.active_skill_cooldown_restarts + 1
+        end
+    end
+    function active_skill_slots:GetCoolTime(slot_index)
+        if active_skill_settings.cooldown_unobservable == true then
+            return 0
+        end
+        if slot_index == state.active_skill_slot_index
+            and state.active_skill_cooldown_restarts > 0
+        then
+            return 10
+        end
+        return 0
+    end
+    local zoe_combat_action = typed_object(
+        "PalAIActionCombatBase /Mock/ZoeCombat",
+        "Class /Script/Pal.PalAIActionCombatBase",
+        {}
+    )
+    zoe_combat_action.NextIsWaza = true
+    zoe_combat_action.NextWazaSlotIndex = state.active_skill_slot_index
+    zoe_combat_action.SelfActor = actor
+    zoe_combat_action.bInterruptSkill = false
+    zoe_combat_action.InterruptSkillSlotID = 0
+    function zoe_combat_action:GetSkillSlotRef()
+        return active_skill_slots
+    end
+    function zoe_combat_action:GetAddress()
+        return 8501
+    end
+
+    local native_action_before = typed_object(
+        "PalActionBase /Mock/NativeActionBefore",
+        "Class /Script/Pal.PalActionBase",
+        { address = 8502 }
+    )
+    function native_action_before:GetAddress()
+        return self.address
+    end
+    local current_native_action = native_action_before
+    local native_action_component = object({ address = 8503 })
+    function native_action_component:GetAddress()
+        return self.address
+    end
+    function native_action_component:GetCurrentAction()
+        return current_native_action
+    end
+    function native_action_component:CancelQueuedWazaActions_ToALL()
+        state.active_skill_native_cancel_requests =
+            state.active_skill_native_cancel_requests + 1
+        if active_skill_settings.native_queue_cancel_throws == true then
+            error("mock queued Waza cancellation failure")
+        end
+        if active_skill_settings.native_cancel_observable ~= false then
+            current_native_action = nil
+        end
+    end
+    function zoe_combat_action:InterruptAction(slot_index)
+        state.active_skill_native_interrupt_requests =
+            state.active_skill_native_interrupt_requests + 1
+        if active_skill_settings.native_cancel_throws == true then
+            error("mock native Waza interrupt failure")
+        end
+        if active_skill_settings.native_cancel_observable ~= false then
+            self.bInterruptSkill = true
+            self.InterruptSkillSlotID = slot_index
+        end
+    end
+    function zoe_combat_action:GetActionComponent()
+        return native_action_component
+    end
+    function zoe_combat_action:GetActorActionComponentRef()
+        return native_action_component
+    end
 
     local handle = object({ address = 8001 })
+    local instance_id = { mock_instance_id = "zoe" }
+    local secondary_instance_id = { mock_instance_id = "zoe_secondary" }
     function handle:GetAddress()
         return self.address
+    end
+    function handle:GetIndividualID()
+        return instance_id
+    end
+    local network_individual = object({ address = 8101 })
+    function network_individual:NotifyAddedMasteredWaza_ToAll(id, waza)
+        state.master_registration_requests =
+            state.master_registration_requests + 1
+        if active_skill_settings.master_registration_throws == true then
+            error("mock NotifyAddedMasteredWaza_ToAll failure")
+        end
+        if (id ~= instance_id and id ~= secondary_instance_id)
+            or waza ~= 153
+        then
+            error("mock mastered-waza registration argument mismatch")
+        end
     end
     function handle:TryGetIndividualParameter()
         return parameter
@@ -305,6 +566,67 @@ function MockUE4SS.new(options)
         return state.objects.actor
     end
 
+    local secondary_parameter = object({ address = 8202 })
+    function secondary_parameter:GetAddress()
+        return self.address
+    end
+    function secondary_parameter:GetCharacterID()
+        return character_id
+    end
+    function secondary_parameter:GetLevel()
+        return active_skill_settings.secondary_level or 40
+    end
+    local secondary_mastered_waza = object()
+    function secondary_mastered_waza:GetArrayNum()
+        return #state.secondary_mastered_waza
+    end
+    function secondary_mastered_waza:ForEach(callback)
+        for index, value in ipairs(state.secondary_mastered_waza) do
+            callback(index - 1, wrapped_parameter(value))
+        end
+    end
+    function secondary_parameter:GetMasteredWaza()
+        return wrapped_parameter(secondary_mastered_waza)
+    end
+    setmetatable(secondary_mastered_waza, {
+        __newindex = function(_, index, value)
+            state.direct_mastered_waza_writes =
+                state.direct_mastered_waza_writes + 1
+            if index ~= #state.secondary_mastered_waza + 1
+                or value ~= 153
+            then
+                error("mock secondary MasteredWaza append argument mismatch")
+            end
+            state.secondary_mastered_waza[index] = value
+        end,
+    })
+    secondary_parameter.SaveParameter = object({
+        MasteredWaza = secondary_mastered_waza,
+    })
+    local secondary_actor = make_actor(
+        active_skill_settings.secondary_actor_address or 9002
+    )
+    local secondary_default_active = active_skill_settings.secondary_active_flag
+    function secondary_actor:GetActiveActorFlag()
+        if secondary_default_active ~= nil then
+            return secondary_default_active
+        end
+        return state.active_flag
+    end
+    local secondary_handle = object({ address = 8003 })
+    function secondary_handle:GetAddress()
+        return self.address
+    end
+    function secondary_handle:GetIndividualID()
+        return secondary_instance_id
+    end
+    function secondary_handle:TryGetIndividualParameter()
+        return secondary_parameter
+    end
+    function secondary_handle:TryGetIndividualActor()
+        return secondary_actor
+    end
+
     local holder = object()
     function holder:GetOtomoIndividualHandle(slot_index)
         if slot_index == 0 and settings.party_zoe ~= false then
@@ -312,6 +634,9 @@ function MockUE4SS.new(options)
         end
         if slot_index == 1 then
             return state.active_party_handle
+        end
+        if slot_index == 2 and active_skill_settings.additional_party_zoe == true then
+            return secondary_handle
         end
         return nil
     end
@@ -329,6 +654,25 @@ function MockUE4SS.new(options)
             return holder
         end
         return nil
+    end
+    function controller:AddEquipWaza_ToServer(target_instance_id, value)
+        state.add_equip_waza_requests = state.add_equip_waza_requests + 1
+        state.add_equip_waza_server_requests =
+            state.add_equip_waza_server_requests + 1
+        if target_instance_id ~= instance_id then
+            error("mock Zoe instance ID mismatch")
+        end
+        if active_skill_settings.add_throws == true then
+            error("mock AddEquipWaza_ToServer failure")
+        end
+        if active_skill_settings.add_observable ~= false then
+            for _, equipped in ipairs(state.equip_waza) do
+                if equipped == value then
+                    return
+                end
+            end
+            state.equip_waza[#state.equip_waza + 1] = value
+        end
     end
 
     local invalid_controller = typed_object(
@@ -444,6 +788,9 @@ function MockUE4SS.new(options)
             return target_parameter
         end
         return nil
+    end
+    if active_skill_settings.selected_target ~= false then
+        zoe_combat_action.TargetActor = target
     end
 
     local utility = object()
@@ -632,6 +979,7 @@ function MockUE4SS.new(options)
         active_party_actor = active_party_actor,
         active_party_controller = active_controller,
         actor = actor,
+        secondary_actor = secondary_actor,
         controller = controller,
         generator = generator,
         handle = handle,
@@ -639,18 +987,109 @@ function MockUE4SS.new(options)
         invalid_controller = invalid_controller,
         pal_utility = utility,
         pal_utility_class = utility_class,
+        parameter = parameter,
         parameter_component = target_parameter,
         parameter_component_class = parameter_component_class,
         target = target,
         trainer = trainer,
         shooter = shooter,
         shooter_class = shooter_class,
+        secondary_actor = secondary_actor,
+        secondary_handle = secondary_handle,
+        secondary_parameter = secondary_parameter,
         weapon = initial_weapon,
+        zoe_combat_action = zoe_combat_action,
+        native_action_component = native_action_component,
         zoe_controller = zoe_controller,
     }
 
+    local non_zoe_character_id = object()
+    function non_zoe_character_id:ToString()
+        return "SheepBall"
+    end
+    local non_zoe_parameter = object({ address = 8203 })
+    function non_zoe_parameter:GetAddress()
+        return self.address
+    end
+    function non_zoe_parameter:GetCharacterID()
+        return non_zoe_character_id
+    end
+    state.objects.non_zoe_parameter = non_zoe_parameter
+
+    local function skill_swap_array(values, count_appends)
+        local storage = {}
+        for index, value in ipairs(values or {}) do
+            storage[index] = value
+        end
+        local array = object()
+        function array:GetArrayNum()
+            return #storage
+        end
+        function array:ForEach(callback)
+            for index, value in ipairs(storage) do
+                callback(index - 1, wrapped_parameter(value))
+            end
+        end
+        setmetatable(array, {
+            __newindex = function(_, index, value)
+                if index ~= #storage + 1 then
+                    error("mock skill-swap append index mismatch")
+                end
+                storage[index] = value
+                if count_appends == true then
+                    state.skill_swap_mastered_append_requests =
+                        state.skill_swap_mastered_append_requests + 1
+                end
+            end,
+        })
+        return array, storage
+    end
+
+    function state:invoke_skill_swap(
+        parameter_value,
+        mastered_values,
+        equipped_values
+    )
+        local mastered_array, mastered_storage = skill_swap_array(
+            mastered_values,
+            true
+        )
+        local equipped_array, equipped_storage = skill_swap_array(
+            equipped_values,
+            false
+        )
+        local swap_parameter = object({
+            Individual = parameter_value or self.objects.parameter,
+        })
+        local swap_widget = object()
+        function swap_widget:GetParam()
+            return swap_parameter
+        end
+        function swap_widget:Setup(mastered, equipped)
+            state.skill_swap_refresh_requests =
+                state.skill_swap_refresh_requests + 1
+            if mastered ~= mastered_array or equipped ~= equipped_array then
+                error("mock skill-swap refresh arguments mismatch")
+            end
+        end
+        self:invoke_hook(
+            "/Game/Pal/Blueprint/UI/UserInterface/MainMenu/Pal/"
+                .. "WBP_MainMenu_PalSkillSwap."
+                .. "WBP_MainMenu_PalSkillSwap_C:Setup",
+            "before",
+            swap_widget,
+            mastered_array,
+            equipped_array
+        )
+        return mastered_storage, equipped_storage
+    end
+
     function state:set_active_flag(value)
         self.active_flag = value
+    end
+
+    function state:set_skill_swap_boundary_loaded(value)
+        self.skill_swap_boundary_loaded = value == true
     end
 
     function state:set_actor_available(value)
@@ -668,7 +1107,17 @@ function MockUE4SS.new(options)
     function state:replace_actor(address)
         local replacement = make_actor(address)
         self.objects.actor = replacement
+        self.objects.zoe_combat_action.SelfActor = replacement
         return replacement
+    end
+
+    function state:set_active_skill_selection(waza, actor_value, is_waza)
+        self.active_skill_waza = waza or 153
+        self.objects.zoe_combat_action.NextIsWaza = is_waza ~= false
+        self.objects.zoe_combat_action.NextWazaSlotIndex =
+            self.active_skill_slot_index
+        self.objects.zoe_combat_action.SelfActor =
+            actor_value or self.objects.actor
     end
 
     function state:set_generator_weapon(
@@ -775,6 +1224,9 @@ function MockUE4SS.new(options)
         if state.world_ready and class_name == "PalPlayerCharacter" then
             return trainer
         end
+        if state.world_ready and class_name == "PalNetworkIndividualComponent" then
+            return network_individual
+        end
         return nil
     end
     function api.StaticFindObject(path)
@@ -790,6 +1242,18 @@ function MockUE4SS.new(options)
                 return nil
             end
             return object({ path = path })
+        end
+        if path == "/Script/Pal.PalAIActionCombatBase:StartNextAction_Event" then
+            return object({ path = path })
+        end
+        if path == "/Game/Pal/Blueprint/UI/UserInterface/MainMenu/Pal/"
+            .. "WBP_MainMenu_PalSkillSwap."
+            .. "WBP_MainMenu_PalSkillSwap_C:Setup"
+        then
+            if state.skill_swap_boundary_loaded == true then
+                return object({ path = path })
+            end
+            return nil
         end
         if path:find("BP_OtomoPalHolderComponent", 1, true) then
             return holder_class
@@ -849,10 +1313,21 @@ function MockUE4SS.new(options)
     end
 
     function state:current_action()
+        local selected_handle = nil
+        local selected_action = nil
         for action_handle, action in pairs(self.delayed) do
-            return action_handle, action
+            if selected_action == nil
+                or action.delay_ms < selected_action.delay_ms
+                or (
+                    action.delay_ms == selected_action.delay_ms
+                    and action_handle < selected_handle
+                )
+            then
+                selected_handle = action_handle
+                selected_action = action
+            end
         end
-        return nil, nil
+        return selected_handle, selected_action
     end
 
     function state:invoke(action_handle)
@@ -876,6 +1351,50 @@ function MockUE4SS.new(options)
         return callback(
             wrapped_parameter(receiver),
             table.unpack(wrapped, 1, arguments.n)
+        )
+    end
+
+    function state:invoke_active_skill(action_value)
+        local receiver = action_value or self.objects.zoe_combat_action
+        local hook_component = self.objects.native_action_component
+        if active_skill_settings.native_hook_component_unavailable == true then
+            hook_component = nil
+        end
+        self:invoke_hook(
+            "/Script/Pal.PalAIActionCombatBase:StartNextAction_Event",
+            "before",
+            receiver,
+            hook_component
+        )
+        self.active_skill_native_action_sequence =
+            self.active_skill_native_action_sequence + 1
+        local native_action = typed_object(
+            "PalActionBase /Mock/StardustArrow_"
+                .. tostring(self.active_skill_native_action_sequence),
+            "BlueprintGeneratedClass /Mock/BP_Action_StardustArrow_C",
+            { address = 8600 + self.active_skill_native_action_sequence }
+        )
+        function native_action:GetAddress()
+            return self.address
+        end
+        local interrupted = receiver.bInterruptSkill == true
+            and receiver.InterruptSkillSlotID == state.active_skill_slot_index
+        receiver.bInterruptSkill = false
+        if active_skill_settings.native_action_not_started == true
+            or interrupted
+        then
+            current_native_action = native_action_before
+        else
+            current_native_action = native_action
+        end
+        if active_skill_settings.native_post_hook_skipped == true then
+            return nil
+        end
+        return self:invoke_hook(
+            "/Script/Pal.PalAIActionCombatBase:StartNextAction_Event",
+            "after",
+            receiver,
+            hook_component
         )
     end
 

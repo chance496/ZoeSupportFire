@@ -1,17 +1,15 @@
 {
-  "ModName": "Zoe Tactical Support",
+  "ModName": "Zoe Tactical Support - P2 Missile and Dodge Counter",
   "PackageName": "ZoeSupportFire",
   "Thumbnail": "thumbnail.png",
-  "Version": "0.2.6",
+  "Version": "0.2.22",
   "DebugMode": false,
   "MinRevision": 82182,
   "Author": "chance",
   "Dependencies": [
-    "PalSchema",
     "UE4SSExperimentalPW"
   ],
   "Tags": [
-    "PalSchema",
     "UE4SS",
     "Gameplay"
   ],
@@ -20,18 +18,6 @@
       "Type": "Lua",
       "Targets": [
         "./Scripts"
-      ]
-    },
-    {
-      "Type": "PalSchema",
-      "Targets": [
-        "./PalSchema/"
-      ]
-    },
-    {
-      "Type": "Paks",
-      "Targets": [
-        "./Paks/"
       ]
     }
   ]

@@ -4,6 +4,7 @@ local API_NAMES = {
     "CancelDelayedAction",
     "ExecuteInGameThreadWithDelay",
     "FindFirstOf",
+    "LoadAsset",
     "RegisterConsoleCommandHandler",
     "RegisterHook",
     "StaticFindObject",

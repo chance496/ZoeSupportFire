@@ -1,7 +1,7 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
 local Bootstrap = require("zsf.bootstrap")
-local Mock = require("tests.mocks.integrated_weapon_runtime_mock")
+local Mock = require("tests.mocks.native_target_runtime_mock")
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -16,12 +16,11 @@ local function assert_true(value, message)
     end
 end
 
-local api, mock = Mock.new({ mode = "rocket", distance_m = 60 })
+local api, mock = Mock.new({ mode = "missile", distance_m = 60 })
 local environment = {}
 local stale_noops = 0
 local reloads = 100
 local root = nil
-
 for cycle = 1, reloads do
     local previous_callback = nil
     if mock.hooks[Mock.SHOT_PATH] ~= nil then
@@ -34,7 +33,7 @@ for cycle = 1, reloads do
     })
     assert_true(started.ok, "reload startup " .. tostring(cycle))
     root = started.value
-    assert_equal(root.hooks:count("hook"), 2, "integrated hook count")
+    assert_equal(root.hooks:count("hook"), 5, "integrated hook count")
     assert_equal(mock:count(mock.delayed), 1, "observer timer count")
     if previous_callback ~= nil then
         previous_callback({ get = function() return mock.objects.shooter end })
@@ -52,5 +51,6 @@ assert_equal(root:status().weapon_director_owner_count, 0, "final director owner
 io.write(
     "P2_INTEGRATED_TEARDOWN_RELOAD_TEST PASS reloads=", reloads,
     " stale_callback_noops=", stale_noops,
-    " final_hooks=0 final_timers=0 final_action_owner=0 final_director_owner=0\n"
+    " dodge_hook=true final_hooks=0 final_timers=0 ",
+    "final_action_owner=0 final_director_owner=0\n"
 )

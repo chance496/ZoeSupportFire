@@ -6,32 +6,34 @@ WeaponAction.__index = WeaponAction
 
 WeaponAction.STATES = {
     DORMANT = "DORMANT",
+    WAITING_FOR_CAN_SHOOT = "WAITING_FOR_CAN_SHOOT",
+    WAITING_FOR_NEXT_PULL = "WAITING_FOR_NEXT_PULL",
     WAITING_FOR_RELEASE = "WAITING_FOR_RELEASE",
     WAITING_FOR_SHOT = "WAITING_FOR_SHOT",
-    WAITING_FOR_DAMAGE = "WAITING_FOR_DAMAGE",
 }
 
 local OWNER = "WEAPON_ACTION"
 local HOOK_KEY = "p2_weapon_shot_boundary"
 local HOOK_PATH = "/Script/Pal.PalShooterComponent:OnShootBullet"
+local MAX_CAN_SHOOT_SAMPLES = 8
 local MAX_SHOT_SAMPLES = 8
-local MAX_DAMAGE_SAMPLES = 8
+local MISSILE_PULSE_INTERVAL_MS = 450
+local PULSE_KEY_PREFIX = "p2_missile_burst_pulse:"
 local ID = WeaponIdentity.STATUS
 
 local SUPPORTED = {
-    [ID.SHOTGUN] = true,
-    [ID.SNIPER_RIFLE] = true,
-    [ID.GRENADE] = true,
-    [ID.ROCKET_LAUNCHER] = true,
-}
-
-local EXPLOSIVE = {
-    [ID.GRENADE] = true,
-    [ID.ROCKET_LAUNCHER] = true,
+    [ID.MISSILE_LAUNCHER] = true,
 }
 
 local function exact_boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function valid_shot_count(value)
+    return type(value) == "number"
+        and value >= 1
+        and value <= 4
+        and value == math.floor(value)
 end
 
 function WeaponAction:stable_address(object, operation)
@@ -52,22 +54,30 @@ function WeaponAction:stable_address(object, operation)
     return Result.ok(first_text, "weapon_action_address_stable", operation)
 end
 
-function WeaponAction.new(root, ue, logger, hooks, damage_protection)
+function WeaponAction.new(root, ue, logger, hooks, actions)
     root.weapon_action = {
         action_id = nil,
         completed_actions = 0,
-        damage_events = 0,
+        last_terminal_action_id = nil,
+        last_terminal_shot_observed = false,
+        last_terminal_shots_observed = 0,
+        last_terminal_shots_required = 0,
         last_terminal = "NONE",
+        last_terminal_weapon = nil,
         owner = nil,
         owner_count = 0,
+        pulse_requests = 0,
         pull_requests = 0,
         release_requests = 0,
         shot_events = 0,
+        shots_observed = 0,
+        shots_required = 0,
         state = WeaponAction.STATES.DORMANT,
+        terminal_serial = 0,
         weapon = nil,
     }
     return setmetatable({
-        damage_protection = damage_protection,
+        actions = actions,
         hooks = hooks,
         logger = logger,
         record = nil,
@@ -105,7 +115,7 @@ function WeaponAction:start()
     self.logger:emit("INFO", "weapon_action_started", {
         boundary = HOOK_PATH,
         owner = OWNER,
-        supported = "SHOTGUN,SNIPER_RIFLE,GRENADE,ROCKET_LAUNCHER",
+        supported = "MISSILE_LAUNCHER",
     })
     return Result.ok(true, "weapon_action_started", "weapon_action_start")
 end
@@ -141,19 +151,28 @@ function WeaponAction:target_current(record)
     return current
 end
 
-function WeaponAction:validate_damage_record(record)
-    local current = self:core_current(record)
-    if not current.ok or record.shot_observed ~= true
-        or EXPLOSIVE[record.weapon] ~= true
-    then
-        return Result.err("stale_damage_action", "damage action is not current", "weapon_action_damage_validate")
-    end
-    return Result.ok(true, "damage_action_current", "weapon_action_damage_validate")
-end
-
 function WeaponAction:release(record, reason)
     if record == nil or record.released == true then
         return Result.ok(false, "weapon_action_already_released", "weapon_action_release")
+    end
+    if record.runtime_generation ~= self.root.runtime_generation
+        or record.actor_generation ~= self.root.actor_generation
+    then
+        record.released = true
+        return Result.ok(
+            false,
+            "stale_weapon_release_skipped",
+            "weapon_action_release"
+        )
+    end
+    local valid = self.ue:is_valid(record.shooter)
+    if not valid.ok then
+        record.released = true
+        return Result.ok(
+            false,
+            "invalid_weapon_release_skipped",
+            "weapon_action_release"
+        )
     end
     local released = self.ue:method(record.shooter, "ReleaseTrigger", nil)
     if not released.ok then
@@ -182,27 +201,175 @@ function WeaponAction:release(record, reason)
     return released
 end
 
+function WeaponAction:pull(record, reason)
+    local current = nil
+    if record.shots_observed == 0 then
+        current = self:target_current(record)
+    else
+        current = self:core_current(record)
+    end
+    if not current.ok then
+        return current
+    end
+    if record.shots_observed == 0 then
+        local can_shoot = self.ue:method(
+            record.shooter,
+            "CanShoot",
+            exact_boolean
+        )
+        if not can_shoot.ok then
+            return can_shoot
+        end
+        if can_shoot.value ~= true then
+            self.root.weapon_action.state =
+                WeaponAction.STATES.WAITING_FOR_CAN_SHOOT
+            return Result.ok(
+                false,
+                "weapon_action_waiting_for_can_shoot",
+                "weapon_action_pull"
+            )
+        end
+    end
+    record.awaiting_shot = true
+    record.released = false
+    self.root.weapon_action.state = WeaponAction.STATES.WAITING_FOR_SHOT
+    local requested_shot_number = record.shots_observed + 1
+    local pulled = self.ue:method(record.shooter, "PullTrigger", nil)
+    if pulled.ok then
+        self.root.weapon_action.pull_requests =
+            self.root.weapon_action.pull_requests + 1
+    else
+        record.awaiting_shot = false
+    end
+    self.logger:result(
+        pulled.ok and "INFO" or "ERROR",
+        "weapon_action_pull",
+        pulled,
+        {
+            action_id = record.action_id,
+            reason = reason or "unspecified",
+            shot_number = requested_shot_number,
+            shots_required = record.shots_required,
+            weapon = record.weapon,
+        }
+    )
+    if not pulled.ok then
+        return pulled
+    end
+    return Result.ok(
+        true,
+        "weapon_action_pull_dispatched",
+        "weapon_action_pull",
+        { dispatch = pulled }
+    )
+end
+
+function WeaponAction:schedule_next_pull(record)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    if self.actions == nil or type(self.actions.schedule) ~= "function" then
+        return Result.err(
+            "weapon_action_scheduler_unavailable",
+            "central async registry is unavailable",
+            "weapon_action_schedule_next_pull"
+        )
+    end
+    local key = PULSE_KEY_PREFIX .. tostring(record.action_id)
+    local token = {
+        action_id = record.action_id,
+        actor_generation = record.actor_generation,
+        runtime_generation = record.runtime_generation,
+    }
+    record.pulse_key = key
+    record.pulse_scheduled = true
+    self.root.weapon_action.state =
+        WeaponAction.STATES.WAITING_FOR_NEXT_PULL
+    local scheduled = self.actions:schedule(
+        key,
+        MISSILE_PULSE_INTERVAL_MS,
+        token,
+        function()
+            record.pulse_key = nil
+            record.pulse_scheduled = false
+            local callback_current = self:core_current(record)
+            if not callback_current.ok then
+                return Result.ok(
+                    false,
+                    callback_current.code,
+                    "weapon_action_pulse_noop"
+                )
+            end
+            if record.shots_observed >= record.shots_required then
+                return self:finish(
+                    "COMPLETED",
+                    "REQUIRED_SHOTS_OBSERVED"
+                )
+            end
+            self.root.weapon_action.pulse_requests =
+                self.root.weapon_action.pulse_requests + 1
+            local pulled = self:pull(record, "rapid_burst_pulse")
+            if not pulled.ok then
+                self:finish("FAILED", pulled.code)
+            end
+            return pulled
+        end
+    )
+    if not scheduled.ok then
+        record.pulse_key = nil
+        record.pulse_scheduled = false
+        return scheduled
+    end
+    self.logger:emit("INFO", "weapon_action_pulse_scheduled", {
+        action_id = record.action_id,
+        delay_ms = MISSILE_PULSE_INTERVAL_MS,
+        next_shot_number = record.shots_observed + 1,
+        shots_required = record.shots_required,
+        weapon = record.weapon,
+    })
+    return scheduled
+end
+
 function WeaponAction:finish(terminal, reason)
     local state = self.root.weapon_action
     local record = self.record
     if record == nil then
         return Result.ok(false, "weapon_action_not_active", "weapon_action_finish")
     end
-    local released = self:release(record, reason)
-    if not released.ok then
-        return released
+    if record.pulse_key ~= nil and self.actions ~= nil then
+        local cancelled = self.actions:cancel(
+            record.pulse_key,
+            reason or "weapon_action_finish"
+        )
+        if not cancelled.ok then
+            self.logger:result(
+                "ERROR",
+                "weapon_action_pulse_cancel_failed",
+                cancelled,
+                { action_id = record.action_id }
+            )
+        end
+        record.pulse_key = nil
+        record.pulse_scheduled = false
     end
-    local disarmed = self.damage_protection:disarm(reason)
+    local released = self:release(record, reason)
     if terminal == "COMPLETED" then
         state.completed_actions = state.completed_actions + 1
     end
+    state.terminal_serial = state.terminal_serial + 1
     state.last_terminal = terminal
+    state.last_terminal_action_id = record.action_id
+    state.last_terminal_shot_observed = record.shots_observed > 0
+    state.last_terminal_shots_observed = record.shots_observed
+    state.last_terminal_shots_required = record.shots_required
+    state.last_terminal_weapon = record.weapon
     self.logger:emit("INFO", "weapon_action_terminal", {
         action_id = record.action_id,
-        damage_events = record.damage_events,
         owner_count_after = 0,
         reason = reason,
-        shot_observed = record.shot_observed,
+        shots_observed = record.shots_observed,
+        shots_required = record.shots_required,
         terminal = terminal,
         weapon = record.weapon,
     })
@@ -211,8 +378,10 @@ function WeaponAction:finish(terminal, reason)
     state.owner_count = 0
     state.state = WeaponAction.STATES.DORMANT
     state.weapon = nil
+    state.shots_observed = 0
+    state.shots_required = 0
     self.record = nil
-    return Result.combine("weapon_action_finish", { released, disarmed })
+    return released
 end
 
 function WeaponAction:begin(context)
@@ -223,10 +392,12 @@ function WeaponAction:begin(context)
     if type(context) ~= "table"
         or SUPPORTED[context.weapon] ~= true
         or context.actor == nil
+        or type(context.actor_address) ~= "string"
         or context.shooter == nil
         or type(context.shooter_address) ~= "string"
         or type(context.target_address) ~= "string"
         or type(context.target_epoch) ~= "number"
+        or not valid_shot_count(context.shots_required)
     then
         return Result.err("weapon_action_context_invalid", "context is incomplete", "weapon_action_begin")
     end
@@ -240,14 +411,16 @@ function WeaponAction:begin(context)
         context.shooter,
         "weapon_action_shooter_address"
     )
-    local can_shoot = self.ue:method(context.shooter, "CanShoot", exact_boolean)
     if not actor_valid.ok or not shooter_valid.ok
         or not actor_address.ok or not shooter_address.ok
         or actor_address.value ~= tostring(context.actor_address)
         or shooter_address.value ~= context.shooter_address
-        or not can_shoot.ok or can_shoot.value ~= true
     then
-        return Result.err("weapon_action_capability_blocked", "actor, shooter, or CanShoot evidence failed", "weapon_action_begin")
+        return Result.err(
+            "weapon_action_capability_blocked",
+            "actor or shooter evidence failed",
+            "weapon_action_begin"
+        )
     end
     local action_id = self.root:next_action_id()
     local record = {
@@ -255,14 +428,18 @@ function WeaponAction:begin(context)
         actor_generation = self.root.actor_generation,
         attacker = context.actor,
         attacker_address = actor_address.value,
-        damage_events = 0,
-        damage_samples = 0,
-        released = false,
+        awaiting_shot = false,
+        can_shoot_samples = 0,
+        pulse_key = nil,
+        pulse_scheduled = false,
+        released = true,
+        release_samples = 0,
         runtime_generation = self.root.runtime_generation,
         shooter = context.shooter,
         shooter_address = shooter_address.value,
-        shot_observed = false,
         shot_samples = 0,
+        shots_observed = 0,
+        shots_required = context.shots_required,
         target_address = context.target_address,
         target_epoch = context.target_epoch,
         weapon = context.weapon,
@@ -271,26 +448,22 @@ function WeaponAction:begin(context)
     state.action_id = action_id
     state.owner = OWNER
     state.owner_count = 1
-    state.state = WeaponAction.STATES.WAITING_FOR_SHOT
+    state.state = WeaponAction.STATES.WAITING_FOR_CAN_SHOOT
     state.weapon = context.weapon
-    if EXPLOSIVE[context.weapon] == true then
-        local armed = self.damage_protection:arm(record)
-        if not armed.ok then
-            self:finish("BLOCKED", armed.code)
-            return armed
-        end
-    end
-    state.pull_requests = state.pull_requests + 1
-    local pulled = self.ue:method(context.shooter, "PullTrigger", nil)
-    self.logger:result(
-        pulled.ok and "INFO" or "ERROR",
-        "weapon_action_pull",
-        pulled,
-        { action_id = action_id, weapon = context.weapon }
-    )
+    state.shots_observed = 0
+    state.shots_required = context.shots_required
+    local pulled = self:pull(record, "initial_shot")
     if not pulled.ok then
         self:finish("FAILED", pulled.code)
         return pulled
+    end
+    if pulled.value ~= true then
+        return Result.ok(
+            action_id,
+            "weapon_action_waiting_for_can_shoot",
+            "weapon_action_begin",
+            { dispatch = pulled }
+        )
     end
     return Result.ok(action_id, "weapon_action_dispatched", "weapon_action_begin")
 end
@@ -300,7 +473,7 @@ function WeaponAction:on_shot(shooter_param)
     if record == nil then
         return nil
     end
-    local current = self:target_current(record)
+    local current = self:core_current(record)
     local shooter = self.ue:unwrap_once(shooter_param)
     if not current.ok or not shooter.ok then
         return nil
@@ -314,45 +487,54 @@ function WeaponAction:on_shot(shooter_param)
     then
         return nil
     end
-    if record.shot_observed == true then
+    if record.awaiting_shot ~= true then
         self.logger:emit("DEBUG", "weapon_action_duplicate_shot_noop", {
             action_id = record.action_id,
         })
         return nil
     end
-    record.shot_observed = true
+    record.shots_observed = record.shots_observed + 1
+    record.shot_samples = 0
     local state = self.root.weapon_action
     state.shot_events = state.shot_events + 1
+    state.shots_observed = record.shots_observed
     self.logger:emit("INFO", "weapon_action_shot_observed", {
         action_id = record.action_id,
+        shots_observed = record.shots_observed,
+        shots_required = record.shots_required,
         weapon = record.weapon,
     })
-    local released = self:release(record, "shot_observed")
-    if not released.ok then
-        state.state = WeaponAction.STATES.WAITING_FOR_RELEASE
-        return nil
+    if record.shots_observed == 1
+        and self.root.combat_observer ~= nil
+    then
+        local released_target =
+            self.root.combat_observer:release_native_target_evidence(
+                "MISSILE_FIRST_SHOT_OBSERVED"
+            )
+        if not released_target.ok then
+            self.logger:result(
+                "ERROR",
+                "native_target_evidence_release_failed",
+                released_target,
+                { action_id = record.action_id }
+            )
+        end
     end
-    if EXPLOSIVE[record.weapon] == true then
-        state.state = WeaponAction.STATES.WAITING_FOR_DAMAGE
+    if record.shots_observed >= record.shots_required then
+        self:finish("COMPLETED", "REQUIRED_SHOTS_OBSERVED")
     else
-        self:finish("COMPLETED", "SHOT_OBSERVED")
+        record.awaiting_shot = false
+        local released = self:release(record, "rapid_burst_between_shots")
+        if not released.ok then
+            self:finish("FAILED", released.code)
+            return nil
+        end
+        local scheduled = self:schedule_next_pull(record)
+        if not scheduled.ok then
+            self:finish("FAILED", scheduled.code)
+        end
     end
     return nil
-end
-
-function WeaponAction:record_damage_event(record, disposition, protected)
-    local current = self:validate_damage_record(record)
-    if not current.ok then
-        return current
-    end
-    record.damage_events = record.damage_events + 1
-    record.damage_samples = 0
-    self.root.weapon_action.damage_events =
-        self.root.weapon_action.damage_events + 1
-    return Result.ok({
-        disposition = disposition,
-        protected = protected,
-    }, "weapon_action_damage_observed", "weapon_action_damage")
 end
 
 function WeaponAction:observe()
@@ -369,37 +551,52 @@ function WeaponAction:observe()
     if not actor_valid.ok or not shooter_valid.ok then
         return self:finish("CANCELLED", "ACTION_OBJECT_INVALID")
     end
-    if record.shot_observed ~= true then
-        local target = self:target_current(record)
-        if not target.ok then
-            return self:finish("CANCELLED", target.code)
+    if record.released ~= true and record.awaiting_shot ~= true then
+        record.release_samples = record.release_samples + 1
+        local released = self:release(record, "release_recovery")
+        if not released.ok then
+            self.root.weapon_action.state =
+                WeaponAction.STATES.WAITING_FOR_RELEASE
+            if record.release_samples >= MAX_SHOT_SAMPLES then
+                return self:finish("FAILED", "RELEASE_NOT_VERIFIED")
+            end
+            return released
         end
+    end
+    if record.shots_observed >= record.shots_required then
+        return self:finish("COMPLETED", "REQUIRED_SHOTS_OBSERVED")
+    end
+    if record.pulse_scheduled == true then
+        return Result.ok(
+            false,
+            "weapon_action_waiting_for_next_pull",
+            "weapon_action_observe"
+        )
+    end
+    if record.awaiting_shot == true then
         record.shot_samples = record.shot_samples + 1
         if record.shot_samples >= MAX_SHOT_SAMPLES then
             return self:finish("TIMED_OUT", "SHOT_NOT_OBSERVED")
         end
         return Result.ok(false, "weapon_action_waiting_for_shot", "weapon_action_observe")
     end
-    if record.released ~= true then
-        local released = self:release(record, "release_recovery")
-        if not released.ok then
-            self.root.weapon_action.state =
-                WeaponAction.STATES.WAITING_FOR_RELEASE
-            return released
-        end
-        if EXPLOSIVE[record.weapon] ~= true then
-            return self:finish("COMPLETED", "SHOT_OBSERVED_RELEASE_RECOVERED")
-        end
-        self.root.weapon_action.state = WeaponAction.STATES.WAITING_FOR_DAMAGE
+    if record.shots_observed > 0 then
+        return self:finish("FAILED", "BURST_PULSE_MISSING")
     end
-    record.damage_samples = record.damage_samples + 1
-    if record.damage_events > 0 and record.damage_samples >= 1 then
-        return self:finish("COMPLETED", "SHOT_AND_DAMAGE_BOUNDARY_OBSERVED")
+    record.can_shoot_samples = record.can_shoot_samples + 1
+    local pulled = self:pull(record, "next_shot")
+    if not pulled.ok then
+        self:finish("FAILED", pulled.code)
+        return pulled
     end
-    if record.damage_samples >= MAX_DAMAGE_SAMPLES then
-        return self:finish("COMPLETED", "SHOT_OBSERVED_DAMAGE_WINDOW_EXPIRED")
+    if pulled.value == true then
+        record.can_shoot_samples = 0
+        return pulled
     end
-    return Result.ok(false, "weapon_action_waiting_for_damage", "weapon_action_observe")
+    if record.can_shoot_samples >= MAX_CAN_SHOOT_SAMPLES then
+        return self:finish("TIMED_OUT", "CAN_SHOOT_NOT_OBSERVED")
+    end
+    return pulled
 end
 
 function WeaponAction:cancel(reason)
@@ -420,8 +617,9 @@ function WeaponAction:clear(reason)
 end
 
 WeaponAction.HOOK_PATH = HOOK_PATH
-WeaponAction.MAX_DAMAGE_SAMPLES = MAX_DAMAGE_SAMPLES
+WeaponAction.MAX_CAN_SHOOT_SAMPLES = MAX_CAN_SHOOT_SAMPLES
 WeaponAction.MAX_SHOT_SAMPLES = MAX_SHOT_SAMPLES
+WeaponAction.MISSILE_PULSE_INTERVAL_MS = MISSILE_PULSE_INTERVAL_MS
 WeaponAction.OWNER = OWNER
 
 return WeaponAction

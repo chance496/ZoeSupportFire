@@ -9,6 +9,7 @@ local DEFINITIONS = {
     { key = "hooks", required = false, names = {
         "RegisterHook", "UnregisterHook",
     } },
+    { key = "asset_loading", required = false, names = { "LoadAsset" } },
     { key = "console_commands", required = false, names = {
         "RegisterConsoleCommandHandler", "UnregisterConsoleCommandHandler",
     } },

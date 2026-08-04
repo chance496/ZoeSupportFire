@@ -43,7 +43,7 @@ local function new_root(generation, logger)
             weapon_generation_enabled = false,
             weapon_director_enabled = false,
             weapon_action_enabled = false,
-            explosive_damage_protection_enabled = false,
+            dodge_counter_enabled = false,
             weapon_preparation_enabled = false,
             weapon_preparation_policy = "DISABLED",
         },
@@ -137,11 +137,11 @@ local function new_root(generation, logger)
 
         self.features.gameplay_enabled = preparation_enabled
         self.features.gameplay_scope = director_enabled
-            and "P2_INTEGRATED_WEAPON_DIRECTOR"
+            and "P2_AUTOMATIC_ASSAULT_MISSILE"
             or (preparation_enabled
                 and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
         self.features.runtime_mode = director_enabled
-            and "P2_MULTI_WEAPON_DIRECTOR"
+            and "P2_AUTOMATIC_ASSAULT_MISSILE"
             or (preparation_enabled
                 and "P1B_WEAPON_PREPARATION_ONLY"
                 or "P1A_TARGET_OBSERVATION_ONLY")
@@ -150,7 +150,7 @@ local function new_root(generation, logger)
         self.features.weapon_control_enabled = director_enabled
         self.features.weapon_director_enabled = director_enabled
         self.features.weapon_action_enabled = director_enabled
-        self.features.explosive_damage_protection_enabled = director_enabled
+        self.features.dodge_counter_enabled = director_enabled
         self.features.weapon_equip_enabled = preparation_enabled
         self.features.weapon_generation_enabled = preparation_enabled
         self.features.weapon_fire_enabled = director_enabled
@@ -178,11 +178,11 @@ local function new_root(generation, logger)
         self.hooks = bound.hooks
         self.observer = bound.observer
         self.combat_observer = bound.combat_observer
+        self.native_target_observer = bound.native_target_observer
         self.weapon_preparation = bound.weapon_preparation
         self.weapon_director_service = bound.weapon_director
         self.weapon_action_service = bound.weapon_action
-        self.explosive_damage_protection_service =
-            bound.explosive_damage_protection
+        self.dodge_counter_service = bound.dodge_counter
         self.observation_interval_ms = bound.observation_interval_ms or 1000
         self.observation_key = bound.observation_key or "zoe_party_observer"
         return Result.ok(true, "services_bound", "runtime_bind")
@@ -190,12 +190,16 @@ local function new_root(generation, logger)
 
     function root:start_services()
         local results = { self.combat_observer:start() }
+        if self.features.weapon_director_enabled == true
+            and self.native_target_observer ~= nil
+        then
+            results[#results + 1] = self.native_target_observer:start()
+        end
         if self.features.weapon_preparation_enabled == true then
             results[#results + 1] = self.weapon_preparation:start()
         end
-        if self.features.explosive_damage_protection_enabled == true then
-            results[#results + 1] =
-                self.explosive_damage_protection_service:start()
+        if self.features.dodge_counter_enabled == true then
+            results[#results + 1] = self.dodge_counter_service:start()
         end
         if self.features.weapon_action_enabled == true then
             results[#results + 1] = self.weapon_action_service:start()
@@ -213,6 +217,23 @@ local function new_root(generation, logger)
         end
         local context = type(scan_result.value) == "table"
             and scan_result.value or nil
+        local native_target_result = Result.ok(
+            false,
+            "native_target_observer_disabled",
+            "observer_tick"
+        )
+        if self.features.weapon_director_enabled == true
+            and self.native_target_observer ~= nil
+        then
+            native_target_result = self.native_target_observer:observe(context)
+            if not native_target_result.ok then
+                self.logger:result(
+                    "ERROR",
+                    "native_target_observer_tick_failed",
+                    native_target_result
+                )
+            end
+        end
         local combat_result = self.combat_observer:observe(context, token)
         if not combat_result.ok then
             self.logger:result(
@@ -227,7 +248,16 @@ local function new_root(generation, logger)
             "weapon_preparation_disabled",
             "observer_tick"
         )
-        if self.features.weapon_director_enabled == true then
+        if self.features.weapon_director_enabled == true
+            and self.dodge_counter
+            and self.dodge_counter.owner_count == 1
+        then
+            weapon_result = Result.ok(
+                false,
+                "dodge_counter_owns_movement",
+                "observer_tick"
+            )
+        elseif self.features.weapon_director_enabled == true then
             local current =
                 self.weapon_director_service:validate_callback_token(token)
             if current.ok then
@@ -275,6 +305,7 @@ local function new_root(generation, logger)
         end
         return Result.combine("observer_tick", {
             scan_result,
+            native_target_result,
             combat_result,
             weapon_result,
             schedule_result,
@@ -310,17 +341,21 @@ local function new_root(generation, logger)
         if self.active ~= true then
             return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
         end
-        local results = { self.actions:clear("reset") }
+        local results = {}
+        if self.dodge_counter_service then
+            results[#results + 1] = self.dodge_counter_service:clear("reset")
+        end
+        results[#results + 1] = self.actions:clear("reset")
+        if self.native_target_observer then
+            results[#results + 1] =
+                self.native_target_observer:clear("reset")
+        end
         if self.weapon_director_service then
             results[#results + 1] =
                 self.weapon_director_service:clear("reset")
         end
         if self.weapon_action_service then
             results[#results + 1] = self.weapon_action_service:clear("reset")
-        end
-        if self.explosive_damage_protection_service then
-            results[#results + 1] =
-                self.explosive_damage_protection_service:clear("reset")
         end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear("reset")
@@ -369,17 +404,23 @@ local function new_root(generation, logger)
                     and self.weapon.unexpected_gameplay_mutation_count or 0),
             gameplay_scope = self.features.gameplay_scope,
             firing_enabled = self.features.firing_enabled,
-            explosive_damage_protection_enabled =
-                self.features.explosive_damage_protection_enabled,
-            explosive_damage_protection_armed =
-                self.explosive_damage_protection
-                and self.explosive_damage_protection.armed == true,
-            explosive_damage_protected_event_count =
-                self.explosive_damage_protection
-                and self.explosive_damage_protection.protected_event_count or 0,
-            explosive_damage_hostile_passthrough_count =
-                self.explosive_damage_protection
-                and self.explosive_damage_protection.hostile_passthrough_count or 0,
+            dodge_counter_enabled = self.features.dodge_counter_enabled,
+            dodge_counter_action_id = self.dodge_counter
+                and self.dodge_counter.action_id or "none",
+            dodge_counter_damage_ignored = self.dodge_counter
+                and self.dodge_counter.damage_ignored or 0,
+            dodge_counter_grenade_failures = self.dodge_counter
+                and self.dodge_counter.grenade_failures or 0,
+            dodge_counter_grenades_spawned = self.dodge_counter
+                and self.dodge_counter.grenades_spawned or 0,
+            dodge_counter_last_terminal = self.dodge_counter
+                and self.dodge_counter.last_terminal or "UNAVAILABLE",
+            dodge_counter_owner_count = self.dodge_counter
+                and self.dodge_counter.owner_count or 0,
+            dodge_counter_rolls_started = self.dodge_counter
+                and self.dodge_counter.rolls_started or 0,
+            dodge_counter_state = self.dodge_counter
+                and self.dodge_counter.state or "UNAVAILABLE",
             helicopter_enabled = self.features.helicopter_enabled,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
@@ -431,10 +472,20 @@ local function new_root(generation, logger)
                 and self.weapon_action.last_terminal or "UNAVAILABLE",
             discharge_pull_requests = self.weapon_action
                 and self.weapon_action.pull_requests or 0,
+            discharge_pulse_requests = self.weapon_action
+                and self.weapon_action.pulse_requests or 0,
             discharge_release_requests = self.weapon_action
                 and self.weapon_action.release_requests or 0,
             discharge_shot_events = self.weapon_action
                 and self.weapon_action.shot_events or 0,
+            discharge_shots_observed = self.weapon_action
+                and self.weapon_action.shots_observed or 0,
+            discharge_shots_required = self.weapon_action
+                and self.weapon_action.shots_required or 0,
+            discharge_last_terminal_shots_observed = self.weapon_action
+                and self.weapon_action.last_terminal_shots_observed or 0,
+            discharge_last_terminal_shots_required = self.weapon_action
+                and self.weapon_action.last_terminal_shots_required or 0,
             weapon_address = self.weapon
                 and self.weapon.weapon_address or "none",
             weapon_change_requests = self.weapon
@@ -445,6 +496,12 @@ local function new_root(generation, logger)
             weapon_director_enabled = self.features.weapon_director_enabled,
             weapon_director_last_terminal = self.weapon_director
                 and self.weapon_director.last_terminal or "UNAVAILABLE",
+            weapon_director_grenade_cooldown_seconds = self.weapon_director
+                and self.weapon_director.grenade_cooldown_remaining_seconds
+                or 0,
+            weapon_director_missile_cooldown_seconds = self.weapon_director
+                and self.weapon_director.missile_cooldown_remaining_seconds
+                or 0,
             weapon_director_owner = self.weapon_director
                 and self.weapon_director.owner or "none",
             weapon_director_owner_count = self.weapon_director
@@ -484,8 +541,12 @@ local function new_root(generation, logger)
         end
 
         self.active = false
-        self:advance_actor_generation()
         local results = {}
+        if self.dodge_counter_service then
+            results[#results + 1] = self.dodge_counter_service:clear(
+                reason or "teardown"
+            )
+        end
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
         end
@@ -498,14 +559,13 @@ local function new_root(generation, logger)
                 reason or "teardown"
             )
         end
-        if self.explosive_damage_protection_service then
-            results[#results + 1] =
-                self.explosive_damage_protection_service:clear(
-                    reason or "teardown"
-                )
-        end
         if self.weapon_preparation then
             results[#results + 1] = self.weapon_preparation:clear(
+                reason or "teardown"
+            )
+        end
+        if self.native_target_observer then
+            results[#results + 1] = self.native_target_observer:clear(
                 reason or "teardown"
             )
         end
@@ -520,6 +580,7 @@ local function new_root(generation, logger)
         if self.hooks then
             results[#results + 1] = self.hooks:clear(reason or "teardown")
         end
+        self:advance_actor_generation()
         self.teardown_complete = true
 
         local combined = Result.combine("runtime_teardown", results)

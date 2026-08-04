@@ -339,7 +339,9 @@ function ZoeObserver:read_zoe_handle(handle, slot_index)
         active_flag = active_flag,
         actor = actor_reference,
         actor_address = actor_address,
+        handle = handle,
         handle_address = key,
+        parameter = parameter.value,
         slot = slot_index,
     }
 end
@@ -363,12 +365,38 @@ function ZoeObserver:commit_observation(seen)
         end
     end
 
-    local keys = {}
-    for key in pairs(seen) do
-        keys[#keys + 1] = key
+    local candidates = {}
+    for _, observation in pairs(seen) do
+        candidates[#candidates + 1] = observation
     end
-    table.sort(keys)
-    local primary = keys[1] and seen[keys[1]] or nil
+    table.sort(candidates, function(left, right)
+        if left.slot == right.slot then
+            return left.handle_address < right.handle_address
+        end
+        return left.slot < right.slot
+    end)
+
+    local primary = nil
+    for _, observation in ipairs(candidates) do
+        if observation.active_flag == true then
+            primary = observation
+            break
+        end
+    end
+    if primary == nil and self.root.zoe.primary_handle ~= nil then
+        for _, observation in ipairs(candidates) do
+            if observation.handle_address == self.root.zoe.primary_handle then
+                primary = observation
+                break
+            end
+        end
+    end
+    primary = primary or candidates[1]
+
+    local keys = {}
+    for _, observation in ipairs(candidates) do
+        keys[#keys + 1] = observation.handle_address
+    end
     local primary_handle = primary and primary.handle_address or nil
     local actor_address = primary and primary.actor_address or nil
     local handle_changed = self.root.zoe.primary_handle ~= primary_handle
@@ -535,12 +563,26 @@ function ZoeObserver:scan()
         end
     end
     local primary = self:commit_observation(seen)
+    local candidates = {}
+    for _, observation in pairs(seen) do
+        candidates[#candidates + 1] = observation
+    end
+    table.sort(candidates, function(left, right)
+        if left.slot == right.slot then
+            return left.handle_address < right.handle_address
+        end
+        return left.slot < right.slot
+    end)
     return Result.ok(
         {
             controller = controller.value,
             holder = holder.value,
             trainer = trainer.value,
             zoe_actor = primary and primary.actor or nil,
+            zoe_candidates = candidates,
+            zoe_handle = primary and primary.handle or nil,
+            zoe_parameter = primary and primary.parameter or nil,
+            zoe_primary_handle = primary and primary.handle_address or nil,
         },
         "observation_complete",
         "zoe_observer_scan"

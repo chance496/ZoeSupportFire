@@ -11,35 +11,18 @@ local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 local MAX_WAIT_SAMPLES = 5
 
 WeaponPreparation.REQUESTS = {
-    GRENADE = {
-        identity = "EPalWeaponType::ThrowObject(1)",
-        key = "GRENADE",
-        status = ID.GRENADE,
-        weapon_type = 1,
-    },
     ASSAULT_RIFLE = {
         identity = "EPalWeaponType::AssaultRifle(3)",
         key = "ASSAULT_RIFLE",
         status = ID.ASSAULT_RIFLE,
         weapon_type = 3,
     },
-    SHOTGUN = {
-        identity = "EPalWeaponType::Shotgun(4)",
-        key = "SHOTGUN",
-        status = ID.SHOTGUN,
-        weapon_type = 4,
-    },
-    SNIPER_RIFLE = {
-        identity = "EPalWeaponType::SniperRifle(5)",
-        key = "SNIPER_RIFLE",
-        status = ID.SNIPER_RIFLE,
-        weapon_type = 5,
-    },
-    ROCKET_LAUNCHER = {
-        identity = "EPalWeaponType::RocketLauncher(6)",
-        key = "ROCKET_LAUNCHER",
-        status = ID.ROCKET_LAUNCHER,
-        weapon_type = 6,
+    MISSILE_LAUNCHER = {
+        expected_class_fragment = "BP_MultiGuidedMissileLauncher_NPC",
+        identity = "EPalWeaponType::MissileLauncher(14)",
+        key = "MISSILE_LAUNCHER",
+        status = ID.MISSILE_LAUNCHER,
+        weapon_type = 14,
     },
 }
 
@@ -61,10 +44,14 @@ end
 
 local function request_or_default(request)
     local selected = request or WeaponPreparation.REQUESTS.ASSAULT_RIFLE
-    if type(selected) ~= "table"
+    if (selected ~= WeaponPreparation.REQUESTS.ASSAULT_RIFLE
+            and selected ~= WeaponPreparation.REQUESTS.MISSILE_LAUNCHER)
+        or type(selected) ~= "table"
         or type(selected.weapon_type) ~= "number"
         or type(selected.status) ~= "string"
         or type(selected.identity) ~= "string"
+        or (selected.expected_class_fragment ~= nil
+            and type(selected.expected_class_fragment) ~= "string")
     then
         return nil
     end
@@ -95,7 +82,7 @@ end
 function WeaponPreparation:start()
     self.active = true
     self.logger:emit("INFO", "weapon_preparation_started", {
-        approved_weapon_types = "1,3,4,5,6",
+        approved_weapon_types = "3,14",
         exact_identity_route = "PalWeaponBase.WeaponType",
         generator_reference_route = "PalNPCWeaponGenerator.WeaponActorBP",
         shooter_reference_route = "PalShooterComponent.GetHasWeapon",
@@ -704,6 +691,7 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
         tostring(generator_ref.address),
         tostring(shooter_ref.address),
         tostring(identity.identity),
+        tostring(identity.full_name),
         tostring(weapon.requested_weapon_type),
     }, "|")
     if weapon.state == S.READY then
@@ -849,7 +837,13 @@ function WeaponPreparation:inspect()
     weapon.weapon_address = generator_ref.address
     weapon.expected_weapon_address = generator_ref.address
     local identity = generator_ref.identity
-    if identity.status ~= weapon.requested_status then
+    local expected_class = weapon.expected_class_fragment
+    local exact_class = expected_class == nil
+        or (type(identity.full_name) == "string"
+            and identity.full_name:find(expected_class, 1, true) ~= nil)
+        or (type(identity.class) == "string"
+            and identity.class:find(expected_class, 1, true) ~= nil)
+    if identity.status ~= weapon.requested_status or not exact_class then
         self:reset_verification()
         if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
             return self.state:fail(
@@ -864,6 +858,9 @@ function WeaponPreparation:inspect()
         end
         if weapon.preexisting_weapon_address == generator_ref.address then
             return self:wait_or_fail("WEAPON_ACTOR_NOT_OBSERVED")
+        end
+        if identity.status == weapon.requested_status and not exact_class then
+            return self.state:fail("GENERATED_WEAPON_WRONG_CLASS")
         end
         if identity.status ~= ID.UNKNOWN then
             return self.state:fail("GENERATED_WEAPON_WRONG_TYPE")

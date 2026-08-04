@@ -1,66 +1,54 @@
-ZoeSupportFire 0.2.6 - P1C0 네이티브 트리거 소유권 감사 후보 (실게임 검증 전)
+ZoeSupportFire 0.2.22 - P2 미사일 AI·피격 회피 반격
 
-현재 범위
-- P0 로딩·수명주기 기반, P1A 안전 타깃 관찰, P1B 정확한 돌격소총 준비는 실게임 검증까지 완료되었습니다.
-- P1C0는 조이의 기존 네이티브 AI가 호출하는 트리거·탄환 경로와 발사 중단 상태를 관찰만 합니다.
-- 런타임 계약은 runtime_mode=P1C0_TRIGGER_OWNERSHIP_AUDIT, gameplay_scope=OBSERVATION_ONLY입니다.
-- P1B에서 실게임으로 확인한 기존 돌격소총만 ADOPTED_EXISTING으로 채택합니다. P1C0 정책은 ADOPT_EXISTING_ONLY이며 생성·교체·장착을 요청하지 않습니다.
-- 관찰 후보는 PullTrigger, ReleaseTrigger, SetShootingHold, OnShootBullet, ShootOneBullet의 정확한 반영 UFunction 경로입니다.
-- 실제 에피소드는 확인된 조이 shooter/weapon 주소, P1A ALLOW 타깃, 네이티브 트리거 진입, countable shot 경로가 모두 대응할 때만 시작합니다.
-- 중단은 같은 shooter의 bIsShooting, bIsRequestPullTrigger, bIsHoldTrigger, bIsShootingHold가 모두 strict false인 표본 2회를 연속 확인해야 확정합니다.
-- 필요한 실게임 증거는 살아 있던 타깃의 사망 중단 1회와, 살아 있는 두 번째 타깃을 둔 조이 회수 중단 1회입니다.
-- 정확한 훅 또는 발사 횟수 경로가 없거나 증거가 모순되면 우회 제어를 추가하지 않고 UNKNOWN/BOUNDARY로 종료합니다.
+기능
+- 조이의 소환·회수와 검증된 적 대상 상태를 추적합니다.
+- 조이 기본 전투 AI가 돌격소총과 다연장 유도 미사일 발사기 두 종류만 사용합니다.
+- 조이 동행 AI의 일반 표적 탐색과 공격 명령 경계를 관찰해 미사일을 전투 첫 공격으로 연결합니다.
+- 안전한 적 표적이 처음 확인되면 미사일을 첫 공격으로 선택합니다.
+- 공격 명령 직후 조이의 돌격소총 방아쇠를 관측 가능한 방식으로 놓고 같은 프레임에 미사일 전환을 선점합니다.
+- EPalWeaponType::MissileLauncher(14)가 실제 BP_MultiGuidedMissileLauncher_NPC로 생성되었는지 확인합니다.
+- 공격 명령 전처리에서 검증된 적 대상을 확인하면 거리·궤적·발사 경로 보조 게이트 없이 즉시 미사일 전환을 예약합니다.
+- 첫 발이 관측된 뒤에는 표적을 다시 검사하지 않고 0.45초 간격으로 총 4발을 빠르게 발사합니다.
+- 첫 미사일이 관측되거나 최초 표적이 무효화되면 훅에서 받은 표적 참조를 즉시 버리되, 이미 시작한 4연사는 중단하지 않습니다.
+- 미사일 행동을 예약한 시점부터 10초 쿨다운을 적용합니다.
+- 미사일 4연사 뒤에는 돌격소총으로 복귀하고, 쿨다운이 끝나면 안전 조건을 다시 확인해 미사일을 반복합니다.
+- 돌격소총의 발사와 정확도는 Palworld 기본 AI에 맡기며 반동·탄퍼짐 값을 수정하지 않습니다.
+- 수류탄·샷건·저격소총을 일반 무기로 선택하거나 장착하지 않습니다.
+- 조이가 피격될 때마다 50% 확률을 판정하고, 성공하면 피해 판정 전에 구르기 동작을 확인한 뒤 해당 피해를 무시합니다.
+- 회피 성공 시 조이 근처에 NPC 파편 수류탄을 직접 생성해 공격자 방향으로 발사합니다. 조이가 실제 투척 동작을 할 필요는 없습니다.
+- 무기 전환과 미사일 발사는 한 작업만 소유하며 모드 재로딩·종료 때 등록 작업과 훅을 정리합니다.
 
-반드시 비활성인 기능
-- Lua의 PullTrigger, ReleaseTrigger, SetShootingHold 호출
-- 조준, 발사, 재장전, 네이티브 AI 억제
-- 네이티브 타깃·공격·이동 쓰기
-- 무기 생성·교체·장착
-- 자동 부활
-- 헬리콥터 호출·생성·지원
-- 탑승, 입력, 카메라 전환
-- 플레이어/조이 숨김, 이동 모드, 충돌 변경
-- Pak 및 PalSchema 변경
+액티브 스킬 변경 없음
+- 일반 액티브 스킬이나 파트너 스킬을 추가·교체하지 않습니다.
+- 기존 세이브의 배운 스킬과 장착 스킬을 수정하지 않습니다.
+- PalSchema를 사용하지 않습니다.
 
-진단 상태
-- combat_observation_enabled=true
-- combat_control_enabled=false
-- trigger_audit_enabled=true
-- weapon_preparation_enabled=true
-- weapon_preparation_policy=ADOPT_EXISTING_ONLY
-- weapon_generation_enabled=false
-- weapon_equip_enabled=false
-- weapon_fire_enabled=false
-- aim_control_enabled=false
-- reload_control_enabled=false
-- movement_control_enabled=false
-- native_ai_suppression_enabled=false
-- gameplay_enabled=false
-- gameplay_scope=OBSERVATION_ONLY
-- approved_weapon_mutation_count=0 이어야 합니다.
-- unexpected_gameplay_mutation_count=0 이어야 합니다.
+의도적으로 포함하지 않은 기능
+- 파트너 스킬 표시 또는 입력
+- 헬리콥터 호출, 탑승, 카메라 이동 제어
+- P3 이후 기능
 
-콘솔 명령
-- 정식 이름: zsf.status, zsf.reset, zsf.dumpcaps
+설치
+- 이 항목과 필수 의존 모드 UE4SSExperimentalPW를 활성화합니다.
+- 같은 PackageName을 사용하는 이전 수동 설치본이나 개발본은 먼저 제거합니다.
+- 이 배포본은 P2 Lua만 포함하며 Pak과 PalSchema는 필요하지 않습니다.
+
+이전 설치 정리
+- Pal/Content/Paks/ZoeSupportFire_Native_P.pak가 남아 있으면 제거합니다.
+- 이전 액티브 스킬 시험본의 Mods/NativeMods/UE4SS/Mods/PalSchema/mods/ZoeSupportFire가 남아 있으면 제거합니다.
+- P3 개발본 잔여물이 남으면 파트너 스킬이나 헬리콥터 관련 표시가 나타날 수 있습니다.
+
+진단 명령
+- zsf.status
+- zsf.reset
+- zsf.dumpcaps
 - 별칭: zsf_status, zsf_reset, zsf_dumpcaps
-- 등록과 해제 API가 모두 있을 때만 안전하게 등록됩니다.
-- 현재 확인된 UE4SS 빌드처럼 해제 API가 없으면 명령이 나타나지 않는 것이 정상입니다.
 
-로컬 검사
-- Lua 5.4 경로를 직접 전달:
-  Tools\Test-P1C0.ps1 -LuaCompiler <luac.exe> -LuaInterpreter <lua.exe>
-- 또는 환경 변수 사용:
-  ZSF_LUA54_LUAC, ZSF_LUA54_LUA
-- Lua 5.4 도구가 없거나 버전이 다르면 검사를 건너뛰지 않고 실행 방법이 포함된 오류로 종료합니다.
-- P1C0 검사는 P0·P1A·P1B 회귀, P1C0 Mock, 모든 Lua 5.4 구문, 단일 전역 루트, protected-call 소유권, gameplay mutation 부재, PowerShell 문법, 로그 판정기 PASS/FAIL/UNKNOWN 고정 샘플, 릴리스 무결성을 확인합니다.
-- 실게임 로그 판정:
-  Tools\Test-P1C0-TriggerLog.ps1 -LogPath <UE4SS.log> -SequenceStatus PERFORMED -ManualGameplayObservation PASS
+로컬 검증 범위
+- Lua 5.4 호환 문법, 순수 로직, 모의 UE4SS, 100회 재로딩·정리 테스트를 수행합니다.
+- 자동 테스트는 전투 첫 미사일, 0.45초 간격 방아쇠 4회, 첫 발 이후 표적 재검사 없음, 10초 쿨다운, 자동 재사용, 돌격소총 복귀, 일반 수류탄·샷건·저격총 선택 0회, 50% 회피 경계, 피해 무시, 직접 수류탄 생성, 정리 동작, 액티브 스킬·PalSchema 파일 0개를 확인합니다.
 
-주의
-- Mock PASS는 실게임 PASS가 아닙니다. 현재 P1C0 실게임 상태는 UNKNOWN입니다.
-- P1C0는 네이티브 AI의 평소 발사를 관찰하는 감사 단계이며 Lua가 추가 사격을 만들면 실패입니다.
-- 중립 팰 5초 관찰, 타깃 사망 중단, 살아 있는 타깃에서의 조이 회수 중단, 재소환과 빠른 이동/정상 종료를 한 번의 전체 로그로 보존해야 합니다.
-- P1B의 ADOPTED_EXISTING 경로는 실게임 검증 완료입니다. EQUIPPED_EXISTING과 GENERATED_AND_EQUIPPED는 Mock 검증만 되었고 P1C0에서는 정책상 실행되지 않습니다.
-- 실제 전투에서 정확한 훅이나 네이티브 타깃 후보가 나오지 않으면 강제 발사, 세계 검색, 강제 타깃 쓰기로 우회하지 않습니다.
-- P1C1, P1C2, 다른 무기, 헬리콥터 기능은 시작하지 않았습니다.
-- 원형 0.2.6은 Archive\0.2.6-prototype\ 아래 SHA-256 manifest와 함께 보존됩니다.
+알려진 제한
+- 구르기 모션과 NPC 파편 수류탄의 실제 폭발·피해는 게임 안에서 확인해야 합니다.
+- 자동 테스트 결과는 실제 게임 안 동작 증거를 대신하지 않습니다.
+- 자연스러운 무기 교체 애니메이션, 전투 첫 공격, 고속 4연사, 10초 뒤 재사용 및 돌격소총 복귀는 게임 안에서 확인해야 합니다.

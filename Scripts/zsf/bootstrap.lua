@@ -4,10 +4,10 @@ local Capabilities = require("zsf.capabilities")
 local Commands = require("zsf.commands")
 local CombatObserver = require("zsf.combat.observer")
 local Diagnostics = require("zsf.diagnostics")
-local ExplosiveDamageProtection =
-    require("zsf.combat.explosive_damage_protection")
+local DodgeCounter = require("zsf.combat.dodge_counter")
 local HookRegistry = require("zsf.hook_registry")
 local Logger = require("zsf.logger")
+local NativeTargetObserver = require("zsf.combat.native_target_observer")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
@@ -59,37 +59,53 @@ function Bootstrap.start(options)
     local preparation = WeaponPreparation.new(root, ue, logger, {
         policy = root.features.weapon_preparation_policy,
     })
-    local damage_protection = ExplosiveDamageProtection.new(
+    local dodge_counter = DodgeCounter.new(
         root,
         ue,
         logger,
-        hooks
+        hooks,
+        actions,
+        { random = settings.dodge_random }
     )
     local weapon_action = WeaponAction.new(
         root,
         ue,
         logger,
         hooks,
-        damage_protection
+        actions
     )
-    damage_protection:bind_action(weapon_action)
     local director = WeaponDirector.new(
         root,
         ue,
         logger,
         preparation,
-        weapon_action
+        weapon_action,
+        settings.clock
+    )
+    dodge_counter:bind_combat_owners(
+        director,
+        weapon_action,
+        preparation
+    )
+    local native_target = NativeTargetObserver.new(
+        root,
+        ue,
+        logger,
+        hooks,
+        combat,
+        director
     )
     root:bind({
         actions = actions,
         combat_observer = combat,
+        dodge_counter = dodge_counter,
         hooks = hooks,
+        native_target_observer = native_target,
         observation_interval_ms = OBSERVATION_INTERVAL_MS,
         observation_key = OBSERVATION_KEY,
         observer = observer,
         weapon_director = director,
         weapon_action = weapon_action,
-        explosive_damage_protection = damage_protection,
         weapon_preparation = preparation,
     })
 
