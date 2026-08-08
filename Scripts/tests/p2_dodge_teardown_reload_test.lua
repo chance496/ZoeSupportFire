@@ -16,6 +16,15 @@ local function assert_true(value, message)
     end
 end
 
+local function bind_enemy_target(root, mock)
+    local target = mock.objects.target
+    root.combat.target_verdict = "ALLOW"
+    root.combat.selected_target_object = target
+    root.combat.selected_target_address = tostring(target:GetAddress())
+    root.combat.target_runtime_generation = root.runtime_generation
+    root.combat.target_actor_generation = root.actor_generation
+end
+
 local cycles = 100
 local api, mock = Mock.new({ mode = "shotgun", distance_m = 29 })
 local environment = {}
@@ -39,8 +48,16 @@ for cycle = 1, cycles do
             break
         end
     end
-    local info = mock:invoke_damage("HOSTILE")
-    assert_equal(info.NoDamage, true, "dodge damage " .. tostring(cycle))
+    local observed = mock:invoke_damage()
+    assert_equal(observed.Value, -240000,
+        "probe preserves AddHP delta " .. tostring(cycle))
+    assert_equal(root:status().damage_process_probe_exact_zoe, 1,
+        "probe exact Zoe count " .. tostring(cycle))
+    assert_equal(root:status().dodge_counter_owner_count, 0,
+        "probe owner remains free " .. tostring(cycle))
+    bind_enemy_target(root, mock)
+    local delta = mock:invoke_damage()
+    assert_equal(delta.Value, 0, "dodge damage " .. tostring(cycle))
     assert_equal(root:status().dodge_counter_owner_count, 1, "owner active")
     local _, action = mock:find_delayed_by_delay(50)
     assert_true(action ~= nil, "roll observer " .. tostring(cycle))
@@ -72,5 +89,5 @@ assert_equal(stale_callback_noops, cycles - 1, "stale callback count")
 io.write(
     "P2_DODGE_TEARDOWN_RELOAD_TEST PASS cycles=", tostring(cycles),
     " stale_callback_noops=", tostring(stale_callback_noops),
-    " final_hooks=0 final_timers=0 final_owner=0\n"
+    " add_hp_hook=1 final_hooks=0 final_timers=0 final_owner=0\n"
 )

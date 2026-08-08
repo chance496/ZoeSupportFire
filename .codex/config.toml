@@ -1,0 +1,10 @@
+[mcp_servers.unreal_mcp]
+url = "http://127.0.0.1:3000/mcp"
+
+[mcp_servers.palworld_runtime]
+command = "node"
+args = ["C:/Users/wjdck/Documents/UnrealPalworldMCP/Unreal_mcp/dist/runtime-mcp/cli.js"]
+cwd = "C:/Users/wjdck/Documents/UnrealPalworldMCP/Unreal_mcp"
+startup_timeout_sec = 10
+tool_timeout_sec = 330
+env = { PALWORLD_RUNTIME_IPC_DIR = "E:/SteamLibrary/steamapps/common/Palworld/Pal/Binaries/Win64/Mods/PalworldRuntimeInspector/ipc" }

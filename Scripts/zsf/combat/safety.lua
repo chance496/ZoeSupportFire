@@ -221,7 +221,6 @@ function Safety:evaluate(candidate, context)
         or context.trainer == nil
         or context.trainer_address == nil
         or context.zoe_address == nil
-        or context.party_scan_complete ~= true
     then
         return self:finish(
             candidate.target,

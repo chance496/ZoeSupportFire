@@ -17,8 +17,8 @@ $info = Get-Content -Raw -Encoding UTF8 $infoPath | ConvertFrom-Json
 if ($info.PackageName -ne 'ZoeSupportFire') {
     throw "Unexpected PackageName: $($info.PackageName)"
 }
-if ($info.Version -ne '0.2.22') {
-    throw "This P2 workshop builder only accepts version 0.2.22; found $($info.Version)"
+if ($info.Version -ne '0.2.32') {
+    throw "This P2 workshop builder only accepts version 0.2.32; found $($info.Version)"
 }
 
 $installRules = @($info.InstallRule | ForEach-Object {

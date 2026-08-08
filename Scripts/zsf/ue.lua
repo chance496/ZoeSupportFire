@@ -1,4 +1,5 @@
 local Result = require("zsf.result")
+local ue_helpers_loaded, UEHelpers = pcall(require, "UEHelpers")
 
 local UE = {}
 UE.__index = UE
@@ -6,6 +7,9 @@ UE.__index = UE
 local function non_nil(value)
     return value ~= nil, "UE call returned nil"
 end
+
+local ASSET_REGISTRY_HELPERS =
+    "/Script/AssetRegistry.Default__AssetRegistryHelpers"
 
 function UE.new(api)
     return setmetatable({ api = api }, UE)
@@ -82,12 +86,61 @@ function UE:load_asset(path)
     return Result.call(
         "load_asset:" .. path,
         function()
-            self.api.LoadAsset(path)
-            return true
+            local loaded = self.api.LoadAsset(path)
+            if loaded == nil then
+                return true
+            end
+            return loaded
         end,
         function(value)
-            return value == true, "asset load dispatch failed"
+            return value ~= nil and value ~= false,
+                "asset load dispatch failed"
         end
+    )
+end
+
+function UE:fname(value)
+    if not ue_helpers_loaded
+        or type(UEHelpers) ~= "table"
+        or type(UEHelpers.FindOrAddFName) ~= "function"
+    then
+        return Result.err("ue_helpers_unavailable", value, "fname")
+    end
+    return Result.call(
+        "fname:" .. tostring(value),
+        function()
+            return UEHelpers.FindOrAddFName(value)
+        end,
+        non_nil
+    )
+end
+
+function UE:load_blueprint_class(package_name, generated_class_name)
+    local helpers = self:static_find(ASSET_REGISTRY_HELPERS)
+    if not helpers.ok then
+        return Result.err(
+            "asset_registry_helpers_unavailable",
+            helpers.message or helpers.code,
+            "load_blueprint_class"
+        )
+    end
+    local package_fname = self:fname(package_name)
+    local class_fname = self:fname(generated_class_name)
+    if not package_fname.ok or not class_fname.ok then
+        return Result.err(
+            "blueprint_asset_name_invalid",
+            (package_fname.message or package_fname.code)
+                .. "|" .. (class_fname.message or class_fname.code),
+            "load_blueprint_class"
+        )
+    end
+    return self:method_object(
+        helpers.value,
+        "GetAsset",
+        {
+            PackageName = package_fname.value,
+            AssetName = class_fname.value,
+        }
     )
 end
 

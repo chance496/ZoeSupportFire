@@ -1,0 +1,51 @@
+{
+  "schema": "ZSF_P2_COMBAT_VIDEO_EVIDENCE_V1",
+  "fixture": true,
+  "review_status": "PERFORMED",
+  "reviewer": "fixture",
+  "video_path": "fixture://fail.mp4",
+  "video_sha256": "FIXTURE",
+  "log_clock_at_video_zero": "2026-08-05 12:00:00.0000000",
+  "rocket": {
+    "weapon_sequence": [
+      "ASSAULT_RIFLE",
+      "MISSILE_LAUNCHER",
+      "ASSAULT_RIFLE"
+    ],
+    "launcher_switch_count": 1,
+    "launcher_draw_count": 1,
+    "same_launcher_visible": true,
+    "enemy_aim_visible": true,
+    "projectiles_in_sync": true,
+    "assault_restore_visible": true,
+    "backwards_fire": true,
+    "stall_or_freeze": false,
+    "natural_motion": "PASS",
+    "launcher_switch_start_s": 1.2,
+    "launcher_ready_s": 1.5,
+    "aim_start_s": 1.5,
+    "aim_locked_s": 1.7,
+    "shot_times_s": [2.0, 2.4, 2.8],
+    "fire_animation_times_s": [2.0, 2.4, 2.8],
+    "assault_restore_start_s": 3.1,
+    "assault_ready_s": 3.5
+  },
+  "dodge": {
+    "zoe_identifiable": true,
+    "incoming_hit_visible": true,
+    "damage_prevented_visible": true,
+    "roll_visible": true,
+    "grenade_visible": true,
+    "grenade_travels": true,
+    "normal_combat_resumed": true,
+    "stall_or_freeze": false,
+    "natural_motion": "PASS",
+    "incoming_hit_s": 6.0,
+    "roll_start_s": 6.01,
+    "damage_resolution_s": 6.05,
+    "grenade_spawn_s": 6.03,
+    "grenade_flight_start_s": 6.04,
+    "grenade_flight_end_s": 6.8,
+    "roll_end_s": 6.6
+  }
+}

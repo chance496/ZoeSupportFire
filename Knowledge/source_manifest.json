@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "max_file_bytes": 2097152,
+  "sources": [
+    {"glob": "AGENTS.md", "category": "current-instructions"},
+    {"glob": "CODEX_START_PROMPT.md", "category": "current-instructions"},
+    {"glob": "README.md", "category": "current-documentation"},
+    {"glob": "README_KO.txt", "category": "current-documentation"},
+    {"glob": "docs/**/*.md", "category": "current-design-and-failures"},
+    {"glob": "NativeAssets/**/README.md", "category": "asset-notes"},
+    {"glob": "NativeAssets/**/*.json", "category": "asset-build-and-validation"},
+    {"glob": "PalSchema/**/*.json", "category": "palschema"},
+    {"glob": "Evidence/P2/**/*.md", "category": "historical-attempt-summary"},
+    {"glob": "Evidence/P2/**/*.log", "category": "historical-runtime-log"},
+    {"glob": "Evidence/P2/**/*.txt", "category": "historical-dump-excerpt"},
+    {"glob": "Evidence/P2/**/*.json", "category": "historical-validation"},
+    {"glob": "Evidence/P2/**/*.csv", "category": "historical-inventory"},
+    {"glob": "Scripts/tests/fixtures/**/*.log", "category": "test-failure-signature"},
+    {"glob": "Tools/tests/fixtures/**/*.log", "category": "test-failure-signature"},
+    {"glob": "Tools/tests/fixtures/**/*.json", "category": "test-fixture"},
+    {"path": "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log", "category": "current-runtime-log"},
+    {"glob": "Intermediate/**/*.response.txt", "category": "pak-build-manifest"},
+    {"glob": "Intermediate/**/*.json", "category": "current-asset-investigation"},
+    {"glob": ".codex/*.txt", "category": "blueprint-tooling-capture"},
+    {"glob": ".codex/*.json", "category": "blueprint-tooling-schema"},
+    {"glob": "ZoeSupportFire_Phase1_Docs/**/*.md", "category": "legacy-design-reference"},
+    {"glob": "Knowledge/snapshots/**/*.json", "category": "session-snapshot"}
+  ]
+}

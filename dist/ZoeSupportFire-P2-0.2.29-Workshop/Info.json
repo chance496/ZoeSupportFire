@@ -1,0 +1,24 @@
+{
+  "ModName": "Zoe Tactical Support - P2 Native Rocket Salvo",
+  "PackageName": "ZoeSupportFire",
+  "Thumbnail": "thumbnail.png",
+  "Version": "0.2.29",
+  "DebugMode": false,
+  "MinRevision": 82182,
+  "Author": "chance",
+  "Dependencies": [
+    "UE4SSExperimentalPW"
+  ],
+  "Tags": [
+    "UE4SS",
+    "Gameplay"
+  ],
+  "InstallRule": [
+    {
+      "Type": "Lua",
+      "Targets": [
+        "./Scripts"
+      ]
+    }
+  ]
+}

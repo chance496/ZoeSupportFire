@@ -22,6 +22,8 @@ local api, mock = Mock.new({
         candidate_sources = {},
         target_present = false,
     },
+    auto_shot = true,
+    auto_shots_per_pull = 1,
     distance_m = 500,
 })
 local started = Bootstrap.start({
@@ -34,6 +36,14 @@ local started = Bootstrap.start({
 })
 assert_true(started.ok, "native target startup")
 local root = started.value
+
+local recalled_observation = root.native_target_observer:observe({
+    zoe_actor = mock.objects.actor,
+})
+assert_true(recalled_observation.ok,
+    "recalled Zoe is a benign no-target observation")
+assert_equal(root.native_target_observer.context, nil,
+    "recalled Zoe is never cached as an active hook context")
 
 local function tick()
     local handle = mock:current_action()
@@ -82,6 +92,8 @@ assert_equal(root.combat.selected_target_address, nil, "friendly target rejected
 mock.target_friend = false
 mock.target_enemy = true
 mock:set_weapon_busy(true, false)
+mock:set_fire_state(true, true, true, true)
+local native_attack_body_calls_before = mock.native_attack_body_calls
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
 assert_equal(
     root.combat.selected_target_route,
@@ -95,51 +107,96 @@ assert_equal(
 )
 assert_equal(
     mock.release_requests,
-    1,
-    "opening native assault trigger preempted"
+    0,
+    "attack pre-hook does not release the native trigger"
 )
 assert_equal(
-    mock.generated_weapon_types[1],
-    14,
-    "missile swap begins in attack-command handoff"
+    #mock.generated_weapon_types,
+    0,
+    "attack pre-hook does not mutate the weapon"
 )
+assert_true(root.weapon_director.action_id ~= nil, "missile reserved in pre-hook")
+assert_equal(
+    mock.native_attack_body_calls,
+    native_attack_body_calls_before + 1,
+    "native attack body remains reachable"
+)
+local immediate_handle, immediate_action = mock:current_action()
+assert_true(immediate_handle ~= nil, "immediate post-hook observation")
+assert_equal(immediate_action.delay_ms, 0, "post-hook observation delay")
 
 tick()
-local first_shot_released_target = false
-for _ = 1, 30 do
+assert_equal(mock.release_requests, 1,
+    "immediate post-hook tick releases native assault fire once")
+assert_equal(#mock.generated_weapon_types, 0,
+    "launcher mutation waits for a later quiet observation")
+assert_equal(
+    root:status().weapon_director_native_quiet_release_requests,
+    1,
+    "director owns exactly one pre-missile native release"
+)
+tick()
+local fast_handle, fast_action = mock:current_action()
+assert_true(fast_handle ~= nil, "fast preparation observation")
+assert_equal(
+    fast_action.delay_ms,
+    root.combat_action_interval_ms,
+    "active weapon preparation cadence"
+)
+for _ = 1, 45 do
     tick()
-    if root:status().discharge_shots_observed >= 1
-        and first_shot_released_target ~= true
+    if #mock.generated_weapon_types == 2
+        and mock.generated_weapon_types[2] == 3
+        and root:status().weapon_director_state == "EVALUATING"
     then
-        assert_equal(
-            root.combat.selected_target_object,
-            nil,
-            "first missile releases selected target UObject"
-        )
-        assert_equal(
-            root.combat_observer.native_candidate,
-            nil,
-            "first missile releases native hook target evidence"
-        )
-        first_shot_released_target = true
-    end
-    if root:status().discharge_action_last_terminal == "COMPLETED" then
         break
     end
 end
-assert_equal(mock.generated_weapon_types[1], 14, "missile is first weapon")
-assert_equal(mock.pull_requests, 4, "four missile trigger pulses")
+assert_equal(mock.release_requests, 4,
+    "one native assault release precedes three rocket releases")
+assert_equal(root:status().weapon_director_native_quiet_completions, 1,
+    "native quiet is observed before the opening launcher transition")
+assert_true(
+    root.combat.selected_target_object ~= nil,
+    "first missile keeps ordinary combat evidence for assault resume"
+)
+assert_true(
+    root.combat_observer.native_candidate ~= nil,
+    "first missile keeps the native attack candidate"
+)
+assert_equal(mock.generated_weapon_types[1], 14, "missile launcher is first weapon")
+assert_equal(mock.generated_weapon_types[2], 3, "assault rifle restored")
+assert_equal(mock.pull_requests, 3,
+    "the same launcher fires exactly three times")
+assert_equal(mock.weapon_reload_requests, 2,
+    "the same launcher reloads naturally between shots")
+assert_equal(root:status().discharge_can_shoot_ready_observations, 3,
+    "native CanShoot authorizes exactly three trigger pulls")
+assert_equal(mock.weapon_infinite_write_requests, 0,
+    "the launcher magazine mode is never mutated")
+assert_equal(mock.aim_requests, 1,
+    "target aim is applied once after switching")
+assert_equal(
+    root:status().weapon_director_assault_restore_animation_completions,
+    1,
+    "assault-rifle restore animation completes before native resume"
+)
 assert_equal(
     root:status().discharge_last_terminal_shots_observed,
-    4,
-    "four missiles observed"
+    3,
+    "native rocket triple observed"
 )
 assert_equal(
     root:status().weapon_director_missile_cooldown_seconds,
     10,
     "ten second missile cooldown"
 )
-assert_true(first_shot_released_target, "first shot target release observed")
+assert_equal(mock.last_generated_weapon_type, 3, "assault rifle restored")
+assert_equal(
+    mock.native_attack_body_calls,
+    native_attack_body_calls_before + 1,
+    "native attack command preserved"
+)
 mock:set_target_dead(true)
 tick()
 assert_equal(
@@ -163,6 +220,13 @@ assert_equal(
     root.combat_observer.native_candidate,
     nil,
     "later ticks do not retain the stale target UObject"
+)
+now = now + 10
+tick()
+assert_equal(
+    root.combat.selected_target_address,
+    nil,
+    "expired cooldown treats an invalid current-action target as absent"
 )
 
 assert_true(root:teardown("native_target_test").ok, "teardown")
@@ -200,12 +264,50 @@ assert_true(lazy_started.value:teardown("lazy_boundary_test").ok,
 assert_equal(lazy_mock:count(lazy_mock.hooks), 0, "lazy hooks removed")
 assert_equal(lazy_mock:count(lazy_mock.delayed), 0, "lazy timers removed")
 
+local transient_api, transient_mock = Mock.new({
+    native_target_hook_failures_remaining = 3,
+})
+local transient_started = Bootstrap.start({
+    api = transient_api,
+    environment = {},
+    sink = function() end,
+})
+assert_true(
+    transient_started.ok,
+    "transient UFunction Func=0 does not abort startup"
+)
+for _, boundary in ipairs(Mock.BOUNDARIES) do
+    assert_equal(
+        transient_mock.hooks[boundary.path],
+        nil,
+        "transient boundary initially waits: " .. boundary.route
+    )
+end
+local transient_handle = transient_mock:current_action()
+assert_true(transient_handle ~= nil, "transient retry observer action")
+assert_true(
+    transient_mock:invoke(transient_handle).ok,
+    "transient retry observer tick"
+)
+for _, boundary in ipairs(Mock.BOUNDARIES) do
+    assert_true(
+        transient_mock.hooks[boundary.path] ~= nil,
+        "transient boundary registered later: " .. boundary.route
+    )
+end
+assert_true(transient_started.value:teardown("transient_boundary_test").ok,
+    "transient teardown")
+assert_equal(transient_mock:count(transient_mock.hooks), 0,
+    "transient hooks removed")
+assert_equal(transient_mock:count(transient_mock.delayed), 0,
+    "transient timers removed")
+
 io.write(
     "P2_NATIVE_TARGET_OBSERVER_TEST PASS action_owner_filter=true ",
     "controller_owner_filter=true friendly_filter=true boundaries=3 ",
-    "opening_assault_preempted=true direct_handoff=true missile_first=true ",
-    "missile_volley=4 missile_cooldown=10 ",
-    "assault_and_missile_only=true first_shot_target_released=true ",
-    "lazy_registration=true ",
+    "opening_target_reserved_before_weapon_mutation=true deferred_handoff=true native_quiet_before_swap=true missile_first=true ",
+    "direct_first_shot=true aimed_direct_triggers=3 launcher_generations=1 missile_cooldown=10 ",
+    "assault_and_missile_only=true first_shot_target_retained=true ",
+    "lazy_registration=true transient_func_zero_retry=true ",
     "final_hooks=0 final_timers=0\n"
 )

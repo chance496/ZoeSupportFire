@@ -17,7 +17,8 @@ local WeaponPreparation = require("zsf.combat.weapon_preparation")
 local ZoeObserver = require("zsf.zoe_observer")
 
 local Bootstrap = {}
-local OBSERVATION_INTERVAL_MS = 1000
+local COMBAT_ACTION_INTERVAL_MS = 100
+local TARGET_PROBE_INTERVAL_MS = 1000
 local OBSERVATION_KEY = "zoe_party_observer"
 
 local function default_sink(line)
@@ -97,11 +98,12 @@ function Bootstrap.start(options)
     )
     root:bind({
         actions = actions,
+        combat_action_interval_ms = COMBAT_ACTION_INTERVAL_MS,
+        target_probe_interval_ms = TARGET_PROBE_INTERVAL_MS,
         combat_observer = combat,
         dodge_counter = dodge_counter,
         hooks = hooks,
         native_target_observer = native_target,
-        observation_interval_ms = OBSERVATION_INTERVAL_MS,
         observation_key = OBSERVATION_KEY,
         observer = observer,
         weapon_director = director,

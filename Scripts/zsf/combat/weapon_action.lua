@@ -6,8 +6,11 @@ WeaponAction.__index = WeaponAction
 
 WeaponAction.STATES = {
     DORMANT = "DORMANT",
-    WAITING_FOR_CAN_SHOOT = "WAITING_FOR_CAN_SHOOT",
-    WAITING_FOR_NEXT_PULL = "WAITING_FOR_NEXT_PULL",
+    WAITING_FOR_AIM = "WAITING_FOR_AIM",
+    WAITING_FOR_WEAPON_CHANGE = "WAITING_FOR_WEAPON_CHANGE",
+    WAITING_FOR_INITIAL_CAN_SHOOT = "WAITING_FOR_INITIAL_CAN_SHOOT",
+    WAITING_FOR_FIRE_ANIMATION = "WAITING_FOR_FIRE_ANIMATION",
+    WAITING_FOR_RELOAD_SETTLED = "WAITING_FOR_RELOAD_SETTLED",
     WAITING_FOR_RELEASE = "WAITING_FOR_RELEASE",
     WAITING_FOR_SHOT = "WAITING_FOR_SHOT",
 }
@@ -15,10 +18,18 @@ WeaponAction.STATES = {
 local OWNER = "WEAPON_ACTION"
 local HOOK_KEY = "p2_weapon_shot_boundary"
 local HOOK_PATH = "/Script/Pal.PalShooterComponent:OnShootBullet"
-local MAX_CAN_SHOOT_SAMPLES = 8
-local MAX_SHOT_SAMPLES = 8
-local MISSILE_PULSE_INTERVAL_MS = 450
-local PULSE_KEY_PREFIX = "p2_missile_burst_pulse:"
+local RELEASE_KEY = "p2_rocket_trigger_release"
+local MAX_AIM_SAMPLES = 3
+local MAX_WEAPON_CHANGE_SAMPLES = 30
+local MAX_INITIAL_CAN_SHOOT_SAMPLES = 20
+local MAX_SHOT_SAMPLES = 20
+local MAX_FIRE_ANIMATION_SAMPLES = 30
+local MAX_RELOAD_SETTLE_SAMPLES = 60
+local RELOAD_FALSE_STABLE_SAMPLES = 2
+local RELOAD_START_RETRY_SAMPLE = 3
+local MAX_RELOAD_DISPATCH_ATTEMPTS = 2
+local AIM_DIRECTION_DOT_MINIMUM = 0.995
+local WEAPON_CHANGE_WEIGHT_EPSILON = 0.01
 local ID = WeaponIdentity.STATUS
 
 local SUPPORTED = {
@@ -29,11 +40,37 @@ local function exact_boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
 end
 
-local function valid_shot_count(value)
+local function finite_number(value)
     return type(value) == "number"
-        and value >= 1
-        and value <= 4
-        and value == math.floor(value)
+            and value == value
+            and value > -math.huge
+            and value < math.huge,
+        "expected a finite number"
+end
+
+local function valid_bullet_count(value)
+    return finite_number(value) and value >= 0 and value % 1 == 0,
+        "expected a non-negative bullet count"
+end
+
+local function non_nil(value)
+    return value ~= nil, "expected a non-nil value"
+end
+
+local function vector_components(value)
+    return Result.call(
+        "weapon_action_vector_components",
+        function()
+            return value.X, value.Y, value.Z
+        end,
+        function(x, y, z)
+            local x_ok = finite_number(x)
+            local y_ok = finite_number(y)
+            local z_ok = finite_number(z)
+            return x_ok == true and y_ok == true and z_ok == true,
+                "vector components are unavailable"
+        end
+    )
 end
 
 function WeaponAction:stable_address(object, operation)
@@ -54,31 +91,83 @@ function WeaponAction:stable_address(object, operation)
     return Result.ok(first_text, "weapon_action_address_stable", operation)
 end
 
+function WeaponAction:observe_same_weapon(record, operation)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    local weapon = self.ue:method_object(record.shooter, "GetHasWeapon")
+    if not weapon.ok then
+        return weapon
+    end
+    local valid = self.ue:is_valid(weapon.value)
+    local address = self:stable_address(weapon.value, operation .. "_address")
+    local identity = self.identity:observe(weapon.value)
+    if not valid.ok or not address.ok or not identity.ok
+        or address.value ~= record.current_weapon_address
+        or identity.value.status ~= ID.MISSILE_LAUNCHER
+    then
+        return Result.err(
+            "same_rocket_weapon_not_observed",
+            "the equipped rocket launcher changed during the burst",
+            operation,
+            {
+                observed_address = address.ok and address.value or "unavailable",
+                expected_address = record.current_weapon_address,
+            }
+        )
+    end
+    return Result.ok({
+        address = address.value,
+        identity = identity.value,
+        object = weapon.value,
+    }, "same_rocket_weapon_observed", operation)
+end
+
 function WeaponAction.new(root, ue, logger, hooks, actions)
     root.weapon_action = {
         action_id = nil,
+        aim_last_dot = nil,
+        aim_ready_count = 0,
+        can_shoot_ready_observations = 0,
+        can_shoot_wait_samples = 0,
         completed_actions = 0,
+        fire_animation_completions = 0,
         last_terminal_action_id = nil,
         last_terminal_shot_observed = false,
+        last_terminal_magazine_empty = false,
         last_terminal_shots_observed = 0,
         last_terminal_shots_required = 0,
+        last_terminal_target_address = nil,
+        last_terminal_target_epoch = nil,
+        last_terminal_target_presence_epoch = nil,
         last_terminal = "NONE",
         last_terminal_weapon = nil,
         owner = nil,
         owner_count = 0,
         pulse_requests = 0,
         pull_requests = 0,
+        release_completions = 0,
         release_requests = 0,
+        same_weapon_reload_completions = 0,
+        same_weapon_reload_dispatch_attempts = 0,
+        same_weapon_reload_requests = 0,
+        same_weapon_reload_retry_requests = 0,
         shot_events = 0,
         shots_observed = 0,
         shots_required = 0,
         state = WeaponAction.STATES.DORMANT,
         terminal_serial = 0,
         weapon = nil,
+        weapon_change_last_elapsed = nil,
+        weapon_change_last_interp = nil,
+        weapon_change_last_weight = nil,
+        weapon_change_ready_count = 0,
     }
     return setmetatable({
         actions = actions,
         hooks = hooks,
+        identity = WeaponIdentity.new(ue),
         logger = logger,
         record = nil,
         root = root,
@@ -151,9 +240,14 @@ function WeaponAction:target_current(record)
     return current
 end
 
-function WeaponAction:release(record, reason)
+function WeaponAction:request_release(record, reason)
     if record == nil or record.released == true then
-        return Result.ok(false, "weapon_action_already_released", "weapon_action_release")
+        return Result.ok(false, "weapon_action_already_released",
+            "weapon_action_release_request")
+    end
+    if record.release_requested == true then
+        return Result.ok(false, "weapon_action_release_already_requested",
+            "weapon_action_release_request")
     end
     if record.runtime_generation ~= self.root.runtime_generation
         or record.actor_generation ~= self.root.actor_generation
@@ -162,7 +256,7 @@ function WeaponAction:release(record, reason)
         return Result.ok(
             false,
             "stale_weapon_release_skipped",
-            "weapon_action_release"
+            "weapon_action_release_request"
         )
     end
     local valid = self.ue:is_valid(record.shooter)
@@ -171,7 +265,7 @@ function WeaponAction:release(record, reason)
         return Result.ok(
             false,
             "invalid_weapon_release_skipped",
-            "weapon_action_release"
+            "weapon_action_release_request"
         )
     end
     local released = self.ue:method(record.shooter, "ReleaseTrigger", nil)
@@ -188,52 +282,288 @@ function WeaponAction:release(record, reason)
         end
     end
     if released.ok then
-        record.released = true
+        record.release_requested = true
         self.root.weapon_action.release_requests =
             self.root.weapon_action.release_requests + 1
     end
     self.logger:result(
         released.ok and "INFO" or "ERROR",
-        "weapon_action_release",
+        "weapon_action_release_requested",
         released,
-        { action_id = record.action_id, reason = reason or "unspecified" }
+        {
+            action_id = record.action_id,
+            reason = reason or "unspecified",
+            shot_number = record.shots_observed,
+            weapon_address = record.current_weapon_address,
+        }
     )
     return released
 end
 
-function WeaponAction:pull(record, reason)
-    local current = nil
-    if record.shots_observed == 0 then
-        current = self:target_current(record)
-    else
-        current = self:core_current(record)
+function WeaponAction:remaining_bullets(record, operation)
+    local weapon = self:observe_same_weapon(record, operation .. "_weapon")
+    if not weapon.ok then
+        return weapon
     end
+    local salvo = self.ue:member(
+        weapon.value.object,
+        "SalvoRemaining",
+        valid_bullet_count
+    )
+    if salvo.ok then
+        return salvo
+    end
+    return self.ue:method(
+        weapon.value.object,
+        "GetRemainBulletCount",
+        valid_bullet_count
+    )
+end
+
+function WeaponAction:observe_release(record)
+    local request_pull = self.ue:member(
+        record.shooter,
+        "bIsRequestPullTrigger",
+        exact_boolean
+    )
+    local hold_trigger = self.ue:member(
+        record.shooter,
+        "bIsHoldTrigger",
+        exact_boolean
+    )
+    local shooting_hold = self.ue:member(
+        record.shooter,
+        "bIsShootingHold",
+        exact_boolean
+    )
+    local shooting = self.ue:method(
+        record.shooter,
+        "IsShooting",
+        exact_boolean
+    )
+    if not request_pull.ok or not hold_trigger.ok
+        or not shooting_hold.ok or not shooting.ok
+    then
+        return Result.err(
+            "rocket_release_evidence_unavailable",
+            "trigger and shooting release state is not observable",
+            "weapon_action_release_observe",
+            {
+                hold_trigger = hold_trigger,
+                request_pull = request_pull,
+                shooting = shooting,
+                shooting_hold = shooting_hold,
+            }
+        )
+    end
+    if request_pull.value == false
+        and hold_trigger.value == false
+        and shooting_hold.value == false
+        and shooting.value == false
+    then
+        record.released = true
+        record.release_requested = false
+        record.awaiting_shot = false
+        self.root.weapon_action.release_completions =
+            self.root.weapon_action.release_completions + 1
+        self.logger:emit("INFO", "weapon_action_release_completed", {
+            action_id = record.action_id,
+            shot_number = record.shots_observed,
+            shooting = false,
+            weapon_address = record.current_weapon_address,
+        })
+        return Result.ok(true, "rocket_release_observed",
+            "weapon_action_release_observe")
+    end
+    return Result.ok(false, "rocket_release_pending",
+        "weapon_action_release_observe")
+end
+
+function WeaponAction:aim_at_target(record)
+    local current = self:target_current(record)
     if not current.ok then
         return current
     end
-    if record.shots_observed == 0 then
-        local can_shoot = self.ue:method(
+    local target_valid = self.ue:is_valid(record.target)
+    local target_address = self:stable_address(
+        record.target,
+        "weapon_action_target_address"
+    )
+    if not target_valid.ok or not target_address.ok
+        or target_address.value ~= record.target_address
+    then
+        return Result.err(
+            "weapon_action_target_invalid",
+            "target evidence failed immediately before aim",
+            "weapon_action_aim"
+        )
+    end
+    local actor_location = self.ue:method(
+        record.attacker,
+        "K2_GetActorLocation",
+        non_nil
+    )
+    local target_location = self.ue:method(
+        record.target,
+        "K2_GetActorLocation",
+        non_nil
+    )
+    if not actor_location.ok or not target_location.ok then
+        return Result.err(
+            "weapon_action_aim_location_unavailable",
+            "actor or target location is unavailable",
+            "weapon_action_aim"
+        )
+    end
+    local origin = vector_components(actor_location.value)
+    local target = vector_components(target_location.value)
+    if not origin.ok or not target.ok then
+        return not origin.ok and origin or target
+    end
+    local dx = target.values[1] - origin.values[1]
+    local dy = target.values[2] - origin.values[2]
+    local dz = target.values[3] + 90.0 - origin.values[3]
+    local length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length <= 0.001 then
+        return Result.err(
+            "weapon_action_target_overlap",
+            "target overlaps firing actor",
+            "weapon_action_aim"
+        )
+    end
+    local direction = { X = dx / length, Y = dy / length, Z = dz / length }
+    local horizontal = math.sqrt(direction.X * direction.X
+        + direction.Y * direction.Y)
+    local yaw = math.deg(math.atan(direction.Y, direction.X))
+    local pitch = math.deg(math.atan(direction.Z, horizontal))
+    local control_rotation = { Pitch = pitch, Yaw = yaw, Roll = 0.0 }
+    local body_rotation = { Pitch = 0.0, Yaw = yaw, Roll = 0.0 }
+    local results = {}
+    local controller = self.ue:method_object(record.attacker, "GetController")
+    if controller.ok then
+        results[#results + 1] = self.ue:method(
+            controller.value,
+            "SetControlRotation",
+            nil,
+            control_rotation
+        )
+    end
+    results[#results + 1] = self.ue:method(
+        record.attacker,
+        "K2_SetActorRotation",
+        nil,
+        body_rotation,
+        false
+    )
+    results[#results + 1] = self.ue:method(
+        record.shooter,
+        "SetOverrideRotationFlags",
+        nil,
+        true,
+        false
+    )
+    results[#results + 1] = self.ue:method(
+        record.shooter,
+        "SetTargetDirection",
+        nil,
+        direction
+    )
+    results[#results + 1] = self.ue:method(
+        record.shooter,
+        "SetRequestAiming",
+        nil,
+        0,
+        true
+    )
+    results[#results + 1] = self.ue:method(
+        record.shooter,
+        "SetAiming",
+        nil,
+        0,
+        true
+    )
+    results[#results + 1] = self.ue:method(record.shooter, "StartAim", nil)
+    local aimed = Result.combine("weapon_action_aim", results)
+    if aimed.ok then
+        record.aim_direction = direction
+    end
+    self.logger:result(aimed.ok and "INFO" or "ERROR", "weapon_action_aim", aimed, {
+        action_id = record.action_id,
+        pitch = pitch,
+        target_address = record.target_address,
+        yaw = yaw,
+    })
+    return aimed
+end
+
+function WeaponAction:pull(record, reason, observed_readiness)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    local weapon = self:observe_same_weapon(record, "weapon_action_pull_weapon")
+    if not weapon.ok then
+        return weapon
+    end
+    if record.aim_applied ~= true or record.aim_verified ~= true then
+        return Result.err(
+            "rocket_aim_not_verified",
+            "the rocket launcher cannot fire before the short aim is observed",
+            "weapon_action_pull"
+        )
+    end
+    local readiness_source = "INITIAL"
+    local readiness_sample = record.initial_can_shoot_samples
+    local can_shoot = nil
+    if type(observed_readiness) == "table"
+        and observed_readiness.can_shoot == true
+    then
+        can_shoot = Result.ok(
+            true,
+            "preobserved_native_can_shoot",
+            "weapon_action_pull"
+        )
+        readiness_source = observed_readiness.source
+            or "PREOBSERVED"
+        readiness_sample = observed_readiness.sample
+            or readiness_sample
+    else
+        can_shoot = self.ue:method(
             record.shooter,
             "CanShoot",
             exact_boolean
         )
-        if not can_shoot.ok then
-            return can_shoot
-        end
-        if can_shoot.value ~= true then
-            self.root.weapon_action.state =
-                WeaponAction.STATES.WAITING_FOR_CAN_SHOOT
-            return Result.ok(
-                false,
-                "weapon_action_waiting_for_can_shoot",
-                "weapon_action_pull"
-            )
-        end
     end
-    record.awaiting_shot = true
-    record.released = false
-    self.root.weapon_action.state = WeaponAction.STATES.WAITING_FOR_SHOT
+    if not can_shoot.ok then
+        return can_shoot
+    end
+    if can_shoot.value ~= true then
+        self.root.weapon_action.can_shoot_wait_samples =
+            self.root.weapon_action.can_shoot_wait_samples + 1
+        return Result.ok(
+            false,
+            "weapon_action_waiting_for_can_shoot",
+            "weapon_action_pull"
+        )
+    end
     local requested_shot_number = record.shots_observed + 1
+    self.root.weapon_action.can_shoot_ready_observations =
+        self.root.weapon_action.can_shoot_ready_observations + 1
+    self.logger:emit("INFO", "same_weapon_can_shoot_observed", {
+        action_id = record.action_id,
+        can_shoot = true,
+        readiness_source = readiness_source,
+        sample = readiness_sample,
+        shot_number = requested_shot_number,
+        weapon_address = record.current_weapon_address,
+    })
+    record.awaiting_shot = true
+    record.full_trigger_active = true
+    record.shot_confirmed_for_pull = false
+    record.released = false
+    record.release_requested = false
+    record.release_samples = 0
+    self.root.weapon_action.state = WeaponAction.STATES.WAITING_FOR_SHOT
     local pulled = self.ue:method(record.shooter, "PullTrigger", nil)
     if pulled.ok then
         self.root.weapon_action.pull_requests =
@@ -247,12 +577,22 @@ function WeaponAction:pull(record, reason)
         pulled,
         {
             action_id = record.action_id,
+            same_weapon_address = record.current_weapon_address,
             reason = reason or "unspecified",
             shot_number = requested_shot_number,
-            shots_required = record.shots_required,
+            initial_bullets = record.initial_bullets,
+            trigger_mode = "FULL_TRIGGER_UNTIL_EMPTY",
             weapon = record.weapon,
         }
     )
+    if pulled.ok then
+        self.logger:emit("INFO", "same_weapon_rocket_trigger_dispatched", {
+            action_id = record.action_id,
+            shot_number = requested_shot_number,
+            trigger_mode = "FULL_TRIGGER_UNTIL_EMPTY",
+            weapon_address = record.current_weapon_address,
+        })
+    end
     if not pulled.ok then
         return pulled
     end
@@ -264,96 +604,51 @@ function WeaponAction:pull(record, reason)
     )
 end
 
-function WeaponAction:schedule_next_pull(record)
-    local current = self:core_current(record)
-    if not current.ok then
-        return current
-    end
-    if self.actions == nil or type(self.actions.schedule) ~= "function" then
-        return Result.err(
-            "weapon_action_scheduler_unavailable",
-            "central async registry is unavailable",
-            "weapon_action_schedule_next_pull"
-        )
-    end
-    local key = PULSE_KEY_PREFIX .. tostring(record.action_id)
-    local token = {
-        action_id = record.action_id,
-        actor_generation = record.actor_generation,
-        runtime_generation = record.runtime_generation,
-    }
-    record.pulse_key = key
-    record.pulse_scheduled = true
-    self.root.weapon_action.state =
-        WeaponAction.STATES.WAITING_FOR_NEXT_PULL
-    local scheduled = self.actions:schedule(
-        key,
-        MISSILE_PULSE_INTERVAL_MS,
-        token,
-        function()
-            record.pulse_key = nil
-            record.pulse_scheduled = false
-            local callback_current = self:core_current(record)
-            if not callback_current.ok then
-                return Result.ok(
-                    false,
-                    callback_current.code,
-                    "weapon_action_pulse_noop"
-                )
-            end
-            if record.shots_observed >= record.shots_required then
-                return self:finish(
-                    "COMPLETED",
-                    "REQUIRED_SHOTS_OBSERVED"
-                )
-            end
-            self.root.weapon_action.pulse_requests =
-                self.root.weapon_action.pulse_requests + 1
-            local pulled = self:pull(record, "rapid_burst_pulse")
-            if not pulled.ok then
-                self:finish("FAILED", pulled.code)
-            end
-            return pulled
-        end
-    )
-    if not scheduled.ok then
-        record.pulse_key = nil
-        record.pulse_scheduled = false
-        return scheduled
-    end
-    self.logger:emit("INFO", "weapon_action_pulse_scheduled", {
-        action_id = record.action_id,
-        delay_ms = MISSILE_PULSE_INTERVAL_MS,
-        next_shot_number = record.shots_observed + 1,
-        shots_required = record.shots_required,
-        weapon = record.weapon,
-    })
-    return scheduled
-end
-
 function WeaponAction:finish(terminal, reason)
     local state = self.root.weapon_action
     local record = self.record
     if record == nil then
         return Result.ok(false, "weapon_action_not_active", "weapon_action_finish")
     end
-    if record.pulse_key ~= nil and self.actions ~= nil then
-        local cancelled = self.actions:cancel(
-            record.pulse_key,
-            reason or "weapon_action_finish"
-        )
-        if not cancelled.ok then
-            self.logger:result(
-                "ERROR",
-                "weapon_action_pulse_cancel_failed",
-                cancelled,
-                { action_id = record.action_id }
-            )
-        end
-        record.pulse_key = nil
-        record.pulse_scheduled = false
+    if terminal == "COMPLETED"
+        and (record.aim_verified ~= true
+            or record.released ~= true
+            or record.magazine_empty_observed ~= true
+            or record.shots_observed < 1
+            or record.fire_animation_completions < 1)
+    then
+        terminal = "FAILED"
+        reason = "ROCKET_COMPLETION_EVIDENCE_INCOMPLETE"
     end
-    local released = self:release(record, reason)
+    self.actions:cancel(RELEASE_KEY, reason or terminal)
+    local reload_stopped = Result.ok(
+        false,
+        "same_weapon_reload_not_active",
+        "weapon_action_finish"
+    )
+    if record.reload_requested == true then
+        reload_stopped = self.ue:method(record.shooter, "StopReload", nil)
+        self.logger:result(
+            reload_stopped.ok and "INFO" or "ERROR",
+            "same_weapon_reload_stopped_on_finish",
+            reload_stopped,
+            {
+                action_id = record.action_id,
+                reason = reason or terminal,
+                weapon_address = record.current_weapon_address,
+            }
+        )
+        record.reload_requested = false
+    end
+    local released = Result.ok(
+        false,
+        record.released == true and "rocket_release_already_observed"
+            or "rocket_release_already_requested",
+        "weapon_action_finish"
+    )
+    if record.released ~= true and record.release_requested ~= true then
+        released = self:request_release(record, reason)
+    end
     if terminal == "COMPLETED" then
         state.completed_actions = state.completed_actions + 1
     end
@@ -361,8 +656,14 @@ function WeaponAction:finish(terminal, reason)
     state.last_terminal = terminal
     state.last_terminal_action_id = record.action_id
     state.last_terminal_shot_observed = record.shots_observed > 0
+    state.last_terminal_magazine_empty =
+        record.magazine_empty_observed == true
     state.last_terminal_shots_observed = record.shots_observed
     state.last_terminal_shots_required = record.shots_required
+    state.last_terminal_target_address = record.target_address
+    state.last_terminal_target_epoch = record.target_epoch
+    state.last_terminal_target_presence_epoch =
+        record.target_presence_epoch
     state.last_terminal_weapon = record.weapon
     self.logger:emit("INFO", "weapon_action_terminal", {
         action_id = record.action_id,
@@ -381,7 +682,10 @@ function WeaponAction:finish(terminal, reason)
     state.shots_observed = 0
     state.shots_required = 0
     self.record = nil
-    return released
+    return Result.combine(
+        "weapon_action_finish",
+        { released, reload_stopped }
+    )
 end
 
 function WeaponAction:begin(context)
@@ -395,14 +699,16 @@ function WeaponAction:begin(context)
         or type(context.actor_address) ~= "string"
         or context.shooter == nil
         or type(context.shooter_address) ~= "string"
+        or context.target == nil
         or type(context.target_address) ~= "string"
         or type(context.target_epoch) ~= "number"
-        or not valid_shot_count(context.shots_required)
+        or type(context.target_presence_epoch) ~= "number"
     then
         return Result.err("weapon_action_context_invalid", "context is incomplete", "weapon_action_begin")
     end
     local actor_valid = self.ue:is_valid(context.actor)
     local shooter_valid = self.ue:is_valid(context.shooter)
+    local target_valid = self.ue:is_valid(context.target)
     local actor_address = self:stable_address(
         context.actor,
         "weapon_action_actor_address"
@@ -411,10 +717,33 @@ function WeaponAction:begin(context)
         context.shooter,
         "weapon_action_shooter_address"
     )
+    local target_address = self:stable_address(
+        context.target,
+        "weapon_action_target_address"
+    )
+    local current_weapon = self.ue:method_object(
+        context.shooter,
+        "GetHasWeapon"
+    )
+    local current_identity = current_weapon.ok
+        and self.identity:observe(current_weapon.value)
+        or current_weapon
+    local initial_bullets = current_weapon.ok
+        and self.ue:method(
+            current_weapon.value,
+            "GetRemainBulletCount",
+            valid_bullet_count
+        )
+        or current_weapon
     if not actor_valid.ok or not shooter_valid.ok
+        or not target_valid.ok
         or not actor_address.ok or not shooter_address.ok
+        or not target_address.ok or not current_identity.ok
+        or not initial_bullets.ok or initial_bullets.value < 1
+        or current_identity.value.status ~= ID.MISSILE_LAUNCHER
         or actor_address.value ~= tostring(context.actor_address)
         or shooter_address.value ~= context.shooter_address
+        or target_address.value ~= context.target_address
     then
         return Result.err(
             "weapon_action_capability_blocked",
@@ -428,44 +757,582 @@ function WeaponAction:begin(context)
         actor_generation = self.root.actor_generation,
         attacker = context.actor,
         attacker_address = actor_address.value,
+        aim_applied = false,
+        aim_direction = nil,
+        aim_samples = 0,
+        aim_verified = false,
+        awaiting_fire_animation = false,
         awaiting_shot = false,
-        can_shoot_samples = 0,
-        pulse_key = nil,
-        pulse_scheduled = false,
+        initial_can_shoot_samples = 0,
+        current_weapon_address = current_identity.value.address,
+        fire_animation_completions = 0,
+        fire_animation_complete = false,
+        fire_animation_samples = 0,
+        full_trigger_active = false,
+        initial_bullets = initial_bullets.value,
+        magazine_empty_observed = false,
+        reload_active_observed = false,
+        reload_active_samples = 0,
+        reload_can_shoot_samples = 0,
+        reload_cycle = 0,
+        reload_dispatch_attempts = 0,
+        reload_false_edges = 0,
+        reload_false_streak = 0,
+        reload_last_can_shoot = nil,
+        reload_last_is_reloading = nil,
+        reload_rebounds = 0,
+        reload_requested = false,
+        reload_settle_samples = 0,
         released = true,
+        release_requested = false,
         release_samples = 0,
         runtime_generation = self.root.runtime_generation,
+        saw_fire_animation = false,
         shooter = context.shooter,
         shooter_address = shooter_address.value,
         shot_samples = 0,
+        shot_confirmed_for_pull = false,
         shots_observed = 0,
-        shots_required = context.shots_required,
+        shots_required = initial_bullets.value,
         target_address = context.target_address,
+        target = context.target,
         target_epoch = context.target_epoch,
+        target_presence_epoch = context.target_presence_epoch,
+        token = self.root:make_token(action_id),
         weapon = context.weapon,
+        weapon_identity = current_identity.value.identity,
+        weapon_change_logged = false,
+        weapon_change_samples = 0,
     }
+    record.token.target_epoch = nil
+    record.token.target_address = nil
     self.record = record
     state.action_id = action_id
     state.owner = OWNER
     state.owner_count = 1
-    state.state = WeaponAction.STATES.WAITING_FOR_CAN_SHOOT
+    state.state = WeaponAction.STATES.WAITING_FOR_WEAPON_CHANGE
     state.weapon = context.weapon
     state.shots_observed = 0
-    state.shots_required = context.shots_required
-    local pulled = self:pull(record, "initial_shot")
+    state.shots_required = initial_bullets.value
+    self.logger:emit("INFO", "weapon_action_direct_fire_started", {
+        action_id = action_id,
+        fire_owner = OWNER,
+        same_weapon_address = record.current_weapon_address,
+        initial_bullets = record.initial_bullets,
+        completion_rule = "REMAINING_BULLETS_ZERO",
+        weapon = record.weapon_identity,
+    })
+    return Result.ok(
+        action_id,
+        "weapon_action_direct_fire_started",
+        "weapon_action_begin"
+    )
+end
+
+function WeaponAction:observe_weapon_change(record)
+    record.weapon_change_samples = record.weapon_change_samples + 1
+    local same_weapon = self:observe_same_weapon(
+        record,
+        "rocket_weapon_change_weapon"
+    )
+    if not same_weapon.ok then
+        return self:finish("FAILED", same_weapon.code)
+    end
+    local elapsed = self.ue:member(
+        record.shooter,
+        "ElapsedTimeSinceWeaponChange",
+        finite_number
+    )
+    local interp = self.ue:member(
+        record.shooter,
+        "ChangeWeaponInterpTime",
+        finite_number
+    )
+    local weight = self.ue:method(
+        record.shooter,
+        "GetChangeWeaponAnimationWeight",
+        finite_number
+    )
+    if not elapsed.ok or not interp.ok or not weight.ok then
+        return self:finish("FAILED", "WEAPON_CHANGE_EVIDENCE_UNAVAILABLE")
+    end
+    local state = self.root.weapon_action
+    state.weapon_change_last_elapsed = elapsed.value
+    state.weapon_change_last_interp = interp.value
+    state.weapon_change_last_weight = weight.value
+    if record.weapon_change_logged ~= true then
+        record.weapon_change_logged = true
+        self.logger:emit("INFO", "rocket_weapon_change_observed", {
+            action_id = record.action_id,
+            elapsed = elapsed.value,
+            interp = interp.value,
+            weight = weight.value,
+            weapon_address = record.current_weapon_address,
+        })
+    end
+    local endpoint = weight.value <= WEAPON_CHANGE_WEIGHT_EPSILON
+        or weight.value >= 1.0 - WEAPON_CHANGE_WEIGHT_EPSILON
+    local animation_complete = elapsed.value >= math.max(0.0, interp.value)
+        and endpoint
+    if not animation_complete then
+        if record.weapon_change_samples >= MAX_WEAPON_CHANGE_SAMPLES then
+            return self:finish("TIMED_OUT", "WEAPON_CHANGE_ANIMATION_NOT_COMPLETED")
+        end
+        return Result.ok(
+            false,
+            "rocket_weapon_change_animation_pending",
+            "rocket_weapon_change_observe"
+        )
+    end
+    local aimed = self:aim_at_target(record)
+    if not aimed.ok then
+        return self:finish("FAILED", aimed.code)
+    end
+    record.aim_applied = true
+    record.aim_samples = 0
+    state.state = WeaponAction.STATES.WAITING_FOR_AIM
+    state.weapon_change_ready_count = state.weapon_change_ready_count + 1
+    self.logger:emit("INFO", "rocket_weapon_change_animation_completed", {
+        action_id = record.action_id,
+        aim_applied = true,
+        elapsed = elapsed.value,
+        interp = interp.value,
+        weight = weight.value,
+        weapon_address = record.current_weapon_address,
+    })
+    return Result.ok(
+        false,
+        "rocket_aim_observation_pending",
+        "rocket_weapon_change_observe"
+    )
+end
+
+function WeaponAction:observe_aim(record)
+    record.aim_samples = record.aim_samples + 1
+    local same_weapon = self:observe_same_weapon(record, "rocket_aim_weapon")
+    if not same_weapon.ok then
+        return self:finish("FAILED", same_weapon.code)
+    end
+    local aiming = self.ue:method(record.shooter, "IsAiming", exact_boolean)
+    local observed_direction = self.ue:method(
+        record.shooter,
+        "GetTargetDirection",
+        non_nil
+    )
+    if not aiming.ok or not observed_direction.ok then
+        return self:finish("FAILED", "ROCKET_AIM_EVIDENCE_UNAVAILABLE")
+    end
+    local observed = vector_components(observed_direction.value)
+    local expected = vector_components(record.aim_direction)
+    if not observed.ok or not expected.ok then
+        return self:finish("FAILED", "ROCKET_AIM_DIRECTION_UNAVAILABLE")
+    end
+    local raw_dot = observed.values[1] * expected.values[1]
+        + observed.values[2] * expected.values[2]
+        + observed.values[3] * expected.values[3]
+    local observed_length = math.sqrt(
+        observed.values[1] * observed.values[1]
+            + observed.values[2] * observed.values[2]
+            + observed.values[3] * observed.values[3]
+    )
+    local expected_length = math.sqrt(
+        expected.values[1] * expected.values[1]
+            + expected.values[2] * expected.values[2]
+            + expected.values[3] * expected.values[3]
+    )
+    if observed_length <= 0.001 or expected_length <= 0.001 then
+        return self:finish("FAILED", "ROCKET_AIM_DIRECTION_ZERO")
+    end
+    local dot = raw_dot / (observed_length * expected_length)
+    self.root.weapon_action.aim_last_dot = dot
+    if aiming.value == true and dot >= AIM_DIRECTION_DOT_MINIMUM then
+        record.aim_verified = true
+        record.initial_can_shoot_samples = 0
+        self.root.weapon_action.aim_ready_count =
+            self.root.weapon_action.aim_ready_count + 1
+        self.root.weapon_action.state =
+            WeaponAction.STATES.WAITING_FOR_INITIAL_CAN_SHOOT
+        self.logger:emit("INFO", "rocket_aim_completed", {
+            action_id = record.action_id,
+            aim_samples = record.aim_samples,
+            direction_dot = dot,
+            weapon_address = record.current_weapon_address,
+        })
+        return self:dispatch_initial_same_weapon(record)
+    end
+    if record.aim_samples >= MAX_AIM_SAMPLES then
+        return self:finish("TIMED_OUT", "ROCKET_AIM_NOT_COMPLETED_QUICKLY")
+    end
+    return Result.ok(false, "rocket_aim_pending", "rocket_aim_observe")
+end
+
+function WeaponAction:dispatch_initial_same_weapon(record)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    record.initial_can_shoot_samples =
+        record.initial_can_shoot_samples + 1
+    local pulled = self:pull(record, "initial_same_weapon_rocket")
     if not pulled.ok then
-        self:finish("FAILED", pulled.code)
+        return self:finish("FAILED", pulled.code)
+    end
+    if self.record ~= record then
         return pulled
     end
     if pulled.value ~= true then
+        self.root.weapon_action.state =
+            WeaponAction.STATES.WAITING_FOR_INITIAL_CAN_SHOOT
+        if record.initial_can_shoot_samples
+            >= MAX_INITIAL_CAN_SHOOT_SAMPLES
+        then
+            return self:finish("TIMED_OUT", "INITIAL_ROCKET_CANNOT_SHOOT")
+        end
+        return pulled
+    end
+    return pulled
+end
+
+function WeaponAction:start_same_weapon_reload(record)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    local same_weapon = self:observe_same_weapon(
+        record,
+        "same_weapon_reload_start"
+    )
+    if not same_weapon.ok then
+        return self:finish("FAILED", same_weapon.code)
+    end
+    local can_reload = self.ue:method(
+        record.shooter,
+        "CanReload",
+        exact_boolean
+    )
+    if not can_reload.ok then
+        return self:finish("FAILED", "SAME_WEAPON_RELOAD_EVIDENCE_UNAVAILABLE")
+    end
+    if can_reload.value ~= true then
+        return self:finish("FAILED", "SAME_WEAPON_ROCKET_CANNOT_RELOAD")
+    end
+
+    record.reload_cycle = record.reload_cycle + 1
+    record.reload_active_observed = false
+    record.reload_active_samples = 0
+    record.reload_can_shoot_samples = 0
+    record.reload_dispatch_attempts = 1
+    record.reload_false_edges = 0
+    record.reload_false_streak = 0
+    record.reload_last_can_shoot = nil
+    record.reload_last_is_reloading = nil
+    record.reload_rebounds = 0
+    record.reload_requested = true
+    record.reload_settle_samples = 0
+    self.root.weapon_action.state =
+        WeaponAction.STATES.WAITING_FOR_RELOAD_SETTLED
+    local requested = self.ue:method(record.shooter, "ReloadWeapon", nil)
+    if not requested.ok then
+        record.reload_requested = false
+        return self:finish("FAILED", requested.code)
+    end
+    self.root.weapon_action.same_weapon_reload_requests =
+        self.root.weapon_action.same_weapon_reload_requests + 1
+    self.root.weapon_action.same_weapon_reload_dispatch_attempts =
+        self.root.weapon_action.same_weapon_reload_dispatch_attempts + 1
+
+    local reloading = self.ue:method(
+        record.shooter,
+        "IsReloading",
+        exact_boolean
+    )
+    if not reloading.ok then
+        return self:finish("FAILED", "SAME_WEAPON_RELOAD_EVIDENCE_UNAVAILABLE")
+    end
+    if reloading.value == true then
+        record.reload_active_observed = true
+        record.reload_active_samples = 1
+    end
+    record.reload_last_is_reloading = reloading.value
+    self.logger:emit("INFO", "same_weapon_reload_requested", {
+        action_id = record.action_id,
+        dispatch_attempt = record.reload_dispatch_attempts,
+        next_shot = record.shots_observed + 1,
+        reload_active = reloading.value,
+        reload_cycle = record.reload_cycle,
+        weapon_address = record.current_weapon_address,
+    })
+    return Result.ok(
+        false,
+        "same_weapon_reload_observation_pending",
+        "same_weapon_reload_start"
+    )
+end
+
+function WeaponAction:observe_same_weapon_reload_settled(record)
+    local current = self:core_current(record)
+    if not current.ok then
+        return current
+    end
+    local same_weapon = self:observe_same_weapon(
+        record,
+        "same_weapon_reload_settle"
+    )
+    if not same_weapon.ok then
+        return self:finish("FAILED", same_weapon.code)
+    end
+    if record.reload_requested ~= true then
+        return self:finish("FAILED", "SAME_WEAPON_RELOAD_NOT_REQUESTED")
+    end
+
+    record.reload_settle_samples = record.reload_settle_samples + 1
+    local reloading = self.ue:method(
+        record.shooter,
+        "IsReloading",
+        exact_boolean
+    )
+    if not reloading.ok then
+        return self:finish("FAILED", "SAME_WEAPON_RELOAD_EVIDENCE_UNAVAILABLE")
+    end
+    record.reload_last_is_reloading = reloading.value
+    if reloading.value == true then
+        record.reload_active_samples = record.reload_active_samples + 1
+        record.reload_active_observed = true
+        if record.reload_false_streak > 0 then
+            record.reload_rebounds = record.reload_rebounds + 1
+            self.logger:emit("INFO", "same_weapon_reload_rebounded", {
+                action_id = record.action_id,
+                false_streak = record.reload_false_streak,
+                reload_cycle = record.reload_cycle,
+                sample = record.reload_settle_samples,
+                weapon_address = record.current_weapon_address,
+            })
+        end
+        record.reload_false_streak = 0
+    elseif record.reload_active_observed == true then
+        record.reload_false_streak = record.reload_false_streak + 1
+        if record.reload_false_streak == 1 then
+            record.reload_false_edges = record.reload_false_edges + 1
+            self.logger:emit("INFO", "same_weapon_reload_false_edge", {
+                action_id = record.action_id,
+                reload_cycle = record.reload_cycle,
+                sample = record.reload_settle_samples,
+                weapon_address = record.current_weapon_address,
+            })
+        end
+    end
+
+    if record.reload_active_observed ~= true
+        and record.reload_settle_samples >= RELOAD_START_RETRY_SAMPLE
+        and record.reload_dispatch_attempts < MAX_RELOAD_DISPATCH_ATTEMPTS
+    then
+        local can_reload = self.ue:method(
+            record.shooter,
+            "CanReload",
+            exact_boolean
+        )
+        if not can_reload.ok then
+            return self:finish(
+                "FAILED",
+                "SAME_WEAPON_RELOAD_RETRY_EVIDENCE_UNAVAILABLE"
+            )
+        end
+        if can_reload.value == true then
+            local retried = self.ue:method(
+                record.shooter,
+                "ReloadWeapon",
+                nil
+            )
+            if not retried.ok then
+                return self:finish("FAILED", retried.code)
+            end
+            record.reload_dispatch_attempts =
+                record.reload_dispatch_attempts + 1
+            self.root.weapon_action.same_weapon_reload_dispatch_attempts =
+                self.root.weapon_action.same_weapon_reload_dispatch_attempts + 1
+            self.root.weapon_action.same_weapon_reload_retry_requests =
+                self.root.weapon_action.same_weapon_reload_retry_requests + 1
+            local retry_reloading = self.ue:method(
+                record.shooter,
+                "IsReloading",
+                exact_boolean
+            )
+            if not retry_reloading.ok then
+                return self:finish(
+                    "FAILED",
+                    "SAME_WEAPON_RELOAD_RETRY_EVIDENCE_UNAVAILABLE"
+                )
+            end
+            reloading = retry_reloading
+            record.reload_last_is_reloading = reloading.value
+            if reloading.value == true then
+                record.reload_active_observed = true
+                record.reload_active_samples =
+                    record.reload_active_samples + 1
+                record.reload_false_streak = 0
+            end
+            self.logger:emit("INFO", "same_weapon_reload_retry_requested", {
+                action_id = record.action_id,
+                can_reload = true,
+                dispatch_attempt = record.reload_dispatch_attempts,
+                next_shot = record.shots_observed + 1,
+                reload_active = reloading.value,
+                reload_cycle = record.reload_cycle,
+                sample = record.reload_settle_samples,
+                weapon_address = record.current_weapon_address,
+            })
+        end
+    end
+
+    if record.reload_active_observed == true
+        and reloading.value == false
+        and record.reload_false_streak >= RELOAD_FALSE_STABLE_SAMPLES
+    then
+        record.reload_can_shoot_samples =
+            record.reload_can_shoot_samples + 1
+        local can_shoot = self.ue:method(
+            record.shooter,
+            "CanShoot",
+            exact_boolean
+        )
+        if not can_shoot.ok then
+            return self:finish(
+                "FAILED",
+                "SAME_WEAPON_RELOAD_SETTLE_EVIDENCE_UNAVAILABLE"
+            )
+        end
+        record.reload_last_can_shoot = can_shoot.value
+        if can_shoot.value ~= true then
+            self.root.weapon_action.can_shoot_wait_samples =
+                self.root.weapon_action.can_shoot_wait_samples + 1
+        else
+            record.reload_requested = false
+            self.root.weapon_action.same_weapon_reload_completions =
+                self.root.weapon_action.same_weapon_reload_completions + 1
+            self.logger:emit("INFO", "same_weapon_reload_completed", {
+                action_id = record.action_id,
+                can_shoot = true,
+                combined_state = "STABLE_FALSE_AND_CAN_SHOOT",
+                next_shot = record.shots_observed + 1,
+                reload_active_observed = true,
+                reload_active_samples = record.reload_active_samples,
+                reload_cycle = record.reload_cycle,
+                reload_rebounds = record.reload_rebounds,
+                reload_samples = record.reload_settle_samples,
+                stable_false_samples = record.reload_false_streak,
+                weapon_address = record.current_weapon_address,
+            })
+            local pulled = self:pull(
+                record,
+                "same_weapon_reload_settled",
+                {
+                    can_shoot = true,
+                    sample = record.reload_settle_samples,
+                    source = "RELOAD_STABLE_FALSE",
+                }
+            )
+            if not pulled.ok then
+                return self:finish("FAILED", pulled.code)
+            end
+            if self.record == record and pulled.value ~= true then
+                return self:finish(
+                    "FAILED",
+                    "RELOAD_SETTLED_PULL_NOT_DISPATCHED"
+                )
+            end
+            return pulled
+        end
+    end
+
+    if record.reload_settle_samples >= MAX_RELOAD_SETTLE_SAMPLES then
+        local reason = "SAME_WEAPON_RELOAD_SETTLED_BUT_NOT_SHOOTABLE"
+        if record.reload_active_observed ~= true then
+            reason = "SAME_WEAPON_RELOAD_NOT_OBSERVED"
+        elseif reloading.value == true then
+            reason = "SAME_WEAPON_RELOAD_STUCK_ACTIVE"
+        elseif record.reload_false_streak < RELOAD_FALSE_STABLE_SAMPLES then
+            reason = "SAME_WEAPON_RELOAD_NOT_STABLY_SETTLED"
+        end
+        self.logger:emit("WARN", "same_weapon_reload_settle_timeout", {
+            action_id = record.action_id,
+            can_shoot = record.reload_last_can_shoot,
+            false_streak = record.reload_false_streak,
+            is_reloading = reloading.value,
+            reason = reason,
+            reload_cycle = record.reload_cycle,
+            reload_rebounds = record.reload_rebounds,
+            samples = record.reload_settle_samples,
+            weapon_address = record.current_weapon_address,
+        })
+        return self:finish("TIMED_OUT", reason)
+    end
+
+    if reloading.value == true then
         return Result.ok(
-            action_id,
-            "weapon_action_waiting_for_can_shoot",
-            "weapon_action_begin",
-            { dispatch = pulled }
+            false,
+            "same_weapon_reload_active",
+            "same_weapon_reload_settle"
         )
     end
-    return Result.ok(action_id, "weapon_action_dispatched", "weapon_action_begin")
+    if record.reload_active_observed ~= true then
+        return Result.ok(
+            false,
+            "same_weapon_reload_not_started",
+            "same_weapon_reload_settle"
+        )
+    end
+    return Result.ok(
+        false,
+        "same_weapon_reload_settle_pending",
+        "same_weapon_reload_settle"
+    )
+end
+
+function WeaponAction:observe_fire_animation(record)
+    record.fire_animation_samples = record.fire_animation_samples + 1
+    local playing = self.ue:method(
+        record.shooter,
+        "IsPlayShootingAnimation",
+        exact_boolean
+    )
+    if not playing.ok then
+        return self:finish("FAILED", "FIRE_ANIMATION_EVIDENCE_UNAVAILABLE")
+    end
+    if playing.value == true then
+        record.saw_fire_animation = true
+        return Result.ok(false, "rocket_fire_animation_playing",
+            "rocket_fire_animation_observe")
+    end
+    if record.saw_fire_animation ~= true then
+        if record.fire_animation_samples >= MAX_FIRE_ANIMATION_SAMPLES then
+            return self:finish("TIMED_OUT", "FIRE_ANIMATION_NOT_OBSERVED")
+        end
+        return Result.ok(false, "rocket_fire_animation_not_started",
+            "rocket_fire_animation_observe")
+    end
+    record.awaiting_fire_animation = false
+    record.fire_animation_complete = true
+    self.root.weapon_action.fire_animation_completions =
+        self.root.weapon_action.fire_animation_completions + 1
+    record.fire_animation_completions =
+        record.fire_animation_completions + 1
+    self.root.weapon_action.state = WeaponAction.STATES.WAITING_FOR_RELEASE
+    self.logger:emit("INFO", "rocket_fire_animation_completed", {
+        action_id = record.action_id,
+        shot_number = record.shots_observed,
+        weapon_address = record.current_weapon_address,
+    })
+    if record.released ~= true and record.release_requested ~= true then
+        local released = self:request_release(
+            record,
+            "native_rocket_fire_animation_completed"
+        )
+        if not released.ok then
+            return self:finish("FAILED", released.code)
+        end
+    end
+    return Result.ok(false, "rocket_fire_animation_waiting_for_release",
+        "rocket_fire_animation_observe")
 end
 
 function WeaponAction:on_shot(shooter_param)
@@ -487,7 +1354,9 @@ function WeaponAction:on_shot(shooter_param)
     then
         return nil
     end
-    if record.awaiting_shot ~= true then
+    if record.full_trigger_active ~= true
+        or record.magazine_empty_observed == true
+    then
         self.logger:emit("DEBUG", "weapon_action_duplicate_shot_noop", {
             action_id = record.action_id,
         })
@@ -495,45 +1364,55 @@ function WeaponAction:on_shot(shooter_param)
     end
     record.shots_observed = record.shots_observed + 1
     record.shot_samples = 0
+    local remaining = self:remaining_bullets(
+        record,
+        "weapon_action_shot_remaining"
+    )
+    if not remaining.ok then
+        return nil
+    end
     local state = self.root.weapon_action
     state.shot_events = state.shot_events + 1
     state.shots_observed = record.shots_observed
     self.logger:emit("INFO", "weapon_action_shot_observed", {
         action_id = record.action_id,
         shots_observed = record.shots_observed,
-        shots_required = record.shots_required,
+        remaining_bullets = remaining.value,
+        weapon_address = record.current_weapon_address,
         weapon = record.weapon,
     })
-    if record.shots_observed == 1
-        and self.root.combat_observer ~= nil
-    then
-        local released_target =
-            self.root.combat_observer:release_native_target_evidence(
-                "MISSILE_FIRST_SHOT_OBSERVED"
-            )
-        if not released_target.ok then
-            self.logger:result(
-                "ERROR",
-                "native_target_evidence_release_failed",
-                released_target,
-                { action_id = record.action_id }
-            )
-        end
+    record.shot_confirmed_for_pull = true
+    record.awaiting_shot = remaining.value > 0
+    record.awaiting_fire_animation = remaining.value == 0
+    record.magazine_empty_observed = remaining.value == 0
+    record.fire_animation_complete = false
+    record.fire_animation_samples = 0
+    record.saw_fire_animation = false
+    record.released = false
+    record.release_requested = false
+    local animation_now = self.ue:method(
+        record.shooter,
+        "IsPlayShootingAnimation",
+        exact_boolean
+    )
+    if animation_now.ok and animation_now.value == true then
+        record.fire_animation_samples = 1
+        record.saw_fire_animation = true
     end
-    if record.shots_observed >= record.shots_required then
-        self:finish("COMPLETED", "REQUIRED_SHOTS_OBSERVED")
-    else
-        record.awaiting_shot = false
-        local released = self:release(record, "rapid_burst_between_shots")
-        if not released.ok then
-            self:finish("FAILED", released.code)
-            return nil
-        end
-        local scheduled = self:schedule_next_pull(record)
-        if not scheduled.ok then
-            self:finish("FAILED", scheduled.code)
-        end
+    self.root.weapon_action.state = remaining.value == 0
+            and WeaponAction.STATES.WAITING_FOR_FIRE_ANIMATION
+        or WeaponAction.STATES.WAITING_FOR_SHOT
+    if record.shots_observed == 1 then
+        record.target = nil
     end
+    self.logger:emit("INFO", "rocket_fire_animation_wait_started", {
+        action_id = record.action_id,
+        animation_observed_at_shot = record.saw_fire_animation,
+        magazine_empty = record.magazine_empty_observed,
+        remaining_bullets = remaining.value,
+        shot_number = record.shots_observed,
+        weapon_address = record.current_weapon_address,
+    })
     return nil
 end
 
@@ -551,10 +1430,76 @@ function WeaponAction:observe()
     if not actor_valid.ok or not shooter_valid.ok then
         return self:finish("CANCELLED", "ACTION_OBJECT_INVALID")
     end
-    if record.released ~= true and record.awaiting_shot ~= true then
+    if record.shots_observed == 0 then
+        local target = self:target_current(record)
+        if not target.ok then
+            return self:finish("CANCELLED", target.code)
+        end
+    end
+    if self.root.weapon_action.state ==
+        WeaponAction.STATES.WAITING_FOR_WEAPON_CHANGE
+    then
+        return self:observe_weapon_change(record)
+    end
+    if self.root.weapon_action.state == WeaponAction.STATES.WAITING_FOR_AIM then
+        return self:observe_aim(record)
+    end
+    if self.root.weapon_action.state ==
+        WeaponAction.STATES.WAITING_FOR_RELOAD_SETTLED
+    then
+        return self:observe_same_weapon_reload_settled(record)
+    end
+    if record.awaiting_shot == true then
+        local remaining = self:remaining_bullets(
+            record,
+            "weapon_action_full_trigger_remaining"
+        )
+        if not remaining.ok then
+            return self:finish("FAILED", remaining.code)
+        end
+        if remaining.value == 0 then
+            record.awaiting_shot = false
+            record.awaiting_fire_animation = true
+            record.magazine_empty_observed = true
+            record.fire_animation_complete = false
+            record.fire_animation_samples = 0
+            record.saw_fire_animation = false
+            self.root.weapon_action.state =
+                WeaponAction.STATES.WAITING_FOR_FIRE_ANIMATION
+            return Result.ok(
+                false,
+                "weapon_action_magazine_empty_observed",
+                "weapon_action_observe"
+            )
+        end
+        record.shot_samples = record.shot_samples + 1
+        if record.shot_samples >= MAX_SHOT_SAMPLES then
+            return self:finish("TIMED_OUT", "SHOT_NOT_OBSERVED")
+        end
+        return Result.ok(false, "weapon_action_waiting_for_shot",
+            "weapon_action_observe")
+    end
+    if record.awaiting_fire_animation == true then
+        return self:observe_fire_animation(record)
+    end
+    if record.released ~= true and record.fire_animation_complete == true then
         record.release_samples = record.release_samples + 1
-        local released = self:release(record, "release_recovery")
+        if record.release_requested ~= true then
+            local requested = self:request_release(record, "release_recovery")
+            if not requested.ok then
+                self.root.weapon_action.state =
+                    WeaponAction.STATES.WAITING_FOR_RELEASE
+                if record.release_samples >= MAX_SHOT_SAMPLES then
+                    return self:finish("FAILED", "RELEASE_REQUEST_FAILED")
+                end
+                return requested
+            end
+        end
+        local released = self:observe_release(record)
         if not released.ok then
+            return self:finish("FAILED", released.code)
+        end
+        if released.value ~= true then
             self.root.weapon_action.state =
                 WeaponAction.STATES.WAITING_FOR_RELEASE
             if record.release_samples >= MAX_SHOT_SAMPLES then
@@ -563,40 +1508,22 @@ function WeaponAction:observe()
             return released
         end
     end
-    if record.shots_observed >= record.shots_required then
-        return self:finish("COMPLETED", "REQUIRED_SHOTS_OBSERVED")
-    end
-    if record.pulse_scheduled == true then
-        return Result.ok(
-            false,
-            "weapon_action_waiting_for_next_pull",
-            "weapon_action_observe"
-        )
-    end
-    if record.awaiting_shot == true then
-        record.shot_samples = record.shot_samples + 1
-        if record.shot_samples >= MAX_SHOT_SAMPLES then
-            return self:finish("TIMED_OUT", "SHOT_NOT_OBSERVED")
+    if record.fire_animation_complete == true and record.released == true then
+        if record.magazine_empty_observed == true then
+            return self:finish(
+                "COMPLETED",
+                "MAGAZINE_EMPTY_AND_TRIGGER_RELEASE_COMPLETED"
+            )
         end
-        return Result.ok(false, "weapon_action_waiting_for_shot", "weapon_action_observe")
+        return self:finish("FAILED", "MAGAZINE_NOT_EMPTY_AFTER_RELEASE")
     end
-    if record.shots_observed > 0 then
-        return self:finish("FAILED", "BURST_PULSE_MISSING")
+    if self.root.weapon_action.state ==
+        WeaponAction.STATES.WAITING_FOR_INITIAL_CAN_SHOOT
+    then
+        return self:dispatch_initial_same_weapon(record)
     end
-    record.can_shoot_samples = record.can_shoot_samples + 1
-    local pulled = self:pull(record, "next_shot")
-    if not pulled.ok then
-        self:finish("FAILED", pulled.code)
-        return pulled
-    end
-    if pulled.value == true then
-        record.can_shoot_samples = 0
-        return pulled
-    end
-    if record.can_shoot_samples >= MAX_CAN_SHOOT_SAMPLES then
-        return self:finish("TIMED_OUT", "CAN_SHOOT_NOT_OBSERVED")
-    end
-    return pulled
+    return Result.ok(false, "weapon_action_waiting_for_native_fire",
+        "weapon_action_observe")
 end
 
 function WeaponAction:cancel(reason)
@@ -617,9 +1544,15 @@ function WeaponAction:clear(reason)
 end
 
 WeaponAction.HOOK_PATH = HOOK_PATH
-WeaponAction.MAX_CAN_SHOOT_SAMPLES = MAX_CAN_SHOOT_SAMPLES
+WeaponAction.RELEASE_DELAY_MS = RELEASE_DELAY_MS
+WeaponAction.MAX_AIM_SAMPLES = MAX_AIM_SAMPLES
+WeaponAction.MAX_INITIAL_CAN_SHOOT_SAMPLES =
+    MAX_INITIAL_CAN_SHOOT_SAMPLES
+WeaponAction.MAX_FIRE_ANIMATION_SAMPLES = MAX_FIRE_ANIMATION_SAMPLES
+WeaponAction.MAX_RELOAD_SETTLE_SAMPLES = MAX_RELOAD_SETTLE_SAMPLES
+WeaponAction.RELOAD_FALSE_STABLE_SAMPLES = RELOAD_FALSE_STABLE_SAMPLES
 WeaponAction.MAX_SHOT_SAMPLES = MAX_SHOT_SAMPLES
-WeaponAction.MISSILE_PULSE_INTERVAL_MS = MISSILE_PULSE_INTERVAL_MS
+WeaponAction.MAX_WEAPON_CHANGE_SAMPLES = MAX_WEAPON_CHANGE_SAMPLES
 WeaponAction.OWNER = OWNER
 
 return WeaponAction

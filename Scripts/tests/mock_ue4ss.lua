@@ -87,6 +87,15 @@ function MockUE4SS.new(options)
         weapon_change_requests = 0,
         weapon_equip_requests = 0,
         weapon_generation_requests = 0,
+        weapon_dynamic_refill_completions = 0,
+        weapon_dynamic_refill_requests = 0,
+        weapon_direct_reload_completions = 0,
+        weapon_direct_reload_requests = 0,
+        weapon_infinite_write_completions = 0,
+        weapon_infinite_write_requests = 0,
+        weapon_infinite_write_values = {},
+        weapon_reload_completions = 0,
+        weapon_reload_requests = 0,
         generated_weapon_types = {},
         shooter_firing = trigger_settings.shooter_firing == true,
         shooter_hold = trigger_settings.shooter_hold == true,
@@ -139,20 +148,13 @@ function MockUE4SS.new(options)
                 .. "BP_ThrowWeapon_FragGrenade_NPC."
                 .. "BP_ThrowWeapon_FragGrenade_NPC_C"
         elseif weapon_type == 14 then
-            full_name = "BP_MultiGuidedMissileLauncher_NPC_C /Mock/Weapon_"
+            full_name = "BP_ZoeMultiGuidedMissileLauncher_NPC_C /Mock/Weapon_"
                 .. tostring(address)
             class_name = "BlueprintGeneratedClass "
-                .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/"
-                .. "BP_MultiGuidedMissileLauncher_NPC."
-                .. "BP_MultiGuidedMissileLauncher_NPC_C"
-            if identity_mode == "missile_wrong_class" then
-                full_name = "BP_GuidedMissileLauncher_NPC_C /Mock/Weapon_"
-                    .. tostring(address)
-                class_name = "BlueprintGeneratedClass "
-                    .. "/Game/Pal/Blueprint/Weapon/NPCWeapon/"
-                    .. "BP_GuidedMissileLauncher_NPC."
-                    .. "BP_GuidedMissileLauncher_NPC_C"
-            end
+                .. "/Game/Mods/ZoeSupportFire/Weapons/"
+                .. "ZoeMultiGuidedMissileLauncher/"
+                .. "BP_ZoeMultiGuidedMissileLauncher_NPC."
+                .. "BP_ZoeMultiGuidedMissileLauncher_NPC_C"
         elseif weapon_type ~= 3 then
             full_name = "BP_Shotgun_NPC_C /Mock/Weapon_" .. tostring(address)
             class_name = "BlueprintGeneratedClass "
@@ -165,6 +167,16 @@ function MockUE4SS.new(options)
         weapon.RecoilPitchTotalMax = 8.0
         weapon.RecoilPowerRate = 1.0
         weapon.RecoilYawRange = 4.0
+        local infinite_magazine_value =
+            weapon_settings.infinity_magazine == true
+        if weapon_type == 14 then
+            weapon.remaining_bullets = weapon_settings.rocket_initial_bullets
+                or 4
+        elseif weapon_type == 3 then
+            weapon.remaining_bullets = 30
+        else
+            weapon.remaining_bullets = 1
+        end
         if identity_mode == "missing_full_name" then
             function weapon:GetFullName()
                 return nil
@@ -178,10 +190,99 @@ function MockUE4SS.new(options)
         function weapon:GetAddress()
             return self.address
         end
+        function weapon:GetRemainBulletCount()
+            return self.remaining_bullets
+        end
+        function weapon:GetMagazineSize()
+            if weapon_type == 14 then
+                return weapon_settings.magazine_size or 4
+            end
+            return weapon_settings.magazine_size or 1
+        end
+        function weapon:IsEmptyMagazine()
+            return self.remaining_bullets <= 0
+        end
+        function weapon:IsCoolDown()
+            return weapon_settings.cool_down == true
+        end
+        function weapon:GetRemainingCoolDownTime()
+            return weapon_settings.cool_down_remaining or 0.0
+        end
+        local dynamic_data = object({ address = address + 50000 })
+        function dynamic_data:SetBulletsNum(bullets)
+            state.weapon_dynamic_refill_requests =
+                state.weapon_dynamic_refill_requests + 1
+            if weapon_settings.dynamic_refill_throws == true then
+                error("mock SetBulletsNum failure")
+            end
+            if weapon_settings.dynamic_refill_updates_ammo ~= false then
+                weapon.remaining_bullets = bullets
+                state.weapon_dynamic_refill_completions =
+                    state.weapon_dynamic_refill_completions + 1
+            end
+        end
+        function weapon:TryGetDynamicWeaponData()
+            if weapon_settings.dynamic_data_missing == true then
+                return nil
+            end
+            return dynamic_data
+        end
+        function weapon:ReloadBullets()
+            state.weapon_direct_reload_requests =
+                state.weapon_direct_reload_requests + 1
+            if weapon_settings.reload_throws == true then
+                error("mock ReloadBullets failure")
+            end
+            if weapon_settings.reload_returns_false == true then
+                return false
+            end
+            if weapon_settings.reload_updates_ammo ~= false then
+                self.remaining_bullets = weapon_settings.reload_bullets or 1
+                state.weapon_direct_reload_completions =
+                    state.weapon_direct_reload_completions + 1
+            end
+            return true
+        end
         if identity_mode ~= "missing" then
             weapon.WeaponType = identity_mode == "unknown"
                 and "MockUnknownWeaponType" or weapon_type
         end
+        setmetatable(weapon, {
+            __index = function(_, key)
+                if key == "IsInfinityMagazine" then
+                    return infinite_magazine_value
+                end
+                return nil
+            end,
+            __newindex = function(target, key, value)
+                if key ~= "IsInfinityMagazine" then
+                    rawset(target, key, value)
+                    return
+                end
+                state.weapon_infinite_write_requests =
+                    state.weapon_infinite_write_requests + 1
+                state.weapon_infinite_write_values[
+                    #state.weapon_infinite_write_values + 1
+                ] = value
+                local mode = weapon_settings.infinity_property_mode
+                local enabling = value == true
+                if mode == "throws"
+                    or (mode == "throws_enable" and enabling)
+                    or (mode == "throws_restore" and not enabling)
+                then
+                    error("mock IsInfinityMagazine write failure")
+                end
+                if mode == "ignored"
+                    or (mode == "ignored_enable" and enabling)
+                    or (mode == "ignored_restore" and not enabling)
+                then
+                    return
+                end
+                infinite_magazine_value = value
+                state.weapon_infinite_write_completions =
+                    state.weapon_infinite_write_completions + 1
+            end,
+        })
         return weapon
     end
 
@@ -211,12 +312,29 @@ function MockUE4SS.new(options)
     shooter.bIsHoldTrigger = state.shooter_hold
     shooter.bIsShootingHold = state.shooter_shooting_hold
     shooter.CurrentBulletBlurRate = 1.0
+    shooter.ChangeWeaponInterpTime =
+        weapon_settings.change_weapon_interp_time or 0.2
+    shooter.ElapsedTimeSinceWeaponChange =
+        weapon_settings.elapsed_time_since_weapon_change or 1.0
+    state.weapon_change_animation_weight =
+        weapon_settings.weapon_change_animation_weight or 1.0
     shooter.IsUseBlurUpdate = true
     shooter.RapidFireBlur = 1.0
+    function shooter:GetChangeWeaponAnimationWeight()
+        if weapon_settings.weapon_change_weight_throws == true then
+            error("mock GetChangeWeaponAnimationWeight failure")
+        end
+        return state.weapon_change_animation_weight
+    end
     if weapon_settings.shooter_route ~= "missing" then
         function shooter:GetHasWeapon()
             if weapon_settings.shooter_route == "throws" then
                 error("mock GetHasWeapon failure")
+            end
+            if weapon_settings.shooter_route == "throws_when_absent"
+                and state.shooter_weapon == nil
+            then
+                error("mock GetHasWeapon absent boundary")
             end
             return state.shooter_weapon
         end
@@ -226,6 +344,16 @@ function MockUE4SS.new(options)
     elseif weapon_settings.shooter_member_unavailable == true then
         shooter.HasWeapon = {}
     end
+    local function apply_weapon_change_evidence(weapon_value)
+        local evidence_by_type =
+            weapon_settings.weapon_change_evidence_by_type or {}
+        local evidence = evidence_by_type[weapon_value.WeaponType]
+        if type(evidence) == "table" then
+            shooter.ElapsedTimeSinceWeaponChange = evidence.elapsed or 0.0
+            shooter.ChangeWeaponInterpTime = evidence.interp or 0.2
+            state.weapon_change_animation_weight = evidence.weight or 0.0
+        end
+    end
     function shooter:ChangeWeapon(weapon_value, skip_check)
         state.weapon_change_requests = state.weapon_change_requests + 1
         state.last_change_weapon = weapon_value
@@ -233,6 +361,7 @@ function MockUE4SS.new(options)
         if weapon_settings.change_throws == true then
             error("mock ChangeWeapon failure")
         end
+        apply_weapon_change_evidence(weapon_value)
         if weapon_settings.change_updates_reference ~= false then
             state.shooter_weapon = weapon_value
             if weapon_settings.shooter_member_route == true then
@@ -250,6 +379,7 @@ function MockUE4SS.new(options)
         return self.address
     end
     generator.WeaponActorBP = initial_weapon
+    state.generated_weapon_serial = 0
     function generator:GenerateWeapn(weapon_type, default_equip)
         state.weapon_generation_requests = state.weapon_generation_requests + 1
         state.last_generated_weapon_type = weapon_type
@@ -260,10 +390,12 @@ function MockUE4SS.new(options)
             error("mock GenerateWeapn failure")
         end
         if weapon_settings.generate_immediately == true then
+            state.generated_weapon_serial = state.generated_weapon_serial + 1
             local generated_type = weapon_settings.generated_weapon_type
                 or weapon_type
             local generated = make_weapon(
-                weapon_settings.generated_weapon_address or 9302,
+                (weapon_settings.generated_weapon_address or 9302)
+                    + state.generated_weapon_serial - 1,
                 generated_type,
                 weapon_settings.generated_identity_mode
             )
@@ -273,6 +405,7 @@ function MockUE4SS.new(options)
                 and weapon_settings.generation_auto_equips == true
             then
                 state.shooter_weapon = generated
+                apply_weapon_change_evidence(generated)
                 if weapon_settings.shooter_member_route == true then
                     shooter.HasWeapon = generated
                 end
@@ -286,6 +419,7 @@ function MockUE4SS.new(options)
         end
         if weapon_settings.equip_updates_reference == true then
             state.shooter_weapon = state.generator_weapon
+            apply_weapon_change_evidence(state.shooter_weapon)
             if weapon_settings.shooter_member_route == true then
                 shooter.HasWeapon = state.shooter_weapon
             end

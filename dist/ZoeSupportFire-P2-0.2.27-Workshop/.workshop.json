@@ -1,0 +1,5 @@
+{
+  "publishedfileid": "3774098973",
+  "changenote": "0.2.27: OnDamage 한 호출의 before/after HP를 읽기 전용으로 짝지어 피격 전 경계를 확인하고, 로켓 CanShoot 차단 원인을 첫·종료 표본에서만 진단합니다. 관찰 중 회피·피해 무효화·수류탄 기능은 비활성입니다.",
+  "last_published_version": "0.2.21"
+}

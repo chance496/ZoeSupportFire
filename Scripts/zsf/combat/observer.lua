@@ -105,28 +105,6 @@ function CombatObserver:clear_native_candidate(reason)
     end
 end
 
-function CombatObserver:release_native_target_evidence(reason)
-    local cached = self.native_candidate
-    if cached == nil then
-        return Result.ok(
-            false,
-            "native_target_evidence_already_released",
-            "release_native_target_evidence"
-        )
-    end
-    local target_address = tostring(cached.target_address)
-    self:clear_native_candidate(reason or "native_target_evidence_released")
-    self.logger:emit("INFO", "native_target_evidence_released", {
-        reason = reason or "native_target_evidence_released",
-        target_address = target_address,
-    })
-    return Result.ok(
-        true,
-        "native_target_evidence_released",
-        "release_native_target_evidence"
-    )
-end
-
 function CombatObserver:merge_native_candidate(payload)
     local cached = self.native_candidate
     if cached == nil then
@@ -175,24 +153,82 @@ function CombatObserver:merge_native_candidate(payload)
     end
 end
 
+function CombatObserver:validate_cached_native_target(context)
+    local cached = self.native_candidate
+    if cached == nil then
+        return Result.ok(false, "native_target_cache_empty",
+            "validate_cached_native_target")
+    end
+    if cached.runtime_generation ~= self.root.runtime_generation
+        or cached.actor_generation ~= self.root.actor_generation
+    then
+        self:clear_native_candidate("native_target_generation_changed")
+        return Result.ok(false, "native_target_generation_changed",
+            "validate_cached_native_target")
+    end
+
+    local target, address = self.candidates:resolve_target(cached.target)
+    if target == nil or tostring(address) ~= tostring(cached.target_address) then
+        self:clear_native_candidate("native_target_reference_changed")
+        return Result.ok(false, "native_target_reference_changed",
+            "validate_cached_native_target")
+    end
+    if type(context) ~= "table"
+        or context.trainer == nil
+        or context.zoe_actor == nil
+    then
+        self:clear_native_candidate("native_target_identity_unavailable")
+        return Result.ok(false, "native_target_identity_unavailable",
+            "validate_cached_native_target")
+    end
+    local trainer_address = self.candidates.ue:address(context.trainer)
+    local zoe_address = self.candidates.ue:address(context.zoe_actor)
+    if not trainer_address.ok or not zoe_address.ok then
+        self:clear_native_candidate("native_target_identity_unavailable")
+        return Result.ok(false, "native_target_identity_unavailable",
+            "validate_cached_native_target")
+    end
+
+    cached.target = target
+    local evaluated = self:evaluate_candidate(cached, {
+        active_party_pal_address = tostring(zoe_address.value),
+        trainer = context.trainer,
+        trainer_address = tostring(trainer_address.value),
+        zoe_address = tostring(zoe_address.value),
+    })
+    if evaluated.verdict ~= Safety.VERDICTS.ALLOW then
+        self.state:record_verdict(evaluated.verdict, evaluated.reason)
+        self:clear_native_candidate(evaluated.reason)
+        return Result.ok(false, "native_target_no_longer_allowed",
+            "validate_cached_native_target")
+    end
+    cached.verdict = evaluated.verdict
+    cached.reason = evaluated.reason
+    return Result.ok(true, "native_target_still_allowed",
+        "validate_cached_native_target")
+end
+
 function CombatObserver:accept_native_target(value, route, context)
     if self.started ~= true
-        or self.root.zoe.state ~= "PARTY_ZOE_DEPLOYED"
-        or self.root.zoe.deployment_baseline_committed ~= true
-        or self.root.zoe.deployment_active ~= true
     then
         return Result.err(
             "native_target_observer_not_ready",
-            "deployed Zoe is not ready for a target",
+            "combat observer is not started",
             "accept_native_target"
         )
     end
     local identity_context = type(context) == "table"
         and context or self.last_context
-    local payload_result = self.candidates:collect(identity_context)
-    if not payload_result.ok then
+    if type(identity_context) ~= "table"
+        or identity_context.trainer == nil
+        or identity_context.zoe_actor == nil
+    then
         self:clear_native_candidate("native_target_identity_unavailable")
-        return payload_result
+        return Result.err(
+            "native_target_identity_unavailable",
+            "trainer or deployed Zoe is unavailable",
+            "accept_native_target"
+        )
     end
 
     local target, address, error_code = self.candidates:resolve_target(value)
@@ -201,6 +237,16 @@ function CombatObserver:accept_native_target(value, route, context)
         return Result.err(
             "native_target_unstable",
             error_code or "native target is not a stable UObject",
+            "accept_native_target"
+        )
+    end
+    local trainer_address = self.candidates.ue:address(identity_context.trainer)
+    local zoe_address = self.candidates.ue:address(identity_context.zoe_actor)
+    if not trainer_address.ok or not zoe_address.ok then
+        self:clear_native_candidate("native_target_identity_unavailable")
+        return Result.err(
+            "native_target_identity_unavailable",
+            "trainer or Zoe address is unavailable",
             "accept_native_target"
         )
     end
@@ -218,11 +264,16 @@ function CombatObserver:accept_native_target(value, route, context)
         target = target,
         target_address = tostring(address),
         target_class = description.class,
-        zoe_address = tostring(payload_result.value.zoe_address),
+        zoe_address = tostring(zoe_address.value),
     }
     self.native_candidate = candidate
-    local payload = payload_result.value
-    self:merge_native_candidate(payload)
+    local payload = {
+        active_party_pal_address = tostring(zoe_address.value),
+        candidates = { candidate },
+        trainer = identity_context.trainer,
+        trainer_address = tostring(trainer_address.value),
+        zoe_address = tostring(zoe_address.value),
+    }
     local current = self:update_presence(payload.candidates)
     candidate = current[tostring(address)] or candidate
     self.native_candidate = candidate
@@ -238,6 +289,32 @@ function CombatObserver:accept_native_target(value, route, context)
     end
     candidate.verdict = evaluated.verdict
     candidate.reason = evaluated.reason
+
+    -- On recall the observer loop deliberately stops.  A later deploy and
+    -- AttackForEnemy can therefore arrive in the same frame, before the
+    -- scheduled observer tick has advanced DORMANT -> READY -> ACQUIRE_TARGET.
+    -- Wake from the native event itself so the first valid target is retained
+    -- and the existing missile reservation path can run immediately.
+    if self.root.combat.state == CombatState.STATES.DORMANT then
+        local ready = self.state:transition(
+            CombatState.STATES.READY,
+            "native_target_deployed"
+        )
+        if not ready.ok then
+            self:clear_native_candidate("native_target_wake_failed")
+            return ready
+        end
+    end
+    if self.root.combat.state == CombatState.STATES.READY then
+        local acquire = self.state:transition(
+            CombatState.STATES.ACQUIRE_TARGET,
+            "native_target_ready"
+        )
+        if not acquire.ok then
+            self:clear_native_candidate("native_target_wake_failed")
+            return acquire
+        end
+    end
 
     local selected_address = self.root.combat.selected_target_address
     if selected_address ~= nil
@@ -443,48 +520,11 @@ function CombatObserver:evaluate_candidate(candidate, payload)
     return evaluated
 end
 
-function CombatObserver:observe(context, callback_token)
-    self.root.combat.observer_scan_count =
-        self.root.combat.observer_scan_count + 1
-
-    if self.root.zoe.state ~= "PARTY_ZOE_DEPLOYED"
-        or self.root.zoe.deployment_baseline_committed ~= true
-        or self.root.zoe.deployment_active ~= true
-    then
-        self.last_context = nil
-        self.state:record_verdict("UNKNOWN", "ZOE_NOT_DEPLOYED")
-        self.state:dormant("zoe_not_deployed")
-        self:reset_observation_caches(false)
-        self.last_failure = nil
-        return Result.ok(false, "zoe_not_deployed", "combat_observe")
-    end
-    self.last_context = context
-
-    if self.root.combat.state == CombatState.STATES.DORMANT then
-        local ready = self.state:transition(
-            CombatState.STATES.READY,
-            "zoe_deployed"
-        )
-        if not ready.ok then
-            return ready
-        end
-        local acquire = self.state:transition(
-            CombatState.STATES.ACQUIRE_TARGET,
-            "observation_ready"
-        )
-        if not acquire.ok then
-            return acquire
-        end
-    elseif self.root.combat.state == CombatState.STATES.READY then
-        local acquire = self.state:transition(
-            CombatState.STATES.ACQUIRE_TARGET,
-            "observation_ready"
-        )
-        if not acquire.ok then
-            return acquire
-        end
-    end
-
+-- P1A/P1B compatibility keeps the closed, read-only polling contract available
+-- only when the P2 weapon director is disabled. Production P2 uses the native
+-- target-event path in observe(), so this collector never adds target-acquisition
+-- work to the live rocket sequence.
+function CombatObserver:observe_legacy(context, callback_token)
     local collected = self.candidates:collect(context)
     if not collected.ok then
         local signature = table.concat({
@@ -527,14 +567,14 @@ function CombatObserver:observe(context, callback_token)
     local current = self:update_presence(payload.candidates)
 
     local boundary_signature = boundary_probe_signature(self.root, payload)
-    if #payload.candidates == 0 then
-        if self.last_boundary_probe_signature ~= boundary_signature then
-            self.logger:emit("INFO", "native_candidate_boundary_probe", {
-                candidate_count = 0,
-                route_count = #(payload.route_observations or {}),
-                route_matrix = payload.route_matrix or "unavailable",
-            })
-        end
+    if #payload.candidates == 0
+        and self.last_boundary_probe_signature ~= boundary_signature
+    then
+        self.logger:emit("INFO", "native_candidate_boundary_probe", {
+            candidate_count = 0,
+            route_count = #(payload.route_observations or {}),
+            route_matrix = payload.route_matrix or "unavailable",
+        })
     end
     self.last_boundary_probe_signature = boundary_signature
 
@@ -596,11 +636,6 @@ function CombatObserver:observe(context, callback_token)
                     and tostring(self.native_candidate.target_address)
                         == tostring(selected_address)
                 then
-                    -- Hook arguments are safe only for the synchronous target
-                    -- handoff. Drop the cached UObject as soon as its verdict
-                    -- fails so later observer ticks cannot touch a stale
-                    -- post-combat target. The already-started missile volley
-                    -- deliberately continues without another target check.
                     self:clear_native_candidate(clear_reason)
                 else
                     self.state:clear_target(clear_reason)
@@ -671,6 +706,73 @@ function CombatObserver:observe(context, callback_token)
         )
     end
     return Result.ok(false, "target_selected_in_active_state", "combat_observe")
+end
+
+function CombatObserver:observe(context, callback_token)
+    self.root.combat.observer_scan_count =
+        self.root.combat.observer_scan_count + 1
+
+    if self.root.zoe.state ~= "PARTY_ZOE_DEPLOYED"
+        or self.root.zoe.deployment_baseline_committed ~= true
+        or self.root.zoe.deployment_active ~= true
+    then
+        self.last_context = nil
+        self.state:record_verdict("UNKNOWN", "ZOE_NOT_DEPLOYED")
+        self.state:dormant("zoe_not_deployed")
+        self:reset_observation_caches(false)
+        self.last_failure = nil
+        return Result.ok(false, "zoe_not_deployed", "combat_observe")
+    end
+    self.last_context = context
+    if self.root.combat.state == CombatState.STATES.DORMANT then
+        local ready = self.state:transition(
+            CombatState.STATES.READY,
+            "zoe_deployed"
+        )
+        if not ready.ok then
+            return ready
+        end
+        local acquire = self.state:transition(
+            CombatState.STATES.ACQUIRE_TARGET,
+            "observation_ready"
+        )
+        if not acquire.ok then
+            return acquire
+        end
+    elseif self.root.combat.state == CombatState.STATES.READY then
+        local acquire = self.state:transition(
+            CombatState.STATES.ACQUIRE_TARGET,
+            "observation_ready"
+        )
+        if not acquire.ok then
+            return acquire
+        end
+    end
+    if type(self.root.features) ~= "table"
+        or self.root.features.weapon_director_enabled ~= true
+    then
+        return self:observe_legacy(context, callback_token)
+    end
+    local director = self.root.weapon_director
+    local action = self.root.weapon_action
+    if self.native_candidate ~= nil
+        and (type(director) ~= "table"
+            or (director.action_id == nil and director.owner_count == 0))
+        and (type(action) ~= "table" or action.owner_count == 0)
+    then
+        local current = self:validate_cached_native_target(context)
+        if not current.ok then
+            return current
+        end
+    end
+    self.last_failure = nil
+    return Result.ok(
+        false,
+        self.native_candidate ~= nil
+            and "native_target_event_active"
+            or "waiting_for_native_target_event",
+        "combat_observe"
+    )
 end
 
 function CombatObserver:clear(reason)

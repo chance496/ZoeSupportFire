@@ -315,12 +315,12 @@ function tests.safety_active_party_member_denies_without_selection()
     )
 end
 
-function tests.safety_incomplete_party_scan_unknown()
+function tests.safety_incomplete_party_scan_uses_exact_relation_evidence()
     assert_verdict(
         "incomplete party scan",
         {},
-        Safety.VERDICTS.UNKNOWN,
-        "IDENTITY_EVIDENCE_UNAVAILABLE",
+        Safety.VERDICTS.ALLOW,
+        "VALID_ENEMY",
         { party_scan_complete = false }
     )
 end

@@ -1,0 +1,5 @@
+{
+  "publishedfileid": "3774098973",
+  "changenote": "0.2.28: 같은 로켓런처에서 네이티브 재장전 2회를 실제 시작·종료 상태로 확인해 3발을 발사하고, ProcessDamageAndPlayEffectsByDamageInfo 전후 HP를 읽기 전용으로 관찰합니다. 해결된 OnDamage·CanShoot 진단은 제거했으며 회피·피해 무효화·수류탄 기능은 아직 비활성입니다.",
+  "last_published_version": "0.2.21"
+}

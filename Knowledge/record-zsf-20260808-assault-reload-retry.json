@@ -1,0 +1,49 @@
+{
+  "id": "zsf-20260808-assault-reload-retry-after-combat-resume",
+  "kind": "attempt",
+  "area": "missile.assault_restore",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-08T16:32:37+09:00",
+  "game_build": "Palworld revision 82182+",
+  "mod_version": "0.2.33",
+  "title": "소총 복귀 뒤 무시된 첫 ReloadWeapon을 전투 재연결 후 한 번만 재요청",
+  "symptom": "미사일 4발 발사와 소총 복귀 뒤 새 소총이 0/15로 보이고, 첫 ReloadWeapon 요청과 AttackForEnemy 재연결만으로는 조이가 빈 소총을 든 채 멈추는 경우가 있었다.",
+  "attempt": "기존 PalAIActionCombat_Standard를 유지하고 Shooter.OnStartOwnerAction을 재연결한 뒤 ReloadWeapon을 요청했다. 100ms 뒤 AttackForEnemy로 원래 전투 대상을 다시 연결하고, 같은 소총 복귀 사이클에서 탄 수가 0이며 IsReloading=false일 때만 ReloadWeapon을 한 번 더 요청했다. 탄약 속성 변경, 동적 탄약 주입, 합성 PullTrigger, 반복 감시는 추가하지 않았다.",
+  "result": "수정본을 Runtime MCP로 직접 실행한 세션에서 미사일 4발 4->0과 소총 복귀가 네 번 연속 완료됐다. 네 복귀 모두 Shooter 재연결, ReloadWeapon 요청, 제한된 재요청, AttackForEnemy 전투 재개가 이어졌고 Runtime Inspector에는 복귀 뒤 BP_NPCAction_WeaponUse owner action이 관찰됐다. 다음 미사일 전환 직전 두 구간에서는 실제 restored assault rifle 상태가 shooting=true로 관찰되어 native fire release가 요청됐으므로, 이 세션에서는 소총 복귀 후 멍때림이 재현되지 않았다. 표시 탄 수는 계속 0/15였고 reload_started/reload_completed 이벤트는 없었으므로 그 두 값은 NPC 소총 전투 재개 성공 판정으로 사용하지 않는다.",
+  "mechanism": "생성된 NPC 소총의 0/15 표시는 실제 native firing 상태와 일치하지 않을 수 있다. 핵심 복구 경로는 기존 상위 전투 액션을 보존한 채 새 Shooter를 그 액션에 다시 연결하고, 대상을 AttackForEnemy로 새로 고쳐 BP_NPCAction_WeaponUse가 새 무기를 소유하도록 만드는 것이다. 한 번의 재장전 재요청은 첫 dispatch-only 호출이 무시되는 경계를 보정하지만 성공 판정은 native owner action과 shooting 상태가 우선한다.",
+  "lesson": "정상 동작 중인 4발 Blueprint salvo, 생성·장착, native target 훅, Shooter 재연결과 상위 전투 액션을 유지한다. 0/15 또는 reload_started 부재만으로 소총 실패를 판정하거나 탄약을 주입하지 않는다. 재장전 보정은 같은 복귀 사이클에서 최대 한 번만 허용한다.",
+  "retry_condition": "플레이어가 내구도 높은 적을 상대로 소총 복귀 후 실제 멍때림을 다시 확인한 경우에만 한 사이클을 재현한다. 그때 BP_NPCAction_WeaponUse 부재 또는 장시간 shooting=false를 먼저 확인한다. Lua 재장전 루프, 동적 탄약 주입, IsInfinityMagazine 변경, ReloadBullets, 합성 PullTrigger는 추가하지 않는다.",
+  "tags": [
+    "zoe",
+    "missile",
+    "assault_rifle",
+    "reload",
+    "combat_resume",
+    "bounded_retry",
+    "native_weapon_use"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+    "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/tests/p2_assault_restore_reload_retry_test.lua"
+  ],
+  "log_events": [
+    "native_missile_salvo_completed",
+    "generated_npc_weapon_magazine_observed",
+    "assault_rifle_native_reload_requested",
+    "assault_rifle_native_reload_retried_after_combat_resume",
+    "assault_rifle_combat_resumed",
+    "native_fire_release_requested_before_missile"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log (2026-08-08 16:31:31-16:32:37)",
+    "Palworld Runtime MCP session 1786174096-434802",
+    "Scripts/tests/p2_assault_restore_reload_retry_test.lua"
+  ],
+  "supersedes": []
+}

@@ -1,0 +1,50 @@
+{
+  "id": "zsf-20260808-redeploy-native-target-wake",
+  "kind": "attempt",
+  "area": "missile.target_activation",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-08T17:13:48+09:00",
+  "game_build": "Palworld revision 82182+",
+  "mod_version": "0.2.33",
+  "title": "Wake combat state from the first native target event after Zoe redeploy",
+  "symptom": "After Zoe was recalled and deployed again, vanilla AttackForEnemy repeatedly found a valid enemy but the mod discarded it with illegal_combat_transition DORMANT->MOVE_OR_AIM. Zoe stayed on the assault rifle, intermittently stopped attacking or rushed the enemy, and never entered the missile swap. The same failure occurred after switching between two distinct GrassBoss actor addresses.",
+  "attempt": "Kept the existing lifecycle hook, native target hooks, missile reservation, four-shot Blueprint salvo, weapon generation, swap, and assault restore paths. In CombatObserver.accept_native_target, when a valid native enemy arrives while combat is DORMANT, advance only DORMANT->READY->ACQUIRE_TARGET before the existing ACQUIRE_TARGET->MOVE_OR_AIM selection. Added a focused recall/redeploy test that repeats the boundary with a second Zoe actor generation.",
+  "result": "The live 2026-08-08 session proved the failure at actor generations 1 and 2, including Zoe actor addresses 2302415578816 and 2303451339392. After the code change, p2_redeploy_target_wake_test.lua passed for the first and replacement Zoe, and the existing native weapon swap and assault restore retry tests passed. Source and active UE4SS observer.lua hashes match. A post-fix gameplay run has not yet been performed, so the outcome remains partial.",
+  "mechanism": "The observer loop stops while Zoe is recalled. On redeploy, AttackForEnemy can run before the scheduled observer tick wakes combat. accept_native_target previously selected the valid target and then attempted the forbidden direct transition DORMANT->MOVE_OR_AIM, which cleared the target before WeaponDirector.reserve_automatic_missile could run. Waking from that already-existing native target event removes the ordering race without polling or another hook.",
+  "lesson": "Preserve OnChangeOtomoActive, AttackForEnemy, FindTrainerBattleEnemy, and FindTrainerKillEnemy hooks. Do not remove native target observation or add an idle polling loop for this symptom. A valid first target after deploy must wake DORMANT->READY->ACQUIRE_TARGET before selection continues to MOVE_OR_AIM and missile reservation.",
+  "retry_condition": "Restart the game and test one combat entry with each of the two Zoe instances. Confirm native_target_deployed, native_target_ready, native_target_hook_validated, native_target_missile_reservation, and the existing four-shot launcher sequence. If either actor still fails, inspect that actor address and actor_generation before changing weapon generation or salvo assets.",
+  "tags": [
+    "zoe",
+    "missile",
+    "redeploy",
+    "two_zoe",
+    "native_target",
+    "combat_state",
+    "ordering_race",
+    "no_polling"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/observer.lua",
+    "Scripts/tests/p2_redeploy_target_wake_test.lua"
+  ],
+  "log_events": [
+    "zoe_lifecycle_event",
+    "target_selected",
+    "target_cleared",
+    "native_target_rejected",
+    "illegal_combat_transition",
+    "native_target_deployed",
+    "native_target_ready"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log (2026-08-08 17:09:00-17:13:48)",
+    "Palworld Runtime MCP session 1786176382-592684",
+    "Scripts/tests/p2_redeploy_target_wake_test.lua"
+  ],
+  "supersedes": []
+}

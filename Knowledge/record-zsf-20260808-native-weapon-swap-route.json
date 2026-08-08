@@ -1,0 +1,51 @@
+{
+  "id": "zsf-20260808-native-weapon-swap-animation-route",
+  "kind": "attempt",
+  "area": "missile.weapon_swap",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-08T16:32:37+09:00",
+  "game_build": "Palworld revision 82182+",
+  "mod_version": "0.2.33",
+  "title": "Route generated weapons through native ChangeWeapon swap animation",
+  "symptom": "GenerateWeapn(type, true) created and equipped the weapon in one operation, so the separate 0.3-second ChangeWeaponInterpTime override delayed readiness after the weapon had already appeared and the visible change still looked like a pop. The first live GenerateWeapn(type, false) attempt then generated the exact launcher but stopped at EQUIP_VERIFICATION_BOUNDARY because PalShooterComponent.GetHasWeapon was temporarily unavailable while no weapon was equipped.",
+  "attempt": "Removed the hard-coded ChangeWeaponInterpTime override and generated both weapons with IsDefaultEquip=false. Added one narrow boundary: after the exact generated weapon is present and mutation policy permits it, a temporarily unavailable Shooter weapon reference may dispatch the existing PalShooterComponent.ChangeWeapon plus PalNPCWeaponGenerator.EquipWeapon route once; every other unknown boundary remains an error. Added a mock route reproducing GetHasWeapon throwing only while the Shooter is empty.",
+  "result": "Lua parsing and p2_native_weapon_swap_route_test.lua passed, and the corrected source was deployed to both UE4SS and ManagedMods with matching SHA256 6AC8C096A2A10981AD6E1C929DD4D08A07CDADCADE8C14ABA8A1FB1A7D51DB73. Direct Runtime MCP testing on the restored Zoe-versus-Lily test save produced four consecutive rifle-to-launcher-to-rifle cycles. Every direction logged exactly one generation, ChangeWeapon, EquipWeapon, and READY; all four salvos completed initial_bullets=4 to remaining_bullets=0; no weapon_preparation_failed occurred. High-frequency live inspection observed launcher presence, a roughly 1.45-second return transition with no equipped weapon, then the new assault rifle, rather than a forced 0.3-second swap. After restore the runtime inspector observed BP_NPCAction_WeaponUse owner actions, and ZSF twice observed the restored assault rifle in shooting=true state before releasing native fire for the next missile cycle, so the tested cycles did not reproduce the idle-AI defect. The exact character pose was off-camera during the critical return frames, so final visual naturalness remains a player-visible check.",
+  "mechanism": "The current signature names GenerateWeapn's second parameter IsDefaultEquip. False prevents silent auto-equip, but the native switch briefly exposes an empty/unreadable Shooter weapon reference. Accepting that boundary only when the generator already holds the exact requested weapon allows the existing verified ChangeWeapon and EquipWeapon path to run without weakening generic observation failures. Native interpolation and WeaponChangeMontage selection are left to the game.",
+  "lesson": "Do not treat ChangeWeaponInterpTime as the swap animation and do not restore default auto-equip. Preserve the generated exact-identity check, the single ChangeWeapon plus EquipWeapon requests, and the temporary empty Shooter boundary. Do not generalize UNKNOWN to ABSENT and do not remove the observation hook that verifies the newly equipped reference.",
+  "retry_condition": "Player visually judges both swap poses and whether the restored assault rifle actually fires. If the rifle still idles, reproduce only one return against a durable target and inspect the already-proven returned rifle after assault_rifle_native_reload_retried_after_combat_resume; do not add a Lua reload loop, dynamic ammunition injection, synthetic PullTrigger, manual montage playback, or the 0.3-second override without new live evidence.",
+  "tags": [
+    "zoe",
+    "missile",
+    "assault_rifle",
+    "weapon_swap",
+    "animation",
+    "native_change_weapon",
+    "no_default_equip"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+    "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_MultiGuidedMissileLauncher_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Scripts/tests/mock_ue4ss.lua",
+    "Scripts/tests/p2_native_weapon_swap_route_test.lua"
+  ],
+  "log_events": [
+    "weapon_generation_request",
+    "weapon_change_request",
+    "weapon_equip_request",
+    "weapon_readiness_evidence",
+    "weapon_ready"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS_ObjectDump.txt: PalNPCWeaponGenerator.GenerateWeapn IsDefaultEquip",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS_ObjectDump.txt: WeaponAnimationInfo.WeaponChangeMontage",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log (2026-08-08 16:31:31-16:32:37)",
+    "Palworld Runtime MCP session 1786174096-434802",
+    "Scripts/tests/p2_native_weapon_swap_route_test.lua"
+  ],
+  "supersedes": []
+}

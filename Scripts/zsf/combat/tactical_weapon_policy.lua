@@ -16,8 +16,7 @@ TacticalWeaponPolicy.DECISIONS = {
 }
 
 TacticalWeaponPolicy.DEFAULTS = {
-    missile_cooldown_seconds = 10,
-    missile_shots_per_action = 4,
+    missile_cooldown_seconds = 15,
 }
 
 TacticalWeaponPolicy.MISSILE_IDENTITY =
@@ -93,12 +92,8 @@ function TacticalWeaponPolicy.evaluate(input)
         return decision(
             D.SELECT,
             W.MISSILE_LAUNCHER,
-            "AUTOMATIC_MISSILE_READY_AFTER_INITIAL_TARGET_CHECK",
-            {
-                shots_required =
-                    TacticalWeaponPolicy.DEFAULTS
-                        .missile_shots_per_action,
-            }
+            "AUTOMATIC_ROCKET_READY_AFTER_INITIAL_TARGET_CHECK",
+            { completion_rule = "REMAINING_BULLETS_ZERO" }
         )
     end
 

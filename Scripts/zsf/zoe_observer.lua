@@ -7,7 +7,8 @@ local HOLDER_CLASS = "/Game/Pal/Blueprint/Component/OtomoHolder/"
     .. "BP_OtomoPalHolderComponent.BP_OtomoPalHolderComponent_C"
 local ZOE_CHARACTER_ID = "GrassBoss"
 local DEPLOYMENT_ROUTE = "active_actor_flag"
-local INITIAL_BASELINE_REQUIRED_SAMPLES = 2
+local LIFECYCLE_ROUTE = "PalOtomoHolderComponentBase.OnChangeOtomoActive"
+local INITIAL_BASELINE_REQUIRED_SAMPLES = 1
 local INITIAL_BASELINE_WARNING_SCANS = 10
 
 local function non_nil(value)
@@ -247,6 +248,50 @@ function ZoeObserver:transition(state, reason, fields)
     details.reason = reason
     details.to = state
     self.logger:emit("INFO", "zoe_observer_state", details)
+end
+
+function ZoeObserver:accept_lifecycle_context(context, active)
+    if type(context) ~= "table" or context.zoe_actor == nil
+        or type(active) ~= "boolean"
+    then
+        return Result.err(
+            "zoe_lifecycle_context_invalid",
+            "actor context and active flag are required",
+            "zoe_lifecycle_context"
+        )
+    end
+    local valid = self.ue:is_valid(context.zoe_actor)
+    local address = valid.ok and self.ue:address(context.zoe_actor)
+        or valid
+    if not address.ok then
+        return address
+    end
+    local actor_address = tostring(address.value)
+    if self.root.zoe.actor_address ~= actor_address then
+        self.root:advance_actor_generation()
+    end
+
+    self.root.zoe.actor_address = actor_address
+    self.root.zoe.deployment_active = active
+    self.root.zoe.deployment_baseline_committed = true
+    self.root.zoe.deployment_baseline_reset_reason = nil
+    self.root.zoe.deployment_route = LIFECYCLE_ROUTE
+    self.initial_baseline_committed = true
+    self.root.observation_context = context
+    self:reset_initial_candidate(false)
+    self:transition(
+        active and "PARTY_ZOE_DEPLOYED" or "PARTY_ZOE_RECALLED",
+        "native_otomo_active_changed",
+        {
+            actor_address = actor_address,
+            evidence = LIFECYCLE_ROUTE,
+        }
+    )
+    return Result.ok(
+        context,
+        "zoe_lifecycle_context_accepted",
+        "zoe_lifecycle_context"
+    )
 end
 
 function ZoeObserver:get_holder_class()
@@ -612,6 +657,7 @@ function ZoeObserver:clear(reason)
         deployment_baseline_reset_reason = reason or "clear",
         deployment_route = nil,
     }
+    self.root.observation_context = nil
     self.state = "STOPPED"
     return Result.ok(reason or "clear", "observer_cleared", "zoe_observer_clear")
 end

@@ -1,0 +1,92 @@
+{
+  "snapshot_id": "zsf-session-20260808-ue4ss-122201",
+  "captured_date": "2026-08-08",
+  "timezone": "Asia/Seoul",
+  "relationship": {
+    "prior_snapshot": "Knowledge/snapshots/2026-08-08-session.json",
+    "reason_for_new_snapshot": "UE4SS.log was replaced by a later full game run while the knowledge base was being built; prior hash and conclusions were retained instead of overwritten"
+  },
+  "current_runtime_log": {
+    "path": "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log",
+    "sha256": "CF0B04AC3EA6E777763DA50E9FFB4EDDC4BF2608CB9DD0AE43777C5580133290",
+    "bytes": 306627,
+    "last_write_local": "2026-08-08T12:27:58+09:00",
+    "zsf_lines": 486,
+    "unique_zsf_events": 60,
+    "runtime_starts": 1,
+    "zsf_warning_lines": 0,
+    "zsf_error_lines": 4,
+    "palworld_process_running_at_capture": false
+  },
+  "runtime_observations": {
+    "weapon_change_animation": {
+      "events": 1,
+      "previous_seconds": 0.10000000149012,
+      "requested_seconds": 0.3,
+      "configured_seconds": 0.30000001192093
+    },
+    "custom_blueprint_probe": {
+      "count": 5,
+      "all_class_found": true,
+      "class": "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C",
+      "route": "AssetRegistryHelpers.GetAsset"
+    },
+    "static_item_probe": {
+      "count": 5,
+      "all_static_item_ok": true,
+      "item_id": "ZoeMultiGuidedMissileLauncher_NPC",
+      "magazine_size": 4,
+      "has_actor_class": true
+    },
+    "generator_map_patch": {
+      "count": 5,
+      "all_verified": true,
+      "normal_map": "ZoeMultiGuidedMissileLauncher_NPC",
+      "otomo_map": "ZoeMultiGuidedMissileLauncher_NPC"
+    },
+    "blueprint_salvo": {
+      "ready": 5,
+      "started_after_equip": 5,
+      "completed_magazine_empty": 5,
+      "initial_bullets": 4,
+      "observed_intermediate_bullets": 1,
+      "final_bullets": 0,
+      "configured_rounds": 4,
+      "configured_interval_seconds": 0.5,
+      "terminal_failures": 0
+    },
+    "assault_restore": {
+      "generated_and_equipped": 5,
+      "new_weapon_magazine_observed_zero_of_fifteen": 5,
+      "shooter_rebound": 5,
+      "native_reload_requested": 5,
+      "combat_resumed_with_target": 4,
+      "restored_without_target": 1
+    },
+    "target_observer_errors": {
+      "native_target_observer_tick_failed": 2,
+      "async_callback_failed": 2,
+      "paired_reasons": [
+        "native_target_transition_failed",
+        "partial_failure",
+        "verification_failed"
+      ],
+      "subsequent_salvo_and_restore_completed": true,
+      "classification": "NON_BLOCKING_IN_THIS_RUN_BUT_SEARCHABLE"
+    },
+    "dodge_grenade": {
+      "hook_registered": true,
+      "boundary": "/Script/Pal.PalCharacterParameterComponent:AddHP",
+      "damage_callbacks_observed": 0,
+      "decisions_observed": 0,
+      "rolls_observed": 0,
+      "grenades_observed": 0,
+      "classification": "UNKNOWN_NOT_EXERCISED_OR_NOT_OBSERVED"
+    }
+  },
+  "interpretation_limits": [
+    "five 4-to-0 state cycles do not independently prove five visually correct four-projectile salvos",
+    "successful restore events do not prove player-perceived firing cadence",
+    "absence of AddHP callbacks does not classify dodge as pass or fail"
+  ]
+}

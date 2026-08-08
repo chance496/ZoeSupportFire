@@ -51,6 +51,6 @@ assert_equal(root:status().weapon_director_owner_count, 0, "final director owner
 io.write(
     "P2_INTEGRATED_TEARDOWN_RELOAD_TEST PASS reloads=", reloads,
     " stale_callback_noops=", stale_noops,
-    " dodge_hook=true final_hooks=0 final_timers=0 ",
+    " add_hp_hook=1 final_hooks=0 final_timers=0 ",
     "final_action_owner=0 final_director_owner=0\n"
 )

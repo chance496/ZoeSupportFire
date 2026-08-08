@@ -1,0 +1,863 @@
+{
+    "name":  "manage_blueprint",
+    "description":  "Create Blueprints, add SCS components (mesh, collision, camera), and manipulate graph nodes.",
+    "category":  "core",
+    "inputSchema":  {
+                        "type":  "object",
+                        "properties":  {
+                                           "action":  {
+                                                          "type":  "string",
+                                                          "description":  "Blueprint action",
+                                                          "enum":  [
+                                                                       "create",
+                                                                       "create_blueprint",
+                                                                       "get_blueprint",
+                                                                       "get",
+                                                                       "compile",
+                                                                       "add_component",
+                                                                       "set_default",
+                                                                       "modify_scs",
+                                                                       "get_scs",
+                                                                       "add_scs_component",
+                                                                       "remove_scs_component",
+                                                                       "reparent_scs_component",
+                                                                       "set_scs_transform",
+                                                                       "set_scs_property",
+                                                                       "ensure_exists",
+                                                                       "probe_handle",
+                                                                       "add_variable",
+                                                                       "remove_variable",
+                                                                       "rename_variable",
+                                                                       "add_function",
+                                                                       "add_event",
+                                                                       "remove_event",
+                                                                       "add_construction_script",
+                                                                       "set_variable_metadata",
+                                                                       "set_metadata",
+                                                                       "create_node",
+                                                                       "add_node",
+                                                                       "delete_node",
+                                                                       "connect_pins",
+                                                                       "break_pin_links",
+                                                                       "set_node_property",
+                                                                       "create_reroute_node",
+                                                                       "get_node_details",
+                                                                       "get_graph_details",
+                                                                       "get_pin_details",
+                                                                       "list_node_types",
+                                                                       "set_pin_default_value",
+                                                                       "create_widget_blueprint",
+                                                                       "set_widget_parent_class",
+                                                                       "add_canvas_panel",
+                                                                       "add_horizontal_box",
+                                                                       "add_vertical_box",
+                                                                       "add_overlay",
+                                                                       "add_grid_panel",
+                                                                       "add_uniform_grid",
+                                                                       "add_wrap_box",
+                                                                       "add_scroll_box",
+                                                                       "add_size_box",
+                                                                       "add_scale_box",
+                                                                       "add_border",
+                                                                       "add_text_block",
+                                                                       "add_rich_text_block",
+                                                                       "add_image",
+                                                                       "add_button",
+                                                                       "add_check_box",
+                                                                       "add_slider",
+                                                                       "add_progress_bar",
+                                                                       "add_text_input",
+                                                                       "add_combo_box",
+                                                                       "add_spin_box",
+                                                                       "add_list_view",
+                                                                       "add_tree_view",
+                                                                       "set_anchor",
+                                                                       "set_alignment",
+                                                                       "set_position",
+                                                                       "set_size",
+                                                                       "set_padding",
+                                                                       "set_z_order",
+                                                                       "set_render_transform",
+                                                                       "set_visibility",
+                                                                       "set_style",
+                                                                       "set_clipping",
+                                                                       "create_property_binding",
+                                                                       "bind_text",
+                                                                       "bind_visibility",
+                                                                       "bind_color",
+                                                                       "bind_enabled",
+                                                                       "bind_on_clicked",
+                                                                       "bind_on_hovered",
+                                                                       "bind_on_value_changed",
+                                                                       "create_widget_animation",
+                                                                       "add_animation_track",
+                                                                       "add_animation_keyframe",
+                                                                       "set_animation_loop",
+                                                                       "create_main_menu",
+                                                                       "create_pause_menu",
+                                                                       "create_settings_menu",
+                                                                       "create_loading_screen",
+                                                                       "create_hud_widget",
+                                                                       "add_health_bar",
+                                                                       "add_ammo_counter",
+                                                                       "add_minimap",
+                                                                       "add_crosshair",
+                                                                       "add_compass",
+                                                                       "add_interaction_prompt",
+                                                                       "add_objective_tracker",
+                                                                       "add_damage_indicator",
+                                                                       "create_inventory_ui",
+                                                                       "create_dialog_widget",
+                                                                       "create_radial_menu",
+                                                                       "get_widget_info",
+                                                                       "preview_widget"
+                                                                   ]
+                                                      },
+                                           "name":  {
+                                                        "type":  "string",
+                                                        "description":  "Name identifier."
+                                                    },
+                                           "blueprintPath":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Blueprint asset path."
+                                                             },
+                                           "blueprintType":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Path or name of the parent class."
+                                                             },
+                                           "savePath":  {
+                                                            "type":  "string",
+                                                            "description":  "Path to save the asset."
+                                                        },
+                                           "componentType":  {
+                                                                 "type":  "string"
+                                                             },
+                                           "componentName":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Name of the component."
+                                                             },
+                                           "componentClass":  {
+                                                                  "type":  "string"
+                                                              },
+                                           "attachTo":  {
+                                                            "type":  "string"
+                                                        },
+                                           "newParent":  {
+                                                             "type":  "string"
+                                                         },
+                                           "propertyName":  {
+                                                                "type":  "string",
+                                                                "description":  "Name of the property."
+                                                            },
+                                           "variableName":  {
+                                                                "type":  "string",
+                                                                "description":  "Name of the variable."
+                                                            },
+                                           "oldName":  {
+                                                           "type":  "string"
+                                                       },
+                                           "newName":  {
+                                                           "type":  "string",
+                                                           "description":  "New name for renaming."
+                                                       },
+                                           "value":  {
+                                                         "type":  "object",
+                                                         "description":  "Generic value (any type)."
+                                                     },
+                                           "metadata":  {
+                                                            "type":  "object"
+                                                        },
+                                           "properties":  {
+                                                              "type":  "object"
+                                                          },
+                                           "graphName":  {
+                                                             "type":  "string",
+                                                             "description":  "Name of the graph."
+                                                         },
+                                           "nodeType":  {
+                                                            "type":  "string"
+                                                        },
+                                           "nodeId":  {
+                                                          "type":  "string",
+                                                          "description":  "ID of the node."
+                                                      },
+                                           "pinName":  {
+                                                           "type":  "string",
+                                                           "description":  "Name of the pin."
+                                                       },
+                                           "linkedTo":  {
+                                                            "type":  "string"
+                                                        },
+                                           "memberName":  {
+                                                              "type":  "string"
+                                                          },
+                                           "x":  {
+                                                     "type":  "number"
+                                                 },
+                                           "y":  {
+                                                     "type":  "number"
+                                                 },
+                                           "location":  {
+                                                            "type":  "object",
+                                                            "description":  "3D location (x, y, z).",
+                                                            "properties":  {
+                                                                               "x":  {
+                                                                                         "type":  "number",
+                                                                                         "description":  "X coordinate."
+                                                                                     },
+                                                                               "y":  {
+                                                                                         "type":  "number",
+                                                                                         "description":  "Y coordinate."
+                                                                                     },
+                                                                               "z":  {
+                                                                                         "type":  "number",
+                                                                                         "description":  "Z coordinate."
+                                                                                     }
+                                                                           },
+                                                            "required":  [
+                                                                             "x",
+                                                                             "y",
+                                                                             "z"
+                                                                         ]
+                                                        },
+                                           "rotation":  {
+                                                            "type":  "object",
+                                                            "description":  "3D rotation (pitch, yaw, roll).",
+                                                            "properties":  {
+                                                                               "pitch":  {
+                                                                                             "type":  "number",
+                                                                                             "description":  "Pitch."
+                                                                                         },
+                                                                               "yaw":  {
+                                                                                           "type":  "number",
+                                                                                           "description":  "Yaw."
+                                                                                       },
+                                                                               "roll":  {
+                                                                                            "type":  "number",
+                                                                                            "description":  "Roll."
+                                                                                        }
+                                                                           },
+                                                            "required":  [
+                                                                             "pitch",
+                                                                             "yaw",
+                                                                             "roll"
+                                                                         ]
+                                                        },
+                                           "scale":  {
+                                                         "type":  "object",
+                                                         "description":  "3D scale (x, y, z).",
+                                                         "properties":  {
+                                                                            "x":  {
+                                                                                      "type":  "number",
+                                                                                      "description":  "X scale."
+                                                                                  },
+                                                                            "y":  {
+                                                                                      "type":  "number",
+                                                                                      "description":  "Y scale."
+                                                                                  },
+                                                                            "z":  {
+                                                                                      "type":  "number",
+                                                                                      "description":  "Z scale."
+                                                                                  }
+                                                                        },
+                                                         "required":  [
+                                                                          "x",
+                                                                          "y",
+                                                                          "z"
+                                                                      ]
+                                                     },
+                                           "operations":  {
+                                                              "type":  "array",
+                                                              "items":  {
+                                                                            "type":  "object"
+                                                                        }
+                                                          },
+                                           "compile":  {
+                                                           "type":  "boolean",
+                                                           "description":  "Compile the blueprint(s) after the operation."
+                                                       },
+                                           "save":  {
+                                                        "type":  "boolean",
+                                                        "description":  "Save the asset(s) after the operation."
+                                                    },
+                                           "eventType":  {
+                                                             "type":  "string"
+                                                         },
+                                           "customEventName":  {
+                                                                   "type":  "string",
+                                                                   "description":  "Name of the event."
+                                                               },
+                                           "parameters":  {
+                                                              "type":  "array",
+                                                              "items":  {
+                                                                            "type":  "object"
+                                                                        }
+                                                          },
+                                           "variableType":  {
+                                                                "type":  "string",
+                                                                "description":  "Variable type (e.g., Boolean, Float, Integer, Vector, String, Object)"
+                                                            },
+                                           "defaultValue":  {
+                                                                "type":  "object",
+                                                                "description":  "Generic value (any type)."
+                                                            },
+                                           "category":  {
+                                                            "type":  "string"
+                                                        },
+                                           "isReplicated":  {
+                                                                "type":  "boolean"
+                                                            },
+                                           "isPublic":  {
+                                                            "type":  "boolean"
+                                                        },
+                                           "functionName":  {
+                                                                "type":  "string",
+                                                                "description":  "Name of the function."
+                                                            },
+                                           "inputs":  {
+                                                          "type":  "array",
+                                                          "items":  {
+                                                                        "type":  "object"
+                                                                    }
+                                                      },
+                                           "outputs":  {
+                                                           "type":  "array",
+                                                           "items":  {
+                                                                         "type":  "object"
+                                                                     }
+                                                       },
+                                           "posX":  {
+                                                        "type":  "number"
+                                                    },
+                                           "posY":  {
+                                                        "type":  "number"
+                                                    },
+                                           "eventName":  {
+                                                             "type":  "string",
+                                                             "description":  "Name of the event."
+                                                         },
+                                           "parentComponent":  {
+                                                                   "type":  "string"
+                                                               },
+                                           "meshPath":  {
+                                                            "type":  "string",
+                                                            "description":  "Mesh asset path."
+                                                        },
+                                           "materialPath":  {
+                                                                "type":  "string",
+                                                                "description":  "Material asset path."
+                                                            },
+                                           "applyAndSave":  {
+                                                                "type":  "boolean"
+                                                            },
+                                           "memberClass":  {
+                                                               "type":  "string"
+                                                           },
+                                           "targetClass":  {
+                                                               "type":  "string"
+                                                           },
+                                           "inputAxisName":  {
+                                                                 "type":  "string"
+                                                             },
+                                           "actionPath":  {
+                                                              "type":  "string",
+                                                              "description":  "Input action asset path."
+                                                          },
+                                           "inputActionPath":  {
+                                                                   "type":  "string",
+                                                                   "description":  "Input action asset path."
+                                                               },
+                                           "inputActionAssetPath":  {
+                                                                        "type":  "string",
+                                                                        "description":  "Input action asset path."
+                                                                    },
+                                           "saveAfterCompile":  {
+                                                                    "type":  "boolean"
+                                                                },
+                                           "timeoutMs":  {
+                                                             "type":  "number"
+                                                         },
+                                           "parentClass":  {
+                                                               "type":  "string",
+                                                               "description":  "Path or name of the parent class."
+                                                           },
+                                           "fromNodeId":  {
+                                                              "type":  "string",
+                                                              "description":  "ID of the source node."
+                                                          },
+                                           "fromPinName":  {
+                                                               "type":  "string",
+                                                               "description":  "Name of the source pin."
+                                                           },
+                                           "toNodeId":  {
+                                                            "type":  "string",
+                                                            "description":  "ID of the target node."
+                                                        },
+                                           "toPinName":  {
+                                                             "type":  "string",
+                                                             "description":  "Name of the target pin."
+                                                         },
+                                           "path":  {
+                                                        "type":  "string",
+                                                        "description":  "Path to a directory or asset."
+                                                    },
+                                           "folder":  {
+                                                          "type":  "string",
+                                                          "description":  "Path to a directory."
+                                                      },
+                                           "widgetPath":  {
+                                                              "type":  "string",
+                                                              "description":  "Widget blueprint path."
+                                                          },
+                                           "slotName":  {
+                                                            "type":  "string",
+                                                            "description":  "Name of the widget slot."
+                                                        },
+                                           "parentSlot":  {
+                                                              "type":  "string",
+                                                              "description":  "Parent slot to add widget to."
+                                                          },
+                                           "anchorMin":  {
+                                                             "type":  "object",
+                                                             "description":  "Minimum anchor point (0-1).",
+                                                             "properties":  {
+                                                                                "x":  {
+                                                                                          "type":  "number"
+                                                                                      },
+                                                                                "y":  {
+                                                                                          "type":  "number"
+                                                                                      }
+                                                                            }
+                                                         },
+                                           "anchorMax":  {
+                                                             "type":  "object",
+                                                             "description":  "Maximum anchor point (0-1).",
+                                                             "properties":  {
+                                                                                "x":  {
+                                                                                          "type":  "number"
+                                                                                      },
+                                                                                "y":  {
+                                                                                          "type":  "number"
+                                                                                      }
+                                                                            }
+                                                         },
+                                           "alignment":  {
+                                                             "type":  "object",
+                                                             "description":  "Widget alignment (0-1).",
+                                                             "properties":  {
+                                                                                "x":  {
+                                                                                          "type":  "number"
+                                                                                      },
+                                                                                "y":  {
+                                                                                          "type":  "number"
+                                                                                      }
+                                                                            }
+                                                         },
+                                           "position":  {
+                                                            "type":  "object",
+                                                            "description":  "Widget position.",
+                                                            "properties":  {
+                                                                               "x":  {
+                                                                                         "type":  "number"
+                                                                                     },
+                                                                               "y":  {
+                                                                                         "type":  "number"
+                                                                                     }
+                                                                           }
+                                                        },
+                                           "size":  {
+                                                        "type":  "object",
+                                                        "description":  "Widget size.",
+                                                        "properties":  {
+                                                                           "x":  {
+                                                                                     "type":  "number"
+                                                                                 },
+                                                                           "y":  {
+                                                                                     "type":  "number"
+                                                                                 }
+                                                                       }
+                                                    },
+                                           "zOrder":  {
+                                                          "type":  "number",
+                                                          "description":  "Z-order for canvas slot."
+                                                      },
+                                           "translation":  {
+                                                               "type":  "object",
+                                                               "description":  "Render translation.",
+                                                               "properties":  {
+                                                                                  "x":  {
+                                                                                            "type":  "number"
+                                                                                        },
+                                                                                  "y":  {
+                                                                                            "type":  "number"
+                                                                                        }
+                                                                              }
+                                                           },
+                                           "shear":  {
+                                                         "type":  "object",
+                                                         "description":  "Render shear.",
+                                                         "properties":  {
+                                                                            "x":  {
+                                                                                      "type":  "number"
+                                                                                  },
+                                                                            "y":  {
+                                                                                      "type":  "number"
+                                                                                  }
+                                                                        }
+                                                     },
+                                           "angle":  {
+                                                         "type":  "number",
+                                                         "description":  "Angle in degrees."
+                                                     },
+                                           "visibility":  {
+                                                              "type":  "string",
+                                                              "description":  "Widget visibility state.",
+                                                              "enum":  [
+                                                                           "Visible",
+                                                                           "Collapsed",
+                                                                           "Hidden",
+                                                                           "HitTestInvisible",
+                                                                           "SelfHitTestInvisible"
+                                                                       ]
+                                                          },
+                                           "clipping":  {
+                                                            "type":  "string",
+                                                            "description":  "Widget clipping mode.",
+                                                            "enum":  [
+                                                                         "Inherit",
+                                                                         "ClipToBounds",
+                                                                         "ClipToBoundsWithoutIntersecting",
+                                                                         "ClipToBoundsAlways",
+                                                                         "OnDemand"
+                                                                     ]
+                                                        },
+                                           "text":  {
+                                                        "type":  "string",
+                                                        "description":  "Text content."
+                                                    },
+                                           "fontSize":  {
+                                                            "type":  "number",
+                                                            "description":  "Font size."
+                                                        },
+                                           "colorAndOpacity":  {
+                                                                   "type":  "object",
+                                                                   "description":  "Color and opacity (0-1 values).",
+                                                                   "properties":  {
+                                                                                      "r":  {
+                                                                                                "type":  "number"
+                                                                                            },
+                                                                                      "g":  {
+                                                                                                "type":  "number"
+                                                                                            },
+                                                                                      "b":  {
+                                                                                                "type":  "number"
+                                                                                            },
+                                                                                      "a":  {
+                                                                                                "type":  "number"
+                                                                                            }
+                                                                                  }
+                                                               },
+                                           "autoWrap":  {
+                                                            "type":  "boolean",
+                                                            "description":  "Enable text auto-wrap."
+                                                        },
+                                           "texturePath":  {
+                                                               "type":  "string",
+                                                               "description":  "Texture asset path."
+                                                           },
+                                           "brushSize":  {
+                                                             "type":  "object",
+                                                             "description":  "Brush/image size.",
+                                                             "properties":  {
+                                                                                "x":  {
+                                                                                          "type":  "number"
+                                                                                      },
+                                                                                "y":  {
+                                                                                          "type":  "number"
+                                                                                      }
+                                                                            }
+                                                         },
+                                           "isEnabled":  {
+                                                             "type":  "boolean",
+                                                             "description":  "Widget enabled state."
+                                                         },
+                                           "isChecked":  {
+                                                             "type":  "boolean",
+                                                             "description":  "Checkbox checked state."
+                                                         },
+                                           "minValue":  {
+                                                            "type":  "number",
+                                                            "description":  "Minimum value."
+                                                        },
+                                           "maxValue":  {
+                                                            "type":  "number",
+                                                            "description":  "Maximum value."
+                                                        },
+                                           "stepSize":  {
+                                                            "type":  "number",
+                                                            "description":  "Value step size."
+                                                        },
+                                           "delta":  {
+                                                         "type":  "number",
+                                                         "description":  "Spinbox increment."
+                                                     },
+                                           "percent":  {
+                                                           "type":  "number",
+                                                           "description":  "Progress bar percentage (0-1)."
+                                                       },
+                                           "fillColorAndOpacity":  {
+                                                                       "type":  "object",
+                                                                       "description":  "Fill color for progress bar.",
+                                                                       "properties":  {
+                                                                                          "r":  {
+                                                                                                    "type":  "number"
+                                                                                                },
+                                                                                          "g":  {
+                                                                                                    "type":  "number"
+                                                                                                },
+                                                                                          "b":  {
+                                                                                                    "type":  "number"
+                                                                                                },
+                                                                                          "a":  {
+                                                                                                    "type":  "number"
+                                                                                                }
+                                                                                      }
+                                                                   },
+                                           "isMarquee":  {
+                                                             "type":  "boolean",
+                                                             "description":  "Progress bar marquee mode."
+                                                         },
+                                           "inputType":  {
+                                                             "type":  "string",
+                                                             "description":  "Text input type.",
+                                                             "enum":  [
+                                                                          "single",
+                                                                          "multi"
+                                                                      ]
+                                                         },
+                                           "hintText":  {
+                                                            "type":  "string",
+                                                            "description":  "Placeholder hint text."
+                                                        },
+                                           "options":  {
+                                                           "type":  "array",
+                                                           "description":  "Combo box options.",
+                                                           "items":  {
+                                                                         "type":  "string"
+                                                                     }
+                                                       },
+                                           "selectedOption":  {
+                                                                  "type":  "string",
+                                                                  "description":  "Selected combo box option."
+                                                              },
+                                           "orientation":  {
+                                                               "type":  "string",
+                                                               "description":  "Widget orientation.",
+                                                               "enum":  [
+                                                                            "Horizontal",
+                                                                            "Vertical"
+                                                                        ]
+                                                           },
+                                           "scrollBarVisibility":  {
+                                                                       "type":  "string",
+                                                                       "description":  "Scroll bar visibility.",
+                                                                       "enum":  [
+                                                                                    "Visible",
+                                                                                    "Collapsed",
+                                                                                    "Auto"
+                                                                                ]
+                                                                   },
+                                           "alwaysShowScrollbar":  {
+                                                                       "type":  "boolean",
+                                                                       "description":  "Always show scrollbar."
+                                                                   },
+                                           "columnCount":  {
+                                                               "type":  "number",
+                                                               "description":  "Number of columns."
+                                                           },
+                                           "rowCount":  {
+                                                            "type":  "number",
+                                                            "description":  "Number of rows."
+                                                        },
+                                           "slotPadding":  {
+                                                               "type":  "object",
+                                                               "description":  "Padding between uniform grid slots."
+                                                           },
+                                           "minDesiredSlotWidth":  {
+                                                                       "type":  "number",
+                                                                       "description":  "Minimum slot width."
+                                                                   },
+                                           "minDesiredSlotHeight":  {
+                                                                        "type":  "number",
+                                                                        "description":  "Minimum slot height."
+                                                                    },
+                                           "innerSlotPadding":  {
+                                                                    "type":  "object",
+                                                                    "description":  "Inner wrap box slot padding."
+                                                                },
+                                           "wrapWidth":  {
+                                                             "type":  "number",
+                                                             "description":  "Wrap width for wrap box."
+                                                         },
+                                           "explicitWrapWidth":  {
+                                                                     "type":  "boolean",
+                                                                     "description":  "Use explicit wrap width."
+                                                                 },
+                                           "widthOverride":  {
+                                                                 "type":  "number",
+                                                                 "description":  "Width override for size box."
+                                                             },
+                                           "heightOverride":  {
+                                                                  "type":  "number",
+                                                                  "description":  "Height override for size box."
+                                                              },
+                                           "minDesiredWidth":  {
+                                                                   "type":  "number",
+                                                                   "description":  "Minimum desired width."
+                                                               },
+                                           "minDesiredHeight":  {
+                                                                    "type":  "number",
+                                                                    "description":  "Minimum desired height."
+                                                                },
+                                           "stretch":  {
+                                                           "type":  "string",
+                                                           "description":  "Scale box stretch mode.",
+                                                           "enum":  [
+                                                                        "None",
+                                                                        "Fill",
+                                                                        "ScaleToFit",
+                                                                        "ScaleToFitX",
+                                                                        "ScaleToFitY",
+                                                                        "ScaleToFill",
+                                                                        "UserSpecified"
+                                                                    ]
+                                                       },
+                                           "stretchDirection":  {
+                                                                    "type":  "string",
+                                                                    "description":  "Scale box stretch direction.",
+                                                                    "enum":  [
+                                                                                 "Both",
+                                                                                 "DownOnly",
+                                                                                 "UpOnly"
+                                                                             ]
+                                                                },
+                                           "userSpecifiedScale":  {
+                                                                      "type":  "number",
+                                                                      "description":  "User specified scale value."
+                                                                  },
+                                           "brushColor":  {
+                                                              "type":  "object",
+                                                              "description":  "Border brush color."
+                                                          },
+                                           "padding":  {
+                                                           "type":  "object",
+                                                           "description":  "Widget slot padding."
+                                                       },
+                                           "bindingSource":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Variable or function name to bind to."
+                                                             },
+                                           "onHoveredFunction":  {
+                                                                     "type":  "string",
+                                                                     "description":  "Function to call on hover."
+                                                                 },
+                                           "onUnhoveredFunction":  {
+                                                                       "type":  "string",
+                                                                       "description":  "Function to call on unhover."
+                                                                   },
+                                           "animationName":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Animation name."
+                                                             },
+                                           "trackType":  {
+                                                             "type":  "string",
+                                                             "description":  "Animation track type.",
+                                                             "enum":  [
+                                                                          "transform",
+                                                                          "color",
+                                                                          "opacity",
+                                                                          "renderOpacity",
+                                                                          "material"
+                                                                      ]
+                                                         },
+                                           "time":  {
+                                                        "type":  "number",
+                                                        "description":  "Keyframe time."
+                                                    },
+                                           "interpolation":  {
+                                                                 "type":  "string",
+                                                                 "description":  "Keyframe interpolation.",
+                                                                 "enum":  [
+                                                                              "linear",
+                                                                              "cubic",
+                                                                              "constant"
+                                                                          ]
+                                                             },
+                                           "loopCount":  {
+                                                             "type":  "number",
+                                                             "description":  "Number of loops (-1 for infinite)."
+                                                         },
+                                           "playMode":  {
+                                                            "type":  "string",
+                                                            "description":  "Animation play mode.",
+                                                            "enum":  [
+                                                                         "forward",
+                                                                         "reverse",
+                                                                         "pingpong"
+                                                                     ]
+                                                        },
+                                           "settingsType":  {
+                                                                "type":  "string",
+                                                                "description":  "Settings menu type.",
+                                                                "enum":  [
+                                                                             "video",
+                                                                             "audio",
+                                                                             "controls",
+                                                                             "gameplay",
+                                                                             "all"
+                                                                         ]
+                                                            },
+                                           "includeProgressBar":  {
+                                                                      "type":  "boolean",
+                                                                      "description":  "Include progress bar."
+                                                                  },
+                                           "promptFormat":  {
+                                                                "type":  "string",
+                                                                "description":  "Interaction prompt format."
+                                                            },
+                                           "maxVisibleObjectives":  {
+                                                                        "type":  "number",
+                                                                        "description":  "Maximum visible objectives."
+                                                                    },
+                                           "fadeTime":  {
+                                                            "type":  "number",
+                                                            "description":  "Fade time in seconds."
+                                                        },
+                                           "gridSize":  {
+                                                            "type":  "object",
+                                                            "description":  "Inventory grid size."
+                                                        },
+                                           "showSpeakerName":  {
+                                                                   "type":  "boolean",
+                                                                   "description":  "Show speaker name."
+                                                               },
+                                           "segmentCount":  {
+                                                                "type":  "number",
+                                                                "description":  "Number of radial segments."
+                                                            },
+                                           "previewSize":  {
+                                                               "type":  "string",
+                                                               "description":  "Preview resolution preset.",
+                                                               "enum":  [
+                                                                            "1080p",
+                                                                            "720p",
+                                                                            "mobile",
+                                                                            "custom"
+                                                                        ]
+                                                           }
+                                       },
+                        "required":  [
+                                         "action"
+                                     ]
+                    }
+}

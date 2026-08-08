@@ -28,9 +28,14 @@ end
 
 function NativeTargetRuntimeMock.new(overrides)
     local api, state = IntegratedMock.new(overrides)
+    local settings = overrides or {}
     local original_static_find = api.StaticFindObject
+    local original_register_hook = api.RegisterHook
     state.native_target_boundary_loaded =
-        (overrides or {}).native_target_boundary_loaded ~= false
+        settings.native_target_boundary_loaded ~= false
+    state.native_target_hook_failures_remaining =
+        settings.native_target_hook_failures_remaining or 0
+    state.native_attack_body_calls = 0
     state.objects.native_target_action = mock_action(
         8801,
         state.objects.actor
@@ -63,6 +68,22 @@ function NativeTargetRuntimeMock.new(overrides)
         return original_static_find(path)
     end
 
+    function api.RegisterHook(path, before, after)
+        for _, boundary in ipairs(NativeTargetObserver.BOUNDARIES) do
+            if path == boundary.path
+                and state.native_target_hook_failures_remaining > 0
+            then
+                state.native_target_hook_failures_remaining =
+                    state.native_target_hook_failures_remaining - 1
+                error(
+                    "Was unable to register a hook; "
+                        .. "UFunction::Func: 0x0"
+                )
+            end
+        end
+        return original_register_hook(path, before, after)
+    end
+
     function state:invoke_native_target(route, owner, target)
         local boundary = boundary_by_route(
             route or "otomo_default.FindTrainerBattleEnemy"
@@ -85,6 +106,11 @@ function NativeTargetRuntimeMock.new(overrides)
             selected_owner,
             selected_target
         )
+        if boundary.route == "otomo_controller.AttackForEnemy"
+            and boundary.phase == "before"
+        then
+            self.native_attack_body_calls = self.native_attack_body_calls + 1
+        end
         return before_result
     end
 

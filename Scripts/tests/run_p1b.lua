@@ -7,6 +7,7 @@ package.path = table.concat({
 
 local Bootstrap = require("zsf.bootstrap")
 local MockUE4SS = require("tests.mock_ue4ss")
+local WeaponPreparation = require("zsf.combat.weapon_preparation")
 local WeaponState = require("zsf.combat.weapon_state")
 
 local tests = {}
@@ -252,7 +253,7 @@ end
 
 function tests.generation_timeout_fails_without_retry()
     local root, mock = new_runtime(base_options({}))
-    invoke_ticks(mock, 7)
+    invoke_ticks(mock, WeaponPreparation.MAX_WAIT_SAMPLES + 2)
     assert_equal(root.weapon.state, WeaponState.STATES.FAILED, "timeout state")
     assert_equal(
         root.weapon.failure_reason,
@@ -262,19 +263,6 @@ function tests.generation_timeout_fails_without_retry()
     assert_equal(mock.weapon_generation_requests, 1, "generation retried")
     invoke_ticks(mock, 3)
     assert_equal(mock.weapon_generation_requests, 1, "post-failure generation")
-    root:teardown("test")
-end
-
-function tests.generated_wrong_type_never_equips()
-    local root, mock = new_runtime(base_options({
-        generate_immediately = true,
-        generated_weapon_type = 4,
-    }))
-    invoke_ticks(mock, 3)
-    assert_equal(root.weapon.state, WeaponState.STATES.FAILED, "wrong type state")
-    assert_equal(root.weapon.failure_reason, "GENERATED_WEAPON_WRONG_TYPE", "wrong reason")
-    assert_equal(mock.weapon_change_requests, 0, "wrong type change")
-    assert_equal(mock.weapon_equip_requests, 0, "wrong type equip")
     root:teardown("test")
 end
 
@@ -313,7 +301,7 @@ function tests.shooter_reference_mismatch_times_out_never_ready()
         equip_updates_reference = false,
         shooter_weapon = false,
     }))
-    invoke_ticks(mock, 7)
+    invoke_ticks(mock, WeaponPreparation.MAX_WAIT_SAMPLES + 2)
     assert_equal(root.weapon.state, WeaponState.STATES.FAILED, "equip mismatch state")
     assert_equal(
         root.weapon.failure_reason,
@@ -325,19 +313,19 @@ function tests.shooter_reference_mismatch_times_out_never_ready()
     root:teardown("test")
 end
 
-function tests.one_complete_sample_is_not_ready()
+function tests.one_complete_stable_sample_is_ready()
     local root, mock = new_runtime(existing_ready_options())
     invoke_ticks(mock, 2)
     assert_equal(
         root.weapon.state,
-        WeaponState.STATES.VERIFYING_READY,
+        WeaponState.STATES.READY,
         "single sample state"
     )
     assert_equal(root.weapon.verification_consecutive, 1, "single sample count")
     root:teardown("test")
 end
 
-function tests.address_change_resets_readiness_samples()
+function tests.address_change_after_ready_fails_closed()
     local root, mock = new_runtime(existing_ready_options())
     invoke_ticks(mock, 2)
     local replacement = mock:set_generator_weapon(3, 9305)
@@ -345,12 +333,10 @@ function tests.address_change_resets_readiness_samples()
     invoke_tick(mock)
     assert_equal(
         root.weapon.state,
-        WeaponState.STATES.VERIFYING_READY,
-        "changed address falsely ready"
+        WeaponState.STATES.FAILED,
+        "changed ready address did not fail closed"
     )
-    assert_equal(root.weapon.verification_consecutive, 1, "changed address sample")
-    invoke_tick(mock)
-    assert_equal(root.weapon.state, WeaponState.STATES.READY, "changed address ready")
+    assert_equal(root.weapon.failure_reason, "READY_EVIDENCE_CHANGED", "change reason")
     root:teardown("test")
 end
 

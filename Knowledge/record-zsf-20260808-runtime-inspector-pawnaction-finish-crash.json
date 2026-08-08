@@ -1,0 +1,41 @@
+{
+  "id": "zsf-20260808-runtime-inspector-pawnaction-finish-crash",
+  "kind": "attempt",
+  "area": "tooling.runtime_mcp",
+  "outcome": "crash",
+  "state": "investigate",
+  "confidence": "high",
+  "observed_at": "2026-08-08T16:59:38+09:00",
+  "game_build": "Palworld revision 82182+",
+  "mod_version": "0.2.33",
+  "title": "Runtime Inspector PawnAction.Finish hook immediately precedes UE4SS access violation",
+  "symptom": "게임 시작 91초 뒤 EXCEPTION_ACCESS_VIOLATION reading address 0x000000003fa00050으로 종료됐고 크래시 호출 스택 상단 37개 프레임이 모두 UE4SS였다.",
+  "attempt": "ZoeSupportFire와 PalworldRuntimeInspector 0.1.0을 함께 로드한 실게임 세션에서 Runtime MCP의 action, reload, character 상태 수집을 사용했다.",
+  "result": "Runtime Inspector 세션 1786175906-194294의 마지막 이벤트 sequence=38은 크래시와 같은 16:59:38에 기록된 action_ended이며 source=PawnAction.Finish_hook이다. 해당 이벤트는 파일 기록까지 완료됐고 그 직후 UE4SS access violation이 발생했다. ZSF가 등록한 훅 목록에는 PawnAction.Finish가 없고, 이 훅은 PalworldRuntimeInspector가 전역으로 등록한다. 따라서 직접 결함 위치는 ZSF 전투 로직보다 Runtime Inspector/UE4SS 훅 경계가 유력하다. 다만 ZSF가 만든 전투 액션 전환이 그 취약한 훅을 자주 실행시켜 문제를 노출했을 가능성은 남는다.",
+  "mechanism": "현재 Runtime Inspector는 /Script/AIModule.PawnAction:Finish의 pre-hook에서 action_parameter를 unwrap한 뒤 IsValid, GetAddress, GetFullName, GetClass를 호출한다. 종료 중이거나 이미 불안정한 PawnAction 포인터에 대한 네이티브 접근 위반은 Lua pcall로 복구되지 않는다. 마지막 이벤트와 소스가 이 경계를 지목하지만, UE4SS PDB가 없어 정확한 네이티브 명령 주소까지는 심볼화되지 않았다.",
+  "lesson": "이 크래시를 근거로 정상 작동한 ZSF 미사일 생성, 4발 salvo, 무기 복귀 또는 target 훅을 제거하지 않는다. Runtime Inspector의 action_finish 훅을 우선 격리하며 외부 MCP 서버 프로세스와 인게임 UE4SS 어댑터를 구분한다.",
+  "retry_condition": "PalworldRuntimeInspector에서 PawnAction.Finish 훅을 비활성화하거나 종료 객체를 역참조하지 않는 sampler-only 경로로 교체한 뒤 같은 전투를 한 번만 A/B 실행한다. action_finish 훅이 없는 실행에서도 동일 UE4SS 오프셋으로 재현될 때만 ZSF 훅을 다음 후보로 조사한다.",
+  "tags": [
+    "UE4SS",
+    "access_violation",
+    "runtime_mcp",
+    "PalworldRuntimeInspector",
+    "PawnAction.Finish",
+    "action_finish"
+  ],
+  "assets": [],
+  "files": [
+    "Knowledge/record-zsf-20260808-runtime-inspector-pawnaction-finish-crash.json",
+    "C:/Users/wjdck/Documents/UnrealPalworldMCP/Unreal_mcp/ue4ss/PalworldRuntimeInspector/Scripts/pri/runtime.lua"
+  ],
+  "log_events": [
+    "action_ended",
+    "PawnAction.Finish_hook"
+  ],
+  "source_refs": [
+    "C:/Users/wjdck/AppData/Local/Pal/Saved/Crashes/UECC-Windows-CB6115844F678D038079AA8E0276BE8D_0000/CrashContext.runtime-xml",
+    "E:/SteamLibrary/steamapps/common/Palworld/Pal/Binaries/Win64/Mods/PalworldRuntimeInspector/ipc/events/1786175906-194294_000000000038.rtm",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/Mods/PalworldRuntimeInspector/Scripts/pri/runtime.lua:503-538"
+  ],
+  "supersedes": []
+}

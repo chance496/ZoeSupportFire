@@ -1,0 +1,334 @@
+{
+  "$type": "UAssetAPI.UAsset, UAssetAPI",
+  "Info": "Serialized with UAssetAPI 1.1.0 (7353081)",
+  "NameMap": [
+    "None",
+    "PF_DXT1",
+    "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003/Texture/T_Weapon_RocketLauncher_003_B",
+    "/Script/CoreUObject",
+    "/Script/Engine",
+    "Class",
+    "Default__Texture2D",
+    "Package",
+    "T_ZoeMultiGuidedMissileLauncher_B",
+    "Texture2D"
+  ],
+  "CustomSerializationFlags": "None",
+  "UseSeparateBulkDataFiles": true,
+  "IsUnversioned": true,
+  "FileVersionLicenseeUE": 0,
+  "ObjectVersion": "VER_UE4_CORRECT_LICENSEE_FLAG",
+  "ObjectVersionUE5": "ADD_SOFTOBJECTPATH_LIST",
+  "CustomVersionContainer": [
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{375EC13C-06E4-48FB-B500-84F0262A717E}",
+      "FriendlyName": "FCoreObjectVersion",
+      "Version": 4,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{E4B068ED-F494-42E9-A231-DA0B2E46BB41}",
+      "FriendlyName": "FEditorObjectVersion",
+      "Version": 40,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{CFFC743F-43B0-4480-9391-14DF171D2073}",
+      "FriendlyName": "FFrameworkObjectVersion",
+      "Version": 37,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{7B5AE74C-D270-4C10-A958-57980B212A5A}",
+      "FriendlyName": "FSequencerObjectVersion",
+      "Version": 13,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{29E575DD-E0A3-4627-9D10-D276232CDCEA}",
+      "FriendlyName": "FAnimPhysObjectVersion",
+      "Version": 17,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{601D1886-AC64-4F84-AA16-D3DE0DEAC7D6}",
+      "FriendlyName": "FFortniteMainBranchObjectVersion",
+      "Version": 80,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{F2AED0AC-9AFE-416F-8664-AA7FFA26D6FC}",
+      "FriendlyName": "FNiagaraObjectVersion",
+      "Version": 1,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{717F9EE7-E9B0-493A-88B3-91321B388107}",
+      "FriendlyName": "FAssetRegistryVersion",
+      "Version": 17,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{9C54D522-A826-4FBE-9421-074661B482D0}",
+      "FriendlyName": "FReleaseObjectVersion",
+      "Version": 44,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{E7086368-6B23-4C58-8439-1B7016265E91}",
+      "FriendlyName": "FFortniteReleaseBranchCustomObjectVersion",
+      "Version": 4,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{D89B5E42-24BD-4D46-8412-ACA8DF641779}",
+      "FriendlyName": "FUE5ReleaseStreamObjectVersion",
+      "Version": 41,
+      "IsSerialized": false
+    },
+    {
+      "$type": "UAssetAPI.CustomVersion, UAssetAPI",
+      "Name": null,
+      "Key": "{FCF57AFA-5076-4283-B9A9-E658FFA02D32}",
+      "FriendlyName": "FNiagaraCustomVersion",
+      "Version": 76,
+      "IsSerialized": false
+    }
+  ],
+  "SoftObjectPathList": [],
+  "GatherableTextData": null,
+  "Exports": [
+    {
+      "$type": "UAssetAPI.ExportTypes.NormalExport, UAssetAPI",
+      "Data": [
+        {
+          "$type": "UAssetAPI.PropertyTypes.Structs.StructPropertyData, UAssetAPI",
+          "StructType": "IntPoint",
+          "SerializeNone": true,
+          "StructGUID": "{00000000-0000-0000-0000-000000000000}",
+          "SerializationControl": "NoExtension",
+          "Operation": "None",
+          "Name": "ImportedSize",
+          "ArrayIndex": 0,
+          "PropertyGuid": null,
+          "IsZero": false,
+          "PropertyTagFlags": "None",
+          "PropertyTypeName": null,
+          "PropertyTagExtensions": "NoExtension",
+          "Value": [
+            {
+              "$type": "UAssetAPI.PropertyTypes.Structs.IntPointPropertyData, UAssetAPI",
+              "Name": "ImportedSize",
+              "ArrayIndex": 0,
+              "PropertyGuid": null,
+              "IsZero": false,
+              "PropertyTagFlags": "None",
+              "PropertyTypeName": null,
+              "PropertyTagExtensions": "NoExtension",
+              "Value": [
+                2048,
+                2048
+              ]
+            }
+          ]
+        },
+        {
+          "$type": "UAssetAPI.PropertyTypes.Structs.StructPropertyData, UAssetAPI",
+          "StructType": "Guid",
+          "SerializeNone": true,
+          "StructGUID": "{00000000-0000-0000-0000-000000000000}",
+          "SerializationControl": "NoExtension",
+          "Operation": "None",
+          "Name": "LightingGuid",
+          "ArrayIndex": 0,
+          "PropertyGuid": null,
+          "IsZero": false,
+          "PropertyTagFlags": "None",
+          "PropertyTypeName": null,
+          "PropertyTagExtensions": "NoExtension",
+          "Value": [
+            {
+              "$type": "UAssetAPI.PropertyTypes.Structs.GuidPropertyData, UAssetAPI",
+              "Name": "LightingGuid",
+              "ArrayIndex": 0,
+              "PropertyGuid": null,
+              "IsZero": false,
+              "PropertyTagFlags": "None",
+              "PropertyTypeName": null,
+              "PropertyTagExtensions": "NoExtension",
+              "Value": "{D7B64BF7-4ADF-2206-2363-838C77FAC8C5}"
+            }
+          ]
+        },
+        {
+          "$type": "UAssetAPI.PropertyTypes.Objects.EnumPropertyData, UAssetAPI",
+          "EnumType": "TextureGroup",
+          "InnerType": "ByteProperty",
+          "Name": "LODGroup",
+          "ArrayIndex": 0,
+          "PropertyGuid": null,
+          "IsZero": false,
+          "PropertyTagFlags": "None",
+          "PropertyTypeName": null,
+          "PropertyTagExtensions": "NoExtension",
+          "Value": "TEXTUREGROUP_Weapon"
+        }
+      ],
+      "ObjectGuid": null,
+      "SerializationControl": "NoExtension",
+      "Operation": "None",
+      "HasLeadingFourNullBytes": false,
+      "ObjectName": "T_ZoeMultiGuidedMissileLauncher_B",
+      "OuterIndex": 0,
+      "ClassIndex": -1,
+      "SuperIndex": 0,
+      "TemplateIndex": -3,
+      "ObjectFlags": "RF_Public, RF_Standalone",
+      "SerialSize": 3245,
+      "SerialOffset": 831,
+      "ScriptSerializationStartOffset": 0,
+      "ScriptSerializationEndOffset": 0,
+      "bForcedExport": false,
+      "bNotForClient": false,
+      "bNotForServer": false,
+      "PackageGuid": "{00000000-0000-0000-0000-000000000000}",
+      "IsInheritedInstance": false,
+      "PackageFlags": "PKG_None",
+      "bNotAlwaysLoadedForEditorGame": true,
+      "bIsAsset": true,
+      "GeneratePublicHash": false,
+      "SerializationBeforeSerializationDependencies": [],
+      "CreateBeforeSerializationDependencies": [],
+      "SerializationBeforeCreateDependencies": [
+        -1,
+        -3
+      ],
+      "CreateBeforeCreateDependencies": [],
+      "Extras": "AQABAAEAAAABAAAAAAAAAHQMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAACAAAAQAAAAgAAABQRl9EWFQxAAAAAAAMAAAAAQUBAAAAIAAAACAAAAAAAAAAAAAACAAAAAgAAAEAAAABBQEAAAAIAAAACAAAACAAAAAAAAAEAAAABAAAAQAAAAEFAQAAAAIAAAACAAAAKAAAAAAAAAIAAAACAAABAAAAAQUBAACAAAAAgAAAAAAqAAAAAAAAAQAAAAEAAAEAAAABBQEAACAAAAAgAAAAgCoAAAAAAIAAAACAAAAAAQAAAEgAAAAACAAAAAgAAFwEAAAAAAAARCGjGP////+KUgAA////vwQhwxj////8RCGjGP////9EIaMY/////0Qhoxj/////RCGjGP////9EIaMY/////8Qg4xj/////RCGjGP////8EIcMY////+kQhoxj/////RCGjGP////8lIaIY////LwQhwxj////vRCGjGP////8DSeMYVVUlJapSAAA/////BCHDGPz8/PxEIaMY/////0Qhoxj/////RCGjGP////9EIaMY/////8Qg4xj////3xCDjGP////8lIcMYR8fPxwQhwxj+/p7eRCGjGP////8EIcMY////34cpwxjl5e3rJSGiGMvLy8slIcMYTU1NTUYhohj/L///970EIVVV/4JEIaMY/////0Qhoxj/////RCGjGP/////EIOMY/////0Qhoxj/////wzDjEP///8MEIcMY7/+/VyUhwxjH7/9VBCHDGP//r1UEIcMY//+6AQQhwxidnbvwZynjGO7uvl4EIcMYy+/6/wQhwxhPS/9vxCDjGP/////3vQQhgoL/VQQhwxj///pW73vDGFVVVcAlIcMYrQcnXyUhwxjqwMD1BCHDGP/3d3/jMMMQqz///6ZBwxgX11VVhjGCEPz///8EIcMYVf//PyUhwxgJ/9fXBCHDGPj//98lIcMY+HDz98Qg4xj/////BCHDGH9//6wEIYIQqqen9wQhwxgOrv81UIzDGFVVVQP3vYIQwMDAegQhwxhf16e3BCHDGH/5/bkEIcMY3t9/9gQhghC6uq8qJSHDGNX/+vAEIcMY7v//rwQhwxg/L///BCHDGNbf9v9FKcMY5bXlxQQhwxj////vhjGCEP/+fH8EIYIQiqqrqwQhQQjufwcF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"
+    }
+  ],
+  "SearchableNames": null,
+  "ImportTypeHierarchies": null,
+  "MetaData": null,
+  "Thumbnails": null,
+  "WorldTileInfo": null,
+  "AppendedNullBytes": 0,
+  "OtherAssetsFailedToAccess": [],
+  "LegacyFileVersion": -8,
+  "DataResourceVersion": "Invalid",
+  "DataResources": null,
+  "UsesEventDrivenLoader": true,
+  "WillSerializeNameHashes": true,
+  "Imports": [
+    {
+      "$type": "UAssetAPI.Import, UAssetAPI",
+      "ObjectName": "Texture2D",
+      "OuterIndex": -2,
+      "ClassPackage": "/Script/CoreUObject",
+      "ClassName": "Class",
+      "PackageName": null,
+      "bImportOptional": false
+    },
+    {
+      "$type": "UAssetAPI.Import, UAssetAPI",
+      "ObjectName": "/Script/Engine",
+      "OuterIndex": 0,
+      "ClassPackage": "/Script/CoreUObject",
+      "ClassName": "Package",
+      "PackageName": null,
+      "bImportOptional": false
+    },
+    {
+      "$type": "UAssetAPI.Import, UAssetAPI",
+      "ObjectName": "Default__Texture2D",
+      "OuterIndex": -2,
+      "ClassPackage": "/Script/Engine",
+      "ClassName": "Texture2D",
+      "PackageName": null,
+      "bImportOptional": false
+    }
+  ],
+  "DependsMap": [
+    []
+  ],
+  "SoftPackageReferenceList": null,
+  "AssetRegistryDependencyDataOffset": -1,
+  "AssetRegistryRecords": [],
+  "ImportBits": null,
+  "SoftPackageBits": null,
+  "ExtraPackageDependencies": null,
+  "BulkData": null,
+  "AdditionalFiles": "wYMqng==",
+  "Trailer": null,
+  "ValorantGarbageData": null,
+  "SeaOfThievesGarbageData": null,
+  "Generations": [
+    {
+      "$type": "UAssetAPI.FGenerationInfo, UAssetAPI",
+      "ExportCount": 1,
+      "NameCount": 10
+    }
+  ],
+  "PackageGuid": "{42026F0E-4CF2-7552-281B-B3BDEA772E54}",
+  "PersistentGuid": "{00000000-0000-0000-0000-000000000000}",
+  "RecordedEngineVersion": {
+    "$type": "UAssetAPI.FEngineVersion, UAssetAPI",
+    "Major": 0,
+    "Minor": 0,
+    "Patch": 0,
+    "Changelist": 0,
+    "Branch": null
+  },
+  "RecordedCompatibleWithEngineVersion": {
+    "$type": "UAssetAPI.FEngineVersion, UAssetAPI",
+    "Major": 0,
+    "Minor": 0,
+    "Patch": 0,
+    "Changelist": 0,
+    "Branch": null
+  },
+  "ChunkIDs": [],
+  "PackageSource": 1459064243,
+  "FolderName": "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003/Texture/T_Weapon_RocketLauncher_003_B",
+  "LocalizationId": null,
+  "SoftObjectPathsCount": 0,
+  "SoftObjectPathsOffset": 623,
+  "SearchableNamesOffset": 0,
+  "ThumbnailTableOffset": 0,
+  "ImportTypeHierarchiesCount": 0,
+  "ImportTypeHierarchiesOffset": 0,
+  "SavedHash": null,
+  "CompressionFlags": 0,
+  "AdditionalPackagesToCook": [],
+  "NamesReferencedFromExportDataCount": 2,
+  "PayloadTocOffset": -1,
+  "DataResourceOffset": -1,
+  "doWeHaveAssetRegistryData": true,
+  "doWeHaveWorldTileInfo": false,
+  "PackageFlags": "PKG_Cooked, PKG_UnversionedProperties, PKG_FilterEditorOnly",
+  "HasUnversionedProperties": true,
+  "IsFilterEditorOnly": true,
+  "IsPreDependencyFormat": true
+}

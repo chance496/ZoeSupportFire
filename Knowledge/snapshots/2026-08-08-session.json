@@ -1,0 +1,105 @@
+{
+  "snapshot_id": "zsf-session-20260808-ue4ss-115142",
+  "captured_date": "2026-08-08",
+  "timezone": "Asia/Seoul",
+  "repository": {
+    "branch": "p2-consolidated-0.2.22",
+    "head": "01d375065fbdea8633bd52af8bc324691aafb295",
+    "working_tree": "dirty-user-work-preserved",
+    "status_counts_before_knowledge_base": {
+      "modified": 34,
+      "deleted": 5,
+      "untracked": 39,
+      "total": 78
+    }
+  },
+  "investigated_sources": {
+    "docs": {"files": 5, "bytes": 39576},
+    "evidence_text": {"files": 94, "bytes": 6237030},
+    "intermediate_text_json": {"files": 25, "bytes": 3654285},
+    "codex_blueprint_captures": {"files": 6, "bytes": 282076},
+    "native_asset_readmes": {"files": 2, "bytes": 4119},
+    "visual_evidence": {
+      "folders": {
+        "Evidence/live_diagnostic_20260806_0915": 31,
+        "Evidence/aim_gate_removed_20260806_0928": 82,
+        "Evidence/moving_combat_20260806_0936": 60
+      },
+      "files": 173,
+      "inspection": "contact sheets and representative frames inspected; no visual PASS inferred for missile or dodge quality"
+    }
+  },
+  "current_runtime_log": {
+    "path": "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log",
+    "sha256": "BDCAAD2A33082142ACA5BBBB9354FC3D48A7DB06303E0B58E8CBEC1E401BEC3F",
+    "bytes": 310880,
+    "last_write_local": "2026-08-08T11:55:26+09:00",
+    "zsf_lines": 488,
+    "unique_zsf_events": 56,
+    "runtime_starts": 1,
+    "zsf_warning_lines": 0,
+    "zsf_error_lines": 0
+  },
+  "current_runtime_observations": {
+    "custom_blueprint_probe": {
+      "count": 6,
+      "all_class_found": true,
+      "class": "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C",
+      "route": "AssetRegistryHelpers.GetAsset"
+    },
+    "static_item_probe": {
+      "count": 6,
+      "all_static_item_ok": true,
+      "item_id": "ZoeMultiGuidedMissileLauncher_NPC",
+      "magazine_size": 4,
+      "has_actor_class": true
+    },
+    "generator_map_patch": {
+      "count": 6,
+      "all_verified": true,
+      "normal_map": "ZoeMultiGuidedMissileLauncher_NPC",
+      "otomo_map": "ZoeMultiGuidedMissileLauncher_NPC"
+    },
+    "blueprint_salvo": {
+      "ready": 6,
+      "started_after_equip": 6,
+      "completed_magazine_empty": 6,
+      "initial_bullets": 4,
+      "observed_intermediate_bullets": 1,
+      "final_bullets": 0,
+      "configured_rounds": 4,
+      "configured_interval_seconds": 0.5,
+      "note": "structured state confirms six 4-to-0 cycles; player-visible projectile count and quality remain player judgment"
+    },
+    "assault_restore": {
+      "generated_and_equipped": 6,
+      "new_weapon_magazine_observed_zero_of_fifteen": 6,
+      "shooter_rebound": 4,
+      "native_reload_requested": 4,
+      "combat_resumed": 4,
+      "note": "two cycles lost the target before combat resume, so absence of resume was not classified as restore failure"
+    },
+    "dodge_grenade": {
+      "hook_registered": true,
+      "boundary": "/Script/Pal.PalCharacterParameterComponent:AddHP",
+      "mode": "PROOF_THEN_FUNCTIONAL",
+      "chance": 0.5,
+      "damage_callbacks_observed": 0,
+      "decisions_observed": 0,
+      "rolls_observed": 0,
+      "grenades_observed": 0,
+      "classification": "UNKNOWN_NOT_EXERCISED_OR_NOT_OBSERVED"
+    }
+  },
+  "visible_game_version": {
+    "value": "v1.0.2.101103",
+    "source": "Evidence/moving_combat_20260806_0936/f30.jpg",
+    "confidence": "visual"
+  },
+  "source_priority": [
+    "current runtime asset and current UE4SS log",
+    "current BuildJson/PAK contents",
+    "curated knowledge card",
+    "historical source chunk"
+  ]
+}

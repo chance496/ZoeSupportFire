@@ -8,7 +8,16 @@ WeaponPreparation.__index = WeaponPreparation
 local S = WeaponState.STATES
 local ID = WeaponIdentity.STATUS
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
-local MAX_WAIT_SAMPLES = 5
+local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
+local MAX_WAIT_SAMPLES = 20
+local CUSTOM_MISSILE_ITEM_ID = "ZoeMultiGuidedMissileLauncher_NPC"
+local CUSTOM_MISSILE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+local CUSTOM_MISSILE_CLASS_NAME =
+    "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
+local CUSTOM_MISSILE_CLASS = CUSTOM_MISSILE_ASSET
+    .. "." .. CUSTOM_MISSILE_CLASS_NAME
 
 WeaponPreparation.REQUESTS = {
     ASSAULT_RIFLE = {
@@ -18,8 +27,9 @@ WeaponPreparation.REQUESTS = {
         weapon_type = 3,
     },
     MISSILE_LAUNCHER = {
-        expected_class_fragment = "BP_MultiGuidedMissileLauncher_NPC",
+        expected_class_fragment = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
         identity = "EPalWeaponType::MissileLauncher(14)",
+        item_key = "ZoeMultiGuidedMissileLauncher_NPC",
         key = "MISSILE_LAUNCHER",
         status = ID.MISSILE_LAUNCHER,
         weapon_type = 14,
@@ -40,6 +50,10 @@ end
 
 local function exact_boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function non_nil_value(value)
+    return value ~= nil, "expected a non-nil value"
 end
 
 local function request_or_default(request)
@@ -544,6 +558,138 @@ function WeaponPreparation:reset_verification()
     weapon.verification_signature = nil
 end
 
+local function map_fname_text(value)
+    local current = value
+    local unwrapped_ok, unwrapped = pcall(function()
+        return value:get()
+    end)
+    if unwrapped_ok and unwrapped ~= nil then
+        current = unwrapped
+    end
+    return current:ToString()
+end
+
+function WeaponPreparation:validate_custom_static_item()
+    local utility = self.ue:static_find(PAL_UTILITY_CDO)
+    local manager = utility.ok
+        and self.ue:method_object(
+            utility.value,
+            "GetItemIDManager",
+            self.actor
+        )
+        or Result.err(
+            "pal_utility_unavailable",
+            utility.message or utility.code,
+            "custom_static_item_probe"
+        )
+    local item_id = self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    local static_item = manager.ok and item_id.ok
+        and self.ue:method_object(
+            manager.value,
+            "GetStaticItemData",
+            item_id.value
+        )
+        or Result.err(
+            "custom_static_item_unavailable",
+            (manager.message or manager.code)
+                .. "|" .. (item_id.message or item_id.code),
+            "custom_static_item_probe"
+        )
+    local has_actor = static_item.ok
+        and self.ue:method(static_item.value, "HasActorClass", exact_boolean)
+        or Result.err(
+            "custom_static_item_unavailable",
+            static_item.message or static_item.code,
+            "custom_static_item_probe"
+        )
+    local magazine = static_item.ok
+        and self.ue:method(
+            static_item.value,
+            "GetMaxMagazineSize",
+            function(value)
+                return type(value) == "number" and value == 4,
+                    "expected custom magazine size 4"
+            end
+        )
+        or Result.err(
+            "custom_static_item_unavailable",
+            static_item.message or static_item.code,
+            "custom_static_item_probe"
+        )
+    local valid = static_item.ok
+        and has_actor.ok and has_actor.value == true
+        and magazine.ok and magazine.value == 4
+    self.logger:emit(valid and "INFO" or "ERROR", "custom_static_item_probe", {
+        has_actor_class = has_actor.ok and has_actor.value or false,
+        item_id = CUSTOM_MISSILE_ITEM_ID,
+        magazine_size = magazine.ok and magazine.value or "unavailable",
+        manager_ok = manager.ok,
+        static_item_ok = static_item.ok,
+    })
+    if not valid then
+        return Result.err(
+            "CUSTOM_STATIC_ITEM_INVALID",
+            "custom item, actor class, or magazine size was invalid",
+            "custom_static_item_probe"
+        )
+    end
+    return Result.ok(static_item.value, "custom_static_item_valid", "custom_static_item_probe")
+end
+
+function WeaponPreparation:patch_generator_weapon_maps()
+    local item_id = self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    local normal_map = self.ue:member(
+        self.generator,
+        "WeaponIDMap",
+        non_nil_value
+    )
+    local otomo_map = self.ue:member(
+        self.generator,
+        "WeaponIDMap_Otomo",
+        non_nil_value
+    )
+    if not item_id.ok or not normal_map.ok or not otomo_map.ok then
+        return Result.err(
+            "GENERATOR_WEAPON_MAP_UNAVAILABLE",
+            (item_id.message or item_id.code)
+                .. "|" .. (normal_map.message or normal_map.code)
+                .. "|" .. (otomo_map.message or otomo_map.code),
+            "generator_weapon_maps_patch"
+        )
+    end
+    local patched = Result.call(
+        "generator_weapon_maps_patch",
+        function()
+            normal_map.value:Add(14, item_id.value)
+            otomo_map.value:Add(14, item_id.value)
+            return {
+                normal = map_fname_text(normal_map.value:Find(14)),
+                otomo = map_fname_text(otomo_map.value:Find(14)),
+            }
+        end,
+        function(value)
+            return type(value) == "table"
+                and value.normal == CUSTOM_MISSILE_ITEM_ID
+                and value.otomo == CUSTOM_MISSILE_ITEM_ID,
+                "both generator maps must contain the custom item ID"
+        end
+    )
+    self.logger:emit(patched.ok and "INFO" or "ERROR", "generator_weapon_maps_patch", {
+        item_id = CUSTOM_MISSILE_ITEM_ID,
+        normal_map = patched.ok and patched.value.normal or "unavailable",
+        otomo_map = patched.ok and patched.value.otomo or "unavailable",
+        patch_code = patched.code,
+    })
+    if not patched.ok then
+        return Result.err(
+            "GENERATOR_WEAPON_MAP_PATCH_FAILED",
+            patched.message or patched.code,
+            "generator_weapon_maps_patch"
+        )
+    end
+    return patched
+end
+
 function WeaponPreparation:request_generation(preexisting_address)
     if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
         return self.state:fail("ADOPT_EXISTING_ONLY_GENERATION_BLOCKED")
@@ -571,6 +717,42 @@ function WeaponPreparation:request_generation(preexisting_address)
         return transitioned
     end
 
+    if requested_type == WeaponPreparation.REQUESTS.MISSILE_LAUNCHER.weapon_type then
+        local loaded = self.ue:load_blueprint_class(
+            CUSTOM_MISSILE_ASSET,
+            CUSTOM_MISSILE_CLASS_NAME
+        )
+        local found = loaded.ok and self.ue:static_find(CUSTOM_MISSILE_CLASS)
+            or Result.err(
+                "asset_load_failed",
+                CUSTOM_MISSILE_ASSET,
+                "custom_missile_blueprint_probe"
+            )
+        local description = found.ok
+            and self.ue:describe_object(found.value) or nil
+        self.logger:emit(found.ok and "INFO" or "ERROR", "custom_missile_blueprint_probe", {
+            asset_path = CUSTOM_MISSILE_ASSET,
+            class_found = found.ok,
+            class_full_name = description and description.full_name or "none",
+            class_path = CUSTOM_MISSILE_CLASS,
+            load_dispatched = loaded.ok,
+            load_route = "AssetRegistryHelpers.GetAsset",
+            load_result_code = loaded.code,
+            probe_code = found.code,
+        })
+        if not found.ok then
+            return self.state:fail("CUSTOM_MISSILE_BLUEPRINT_UNAVAILABLE")
+        end
+        local static_item = self:validate_custom_static_item()
+        if not static_item.ok then
+            return self.state:fail(static_item.code)
+        end
+        local maps = self:patch_generator_weapon_maps()
+        if not maps.ok then
+            return self.state:fail(maps.code)
+        end
+    end
+
     weapon.preexisting_weapon_address = preexisting_address
     weapon.generation_requests = weapon.generation_requests + 1
     weapon.approved_weapon_mutation_count =
@@ -580,12 +762,14 @@ function WeaponPreparation:request_generation(preexisting_address)
         "GenerateWeapn",
         nil,
         requested_type,
-        true
+        false
     )
     self.logger:emit(dispatched.ok and "INFO" or "ERROR", "weapon_generation_request", {
         actor_generation = weapon.actor_generation,
         dispatch_code = dispatched.code,
         dispatch_ok = dispatched.ok,
+        default_equip = false,
+        equip_route = "ChangeWeapon+EquipWeapon",
         preexisting_weapon_address = preexisting_address or "none",
         request_dispatched = dispatched.ok,
         requested_identity = requested_identity,
@@ -717,7 +901,7 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
         end
     end
 
-    if weapon.verification_consecutive <= 2 then
+    if weapon.verification_consecutive == 1 then
         self.logger:emit("INFO", "weapon_readiness_evidence", {
             actor_generation = weapon.actor_generation,
             consecutive_complete_samples = weapon.verification_consecutive,
@@ -727,17 +911,13 @@ function WeaponPreparation:record_complete_sample(generator_ref, shooter_ref)
             requested_weapon_type = weapon.requested_weapon_type,
             readiness_epoch = weapon.readiness_epoch,
             readiness_path = weapon.readiness_path,
-            required_complete_samples = 2,
+            required_complete_samples = 1,
             shooter_reference_address = shooter_ref.address,
             weapon_action_id = weapon.weapon_action_id,
             weapon_address = generator_ref.address,
         })
     end
-    if weapon.verification_consecutive < 2 then
-        return Result.ok(false, "readiness_sample_pending", "weapon_readiness")
-    end
-
-    local ready = self.state:transition(S.READY, "two_complete_readiness_samples")
+    local ready = self.state:transition(S.READY, "complete_readiness_observed")
     if not ready.ok and ready.code ~= "state_unchanged" then
         return ready
     end
@@ -804,6 +984,7 @@ function WeaponPreparation:wait_or_fail(reason)
 end
 
 function WeaponPreparation:inspect()
+    local weapon = self.root.weapon
     local generator_result = self:read_generator_weapon()
     local shooter_result = self:read_shooter_weapon()
     if not generator_result.ok or not shooter_result.ok then
@@ -811,8 +992,6 @@ function WeaponPreparation:inspect()
     end
     local generator_ref = generator_result.value
     local shooter_ref = shooter_result.value
-    local weapon = self.root.weapon
-
     if generator_ref.status == "UNKNOWN" then
         if weapon.generation_requests > 0
             and weapon.preexisting_weapon_address ~= nil
@@ -870,6 +1049,21 @@ function WeaponPreparation:inspect()
 
     if shooter_ref.status == "UNKNOWN" then
         self:reset_verification()
+        if weapon.generation_requests > 0
+            and self.policy ~= WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY
+        then
+            if weapon.change_requests == 0 and weapon.equip_requests == 0 then
+                return self:request_equip(
+                    generator_ref,
+                    "GENERATED_AND_EQUIPPED"
+                )
+            end
+            if weapon.change_requests == 1 and weapon.equip_requests == 1 then
+                return self:wait_or_fail(
+                    "EQUIPPED_REFERENCE_NOT_OBSERVED"
+                )
+            end
+        end
         return self.state:fail("EQUIP_VERIFICATION_BOUNDARY")
     end
     local references_match = shooter_ref.status == "PRESENT"
@@ -1051,5 +1245,7 @@ function WeaponPreparation:observe(context, request)
     end
     return self:inspect()
 end
+
+WeaponPreparation.MAX_WAIT_SAMPLES = MAX_WAIT_SAMPLES
 
 return WeaponPreparation

@@ -102,17 +102,17 @@ function Candidates:object_from_result(result)
     then
         return nil
     end
-    local valid = self.ue:is_valid(result.value)
-    if valid.ok then
-        return result.value
-    end
-    local unwrapped = self.ue:unwrap_once(result.value)
-    if not unwrapped.ok or unwrapped.value == result.value then
-        return nil
-    end
-    local unwrapped_valid = self.ue:is_valid(unwrapped.value)
-    if unwrapped_valid.ok then
-        return unwrapped.value
+    local candidate = result.value
+    for _ = 0, 3 do
+        local valid = self.ue:is_valid(candidate)
+        if valid.ok then
+            return candidate
+        end
+        local unwrapped = self.ue:unwrap_once(candidate)
+        if not unwrapped.ok or unwrapped.value == candidate then
+            return nil
+        end
+        candidate = unwrapped.value
     end
     return nil
 end
@@ -145,19 +145,19 @@ function Candidates:resolve_target(value)
         return candidate, first_address, nil
     end
 
-    local target, address, error_code = validate(value)
-    if target ~= nil then
-        return target, address, nil
-    end
-
-    local unwrapped = self.ue:unwrap_once(value)
-    if unwrapped.ok and unwrapped.value ~= value then
-        local unwrapped_target, unwrapped_address, unwrapped_error =
-            validate(unwrapped.value)
-        if unwrapped_target ~= nil then
-            return unwrapped_target, unwrapped_address, nil
+    local candidate = value
+    local error_code = "unstable_reference"
+    for _ = 0, 3 do
+        local target, address, current_error = validate(candidate)
+        if target ~= nil then
+            return target, address, nil
         end
-        error_code = unwrapped_error or error_code
+        error_code = current_error or error_code
+        local unwrapped = self.ue:unwrap_once(candidate)
+        if not unwrapped.ok or unwrapped.value == candidate then
+            break
+        end
+        candidate = unwrapped.value
     end
     return nil, nil, error_code or "unstable_reference"
 end

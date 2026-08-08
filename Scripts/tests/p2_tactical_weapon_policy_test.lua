@@ -37,7 +37,7 @@ assert_equal(Policy.DEFAULTS.missile_cooldown_seconds, 10, "skill cooldown")
 local missile = Policy.evaluate(context())
 assert_equal(missile.decision, D.SELECT, "automatic missile decision")
 assert_equal(missile.desired_weapon, W.MISSILE_LAUNCHER, "automatic missile")
-assert_equal(missile.shots_required, 4, "complete missile rack")
+assert_equal(missile.shots_required, 3, "three shots from one launcher")
 
 local cooldown = Policy.evaluate(context({ missile_ready = false }))
 assert_equal(cooldown.decision, D.KEEP, "cooldown keeps native assault")
@@ -90,7 +90,7 @@ assert_equal(disabled.desired_weapon, W.ASSAULT_RIFLE, "disabled firearm restore
 
 io.write(
     "P2_TACTICAL_WEAPON_POLICY_TEST PASS automatic_missile=true ",
-    "missile_volley=4 missile_cooldown=10 grenade_default_ai=false ",
+    "rocket_shot_events=3 direct_trigger_pulls=3 missile_cooldown=10 grenade_default_ai=false ",
     "native_assault=true shotgun_disabled=true sniper_disabled=true ",
     "enemy_target_only=true explosive_safety_gates_deleted=true\n"
 )

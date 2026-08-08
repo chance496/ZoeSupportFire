@@ -21,6 +21,7 @@ local function new_root(generation, logger)
         active = true,
         teardown_complete = false,
         logger = logger,
+        observation_context = nil,
         capabilities = {},
         features = {
             aim_control_enabled = false,
@@ -183,7 +184,10 @@ local function new_root(generation, logger)
         self.weapon_director_service = bound.weapon_director
         self.weapon_action_service = bound.weapon_action
         self.dodge_counter_service = bound.dodge_counter
-        self.observation_interval_ms = bound.observation_interval_ms or 1000
+        self.combat_action_interval_ms =
+            bound.combat_action_interval_ms or 100
+        self.target_probe_interval_ms =
+            bound.target_probe_interval_ms or 1000
         self.observation_key = bound.observation_key or "zoe_party_observer"
         return Result.ok(true, "services_bound", "runtime_bind")
     end
@@ -211,12 +215,39 @@ local function new_root(generation, logger)
     end
 
     function root:observe_tick(token)
-        local scan_result = self.observer:scan()
+        local context = self.observation_context
+        local scan_result = nil
+        if type(context) == "table" and context.zoe_actor ~= nil then
+            scan_result = Result.ok(
+                context,
+                "cached_zoe_context",
+                "observer_tick"
+            )
+        else
+            scan_result = self.observer:scan()
+            if type(scan_result.value) == "table"
+                and scan_result.value.zoe_actor ~= nil
+            then
+                context = scan_result.value
+                self.observation_context = context
+            end
+        end
         if not scan_result.ok then
             self.logger:result("ERROR", "zoe_observation_failed", scan_result)
         end
-        local context = type(scan_result.value) == "table"
-            and scan_result.value or nil
+        local callback_token = token
+        if type(token) == "table"
+            and token.actor_generation ~= self.actor_generation
+        then
+            callback_token = self:make_token(self:next_action_id())
+            if self.features.weapon_director_enabled == true then
+                self.weapon_director_service:decorate_callback_token(
+                    callback_token
+                )
+            elseif self.features.weapon_preparation_enabled == true then
+                self.weapon_preparation:decorate_callback_token(callback_token)
+            end
+        end
         local native_target_result = Result.ok(
             false,
             "native_target_observer_disabled",
@@ -234,7 +265,10 @@ local function new_root(generation, logger)
                 )
             end
         end
-        local combat_result = self.combat_observer:observe(context, token)
+        local combat_result = self.combat_observer:observe(
+            context,
+            callback_token
+        )
         if not combat_result.ok then
             self.logger:result(
                 "ERROR",
@@ -259,7 +293,9 @@ local function new_root(generation, logger)
             )
         elseif self.features.weapon_director_enabled == true then
             local current =
-                self.weapon_director_service:validate_callback_token(token)
+                self.weapon_director_service:validate_callback_token(
+                    callback_token
+                )
             if current.ok then
                 weapon_result = self.weapon_director_service:observe(context)
             else
@@ -275,7 +311,9 @@ local function new_root(generation, logger)
                 )
             end
         elseif self.features.weapon_preparation_enabled == true then
-            local current = self.weapon_preparation:validate_callback_token(token)
+            local current = self.weapon_preparation:validate_callback_token(
+                callback_token
+            )
             if current.ok then
                 weapon_result = self.weapon_preparation:observe(context)
             else
@@ -286,22 +324,40 @@ local function new_root(generation, logger)
             self.logger:result("ERROR", "weapon_tick_failed", weapon_result)
         end
 
-        local schedule_result = Result.ok(
-            false,
-            "runtime_inactive",
-            "observer_reschedule"
-        )
-        if self.active == true then
+        local schedule_result = Result.ok(false, "observer_idle",
+            "observer_reschedule")
+        local director = self.weapon_director
+        local weapon_action = self.weapon_action
+        local weapon = self.weapon
+        local transition_active = type(director) == "table"
+            and (director.action_id ~= nil
+                or director.state == "MISSILE_LAUNCHER_READY")
+        transition_active = transition_active
+            or (type(weapon_action) == "table"
+                and weapon_action.owner_count == 1)
+            or (type(weapon) == "table"
+                and weapon.weapon_action_id ~= nil
+                and weapon.state ~= "READY"
+                and weapon.state ~= "FAILED")
+        local zoe_deployed = self.zoe.state == "PARTY_ZOE_DEPLOYED"
+            and self.zoe.deployment_active == true
+            and type(context) == "table"
+            and context.zoe_actor ~= nil
+        if self.active == true and weapon_result.ok and transition_active then
             schedule_result = self:schedule_observation(
-                self.observation_interval_ms
+                self.combat_action_interval_ms
             )
-            if not schedule_result.ok then
-                self.logger:result(
-                    "ERROR",
-                    "observer_reschedule_failed",
-                    schedule_result
-                )
-            end
+        elseif self.active == true and zoe_deployed then
+            schedule_result = self:schedule_observation(
+                self.target_probe_interval_ms
+            )
+        end
+        if not schedule_result.ok then
+            self.logger:result(
+                "ERROR",
+                "observer_reschedule_failed",
+                schedule_result
+            )
         end
         return Result.combine("observer_tick", {
             scan_result,
@@ -362,6 +418,7 @@ local function new_root(generation, logger)
         end
         results[#results + 1] = self.combat_observer:clear("reset")
         results[#results + 1] = self.observer:clear("reset")
+        self.observation_context = nil
         self:advance_actor_generation()
         self.observer.state = "WAITING_FOR_WORLD"
         self.zoe.state = "WAITING_FOR_WORLD"
@@ -409,8 +466,14 @@ local function new_root(generation, logger)
                 and self.dodge_counter.action_id or "none",
             dodge_counter_damage_ignored = self.dodge_counter
                 and self.dodge_counter.damage_ignored or 0,
+            dodge_counter_damage_callbacks = self.dodge_counter
+                and self.dodge_counter.damage_callbacks or 0,
+            dodge_counter_defender_mismatches = self.dodge_counter
+                and self.dodge_counter.defender_mismatches or 0,
             dodge_counter_grenade_failures = self.dodge_counter
                 and self.dodge_counter.grenade_failures or 0,
+            dodge_counter_grenades_scheduled = self.dodge_counter
+                and self.dodge_counter.grenades_scheduled or 0,
             dodge_counter_grenades_spawned = self.dodge_counter
                 and self.dodge_counter.grenades_spawned or 0,
             dodge_counter_last_terminal = self.dodge_counter
@@ -421,6 +484,28 @@ local function new_root(generation, logger)
                 and self.dodge_counter.rolls_started or 0,
             dodge_counter_state = self.dodge_counter
                 and self.dodge_counter.state or "UNAVAILABLE",
+            damage_process_probe_callbacks = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_callbacks or 0,
+            damage_process_probe_after_callbacks = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_after_callbacks or 0,
+            damage_process_probe_exact_zoe = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_exact_zoe or 0,
+            damage_process_probe_hp_decreases = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_hp_decreases or 0,
+            damage_process_probe_positive = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_positive or 0,
+            damage_process_probe_timing_failures = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_timing_failures or 0,
+            damage_process_probe_timing_pairs = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_timing_pairs or 0,
+            damage_process_probe_identity_failures = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_identity_failures or 0,
+            damage_process_probe_unwrap_failures = self.dodge_counter
+                and self.dodge_counter.damage_process_probe_unwrap_failures or 0,
+            damage_boundary_proven = self.dodge_counter
+                and self.dodge_counter.damage_boundary_proven == true,
+            damage_boundary_proof_events = self.dodge_counter
+                and self.dodge_counter.damage_boundary_proof_events or 0,
             helicopter_enabled = self.features.helicopter_enabled,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
@@ -470,12 +555,32 @@ local function new_root(generation, logger)
                 and self.weapon_action.state or "UNAVAILABLE",
             discharge_action_last_terminal = self.weapon_action
                 and self.weapon_action.last_terminal or "UNAVAILABLE",
+            discharge_aim_last_dot = self.weapon_action
+                and self.weapon_action.aim_last_dot or "none",
+            discharge_aim_ready_count = self.weapon_action
+                and self.weapon_action.aim_ready_count or 0,
+            discharge_can_shoot_ready_observations = self.weapon_action
+                and self.weapon_action.can_shoot_ready_observations or 0,
+            discharge_can_shoot_wait_samples = self.weapon_action
+                and self.weapon_action.can_shoot_wait_samples or 0,
             discharge_pull_requests = self.weapon_action
                 and self.weapon_action.pull_requests or 0,
+            discharge_fire_animation_completions = self.weapon_action
+                and self.weapon_action.fire_animation_completions or 0,
             discharge_pulse_requests = self.weapon_action
                 and self.weapon_action.pulse_requests or 0,
+            discharge_release_completions = self.weapon_action
+                and self.weapon_action.release_completions or 0,
             discharge_release_requests = self.weapon_action
                 and self.weapon_action.release_requests or 0,
+            discharge_same_weapon_reload_completions = self.weapon_action
+                and self.weapon_action.same_weapon_reload_completions or 0,
+            discharge_same_weapon_reload_dispatch_attempts = self.weapon_action
+                and self.weapon_action.same_weapon_reload_dispatch_attempts or 0,
+            discharge_same_weapon_reload_requests = self.weapon_action
+                and self.weapon_action.same_weapon_reload_requests or 0,
+            discharge_same_weapon_reload_retry_requests = self.weapon_action
+                and self.weapon_action.same_weapon_reload_retry_requests or 0,
             discharge_shot_events = self.weapon_action
                 and self.weapon_action.shot_events or 0,
             discharge_shots_observed = self.weapon_action
@@ -486,6 +591,14 @@ local function new_root(generation, logger)
                 and self.weapon_action.last_terminal_shots_observed or 0,
             discharge_last_terminal_shots_required = self.weapon_action
                 and self.weapon_action.last_terminal_shots_required or 0,
+            discharge_weapon_change_last_elapsed = self.weapon_action
+                and self.weapon_action.weapon_change_last_elapsed or "none",
+            discharge_weapon_change_last_interp = self.weapon_action
+                and self.weapon_action.weapon_change_last_interp or "none",
+            discharge_weapon_change_last_weight = self.weapon_action
+                and self.weapon_action.weapon_change_last_weight or "none",
+            discharge_weapon_change_ready_count = self.weapon_action
+                and self.weapon_action.weapon_change_ready_count or 0,
             weapon_address = self.weapon
                 and self.weapon.weapon_address or "none",
             weapon_change_requests = self.weapon
@@ -493,6 +606,16 @@ local function new_root(generation, logger)
             weapon_control_enabled = self.features.weapon_control_enabled,
             weapon_director_action_id = self.weapon_director
                 and self.weapon_director.action_id or "none",
+            weapon_director_assault_restore_animation_completions =
+                self.weapon_director
+                and self.weapon_director.assault_restore_animation_completions
+                or 0,
+            weapon_director_assault_restore_last_elapsed = self.weapon_director
+                and self.weapon_director.assault_restore_last_elapsed or "none",
+            weapon_director_assault_restore_last_interp = self.weapon_director
+                and self.weapon_director.assault_restore_last_interp or "none",
+            weapon_director_assault_restore_last_weight = self.weapon_director
+                and self.weapon_director.assault_restore_last_weight or "none",
             weapon_director_enabled = self.features.weapon_director_enabled,
             weapon_director_last_terminal = self.weapon_director
                 and self.weapon_director.last_terminal or "UNAVAILABLE",
@@ -502,6 +625,40 @@ local function new_root(generation, logger)
             weapon_director_missile_cooldown_seconds = self.weapon_director
                 and self.weapon_director.missile_cooldown_remaining_seconds
                 or 0,
+            weapon_director_missile_completed_target_address =
+                self.weapon_director
+                and self.weapon_director.missile_completed_target_address
+                or "none",
+            weapon_director_missile_completed_target_presence_epoch =
+                self.weapon_director
+                and self.weapon_director
+                    .missile_completed_target_presence_epoch
+                or "none",
+            weapon_director_missile_failed_target_address =
+                self.weapon_director
+                and self.weapon_director.missile_failed_target_address
+                or "none",
+            weapon_director_missile_failed_target_epoch =
+                self.weapon_director
+                and self.weapon_director.missile_failed_target_epoch
+                or "none",
+            weapon_director_missile_failed_target_presence_epoch =
+                self.weapon_director
+                and self.weapon_director
+                    .missile_failed_target_presence_epoch
+                or "none",
+            weapon_director_missile_retry_backoff_seconds =
+                self.weapon_director
+                and self.weapon_director
+                    .missile_retry_backoff_remaining_seconds
+                or 0,
+            weapon_director_native_quiet_completions = self.weapon_director
+                and self.weapon_director.native_quiet_completions or 0,
+            weapon_director_native_quiet_release_requests =
+                self.weapon_director
+                and self.weapon_director.native_quiet_release_requests or 0,
+            weapon_director_native_quiet_samples = self.weapon_director
+                and self.weapon_director.native_quiet_samples or 0,
             weapon_director_owner = self.weapon_director
                 and self.weapon_director.owner or "none",
             weapon_director_owner_count = self.weapon_director
