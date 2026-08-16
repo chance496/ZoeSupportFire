@@ -275,6 +275,7 @@ local function new_root(generation, logger)
         self.asset_warmup_service = bound.asset_warmup
         self.hooks = bound.hooks
         self.helicopter_service = bound.helicopter
+        self.lifecycle_dispatcher = bound.lifecycle_dispatcher
         self.observer = bound.observer
         self.combat_observer = bound.combat_observer
         self.native_target_observer = bound.native_target_observer
@@ -414,6 +415,12 @@ local function new_root(generation, logger)
     function root:start_services()
         local entries = {
             {
+                name = "lifecycle_dispatcher",
+                enabled = self.lifecycle_dispatcher ~= nil,
+                service = self.lifecycle_dispatcher,
+                stop = "clear",
+            },
+            {
                 name = "helicopter",
                 enabled = self.features.helicopter_enabled == true,
                 service = self.helicopter_service,
@@ -534,10 +541,9 @@ local function new_root(generation, logger)
                 end
             end
         end
-        local lifecycle_ready = type(self.native_target_observer) == "table"
-            and type(self.native_target_observer.is_lifecycle_hook_registered)
-                == "function"
-            and self.native_target_observer:is_lifecycle_hook_registered()
+        local lifecycle_ready = type(self.lifecycle_dispatcher) == "table"
+            and type(self.lifecycle_dispatcher.is_registered) == "function"
+            and self.lifecycle_dispatcher:is_registered()
         self:set_party_lifecycle_hook_ready(
             lifecycle_ready,
             lifecycle_ready and "service_start" or "service_start_degraded"
@@ -949,6 +955,7 @@ local function new_root(generation, logger)
         local context = nil
         if type(scan_result.value) == "table"
             and scan_result.value.zoe_actor ~= nil
+            and self.zoe.deployment_active ~= false
         then
             context = scan_result.value
             self.observation_context = context
@@ -1041,6 +1048,11 @@ local function new_root(generation, logger)
 
     function root:clear_world_services(reason)
         local results = {}
+        if self.lifecycle_dispatcher then
+            results[#results + 1] = self.lifecycle_dispatcher:clear(
+                reason or "world_clear"
+            )
+        end
         if self.helicopter_service then
             results[#results + 1] = self.helicopter_service:clear(
                 reason or "world_clear"
@@ -1331,6 +1343,19 @@ local function new_root(generation, logger)
             map_post_events = self.map_post_events or 0,
             map_pre_events = self.map_pre_events or 0,
             map_transition_serial = self.map_transition_serial or 0,
+            lifecycle_dispatcher_registered =
+                self.lifecycle_dispatcher ~= nil
+                    and self.lifecycle_dispatcher:is_registered() or false,
+            lifecycle_events = self.lifecycle
+                and self.lifecycle.events or 0,
+            lifecycle_foreign_events = self.lifecycle
+                and self.lifecycle.foreign_events or 0,
+            lifecycle_listener_failures = self.lifecycle
+                and self.lifecycle.listener_failures or 0,
+            lifecycle_object_unwraps = self.lifecycle
+                and self.lifecycle.object_unwraps or 0,
+            lifecycle_zoe_identity_checks = self.lifecycle
+                and self.lifecycle.zoe_identity_checks or 0,
             aim_control_enabled = self.features.aim_control_enabled,
             aiming_enabled = self.features.aiming_enabled,
             approved_weapon_mutation_count = self.weapon

@@ -3,12 +3,7 @@ local Result = require("zsf.result")
 local NativeTargetObserver = {}
 NativeTargetObserver.__index = NativeTargetObserver
 
-local ZOE_CHARACTER_ID = "GrassBoss"
-local LIFECYCLE_BOUNDARY = {
-    key = "zsf_zoe_active_changed_boundary",
-    path = "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive",
-    route = "PalOtomoHolderComponentBase.OnChangeOtomoActive",
-}
+local LIFECYCLE_ROUTE = "PalOtomoHolderComponentBase.OnChangeOtomoActive"
 
 NativeTargetObserver.BOUNDARIES = {
     {
@@ -109,29 +104,6 @@ end
 
 local function exact_boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
-end
-
-local function non_nil(value)
-    return value ~= nil, "expected a value"
-end
-
-local function unwrap_boolean(ue, value)
-    if type(value) == "boolean" then
-        return Result.ok(value, "direct_boolean", "native_lifecycle_boolean")
-    end
-    local unwrapped = ue:unwrap_once(value)
-    if unwrapped.ok and type(unwrapped.value) == "boolean" then
-        return Result.ok(
-            unwrapped.value,
-            "wrapped_boolean",
-            "native_lifecycle_boolean"
-        )
-    end
-    return Result.err(
-        "native_lifecycle_boolean_invalid",
-        unwrapped.message or "active flag is not boolean",
-        "native_lifecycle_boolean"
-    )
 end
 
 function NativeTargetObserver.new(
@@ -290,194 +262,53 @@ function NativeTargetObserver:schedule_director()
     return self.root:schedule_service_observation(0)
 end
 
-function NativeTargetObserver:is_zoe_actor(actor)
-    local component = self.ue:method_object(
-        actor,
-        "GetCharacterParameterComponent"
-    )
-    if not component.ok then
-        return component
-    end
-    local parameter = self.ue:method_object(
-        component.value,
-        "GetIndividualParameter"
-    )
-    if not parameter.ok then
-        return parameter
-    end
-    local character_id = self.ue:method(
-        parameter.value,
-        "GetCharacterID",
-        non_nil
-    )
-    if not character_id.ok then
-        return character_id
-    end
-    local text = self.ue:text(character_id.value)
-    if not text.ok then
-        return text
-    end
-    return Result.ok(
-        text.value == ZOE_CHARACTER_ID,
-        text.value == ZOE_CHARACTER_ID
-                and "native_lifecycle_actor_is_zoe"
-            or "native_lifecycle_actor_is_not_zoe",
-        "native_lifecycle_identity"
-    )
-end
-
-function NativeTargetObserver:build_lifecycle_context(holder, actor)
-    local trainer = self.ue:method_object(
-        holder,
-        "TryGetOwnerControlledCharacter"
-    )
-    if not trainer.ok then
-        local cached = self.context or self.root.observation_context
-        if type(cached) ~= "table" or cached.trainer == nil then
-            return trainer
-        end
-        trainer = Result.ok(
-            cached.trainer,
-            "cached_trainer",
-            "native_lifecycle_context"
-        )
-    end
-    local controller = self.ue:method_object(
-        trainer.value,
-        "GetController"
-    )
-    return Result.ok({
-        controller = controller.ok and controller.value or nil,
-        holder = holder,
-        trainer = trainer.value,
-        zoe_actor = actor,
-        zoe_candidates = {},
-    }, "native_lifecycle_context_ready", "native_lifecycle_context")
-end
-
-function NativeTargetObserver:on_zoe_lifecycle(
-    holder_parameter,
-    actor_parameter,
-    active_parameter
-)
-    if self.active ~= true or self.root.active ~= true then
+function NativeTargetObserver:on_zoe_lifecycle_event(event)
+    if self.active ~= true or self.root.active ~= true
+        or type(event) ~= "table" or event.is_zoe ~= true
+        or type(event.context) ~= "table"
+        or type(event.active) ~= "boolean"
+    then
         return nil
     end
-    local holder = unwrap_object(self.ue, holder_parameter)
-    local actor = unwrap_object(self.ue, actor_parameter)
-    local active = unwrap_boolean(self.ue, active_parameter)
-    if not holder.ok or not actor.ok or not active.ok then
-        return nil
-    end
-    local zoe = self:is_zoe_actor(actor.value)
-    if not zoe.ok or zoe.value ~= true then
-        return nil
-    end
-    local context = self:build_lifecycle_context(holder.value, actor.value)
-    if not context.ok then
-        self.logger:result("WARN", "zoe_lifecycle_context_failed", context, {
-            route = LIFECYCLE_BOUNDARY.route,
-        })
-        return nil
-    end
-    local accepted = self.root.observer:accept_lifecycle_context(
-        context.value,
-        active.value
-    )
-    if not accepted.ok then
-        self.logger:result("WARN", "zoe_lifecycle_event_rejected", accepted, {
-            route = LIFECYCLE_BOUNDARY.route,
-        })
-        return nil
-    end
-    self.context = context.value
-    self.context_actor_generation = self.root.actor_generation
-    if active.value == true then
+    if event.active == true then
+        self.context = event.context
+        self.context_actor_generation = self.root.actor_generation
         local hooks = self:ensure_hooks()
         if not hooks.ok then
             self.logger:result(
                 "WARN",
                 "native_target_hook_install_on_deploy_failed",
                 hooks,
-                { route = LIFECYCLE_BOUNDARY.route }
+                { route = event.route or LIFECYCLE_ROUTE }
             )
         end
+    else
+        self.context = nil
+        self.context_actor_generation = nil
     end
-    self.logger:emit("INFO", "zoe_lifecycle_event", {
-        active = active.value,
-        route = LIFECYCLE_BOUNDARY.route,
-        zoe_address = self.root.zoe.actor_address,
-    })
     local scheduled = self:schedule_director()
     if not scheduled.ok then
         self.logger:result(
             "WARN",
             "zoe_lifecycle_tick_schedule_failed",
             scheduled,
-            { route = LIFECYCLE_BOUNDARY.route }
+            { route = event.route or LIFECYCLE_ROUTE }
         )
     end
-    if active.value == true
+    if event.active == true
         and type(self.root.schedule_voice_observation) == "function"
     then
-        local voice = self.root:schedule_voice_observation(0)
+        local voice = self.root:schedule_voice_observation(0, true)
         if not voice.ok then
             self.logger:result(
                 "WARN",
                 "zoe_lifecycle_voice_schedule_failed",
                 voice,
-                { route = LIFECYCLE_BOUNDARY.route }
+                { route = event.route or LIFECYCLE_ROUTE }
             )
         end
     end
     return nil
-end
-
-function NativeTargetObserver:ensure_lifecycle_hook()
-    if self.registered[LIFECYCLE_BOUNDARY.key] == true then
-        return Result.ok(
-            false,
-            "zoe_lifecycle_hook_current",
-            "zoe_lifecycle_hook"
-        )
-    end
-    local found = self.ue:static_find(LIFECYCLE_BOUNDARY.path)
-    if not found.ok then
-        self.logger:emit("WARN", "zoe_lifecycle_hook_unavailable", {
-            path = LIFECYCLE_BOUNDARY.path,
-            reason = found.code,
-        })
-        return Result.ok(
-            false,
-            "zoe_lifecycle_hook_unavailable",
-            "zoe_lifecycle_hook"
-        )
-    end
-    local registered = self.hooks:register_hook(
-        LIFECYCLE_BOUNDARY.key,
-        LIFECYCLE_BOUNDARY.path,
-        nil,
-        function(holder, actor, active)
-            return self:on_zoe_lifecycle(holder, actor, active)
-        end
-    )
-    if not registered.ok then
-        return registered
-    end
-    self.registered[LIFECYCLE_BOUNDARY.key] = true
-    self.logger:emit("INFO", "zoe_lifecycle_hook_registered", {
-        path = LIFECYCLE_BOUNDARY.path,
-        route = LIFECYCLE_BOUNDARY.route,
-    })
-    return Result.ok(
-        true,
-        "zoe_lifecycle_hook_registered",
-        "zoe_lifecycle_hook"
-    )
-end
-
-function NativeTargetObserver:is_lifecycle_hook_registered()
-    return self.registered[LIFECYCLE_BOUNDARY.key] == true
 end
 
 function NativeTargetObserver:resolve_owner_actor(
@@ -680,10 +511,7 @@ function NativeTargetObserver:start()
         return Result.ok(false, "already_started", "native_target_start")
     end
     self.active = true
-    return Result.combine("native_target_start", {
-        self:ensure_hooks(),
-        self:ensure_lifecycle_hook(),
-    })
+    return self:ensure_hooks()
 end
 
 function NativeTargetObserver:probe_current_action_target(context)
@@ -827,14 +655,6 @@ function NativeTargetObserver:clear(reason)
                 reason or "clear"
             )
         end
-    end
-    if self.registered[LIFECYCLE_BOUNDARY.key] == true
-        and self.hooks ~= nil
-    then
-        results[#results + 1] = self.hooks:unregister(
-            LIFECYCLE_BOUNDARY.key,
-            reason or "clear"
-        )
     end
     self.active = false
     self.registered = {}

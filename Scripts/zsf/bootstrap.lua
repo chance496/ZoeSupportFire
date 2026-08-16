@@ -7,6 +7,7 @@ local DodgeCounter = require("zsf.combat.dodge_counter")
 local HookRegistry = require("zsf.hook_registry")
 local HelicopterService = require("zsf.helicopter.service")
 local Logger = require("zsf.logger")
+local LifecycleDispatcher = require("zsf.lifecycle_dispatcher")
 local NativeTargetObserver = require("zsf.combat.native_target_observer")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
@@ -135,6 +136,30 @@ function Bootstrap.start(options)
         hooks = hooks,
         random = settings.voice_random,
     })
+    local lifecycle = LifecycleDispatcher.new(
+        root,
+        ue,
+        logger,
+        hooks,
+        observer
+    )
+    lifecycle:add_listener(
+        "helicopter",
+        function(event)
+            return helicopter:on_zoe_lifecycle_changing(event)
+        end,
+        function(event)
+            helicopter:on_zoe_lifecycle_changed(event)
+            return helicopter:observe_partner_after_lifecycle(event)
+        end
+    )
+    lifecycle:add_listener(
+        "native_target",
+        nil,
+        function(event)
+            return native_target:on_zoe_lifecycle_event(event)
+        end
+    )
     root:bind({
         actions = actions,
         asset_warmup = asset_warmup,
@@ -147,6 +172,7 @@ function Bootstrap.start(options)
         dodge_counter = dodge_counter,
         hooks = hooks,
         helicopter = helicopter,
+        lifecycle_dispatcher = lifecycle,
         native_target_observer = native_target,
         observation_key = OBSERVATION_KEY,
         observer = observer,

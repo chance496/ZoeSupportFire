@@ -353,7 +353,7 @@ assert_true(startup.ok,
     "summon UI service starts without touching a map widget package")
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
-assert_equal(mandatory_hook_calls, 6,
-    "five core hooks plus the scoped mounted reaction hook were registered")
+assert_equal(mandatory_hook_calls, 5,
+    "four helicopter hooks plus the scoped mounted reaction hook were registered")
 
 print("PASS p3_helicopter_finish_details_test")

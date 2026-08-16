@@ -44,10 +44,6 @@ local AI_DAMAGE_REACTION_HOOK = {
     path = AI_DAMAGE_REACTION_PACKAGE
         .. ".BP_AIADamageReaction_C:OnDamageReaction",
 }
-local OTOMO_ACTIVE_CHANGED_HOOK = {
-    key = "zsf_helicopter_otomo_active_changed",
-    path = "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive",
-}
 local PARTNER_RESTRICTION_HOOK = {
     key = "zsf_helicopter_partner_restriction",
     path = "/Script/Pal.PalPartnerSkillParameterComponent:IsRestrictedByItems",
@@ -5753,16 +5749,20 @@ function HelicopterService:update_partner_hold_adapter(sampled_ride_active)
 end
 
 function HelicopterService:on_otomo_active_changed(
-    _holder_parameter,
+    holder_parameter,
     actor_parameter,
     active_parameter
 )
     if not self.active or self.root.map_loading == true then
         return nil
     end
-    local actor = unwrap(actor_parameter)
-    local active = unwrap(active_parameter)
-    local is_current_zoe = self:is_valid(actor)
+    local lifecycle_event = type(holder_parameter) == "table"
+        and holder_parameter.is_zoe == true and holder_parameter or nil
+    local actor = lifecycle_event and lifecycle_event.actor
+        or unwrap(actor_parameter)
+    local active = lifecycle_event and lifecycle_event.active
+        or unwrap(active_parameter)
+    local is_current_zoe = (lifecycle_event ~= nil or self:is_valid(actor))
         and self:is_valid(self.zoe)
         and self:is_same(actor, self.zoe)
     if is_current_zoe and active == false
@@ -5776,22 +5776,24 @@ function HelicopterService:on_otomo_active_changed(
     if is_current_zoe and type(active) == "boolean"
         and self:is_valid(self.partner_component)
     then
-        local observer = self.root.observer
-        local context = self.root.observation_context
-        if type(observer) == "table"
-            and type(observer.accept_lifecycle_context) == "function"
-            and type(context) == "table"
-        then
-            local accepted = observer:accept_lifecycle_context(
-                context,
-                active
-            )
-            if not accepted.ok then
-                self.logger:result(
-                    "WARN",
-                    "helicopter_partner_lifecycle_rejected",
-                    accepted
+        if lifecycle_event == nil then
+            local observer = self.root.observer
+            local context = self.root.observation_context
+            if type(observer) == "table"
+                and type(observer.accept_lifecycle_context) == "function"
+                and type(context) == "table"
+            then
+                local accepted = observer:accept_lifecycle_context(
+                    context,
+                    active
                 )
+                if not accepted.ok then
+                    self.logger:result(
+                        "WARN",
+                        "helicopter_partner_lifecycle_rejected",
+                        accepted
+                    )
+                end
             end
         end
         -- The pre-hook has already attached and named the component. The stock
@@ -5803,7 +5805,9 @@ function HelicopterService:on_otomo_active_changed(
     end
     -- Keep the observer authoritative for actor identity and recall teardown.
     -- This is a repair/watchdog wake, not the source of the UI component.
-    if type(self.root.wake_party_recovery) == "function" then
+    if lifecycle_event == nil
+        and type(self.root.wake_party_recovery) == "function"
+    then
         local scheduled = self.root:wake_party_recovery(
             "OnChangeOtomoActive",
             1
@@ -5819,6 +5823,10 @@ function HelicopterService:on_otomo_active_changed(
     return nil
 end
 
+function HelicopterService:on_zoe_lifecycle_changed(event)
+    return self:on_otomo_active_changed(event)
+end
+
 function HelicopterService:on_otomo_active_changing(
     holder_parameter,
     actor_parameter,
@@ -5827,40 +5835,50 @@ function HelicopterService:on_otomo_active_changing(
     if not self.active or self.root.map_loading == true then
         return nil
     end
-    local holder = unwrap(holder_parameter)
-    local actor = unwrap(actor_parameter)
-    local active = unwrap(active_parameter)
-    if active ~= true or not self:is_grassboss_actor(actor) then
+    local lifecycle_event = type(holder_parameter) == "table"
+        and holder_parameter.is_zoe == true and holder_parameter or nil
+    local holder = lifecycle_event and lifecycle_event.holder
+        or unwrap(holder_parameter)
+    local actor = lifecycle_event and lifecycle_event.actor
+        or unwrap(actor_parameter)
+    local active = lifecycle_event and lifecycle_event.active
+        or unwrap(active_parameter)
+    if active ~= true
+        or (lifecycle_event == nil and not self:is_grassboss_actor(actor))
+    then
         return nil
     end
 
-    local trainer = nil
-    local trainer_ok, trainer_value = reflected_call(
-        holder,
-        "TryGetOwnerControlledCharacter"
-    )
-    if trainer_ok then
-        trainer = unwrap(trainer_value)
+    local context = lifecycle_event and lifecycle_event.context or nil
+    if type(context) ~= "table" then
+        local trainer = nil
+        local trainer_ok, trainer_value = reflected_call(
+            holder,
+            "TryGetOwnerControlledCharacter"
+        )
+        if trainer_ok then
+            trainer = unwrap(trainer_value)
+        end
+        local controller = nil
+        local controller_ok, controller_value = reflected_call(
+            trainer,
+            "GetController"
+        )
+        if controller_ok then
+            controller = unwrap(controller_value)
+        end
+        local previous_context = self.root.observation_context
+        context = {
+            controller = self:is_valid(controller) and controller
+                or (type(previous_context) == "table"
+                    and previous_context.controller or nil),
+            holder = holder,
+            trainer = self:is_valid(trainer) and trainer
+                or (type(previous_context) == "table"
+                    and previous_context.trainer or nil),
+            zoe_actor = actor,
+        }
     end
-    local controller = nil
-    local controller_ok, controller_value = reflected_call(
-        trainer,
-        "GetController"
-    )
-    if controller_ok then
-        controller = unwrap(controller_value)
-    end
-    local previous_context = self.root.observation_context
-    local context = {
-        controller = self:is_valid(controller) and controller
-            or (type(previous_context) == "table"
-                and previous_context.controller or nil),
-        holder = holder,
-        trainer = self:is_valid(trainer) and trainer
-            or (type(previous_context) == "table"
-                and previous_context.trainer or nil),
-        zoe_actor = actor,
-    }
     self.root.observation_context = context
     self.zoe = actor
     self.player = context.trainer
@@ -5926,13 +5944,23 @@ function HelicopterService:on_otomo_active_changing(
     return nil
 end
 
+function HelicopterService:on_zoe_lifecycle_changing(event)
+    return self:on_otomo_active_changing(event)
+end
+
 function HelicopterService:observe_partner_after_vanilla_activation(
     actor_parameter,
     active_parameter
 )
-    local actor = unwrap(actor_parameter)
-    local active = unwrap(active_parameter)
-    if active ~= true or not self:is_grassboss_actor(actor) then
+    local lifecycle_event = type(actor_parameter) == "table"
+        and actor_parameter.is_zoe == true and actor_parameter or nil
+    local actor = lifecycle_event and lifecycle_event.actor
+        or unwrap(actor_parameter)
+    local active = lifecycle_event and lifecycle_event.active
+        or unwrap(active_parameter)
+    if active ~= true
+        or (lifecycle_event == nil and not self:is_grassboss_actor(actor))
+    then
         return
     end
     local component = self:get_zoe_partner_component(actor)
@@ -5968,6 +5996,10 @@ function HelicopterService:observe_partner_after_vanilla_activation(
             toggle = snapshot.toggle,
             verified = verified,
         })
+end
+
+function HelicopterService:observe_partner_after_lifecycle(event)
+    return self:observe_partner_after_vanilla_activation(event)
 end
 
 function HelicopterService:write_mounted_player_shoot_flag(
@@ -6824,21 +6856,6 @@ function HelicopterService:install_hooks()
         return Result.ok(false, "hooks_already_installed", "helicopter_hooks")
     end
     local results = {
-        self.hooks:register_hook(
-            OTOMO_ACTIVE_CHANGED_HOOK.key,
-            OTOMO_ACTIVE_CHANGED_HOOK.path,
-            function(...)
-                return self:on_otomo_active_changing(...)
-            end,
-            function(...)
-                self:on_otomo_active_changed(...)
-                self:observe_partner_after_vanilla_activation(
-                    select(2, ...),
-                    select(3, ...)
-                )
-                return nil
-            end
-        ),
         self.hooks:register_hook(
             PLAYER_INTERACTION_HOOK.key,
             PLAYER_INTERACTION_HOOK.path,
