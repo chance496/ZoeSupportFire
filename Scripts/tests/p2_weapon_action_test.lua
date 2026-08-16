@@ -57,6 +57,7 @@ local function activate_target(root, mock)
         tick(root, mock)
     end
     mock:set_target_present(true)
+    mock:invoke_native_target("otomo_controller.AttackForEnemy")
 end
 
 do

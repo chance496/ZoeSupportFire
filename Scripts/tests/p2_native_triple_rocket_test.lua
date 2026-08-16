@@ -17,6 +17,8 @@ local function assert_true(value, message)
 end
 
 local now = 1000
+local MISSILE_COOLDOWN_WAKE_KEY =
+    "weapon_director:missile_cooldown_wake"
 local api, mock = Mock.new({
     combat = {
         candidate_sources = { zoe_native_action = true },
@@ -58,6 +60,7 @@ for _ = 1, 5 do
 end
 now = now + 15
 mock:set_target_present(true)
+mock:invoke_native_target("otomo_controller.AttackForEnemy")
 tick_until(45, function()
     return #mock.generated_weapon_types == 2
         and mock.generated_weapon_types[2] == 3
@@ -99,6 +102,10 @@ assert_equal(#mock.generated_weapon_types, 2,
     "cooldown blocks a second salvo")
 
 now = now + 15
+local cooldown_entry = root.actions.entries[MISSILE_COOLDOWN_WAKE_KEY]
+assert_true(cooldown_entry ~= nil, "same-target cooldown deadline is scheduled")
+assert_true(mock:invoke(cooldown_entry.handle).ok,
+    "same-target cooldown deadline wakes the cached weapon service")
 tick_until(45, function()
     return #mock.generated_weapon_types == 4
         and mock.generated_weapon_types[4] == 3

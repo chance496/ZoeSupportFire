@@ -5,8 +5,9 @@ local Runtime = {}
 Runtime.ROOT_NAME = "ZoeSupportFireRuntimeV1"
 Runtime.ABI_VERSION = 1
 Runtime.MAP_BRIDGE_NAME = "ZoeSupportFireMapLifecycleBridgeV1"
--- Local performance A/B profiles share one runtime implementation. CONTROL is
--- the production default; the bounded profile is selected only by a test main.
+-- Local performance A/B profiles share one runtime implementation. Production
+-- uses the bounded profile; CONTROL remains available only to rebuild the
+-- historical A package.
 Runtime.PARTY_WATCHDOG_PROFILES = {
     CONTROL = "CONTROL",
     IDLE_AFTER_INITIAL_RECOVERY = "IDLE_AFTER_INITIAL_RECOVERY",
@@ -40,7 +41,21 @@ local function new_root(generation, logger)
         party_scan_count = 0,
         party_watchdog_halt_count = 0,
         party_watchdog_halted = false,
-        party_watchdog_profile = Runtime.PARTY_WATCHDOG_PROFILES.CONTROL,
+        party_watchdog_profile =
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+        party_lifecycle_hook_ready = false,
+        party_watchdog_degraded = false,
+        party_watchdog_degraded_interval_ms = 10000,
+        party_watchdog_wake_count = 0,
+        party_watchdog_last_wake_reason = "runtime_created",
+        party_context_initialized = false,
+        party_context_signature = nil,
+        party_context_dispatch_count = 0,
+        target_probe_active = false,
+        target_probe_backoff_index = 1,
+        target_probe_count = 0,
+        target_probe_halt_count = 0,
+        target_probe_wake_count = 0,
         transition_tick_count = 0,
         voice_tick_count = 0,
         capabilities = {},
@@ -169,7 +184,7 @@ local function new_root(generation, logger)
     function root:configure_features(settings, preparation_policy)
         local options = settings or {}
         local watchdog_profile = options.party_watchdog_profile
-            or Runtime.PARTY_WATCHDOG_PROFILES.CONTROL
+            or Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
         if watchdog_profile ~= Runtime.PARTY_WATCHDOG_PROFILES.CONTROL
             and watchdog_profile ~=
                 Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
@@ -272,15 +287,128 @@ local function new_root(generation, logger)
             bound.combat_action_interval_ms or 100
         self.target_probe_interval_ms =
             bound.target_probe_interval_ms or 5000
+        self.target_probe_key = bound.target_probe_key
+            or "zoe_target_fallback_probe"
         self.party_recovery_interval_ms =
             bound.party_recovery_interval_ms or 500
         self.party_recovery_limit = bound.party_recovery_limit or 10
+        self.party_watchdog_degraded_interval_ms =
+            bound.party_watchdog_degraded_interval_ms or 10000
         self.voice_interval_ms = bound.voice_interval_ms or 1000
         self.observation_key = bound.observation_key or "zoe_party_observer"
         self.transition_key = bound.transition_key
             or "zoe_combat_transition"
         self.voice_key = bound.voice_key or "zoe_voice_observer"
         return Result.ok(true, "services_bound", "runtime_bind")
+    end
+
+    function root:set_party_lifecycle_hook_ready(ready, reason)
+        self.party_lifecycle_hook_ready = ready == true
+        self.party_watchdog_degraded = ready ~= true
+        self.party_watchdog_last_wake_reason = reason
+            or (ready == true and "lifecycle_hook_ready"
+                or "lifecycle_hook_unavailable")
+        return Result.ok(
+            self.party_lifecycle_hook_ready,
+            self.party_lifecycle_hook_ready
+                    and "party_lifecycle_hook_ready"
+                or "party_lifecycle_hook_degraded",
+            "party_lifecycle_hook"
+        )
+    end
+
+    function root:party_context_key(context)
+        local has_actor = type(context) == "table"
+            and context.zoe_actor ~= nil
+        return table.concat({
+            has_actor and tostring(self.zoe.actor_address or "unknown")
+                or "none",
+            tostring(self.actor_generation or 0),
+            tostring(self.zoe.deployment_active),
+            tostring(self.zoe.state or "unknown"),
+        }, ":")
+    end
+
+    -- A party scan may discover a world or repair a missed lifecycle event,
+    -- but unrelated services are notified only when the cached party state
+    -- actually changes. This replaces the old 5 s integrated fan-out.
+    function root:dispatch_party_context(context, reason, force)
+        local key = self:party_context_key(context)
+        if force ~= true and self.party_context_initialized == true
+            and self.party_context_signature == key
+        then
+            return Result.ok(
+                false,
+                "party_context_unchanged",
+                "party_context_dispatch"
+            )
+        end
+        self.party_context_initialized = true
+        self.party_context_signature = key
+        self.party_context_dispatch_count =
+            self.party_context_dispatch_count + 1
+
+        local results = {}
+        if self.features.helicopter_enabled == true
+            and self.helicopter_service ~= nil
+        then
+            results[#results + 1] = self.helicopter_service:observe(context)
+        end
+        if self.features.weapon_director_enabled == true
+            and self.native_target_observer ~= nil
+        then
+            results[#results + 1] = self.native_target_observer:observe(context)
+            if type(context) == "table" and context.zoe_actor ~= nil then
+                results[#results + 1] = self:wake_target_probe(
+                    reason or "party_context_changed"
+                )
+            else
+                results[#results + 1] = self:halt_target_probe(
+                    reason or "party_context_cleared"
+                )
+            end
+        end
+        if self.features.combat_observation_enabled == true
+            and self.combat_observer ~= nil
+        then
+            local callback_token = self:make_token(self:next_action_id())
+            results[#results + 1] = self.combat_observer:observe(
+                context,
+                callback_token
+            )
+        end
+        local weapon_result = self:observe_weapon_service(
+            context,
+            reason or "party_context_changed"
+        )
+        results[#results + 1] = weapon_result
+        if self.active == true and weapon_result.ok
+            and self:is_transition_active()
+        then
+            results[#results + 1] = self:schedule_service_observation(
+                self.combat_action_interval_ms
+            )
+        end
+        if self.features.voice_event_only ~= true
+            and self:is_zoe_voice_available(context)
+        then
+            results[#results + 1] = self:observe_voice_service(
+                context,
+                reason or "party_context_changed"
+            )
+            results[#results + 1] = self:schedule_voice_observation(
+                self.voice_interval_ms
+            )
+        end
+        if #results == 0 then
+            return Result.ok(
+                true,
+                "party_context_dispatched",
+                "party_context_dispatch",
+                { reason = reason or "unspecified" }
+            )
+        end
+        return Result.combine("party_context_dispatch", results)
     end
 
     function root:start_services()
@@ -406,6 +534,14 @@ local function new_root(generation, logger)
                 end
             end
         end
+        local lifecycle_ready = type(self.native_target_observer) == "table"
+            and type(self.native_target_observer.is_lifecycle_hook_registered)
+                == "function"
+            and self.native_target_observer:is_lifecycle_hook_registered()
+        self:set_party_lifecycle_hook_ready(
+            lifecycle_ready,
+            lifecycle_ready and "service_start" or "service_start_degraded"
+        )
         return Result.combine("runtime_start_services", results)
     end
 
@@ -684,9 +820,101 @@ local function new_root(generation, logger)
         )
     end
 
-    -- The full observer is now a recovery/watchdog service. Native lifecycle
-    -- events update observation_context immediately; this scan only repairs a
-    -- missed event and runs at 0.2 Hz after the initial bounded recovery.
+    local TARGET_PROBE_BACKOFF_MS = { 1000, 2000, 5000, 10000 }
+
+    function root:schedule_target_probe(delay_ms)
+        if self.active ~= true or self.map_loading == true
+            or self.target_probe_active ~= true
+        then
+            return Result.ok(
+                false,
+                "target_probe_idle",
+                "target_probe_schedule"
+            )
+        end
+        local token = self:make_actor_token(self:next_action_id())
+        return self.actions:schedule_unique(
+            self.target_probe_key,
+            delay_ms,
+            token,
+            function()
+                return self:observe_target_probe_tick(token)
+            end
+        )
+    end
+
+    function root:wake_target_probe(reason)
+        if self.features.weapon_director_enabled ~= true
+            or self.native_target_observer == nil
+        then
+            return Result.ok(
+                false,
+                "target_probe_disabled",
+                "target_probe_wake"
+            )
+        end
+        self.target_probe_active = true
+        self.target_probe_backoff_index = 1
+        self.target_probe_wake_count = self.target_probe_wake_count + 1
+        self.target_probe_last_wake_reason = reason or "unspecified"
+        return self:schedule_target_probe(TARGET_PROBE_BACKOFF_MS[1])
+    end
+
+    function root:halt_target_probe(reason)
+        local was_active = self.target_probe_active == true
+        self.target_probe_active = false
+        self.target_probe_last_halt_reason = reason or "unspecified"
+        if was_active then
+            self.target_probe_halt_count = self.target_probe_halt_count + 1
+        end
+        if self.actions ~= nil and type(self.actions.cancel) == "function" then
+            return self.actions:cancel(
+                self.target_probe_key,
+                reason or "target_probe_halt"
+            )
+        end
+        return Result.ok(false, "target_probe_idle", "target_probe_halt")
+    end
+
+    function root:observe_target_probe_tick(_token)
+        self.target_probe_count = self.target_probe_count + 1
+        local context = self.observation_context
+        local results = {}
+        if self.native_target_observer ~= nil then
+            results[#results + 1] = self.native_target_observer:observe(context)
+        end
+        if self.combat_observer ~= nil then
+            results[#results + 1] = self.combat_observer:observe(
+                context,
+                self:make_token(self:next_action_id())
+            )
+        end
+
+        local hooks_ready = self.native_target_observer ~= nil
+            and type(self.native_target_observer.all_target_hooks_registered)
+                == "function"
+            and self.native_target_observer:all_target_hooks_registered()
+        if hooks_ready then
+            self.target_probe_active = false
+        elseif self.target_probe_active == true then
+            self.target_probe_backoff_index = math.min(
+                self.target_probe_backoff_index + 1,
+                #TARGET_PROBE_BACKOFF_MS
+            )
+            results[#results + 1] = self:schedule_target_probe(
+                TARGET_PROBE_BACKOFF_MS[self.target_probe_backoff_index]
+            )
+        end
+        if #results == 0 then
+            return Result.ok(false, "target_probe_idle", "target_probe_tick")
+        end
+        return Result.combine("target_probe_tick", results)
+    end
+
+    -- The full observer is a finite discovery/recovery service. With a valid
+    -- native lifecycle hook it becomes completely idle after the initial
+    -- budget or a stable Zoe cache. Only a failed lifecycle hook permits the
+    -- 10 s degraded fallback.
     function root:observe_tick(_token)
         -- Native Ride temporarily removes Zoe from the holder's ordinary
         -- deployed slot. Scanning that transient party state cannot repair the
@@ -697,10 +925,16 @@ local function new_root(generation, logger)
         if type(helicopter) == "table"
             and helicopter.state == "MOUNTED"
         then
-            return self:schedule_observation(self.target_probe_interval_ms)
+            self.party_watchdog_halted = true
+            return Result.ok(
+                false,
+                "mounted_party_watchdog_idle",
+                "observer_tick"
+            )
         end
 
         self.party_scan_count = self.party_scan_count + 1
+        self.party_recovery_attempts = self.party_recovery_attempts + 1
         local scan_result = self.observer:scan()
         local warmup_context = type(scan_result.value) == "table"
             and scan_result.value or self.observation_context
@@ -712,146 +946,56 @@ local function new_root(generation, logger)
         if self.asset_warmup_service ~= nil then
             warmup_result = self.asset_warmup_service:observe(warmup_context)
         end
-        local context = self.observation_context
+        local context = nil
         if type(scan_result.value) == "table"
             and scan_result.value.zoe_actor ~= nil
         then
             context = scan_result.value
             self.observation_context = context
-            self.party_recovery_attempts = 0
         elseif scan_result.ok then
-            context = nil
             self.observation_context = nil
-            self.party_recovery_attempts = self.party_recovery_attempts + 1
         else
-            self.party_recovery_attempts = self.party_recovery_attempts + 1
             self.logger:result("ERROR", "zoe_observation_failed", scan_result)
         end
-
-        local callback_token = self:make_token(self:next_action_id())
-        local helicopter_result = Result.ok(
-            false,
-            "helicopter_disabled",
-            "watchdog_tick"
-        )
-        if self.features.helicopter_enabled == true
-            and self.helicopter_service ~= nil
-        then
-            helicopter_result = self.helicopter_service:observe(context)
-        end
-        local native_target_result = Result.ok(
-            false,
-            "native_target_observer_disabled",
-            "watchdog_tick"
-        )
-        if self.features.weapon_director_enabled == true
-            and self.native_target_observer ~= nil
-        then
-            native_target_result = self.native_target_observer:observe(context)
-        end
-
-        local combat_result = Result.ok(
-            false,
-            "combat_observer_disabled",
-            "watchdog_tick"
-        )
-        if self.features.combat_observation_enabled == true then
-            combat_result = self.combat_observer:observe(
-                context,
-                callback_token
-            )
-        end
-        if not combat_result.ok then
-            self.logger:result(
-                "ERROR",
-                "combat_observer_tick_failed",
-                combat_result
-            )
-        end
-
-        local weapon_result = self:observe_weapon_service(
+        local context_dispatch = self:dispatch_party_context(
             context,
-            "watchdog_tick"
+            "party_scan_changed",
+            false
         )
-        local voice_result = Result.ok(
-            false,
-            "voice_event_only_idle",
-            "watchdog_tick"
-        )
-        if self.features.voice_event_only ~= true then
-            voice_result = self:observe_voice_service(
-                context,
-                "watchdog_tick"
-            )
-        end
-
-        local transition_schedule = Result.ok(
-            false,
-            "transition_idle",
-            "watchdog_tick"
-        )
-        if self.active == true and weapon_result.ok
-            and self:is_transition_active()
-        then
-            transition_schedule = self:schedule_service_observation(
-                self.combat_action_interval_ms
-            )
-        end
-        local voice_schedule = Result.ok(
-            false,
-            "voice_idle",
-            "watchdog_tick"
-        )
-        if self.active == true
-            and self.features.voice_event_only ~= true
-            and self:is_zoe_voice_available(context)
-        then
-            voice_schedule = self:schedule_voice_observation(
-                self.voice_interval_ms
-            )
-        end
-
-        local next_delay = self.target_probe_interval_ms
-        if self.zoe.deployment_baseline_committed ~= true
-            or (self.party_recovery_attempts < self.party_recovery_limit
-                and context == nil)
-        then
-            next_delay = self.party_recovery_interval_ms
-        end
         local watchdog_schedule = Result.ok(
             false,
             "watchdog_idle",
             "watchdog_reschedule"
         )
-        local halt_after_initial_recovery = false
-        if self.party_watchdog_profile ==
+        local bounded = self.party_watchdog_profile ==
             Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
-        then
-            halt_after_initial_recovery = context == nil
-                and self.party_recovery_attempts >= self.party_recovery_limit
-        end
-        if halt_after_initial_recovery then
+        local cache_ready = context ~= nil
+            and self.zoe.deployment_baseline_committed == true
+        local initial_budget_spent = self.party_recovery_attempts
+            >= self.party_recovery_limit
+        local should_halt = bounded
+            and self.party_watchdog_degraded ~= true
+            and (cache_ready or initial_budget_spent)
+        if should_halt then
             if self.party_watchdog_halted ~= true then
                 self.party_watchdog_halt_count =
                     self.party_watchdog_halt_count + 1
             end
             self.party_watchdog_halted = true
         elseif self.active == true then
-            if self.party_watchdog_halted == true then
-                self.party_watchdog_halted = false
+            local next_delay = self.party_recovery_interval_ms
+            if bounded and self.party_watchdog_degraded == true
+                and (cache_ready or initial_budget_spent)
+            then
+                next_delay = self.party_watchdog_degraded_interval_ms
             end
+            self.party_watchdog_halted = false
             watchdog_schedule = self:schedule_observation(next_delay)
         end
         return Result.combine("observer_tick", {
             scan_result,
             warmup_result,
-            helicopter_result,
-            native_target_result,
-            combat_result,
-            weapon_result,
-            voice_result,
-            transition_schedule,
-            voice_schedule,
+            context_dispatch,
             watchdog_schedule,
         })
     end
@@ -865,9 +1009,6 @@ local function new_root(generation, logger)
                 "schedule_observation"
             )
         end
-        if self.party_watchdog_halted == true then
-            self.party_watchdog_halted = false
-        end
         local token = self:make_actor_token(self:next_action_id())
         return self.actions:schedule_unique(
             self.observation_key,
@@ -877,6 +1018,25 @@ local function new_root(generation, logger)
                 return self:observe_tick(token)
             end
         )
+    end
+
+    function root:wake_party_recovery(reason, scan_budget)
+        if self.active ~= true or self.map_loading == true then
+            return Result.err(
+                self.map_loading == true
+                        and "map_loading" or "runtime_inactive",
+                "cannot wake party recovery in an inactive or loading world",
+                "party_recovery_wake"
+            )
+        end
+        local budget = tonumber(scan_budget) or self.party_recovery_limit
+        budget = math.max(1, math.min(self.party_recovery_limit,
+            math.floor(budget)))
+        self.party_recovery_attempts = self.party_recovery_limit - budget
+        self.party_watchdog_halted = false
+        self.party_watchdog_wake_count = self.party_watchdog_wake_count + 1
+        self.party_watchdog_last_wake_reason = reason or "unspecified"
+        return self:schedule_observation(0)
     end
 
     function root:clear_world_services(reason)
@@ -927,12 +1087,18 @@ local function new_root(generation, logger)
             reason or "world_clear"
         )
         self.observation_context = nil
+        self.party_context_initialized = false
+        self.party_context_signature = nil
+        self.target_probe_active = false
+        self.target_probe_backoff_index = 1
         if self.party_watchdog_profile ==
             Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
         then
             self.party_recovery_attempts = 0
         end
         self.party_watchdog_halted = false
+        self.party_lifecycle_hook_ready = false
+        self.party_watchdog_degraded = false
         self:advance_actor_generation()
         self.observer.state = "WAITING_FOR_WORLD"
         self.zoe.state = "WAITING_FOR_WORLD"
@@ -952,7 +1118,10 @@ local function new_root(generation, logger)
         end
         local results = { started }
         if self.capabilities.mandatory_ready == true then
-            local scheduled = self:schedule_observation(0)
+            local scheduled = self:wake_party_recovery(
+                reason or "world_resume",
+                self.party_recovery_limit
+            )
             results[#results + 1] = scheduled
             if not scheduled.ok then
                 results[#results + 1] = self:clear_world_services(
@@ -1174,7 +1343,20 @@ local function new_root(generation, logger)
             party_scan_count = self.party_scan_count or 0,
             party_watchdog_halt_count = self.party_watchdog_halt_count or 0,
             party_watchdog_halted = self.party_watchdog_halted == true,
+            party_watchdog_degraded = self.party_watchdog_degraded == true,
+            party_watchdog_last_wake_reason =
+                self.party_watchdog_last_wake_reason,
             party_watchdog_profile = self.party_watchdog_profile,
+            party_watchdog_wake_count = self.party_watchdog_wake_count or 0,
+            party_lifecycle_hook_ready =
+                self.party_lifecycle_hook_ready == true,
+            party_context_dispatch_count =
+                self.party_context_dispatch_count or 0,
+            target_probe_active = self.target_probe_active == true,
+            target_probe_backoff_index = self.target_probe_backoff_index or 1,
+            target_probe_count = self.target_probe_count or 0,
+            target_probe_halt_count = self.target_probe_halt_count or 0,
+            target_probe_wake_count = self.target_probe_wake_count or 0,
             asset_warmup_active = self.asset_warmup
                 and self.asset_warmup.active == true,
             asset_warmup_core_ready = self.asset_warmup
@@ -1559,6 +1741,12 @@ local function new_root(generation, logger)
             weapon_director_missile_cooldown_seconds = self.weapon_director
                 and self.weapon_director.missile_cooldown_remaining_seconds
                 or 0,
+            weapon_director_missile_cooldown_wake_count = self.weapon_director
+                and self.weapon_director.missile_cooldown_wake_count or 0,
+            weapon_director_missile_cooldown_wake_reschedules =
+                self.weapon_director
+                    and self.weapon_director.missile_cooldown_wake_reschedules
+                    or 0,
             weapon_director_missile_completed_target_address =
                 self.weapon_director
                 and self.weapon_director.missile_completed_target_address

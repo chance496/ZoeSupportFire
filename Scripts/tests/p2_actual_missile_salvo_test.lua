@@ -45,6 +45,12 @@ local function invoke(key)
     assert_true(mock:invoke(entry.handle).ok, "action failed: " .. tostring(key))
 end
 
+local function invoke_next()
+    local handle = mock:current_action()
+    assert_true(handle ~= nil, "missing event-driven action")
+    assert_true(mock:invoke(handle).ok, "event-driven action failed")
+end
+
 for _ = 1, 6 do
     invoke(root.observation_key)
     if root.zoe.state == "PARTY_ZOE_DEPLOYED" then
@@ -55,8 +61,9 @@ assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
 now = now + 15
 mock:set_target_present(true)
+mock:invoke_native_target("otomo_controller.AttackForEnemy")
 for _ = 1, 45 do
-    invoke(root.observation_key)
+    invoke_next()
     if root:status().weapon_director_state == "MISSILE_LAUNCHER_READY"
         and root.weapon_director_service.native_salvo ~= nil
     then
@@ -78,7 +85,7 @@ assert_equal(mock.weapon_reload_requests, 0,
     "the Blueprint-owned salvo never enters the retired reload loop")
 
 for _ = 1, 40 do
-    invoke(root.observation_key)
+    invoke_next()
     if #mock.generated_weapon_types >= 2
         and mock.generated_weapon_types[2] == 3
         and root:status().weapon_director_state == "EVALUATING"

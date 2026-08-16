@@ -177,7 +177,10 @@ function Bootstrap.start(options)
     end
     local scheduled = Result.ok(false, "observer_disabled", "bootstrap")
     if root.capabilities.mandatory_ready == true then
-        scheduled = root:schedule_observation(0)
+        scheduled = root:wake_party_recovery(
+            "lua_startup",
+            PARTY_RECOVERY_LIMIT
+        )
     else
         logger:emit("ERROR", "zoe_observer_disabled", {
             reason = "mandatory_capability_missing",

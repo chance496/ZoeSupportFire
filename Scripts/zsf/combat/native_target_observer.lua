@@ -476,6 +476,10 @@ function NativeTargetObserver:ensure_lifecycle_hook()
     )
 end
 
+function NativeTargetObserver:is_lifecycle_hook_registered()
+    return self.registered[LIFECYCLE_BOUNDARY.key] == true
+end
+
 function NativeTargetObserver:resolve_owner_actor(
     owner_parameter,
     boundary
@@ -598,6 +602,10 @@ function NativeTargetObserver:on_native_target(
             return nil
         end
         self.context_actor_generation = self.root.actor_generation
+    end
+
+    if type(self.root.halt_target_probe) == "function" then
+        self.root:halt_target_probe("native_target_event")
     end
 
     local accepted = self.combat_observer:accept_native_target(

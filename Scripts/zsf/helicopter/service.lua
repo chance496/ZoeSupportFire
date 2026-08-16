@@ -5803,8 +5803,11 @@ function HelicopterService:on_otomo_active_changed(
     end
     -- Keep the observer authoritative for actor identity and recall teardown.
     -- This is a repair/watchdog wake, not the source of the UI component.
-    if type(self.root.schedule_observation) == "function" then
-        local scheduled = self.root:schedule_observation(0)
+    if type(self.root.wake_party_recovery) == "function" then
+        local scheduled = self.root:wake_party_recovery(
+            "OnChangeOtomoActive",
+            1
+        )
         if not scheduled.ok then
             self.logger:result(
                 "WARN",

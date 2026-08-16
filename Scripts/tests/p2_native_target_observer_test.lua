@@ -242,7 +242,10 @@ assert_equal(
     "native attack command preserved"
 )
 mock:set_target_dead(true)
-observer_tick()
+assert_true(root:wake_target_probe("test_dead_target").ok,
+    "dead target requests one fallback probe")
+assert_true(root:observe_target_probe_tick({}).ok,
+    "dead target fallback probe executes")
 assert_equal(
     root.combat.selected_target_address,
     nil,
@@ -259,14 +262,16 @@ assert_equal(
     "native hook candidate does not survive the failed verdict"
 )
 mock.objects.target.valid = false
-observer_tick()
+assert_true(root:observe_target_probe_tick({}).ok,
+    "invalid target fallback probe executes")
 assert_equal(
     root.combat_observer.native_candidate,
     nil,
     "later ticks do not retain the stale target UObject"
 )
 now = now + 10
-observer_tick()
+assert_true(root:observe_target_probe_tick({}).ok,
+    "expired cooldown fallback probe executes")
 assert_equal(
     root.combat.selected_target_address,
     nil,

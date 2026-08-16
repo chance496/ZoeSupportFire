@@ -42,6 +42,8 @@ local MISSILE_NEXT_TRIGGER_KEY =
     "weapon_director:missile_next_trigger"
 local MISSILE_SALVO_TIMEOUT_KEY =
     "weapon_director:missile_salvo_timeout"
+local MISSILE_COOLDOWN_WAKE_KEY =
+    "weapon_director:missile_cooldown_wake"
 local MISSILE_SALVO_TIMEOUT_MS = 5000
 local MISSILE_DODGE_POLL_MS = 100
 local MISSILE_SHOTS_REQUIRED = 4
@@ -237,6 +239,8 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         missile_completed_target_address = nil,
         missile_completed_target_presence_epoch = nil,
         missile_cooldown_remaining_seconds = 0,
+        missile_cooldown_wake_count = 0,
+        missile_cooldown_wake_reschedules = 0,
         missile_failed_target_address = nil,
         missile_failed_target_epoch = nil,
         missile_failed_target_presence_epoch = nil,
@@ -1092,6 +1096,62 @@ function WeaponDirector:update_cooldowns(now)
     director.grenade_cooldown_remaining_seconds = 0
 end
 
+function WeaponDirector:schedule_missile_cooldown_wake(ready_at)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+    then
+        return Result.ok(
+            false,
+            "missile_cooldown_wake_unavailable",
+            "missile_cooldown_wake"
+        )
+    end
+    local clock = self:current_time()
+    if not clock.ok then
+        return clock
+    end
+    local delay_ms = math.max(
+        1,
+        math.ceil(math.max(0, ready_at - clock.value) * 1000)
+    )
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    return self.root.actions:schedule_unique(
+        MISSILE_COOLDOWN_WAKE_KEY,
+        delay_ms,
+        token,
+        function()
+            if self.active ~= true or self.root.active ~= true then
+                return Result.ok(
+                    false,
+                    "missile_cooldown_wake_inactive",
+                    "missile_cooldown_wake"
+                )
+            end
+            local current = self:current_time()
+            if not current.ok then
+                return current
+            end
+            self:update_cooldowns(current.value)
+            if current.value < ready_at then
+                self.root.weapon_director.missile_cooldown_wake_reschedules =
+                    self.root.weapon_director.missile_cooldown_wake_reschedules
+                        + 1
+                return self:schedule_missile_cooldown_wake(ready_at)
+            end
+            self.root.weapon_director.missile_cooldown_wake_count =
+                self.root.weapon_director.missile_cooldown_wake_count + 1
+            if type(self.root.schedule_service_observation) ~= "function" then
+                return Result.ok(
+                    false,
+                    "weapon_transition_wake_unavailable",
+                    "missile_cooldown_wake"
+                )
+            end
+            return self.root:schedule_service_observation(0)
+        end
+    )
+end
+
 function WeaponDirector:start_cooldown(weapon, now, reason)
     local director = self.root.weapon_director
     local seconds = nil
@@ -1107,6 +1167,12 @@ function WeaponDirector:start_cooldown(weapon, now, reason)
         )
     end
     self:update_cooldowns(now)
+    local wake = self:schedule_missile_cooldown_wake(
+        self.root.weapon_director.missile_ready_at
+    )
+    if not wake.ok then
+        return wake
+    end
     self.logger:emit("INFO", "weapon_cooldown_started", {
         cooldown_seconds = seconds,
         reason = reason or "weapon_terminal",
@@ -3056,6 +3122,12 @@ end
 function WeaponDirector:clear(reason)
     local director = self.root.weapon_director
     self:retire_native_missile_salvo(reason or "director_clear")
+    if self.root.actions ~= nil then
+        self.root.actions:cancel(
+            MISSILE_COOLDOWN_WAKE_KEY,
+            reason or "director_clear"
+        )
+    end
     if director.action_id ~= nil then
         self.preparation:cancel(reason or "director_clear")
         self:finish_action("CANCELLED", reason or "director_clear")

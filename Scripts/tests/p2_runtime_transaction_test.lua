@@ -247,10 +247,10 @@ do
         "mounted watchdog does not count a deferred party scan")
     assert_equal(root.observation_context, cached_context,
         "mounted watchdog preserves the cached Zoe context")
-    assert_equal(scheduled[1].key, "zoe_party_observer",
-        "mounted watchdog keeps one observation owner")
-    assert_equal(scheduled[1].delay_ms, 5000,
-        "mounted watchdog uses the normal five-second cadence")
+    assert_equal(#scheduled, 0,
+        "mounted watchdog leaves no party observation owner")
+    assert_equal(root.party_watchdog_halted, true,
+        "mounted watchdog enters the explicit idle state")
 
     helicopter.state = "ABSENT"
     assert_true(root:observe_tick({}).ok,
@@ -271,8 +271,8 @@ do
         weapon_preparation_enabled = false,
     }, "unused").ok, "default party watchdog profile configures")
     assert_equal(default_profile.party_watchdog_profile,
-        Runtime.PARTY_WATCHDOG_PROFILES.CONTROL,
-        "production defaults to the control watchdog profile")
+        Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+        "production defaults to the bounded watchdog profile")
 
     local invalid = assert((Runtime.acquire({}, logger)))
     local invalid_result = invalid:configure_features({
@@ -355,12 +355,92 @@ do
     assert_equal(bounded_status.party_watchdog_halted, true,
         "status exposes the A/B idle state")
 
-    assert_true(bounded:schedule_observation(0).ok,
+    assert_true(bounded:wake_party_recovery("test_lifecycle", 1).ok,
         "an exact lifecycle wake can restart the bounded watchdog")
     assert_equal(bounded.party_watchdog_halted, false,
         "an exact wake clears the bounded idle marker")
     assert_equal(#bounded_scheduled, 10,
         "the exact wake owns one new callback")
+    assert_equal(bounded.party_recovery_attempts, 9,
+        "the exact lifecycle wake grants one repair scan only")
+end
+
+-- The former integrated watchdog fanned every service out on each scan. A
+-- stable party snapshot now notifies those services once and subsequent
+-- recovery samples remain scan-only.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    assert_true(root:configure_features({
+        helicopter_enabled = true,
+        party_watchdog_profile =
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+        weapon_director_enabled = true,
+        weapon_preparation_enabled = false,
+    }, "unused").ok, "context-dispatch runtime configures")
+    root.features.weapon_director_enabled = true
+    root:set_party_lifecycle_hook_ready(true, "test")
+
+    local scheduled = {}
+    local actions = {}
+    function actions:schedule_unique(key, delay_ms)
+        scheduled[#scheduled + 1] = { key = key, delay_ms = delay_ms }
+        return Result.ok(true, "scheduled", key)
+    end
+    local context = { zoe_actor = {} }
+    local observer = {}
+    function observer:scan()
+        return Result.ok(context, "observed", "test")
+    end
+    local calls = { combat = 0, helicopter = 0, target = 0 }
+    local combat = { start = function()
+        return Result.ok(true, "started", "test")
+    end }
+    function combat:observe()
+        calls.combat = calls.combat + 1
+        return Result.ok(false, "idle", "test")
+    end
+    local helicopter = { state = "ABSENT" }
+    function helicopter:observe()
+        calls.helicopter = calls.helicopter + 1
+        return Result.ok(false, "idle", "test")
+    end
+    local target = {}
+    function target:observe()
+        calls.target = calls.target + 1
+        return Result.ok(false, "idle", "test")
+    end
+    local director = { native_salvo = nil }
+    function director:decorate_callback_token() end
+    function director:validate_callback_token()
+        return Result.ok(true, "current", "test")
+    end
+    function director:observe()
+        return Result.ok(false, "idle", "test")
+    end
+    root.zoe.actor_address = "0x1"
+    root.zoe.deployment_active = true
+    root.zoe.deployment_baseline_committed = false
+    root.zoe.state = "WAITING_FOR_INITIAL_DEPLOYMENT_BASELINE"
+    root:bind({
+        actions = actions,
+        combat_observer = combat,
+        helicopter = helicopter,
+        native_target_observer = target,
+        observer = observer,
+        party_recovery_limit = 10,
+        weapon_director = director,
+    })
+
+    assert_true(root:observe_tick({}).ok, "first recovery sample succeeds")
+    assert_true(root:observe_tick({}).ok, "second recovery sample succeeds")
+    assert_equal(calls.combat, 1,
+        "stable recovery samples dispatch combat once")
+    assert_equal(calls.helicopter, 1,
+        "stable recovery samples dispatch helicopter once")
+    assert_equal(calls.target, 1,
+        "stable recovery samples dispatch native target once")
+    assert_equal(root.party_context_dispatch_count, 1,
+        "only one party context fan-out is published")
 end
 
 -- Helicopter approach may advance only an already-owned missile/rifle
