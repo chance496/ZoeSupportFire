@@ -13,6 +13,31 @@ Runtime.PARTY_WATCHDOG_PROFILES = {
     IDLE_AFTER_INITIAL_RECOVERY = "IDLE_AFTER_INITIAL_RECOVERY",
 }
 
+-- These callbacks can run at 10 Hz while a weapon transition is active and at
+-- 1-4 Hz while voice work is pending. Reuse their idle results and return the
+-- first real failure directly instead of allocating Result.combine input and
+-- failure tables on every successful tick.
+local TRANSITION_IDLE_RESULT = Result.ok(
+    false,
+    "transition_idle",
+    "transition_reschedule"
+)
+local VOICE_EVENT_IDLE_RESULT = Result.ok(
+    false,
+    "voice_event_idle",
+    "voice_event_reschedule"
+)
+local VOICE_AMBIENT_IDLE_RESULT = Result.ok(
+    false,
+    "voice_ambient_idle",
+    "voice_ambient_reschedule"
+)
+local VOICE_ASSET_RETRY_IDLE_RESULT = Result.ok(
+    false,
+    "voice_asset_retry_idle",
+    "voice_asset_retry"
+)
+
 local function registry_count(registry)
     if type(registry) == "table" and type(registry.count) == "function" then
         return registry:count()
@@ -803,11 +828,7 @@ local function new_root(generation, logger)
             self.observation_context,
             "transition_tick"
         )
-        local scheduled = Result.ok(
-            false,
-            "transition_idle",
-            "transition_reschedule"
-        )
+        local scheduled = TRANSITION_IDLE_RESULT
         if self.active == true and weapon_result.ok
             and self:is_transition_active()
         then
@@ -815,10 +836,10 @@ local function new_root(generation, logger)
                 self.combat_action_interval_ms
             )
         end
-        return Result.combine("transition_tick", {
-            weapon_result,
-            scheduled,
-        })
+        if not weapon_result.ok then
+            return weapon_result
+        end
+        return scheduled
     end
 
     function root:schedule_service_observation(delay_ms)
@@ -857,11 +878,7 @@ local function new_root(generation, logger)
             "event",
             "voice_event_tick"
         )
-        local scheduled = Result.ok(
-            false,
-            "voice_event_idle",
-            "voice_event_reschedule"
-        )
+        local scheduled = VOICE_EVENT_IDLE_RESULT
         if self.active == true and self:voice_has_pending_asset_work() then
             scheduled = self:schedule_voice_observation(
                 self.voice_retry_interval_ms,
@@ -869,10 +886,10 @@ local function new_root(generation, logger)
                 "asset_retry"
             )
         end
-        return Result.combine("voice_event_tick", {
-            voice_result,
-            scheduled,
-        })
+        if not voice_result.ok then
+            return voice_result
+        end
+        return scheduled
     end
 
     function root:observe_voice_ambient_tick(_token)
@@ -884,8 +901,7 @@ local function new_root(generation, logger)
             "ambient",
             "voice_ambient_tick"
         )
-        local scheduled = Result.ok(false, "voice_ambient_idle",
-            "voice_ambient_reschedule")
+        local scheduled = VOICE_AMBIENT_IDLE_RESULT
         if self.active == true and self.features.voice_event_only ~= true
             and self:is_zoe_deployed(context)
         then
@@ -895,8 +911,7 @@ local function new_root(generation, logger)
                 "ambient_tick"
             )
         end
-        local retry = Result.ok(false, "voice_asset_retry_idle",
-            "voice_asset_retry")
+        local retry = VOICE_ASSET_RETRY_IDLE_RESULT
         if self.active == true and self:voice_has_pending_asset_work() then
             retry = self:schedule_voice_observation(
                 self.voice_retry_interval_ms,
@@ -904,11 +919,13 @@ local function new_root(generation, logger)
                 "ambient_asset_retry"
             )
         end
-        return Result.combine("voice_ambient_tick", {
-            voice_result,
-            scheduled,
-            retry,
-        })
+        if not voice_result.ok then
+            return voice_result
+        end
+        if not scheduled.ok then
+            return scheduled
+        end
+        return retry
     end
 
     function root:observe_voice_deadline_tick(_token)
@@ -1901,6 +1918,10 @@ local function new_root(generation, logger)
                 and self.helicopter.tick_loop_registrations or 0,
             helicopter_tick_wake_count = self.helicopter
                 and self.helicopter.tick_wake_count or 0,
+            helicopter_component_class_cache_hits = self.helicopter
+                and self.helicopter.component_class_cache_hits or 0,
+            helicopter_component_class_cache_misses = self.helicopter
+                and self.helicopter.component_class_cache_misses or 0,
             helicopter_ai_action_tick_isolated = self.helicopter
                 and self.helicopter.ai_action_component_tick_isolated == true,
             helicopter_ai_action_tick_suspensions = self.helicopter

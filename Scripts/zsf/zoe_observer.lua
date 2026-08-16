@@ -3,6 +3,12 @@ local Result = require("zsf.result")
 local ZoeObserver = {}
 ZoeObserver.__index = ZoeObserver
 
+local function log_enabled(logger, level)
+    return type(logger) == "table"
+        and (type(logger.is_enabled) ~= "function"
+            or logger:is_enabled(level))
+end
+
 local HOLDER_CLASS = "/Game/Pal/Blueprint/Component/OtomoHolder/"
     .. "BP_OtomoPalHolderComponent.BP_OtomoPalHolderComponent_C"
 local ZOE_CHARACTER_ID = "GrassBoss"
@@ -185,6 +191,9 @@ function ZoeObserver:emit_controller_probe(trainer, controller)
         return
     end
     self.controller_probe_emitted = true
+    if not log_enabled(self.logger, "INFO") then
+        return
+    end
 
     local trainer_info = self.ue:describe_object(trainer)
     local member_info = self.ue:describe_member(trainer, "GetController")
@@ -215,6 +224,9 @@ function ZoeObserver:emit_controller_route(controller)
         return
     end
     self.controller_route_emitted = true
+    if not log_enabled(self.logger, "INFO") then
+        return
+    end
     local controller_info = self.ue:describe_object(controller)
     self.logger:emit("INFO", "zoe_controller_discovery", {
         controller_address = controller_info.address,

@@ -27,6 +27,7 @@ local function start(options)
         api = api,
         clock = settings.clock,
         environment = {},
+        performance_metrics_enabled = true,
         sink = function() end,
     })
     assert_true(started.ok, "integrated startup")

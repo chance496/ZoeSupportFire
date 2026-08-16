@@ -4,6 +4,12 @@ local Result = require("zsf.result")
 local DodgeCounter = {}
 DodgeCounter.__index = DodgeCounter
 
+local function log_enabled(logger, level)
+    return type(logger) == "table"
+        and (type(logger.is_enabled) ~= "function"
+            or logger:is_enabled(level))
+end
+
 DodgeCounter.STATES = {
     DORMANT = "DORMANT",
     ROLLING = "ROLLING",
@@ -983,7 +989,6 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
         candidates[#candidates + 1] = {
             actor = candidate,
             address = address.value,
-            description = self.ue:describe_object(candidate),
             route = route,
             depth = depth,
         }
@@ -1049,12 +1054,15 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
         }, 5)
     end
 
-    local causer_description = self.ue:describe_object(causer)
+    local details = { candidate_count = #candidates }
+    if log_enabled(self.logger, "WARN") then
+        details.causer = self.ue:describe_object(causer)
+    end
     return Result.err(
         "DIRECT_ATTACK_SOURCE_UNAVAILABLE",
         "no structurally validated enemy owns the damage causer",
         "dodge_applicability_source",
-        { causer = causer_description, candidate_count = #candidates }
+        details
     )
 end
 
@@ -1575,14 +1583,16 @@ function DodgeCounter:prepare_roll_slot(component)
             }
         )
     end
-    local description = previous.ok
-        and self.ue:describe_object(previous.value) or {}
-    self.logger:emit("INFO", "dodge_owner_action_preempted", {
-        previous_action_address = description.address,
-        previous_action_class = description.class,
-        previous_action_full_name = description.full_name,
-        verification = "ACTION_COMPONENT_EMPTY",
-    })
+    if log_enabled(self.logger, "INFO") then
+        local description = previous.ok
+            and self.ue:describe_object(previous.value) or {}
+        self.logger:emit("INFO", "dodge_owner_action_preempted", {
+            previous_action_address = description.address,
+            previous_action_class = description.class,
+            previous_action_full_name = description.full_name,
+            verification = "ACTION_COMPONENT_EMPTY",
+        })
+    end
     return Result.ok(
         true,
         "rolling_action_slot_preempted",
@@ -1655,17 +1665,19 @@ function DodgeCounter:begin_roll(actor, attacker, sample)
             }
         )
     end
-    local action_description = self.ue:describe_object(action.value)
-    self.logger:emit("INFO", "dodge_roll_started", {
-        action_class = action_description.class,
-        action_full_name = action_description.full_name,
-        action_address = verified.value.action_address,
-        action_type = action_type,
-        direction = direction,
-        dispatch_route = "NPC_ACTION_MAP",
-        dodge_window_ms = DODGE_WINDOW_MS,
-        owner_action_preempted = owner_action_preempted,
-    })
+    if log_enabled(self.logger, "INFO") then
+        local action_description = self.ue:describe_object(action.value)
+        self.logger:emit("INFO", "dodge_roll_started", {
+            action_class = action_description.class,
+            action_full_name = action_description.full_name,
+            action_address = verified.value.action_address,
+            action_type = action_type,
+            direction = direction,
+            dispatch_route = "NPC_ACTION_MAP",
+            dodge_window_ms = DODGE_WINDOW_MS,
+            owner_action_preempted = owner_action_preempted,
+        })
+    end
     return Result.ok({
         action = action.value,
         action_address = verified.value.action_address,
@@ -1789,13 +1801,15 @@ function DodgeCounter:load_grenade_class()
         )
     end
     self.bullet_class = projectile_class.value
-    local description = self.ue:describe_object(projectile_class.value)
-    self.logger:emit("INFO", "dodge_grenade_projectile_resolved", {
-        projectile_address = description.address,
-        projectile_class = description.class,
-        projectile_full_name = description.full_name,
-        resolution_route = "DIRECT_COOKED_PROJECTILE_CLASS",
-    })
+    if log_enabled(self.logger, "INFO") then
+        local description = self.ue:describe_object(projectile_class.value)
+        self.logger:emit("INFO", "dodge_grenade_projectile_resolved", {
+            projectile_address = description.address,
+            projectile_class = description.class,
+            projectile_full_name = description.full_name,
+            resolution_route = "DIRECT_COOKED_PROJECTILE_CLASS",
+        })
+    end
     return Result.ok(
         projectile_class.value,
         "grenade_projectile_direct_class",
@@ -1832,15 +1846,17 @@ function DodgeCounter:load_grenade_weapon()
         return weapon
     end
     self.grenade_weapon = weapon.value
-    local description = self.ue:describe_object(weapon.value)
-    self.logger:emit("INFO", "dodge_grenade_weapon_cdo_resolved", {
-        weapon_address = description.address,
-        weapon_class = description.class,
-        weapon_full_name = description.full_name,
-        used_for_equip = false,
-        used_for_throw_action = false,
-        usage = "PROJECTILE_INITIALIZATION_ONLY",
-    })
+    if log_enabled(self.logger, "INFO") then
+        local description = self.ue:describe_object(weapon.value)
+        self.logger:emit("INFO", "dodge_grenade_weapon_cdo_resolved", {
+            weapon_address = description.address,
+            weapon_class = description.class,
+            weapon_full_name = description.full_name,
+            used_for_equip = false,
+            used_for_throw_action = false,
+            usage = "PROJECTILE_INITIALIZATION_ONLY",
+        })
+    end
     return Result.ok(
         weapon.value,
         "grenade_weapon_cdo_resolved",
@@ -1873,13 +1889,15 @@ function DodgeCounter:load_grenade_explosion_class()
         )
     end
     self.grenade_explosion_class = explosion_class.value
-    local description = self.ue:describe_object(explosion_class.value)
-    self.logger:emit("INFO", "dodge_grenade_explosion_class_resolved", {
-        explosion_class_address = description.address,
-        explosion_class = description.class,
-        explosion_class_full_name = description.full_name,
-        resolution_route = "STOCK_NPC_GRENADE_EXPLOSION_CLASS",
-    })
+    if log_enabled(self.logger, "INFO") then
+        local description = self.ue:describe_object(explosion_class.value)
+        self.logger:emit("INFO", "dodge_grenade_explosion_class_resolved", {
+            explosion_class_address = description.address,
+            explosion_class = description.class,
+            explosion_class_full_name = description.full_name,
+            resolution_route = "STOCK_NPC_GRENADE_EXPLOSION_CLASS",
+        })
+    end
     return Result.ok(
         explosion_class.value,
         "grenade_explosion_class_resolved",
@@ -2177,14 +2195,16 @@ function DodgeCounter:load_grenade_visual_asset(
         )
     end
     self[cache_member] = found.value
-    local description = self.ue:describe_object(found.value)
-    self.logger:emit("INFO", "dodge_grenade_visual_asset_resolved", {
-        asset_path = asset_path,
-        asset_address = description.address,
-        asset_full_name = description.full_name,
-        asset_role = cache_member,
-        object_path = object_path,
-    })
+    if log_enabled(self.logger, "INFO") then
+        local description = self.ue:describe_object(found.value)
+        self.logger:emit("INFO", "dodge_grenade_visual_asset_resolved", {
+            asset_path = asset_path,
+            asset_address = description.address,
+            asset_full_name = description.full_name,
+            asset_role = cache_member,
+            object_path = object_path,
+        })
+    end
     return Result.ok(found.value, "grenade_visual_asset_resolved", operation)
 end
 
@@ -2378,33 +2398,35 @@ function DodgeCounter:activate_grenade_visuals(bullet)
         material_identity,
     })
     if not identity.ok then
-        local observed_mesh_description = observed_mesh.ok
-            and self.ue:describe_object(observed_mesh.value) or {}
-        local observed_material_description = observed_material.ok
-            and self.ue:describe_object(observed_material.value) or {}
-        self.logger:emit("ERROR", "dodge_grenade_visual_identity_failed", {
-            material_applied_code = material_applied.code,
-            material_applied_message = material_applied.message,
-            material_applied_return = tostring(material_applied.value),
-            material_identity_code = material_identity.code,
-            material_identity_message = material_identity.message,
-            material_object = GRENADE_MATERIAL_OBJECT,
-            mesh_member = mesh_member,
-            mesh_applied_code = mesh_applied.code,
-            mesh_applied_message = mesh_applied.message,
-            mesh_applied_return = tostring(mesh_applied.value),
-            mesh_identity_code = mesh_identity.code,
-            mesh_identity_message = mesh_identity.message,
-            mesh_object = GRENADE_MESH_OBJECT,
-            mesh_readback_route = mesh_readback_route,
-            observed_material_address =
-                observed_material_description.address,
-            observed_material_full_name =
-                observed_material_description.full_name,
-            observed_mesh_address = observed_mesh_description.address,
-            observed_mesh_full_name = observed_mesh_description.full_name,
-            reason = identity.message or identity.code,
-        })
+        if log_enabled(self.logger, "ERROR") then
+            local observed_mesh_description = observed_mesh.ok
+                and self.ue:describe_object(observed_mesh.value) or {}
+            local observed_material_description = observed_material.ok
+                and self.ue:describe_object(observed_material.value) or {}
+            self.logger:emit("ERROR", "dodge_grenade_visual_identity_failed", {
+                material_applied_code = material_applied.code,
+                material_applied_message = material_applied.message,
+                material_applied_return = tostring(material_applied.value),
+                material_identity_code = material_identity.code,
+                material_identity_message = material_identity.message,
+                material_object = GRENADE_MATERIAL_OBJECT,
+                mesh_member = mesh_member,
+                mesh_applied_code = mesh_applied.code,
+                mesh_applied_message = mesh_applied.message,
+                mesh_applied_return = tostring(mesh_applied.value),
+                mesh_identity_code = mesh_identity.code,
+                mesh_identity_message = mesh_identity.message,
+                mesh_object = GRENADE_MESH_OBJECT,
+                mesh_readback_route = mesh_readback_route,
+                observed_material_address =
+                    observed_material_description.address,
+                observed_material_full_name =
+                    observed_material_description.full_name,
+                observed_mesh_address = observed_mesh_description.address,
+                observed_mesh_full_name = observed_mesh_description.full_name,
+                reason = identity.message or identity.code,
+            })
+        end
         return Result.err(
             "dodge_grenade_visual_identity_failed",
             "the pooled projectile did not retain Zoe's mesh and material",
@@ -2412,18 +2434,21 @@ function DodgeCounter:activate_grenade_visuals(bullet)
             { identity = identity }
         )
     end
-    local mesh_description = self.ue:describe_object(observed_mesh.value)
-    local material_description = self.ue:describe_object(observed_material.value)
-    self.logger:emit("INFO", "dodge_grenade_visual_identity_verified", {
-        material_address = material_description.address,
-        material_full_name = material_description.full_name,
-        material_object = GRENADE_MATERIAL_OBJECT,
-        mesh_address = mesh_description.address,
-        mesh_full_name = mesh_description.full_name,
-        mesh_member = mesh_member,
-        mesh_object = GRENADE_MESH_OBJECT,
-        mesh_readback_route = mesh_readback_route,
-    })
+    if log_enabled(self.logger, "INFO") then
+        local mesh_description = self.ue:describe_object(observed_mesh.value)
+        local material_description =
+            self.ue:describe_object(observed_material.value)
+        self.logger:emit("INFO", "dodge_grenade_visual_identity_verified", {
+            material_address = material_description.address,
+            material_full_name = material_description.full_name,
+            material_object = GRENADE_MATERIAL_OBJECT,
+            mesh_address = mesh_description.address,
+            mesh_full_name = mesh_description.full_name,
+            mesh_member = mesh_member,
+            mesh_object = GRENADE_MESH_OBJECT,
+            mesh_readback_route = mesh_readback_route,
+        })
+    end
 
     local actor_visible = self.ue:method(
         bullet,
@@ -2552,9 +2577,7 @@ function DodgeCounter:activate_grenade_visuals(bullet)
     return Result.ok(true, "grenade_mesh_active_flight_radius_suppressed",
         "dodge_grenade_visual_activation", {
             flight_radius_effect_suppressed = true,
-            material_full_name = material_description.full_name,
             material_object = GRENADE_MATERIAL_OBJECT,
-            mesh_full_name = mesh_description.full_name,
             mesh_object = GRENADE_MESH_OBJECT,
             mesh_readback_route = mesh_readback_route,
             sphere_member = sphere_member,
@@ -2843,16 +2866,18 @@ function DodgeCounter:spawn_grenade(
     -- fuse through UE4SS. Keep the projectile independent from Zoe's weapon
     -- and action state, then reproduce the stock parent grenade's three-second
     -- explosion spawn in a delayed game-thread callback.
-    local finished_description = self.ue:describe_object(bullet.value)
-    self.logger:emit("INFO", "dodge_grenade_creation_completed", {
-        grenade_address = finished_description.address,
-        grenade_class = finished_description.class,
-        grenade_full_name = finished_description.full_name,
-        initialization_route = "BP_PalBulletCreator.CreateBullet+"
-            .. "custom_grenade_weapon_cdo+scheduled_direct_explosion",
-        zoe_equipped_grenade = false,
-        zoe_throw_action_started = false,
-    })
+    if log_enabled(self.logger, "INFO") then
+        local finished_description = self.ue:describe_object(bullet.value)
+        self.logger:emit("INFO", "dodge_grenade_creation_completed", {
+            grenade_address = finished_description.address,
+            grenade_class = finished_description.class,
+            grenade_full_name = finished_description.full_name,
+            initialization_route = "BP_PalBulletCreator.CreateBullet+"
+                .. "custom_grenade_weapon_cdo+scheduled_direct_explosion",
+            zoe_equipped_grenade = false,
+            zoe_throw_action_started = false,
+        })
+    end
     local rotated = self.ue:method(
         bullet.value,
         "K2_SetActorRotation",
@@ -3210,28 +3235,30 @@ function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
     flight.detonation_trigger = trigger or "FUSE"
     flight.explosion = finished.value
     state.grenade_detonations = state.grenade_detonations + 1
-    local explosion_description = self.ue:describe_object(finished.value)
-    self.logger:emit("DEBUG", "dodge_grenade_detonated", {
-        action_id = record.action_id,
-        attempt = attempt,
-        explosion_address = explosion_description.address,
-        explosion_class = explosion_description.class,
-        explosion_full_name = explosion_description.full_name,
-        fuse_delay_ms = GRENADE_FUSE_MS,
-        detonation_trigger = flight.detonation_trigger,
-        grenade_address = flight.address,
-        initialization_route = flight.initialization_route,
-        projectile_collision_disabled = collision_disabled.ok,
-        projectile_destroy_requested = true,
-        projectile_hidden_requested = hidden_requested.ok,
-        projectile_movement_deactivated = movement_deactivated.ok,
-        projectile_movement_stopped = movement_stopped.ok,
-        projectile_reference_released =
-            flight.projectile_reference_released == true,
-        post_destroy_object_dereferenced = false,
-        zoe_equipped_grenade = false,
-        zoe_throw_action_started = false,
-    })
+    if log_enabled(self.logger, "DEBUG") then
+        local explosion_description = self.ue:describe_object(finished.value)
+        self.logger:emit("DEBUG", "dodge_grenade_detonated", {
+            action_id = record.action_id,
+            attempt = attempt,
+            explosion_address = explosion_description.address,
+            explosion_class = explosion_description.class,
+            explosion_full_name = explosion_description.full_name,
+            fuse_delay_ms = GRENADE_FUSE_MS,
+            detonation_trigger = flight.detonation_trigger,
+            grenade_address = flight.address,
+            initialization_route = flight.initialization_route,
+            projectile_collision_disabled = collision_disabled.ok,
+            projectile_destroy_requested = true,
+            projectile_hidden_requested = hidden_requested.ok,
+            projectile_movement_deactivated = movement_deactivated.ok,
+            projectile_movement_stopped = movement_stopped.ok,
+            projectile_reference_released =
+                flight.projectile_reference_released == true,
+            post_destroy_object_dereferenced = false,
+            zoe_equipped_grenade = false,
+            zoe_throw_action_started = false,
+        })
+    end
     local post = self:schedule_grenade_post_detonation(
         record,
         flight,

@@ -92,8 +92,11 @@ local function route_record(source, route, status, fields)
     }
 end
 
-function Candidates.new(ue)
-    return setmetatable({ ue = ue }, Candidates)
+function Candidates.new(ue, describe_targets)
+    return setmetatable({
+        describe_targets = describe_targets ~= false,
+        ue = ue,
+    }, Candidates)
 end
 
 function Candidates:object_from_result(result)
@@ -197,7 +200,10 @@ function Candidates:observe_route(source, route, dispatched)
             }
         )
     end
-    local description = self.ue:describe_object(target)
+    local target_class = "unavailable"
+    if self.describe_targets == true then
+        target_class = self.ue:describe_object(target).class
+    end
     return route_record(
         source,
         route,
@@ -206,7 +212,7 @@ function Candidates:observe_route(source, route, dispatched)
             error_code = "none",
             target = target,
             target_address = address,
-            target_class = description.class,
+            target_class = target_class,
             value_lua_type = type(dispatched.value),
         }
     )

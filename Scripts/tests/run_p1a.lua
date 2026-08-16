@@ -379,6 +379,30 @@ function tests.candidates_deduplicate_with_deterministic_priority()
     assert_equal(#candidate.all_sources, 3, "candidate source metadata")
 end
 
+function tests.candidates_off_profile_skips_target_description()
+    local api, mock = MockUE4SS.new({ combat = base_combat({}) })
+    local ue = UE.new(api)
+    local describe_calls = 0
+    local describe_object = ue.describe_object
+    function ue:describe_object(object)
+        describe_calls = describe_calls + 1
+        return describe_object(self, object)
+    end
+    local collected = Candidates.new(ue, false):collect({
+        controller = mock.objects.controller,
+        holder = mock.objects.holder,
+        trainer = mock.objects.trainer,
+        zoe_actor = mock.objects.actor,
+    })
+    assert_true(collected.ok, "OFF-profile candidate collection failed")
+    assert_equal(#collected.value.candidates, 1,
+        "OFF-profile candidate was not collected")
+    assert_equal(describe_calls, 0,
+        "OFF profile performed log-only UObject description work")
+    assert_equal(collected.value.candidates[1].target_class, "unavailable",
+        "OFF profile fabricated diagnostic target metadata")
+end
+
 function tests.candidates_no_current_native_target()
     local api, mock = MockUE4SS.new({ combat = base_combat({ target_present = false }) })
     local collected = Candidates.new(UE.new(api)):collect({

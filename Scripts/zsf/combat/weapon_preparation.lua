@@ -5,6 +5,12 @@ local WeaponState = require("zsf.combat.weapon_state")
 local WeaponPreparation = {}
 WeaponPreparation.__index = WeaponPreparation
 
+local function log_enabled(logger, level)
+    return type(logger) == "table"
+        and (type(logger.is_enabled) ~= "function"
+            or logger:is_enabled(level))
+end
+
 local S = WeaponState.STATES
 local ID = WeaponIdentity.STATUS
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
@@ -615,18 +621,20 @@ function WeaponPreparation:discover_components(actor)
     local signature = shooter_address.value .. "|" .. generator_address.value
     if self.last_component_signature ~= signature then
         self.last_component_signature = signature
-        local shooter_info = self.ue:describe_object(shooter.value)
-        local generator_info = self.ue:describe_object(generator.value)
-        self.logger:emit("INFO", "weapon_components_observed", {
-            actor_generation = self.root.actor_generation,
-            generator_address = generator_address.value,
-            generator_class = generator_info.class,
-            generator_full_name = generator_info.full_name,
-            shooter_address = shooter_address.value,
-            shooter_class = shooter_info.class,
-            shooter_full_name = shooter_info.full_name,
-            weapon_action_id = weapon.weapon_action_id,
-        })
+        if log_enabled(self.logger, "INFO") then
+            local shooter_info = self.ue:describe_object(shooter.value)
+            local generator_info = self.ue:describe_object(generator.value)
+            self.logger:emit("INFO", "weapon_components_observed", {
+                actor_generation = self.root.actor_generation,
+                generator_address = generator_address.value,
+                generator_class = generator_info.class,
+                generator_full_name = generator_info.full_name,
+                shooter_address = shooter_address.value,
+                shooter_class = shooter_info.class,
+                shooter_full_name = shooter_info.full_name,
+                weapon_action_id = weapon.weapon_action_id,
+            })
+        end
     end
     return Result.ok({
         generator = generator.value,
@@ -943,17 +951,21 @@ function WeaponPreparation:request_generation(preexisting_address)
 
     if requested_type == WeaponPreparation.REQUESTS.MISSILE_LAUNCHER.weapon_type then
         local found = self.ue:static_find(CUSTOM_MISSILE_CLASS)
-        local description = found.ok
-            and self.ue:describe_object(found.value) or nil
-        self.logger:emit(found.ok and "INFO" or "ERROR", "custom_missile_blueprint_probe", {
-            asset_path = CUSTOM_MISSILE_ASSET,
-            class_found = found.ok,
-            class_full_name = description and description.full_name or "none",
-            class_path = CUSTOM_MISSILE_CLASS,
-            load_dispatched = false,
-            load_route = "WARMUP_CACHE_ONLY",
-            probe_code = found.code,
-        })
+        local level = found.ok and "INFO" or "ERROR"
+        if log_enabled(self.logger, level) then
+            local description = found.ok
+                and self.ue:describe_object(found.value) or nil
+            self.logger:emit(level, "custom_missile_blueprint_probe", {
+                asset_path = CUSTOM_MISSILE_ASSET,
+                class_found = found.ok,
+                class_full_name = description
+                    and description.full_name or "none",
+                class_path = CUSTOM_MISSILE_CLASS,
+                load_dispatched = false,
+                load_route = "WARMUP_CACHE_ONLY",
+                probe_code = found.code,
+            })
+        end
         if not found.ok then
             local blocked = self:block_core_asset_service(
                 CUSTOM_MISSILE_CLASS,

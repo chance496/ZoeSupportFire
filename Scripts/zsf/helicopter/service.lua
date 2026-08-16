@@ -5,6 +5,12 @@ local WeaponIdentity = require("zsf.combat.weapon_identity")
 local HelicopterService = {}
 HelicopterService.__index = HelicopterService
 
+local function log_enabled(logger, level)
+    return type(logger) == "table"
+        and (type(logger.is_enabled) ~= "function"
+            or logger:is_enabled(level))
+end
+
 HelicopterService.STATES = {
     ABSENT = "ABSENT",
     APPROACHING = "APPROACHING",
@@ -489,6 +495,7 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         hooks = hooks,
         actions = actions,
         active = false,
+        component_class_cache = {},
         hooks_installed = false,
         mounted_damage_reaction_hook_installed = false,
         proxy_class = nil,
@@ -766,6 +773,8 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_damage_reaction_hook_failures = 0,
         mounted_control_observations = 0,
         mounted_control_changes = 0,
+        component_class_cache_hits = 0,
+        component_class_cache_misses = 0,
         tick_driver = "unstarted",
         tick_driver_fallbacks = 0,
         tick_count = 0,
@@ -898,27 +907,55 @@ function HelicopterService:get_component(actor, class_path)
     if not self:is_valid(actor) then
         return nil
     end
-    local class = self.ue:static_find(class_path)
-    if not class.ok then
+    local class = self:get_component_class(class_path)
+    if class == nil then
         return nil
     end
     local component = self.ue:method_object(
         actor,
         "GetComponentByClass",
-        class.value
+        class
     )
     return component.ok and component.value or nil
+end
+
+-- UClass lookup is process-stable for stock/component Blueprint classes.  The
+-- component object itself is deliberately not cached here because Shooter,
+-- Controller and action components can be replaced during a mounted session.
+function HelicopterService:get_component_class(class_path)
+    if type(class_path) ~= "string" or class_path == "" then
+        return nil
+    end
+    local cached = self.component_class_cache[class_path]
+    if cached ~= nil and self:is_valid(cached) then
+        if self.root.performance_metrics_enabled == true then
+            self.root.helicopter.component_class_cache_hits =
+                self.root.helicopter.component_class_cache_hits + 1
+        end
+        return cached
+    end
+    self.component_class_cache[class_path] = nil
+    local found = self.ue:static_find(class_path)
+    if not found.ok or not self:is_valid(found.value) then
+        return nil
+    end
+    self.component_class_cache[class_path] = found.value
+    if self.root.performance_metrics_enabled == true then
+        self.root.helicopter.component_class_cache_misses =
+            self.root.helicopter.component_class_cache_misses + 1
+    end
+    return found.value
 end
 
 function HelicopterService:get_components(actor, class_path)
     if not self:is_valid(actor) then
         return {}
     end
-    local class = self.ue:static_find(class_path)
-    if not class.ok or not self:is_valid(class.value) then
+    local class = self:get_component_class(class_path)
+    if class == nil then
         return {}
     end
-    local queried = self.ue:method(actor, "K2_GetComponentsByClass", nil, class.value)
+    local queried = self.ue:method(actor, "K2_GetComponentsByClass", nil, class)
     if not queried.ok or queried.value == nil then
         local first = self:get_component(actor, class_path)
         return self:is_valid(first) and { first } or {}
@@ -1132,8 +1169,8 @@ function HelicopterService:create_session_ride_marker()
         return existing
     end
 
-    local marker_class = self.ue:static_find(RIDE_MARKER_COMPONENT_CLASS)
-    if not marker_class.ok or not self:is_valid(marker_class.value) then
+    local marker_class = self:get_component_class(RIDE_MARKER_COMPONENT_CLASS)
+    if marker_class == nil then
         self.logger:emit("ERROR", "helicopter_ride_marker_class_unavailable", {})
         return nil
     end
@@ -1148,7 +1185,7 @@ function HelicopterService:create_session_ride_marker()
     local created = self.ue:method_object(
         self.zoe,
         "AddComponentByClass",
-        marker_class.value,
+        marker_class,
         false,
         transform,
         false
@@ -4295,18 +4332,27 @@ function HelicopterService:preempt_zoe_character_action(reason)
     )
     local preempted = cancelled.ok
         and verified.ok and verified.value == true
-    local description = previous.ok
-        and self.ue:describe_object(previous.value) or {}
     if preempted then
         self.root.helicopter.mounted_character_action_preemptions =
             self.root.helicopter.mounted_character_action_preemptions + 1
-        self.logger:emit("INFO", "helicopter_zoe_character_action_preempted", {
-            phase = reason or "unspecified",
-            previous_action_address = description.address or "unavailable",
-            previous_action_class = description.class or "unavailable",
-            previous_action_full_name = description.full_name or "unavailable",
-            verification = "ACTION_COMPONENT_EMPTY",
-        })
+        if log_enabled(self.logger, "INFO") then
+            local description = previous.ok
+                and self.ue:describe_object(previous.value) or {}
+            self.logger:emit(
+                "INFO",
+                "helicopter_zoe_character_action_preempted",
+                {
+                    phase = reason or "unspecified",
+                    previous_action_address =
+                        description.address or "unavailable",
+                    previous_action_class =
+                        description.class or "unavailable",
+                    previous_action_full_name =
+                        description.full_name or "unavailable",
+                    verification = "ACTION_COMPONENT_EMPTY",
+                }
+            )
+        end
         return true
     end
 
@@ -7662,21 +7708,23 @@ function HelicopterService:initialize_bonus_rocket(
         )
     end
 
-    local description = self.ue:describe_object(bullet)
     self.root.helicopter.rocket_projectiles_initialized =
         self.root.helicopter.rocket_projectiles_initialized + 1
-    self.logger:emit("DEBUG", "helicopter_bonus_rocket_initialized", {
-        collision_component = collision_member,
-        effect_component = effect_member,
-        effect_reset = effect_reset.ok,
-        mesh_component = mesh_member,
-        movement_component = movement_member,
-        position_error = position_error,
-        projectile_address = description.address,
-        projectile_class = description.class,
-        projectile_full_name = description.full_name,
-        speed = observed_speed,
-    })
+    if log_enabled(self.logger, "DEBUG") then
+        local description = self.ue:describe_object(bullet)
+        self.logger:emit("DEBUG", "helicopter_bonus_rocket_initialized", {
+            collision_component = collision_member,
+            effect_component = effect_member,
+            effect_reset = effect_reset.ok,
+            mesh_component = mesh_member,
+            movement_component = movement_member,
+            position_error = position_error,
+            projectile_address = description.address,
+            projectile_class = description.class,
+            projectile_full_name = description.full_name,
+            speed = observed_speed,
+        })
+    end
     return Result.ok(
         bullet,
         "bonus_rocket_initialized",
@@ -10516,6 +10564,7 @@ function HelicopterService:clear(reason)
     self.player_parameter = nil
     self.zoe_parameter = nil
     self.gameplay_statics = nil
+    self.component_class_cache = {}
     self.kismet_system = nil
     self.pal_utility = nil
     self.pal_master_data_tables = nil

@@ -4186,6 +4186,27 @@ do
     assert_equal(static_find_count, 1,
         "GameplayStatics is resolved once per world")
 
+    local component_class = object("cached_component_class")
+    local resolved_component = object("cached_component")
+    local component_class_find_count = 0
+    ue.static_find = function(_, path)
+        component_class_find_count = component_class_find_count + 1
+        return Result.ok(component_class, path, "test")
+    end
+    local component_owner = object("component_owner")
+    component_owner.GetComponentByClass = function(_, class)
+        assert_equal(class, component_class,
+            "cached UClass is supplied to component lookup")
+        return resolved_component
+    end
+    service.component_class_cache = {}
+    assert_equal(service:get_component(component_owner, "Test.Component"),
+        resolved_component, "component resolves through its UClass")
+    assert_equal(service:get_component(component_owner, "Test.Component"),
+        resolved_component, "component UClass is reused")
+    assert_equal(component_class_find_count, 1,
+        "component UClass is resolved once instead of once per 10 Hz lookup")
+
     local component = parameter("player_parameter", 1000)
     local parameter_lookup_count = 0
     service.parameter = function()

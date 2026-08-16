@@ -69,10 +69,14 @@ local function boundary_probe_signature(root, payload)
 end
 
 function CombatObserver.new(root, ue, logger)
+    local describe_targets = type(logger) ~= "table"
+        or type(logger.is_enabled) ~= "function"
+        or logger:is_enabled("INFO")
     return setmetatable({
         root = root,
         logger = logger,
-        candidates = Candidates.new(ue),
+        candidates = Candidates.new(ue, describe_targets),
+        describe_targets = describe_targets,
         safety = Safety.new(ue),
         state = CombatState.new(root, logger),
         candidate_cache = {},
@@ -270,7 +274,9 @@ function CombatObserver:accept_native_target(value, route, context)
             target_epoch = self.root.combat.target_epoch,
         }, "native_target_event_merged", "accept_native_target")
     end
-    local description = self.candidates.ue:describe_object(target)
+    local target_class = self.describe_targets
+        and self.candidates.ue:describe_object(target).class
+        or "unavailable"
     local candidate = {
         actor_generation = self.root.actor_generation,
         all_sources = {
@@ -283,7 +289,7 @@ function CombatObserver:accept_native_target(value, route, context)
         source = "zoe_native_action",
         target = target,
         target_address = tostring(address),
-        target_class = description.class,
+        target_class = target_class,
         zoe_address = tostring(zoe_address.value),
     }
     self.native_candidate = candidate

@@ -327,8 +327,10 @@ function WeaponAction:notify_shot_observers(shooter)
                 shooter,
                 shooter_address
             )
-            self.root.weapon_action.shot_observer_dispatches =
-                self.root.weapon_action.shot_observer_dispatches + 1
+            if self.root.performance_metrics_enabled == true then
+                self.root.weapon_action.shot_observer_dispatches =
+                    self.root.weapon_action.shot_observer_dispatches + 1
+            end
             if not dispatched
                 or (type(observed) == "table" and observed.ok == false)
             then
@@ -1611,9 +1613,14 @@ function WeaponAction:on_shot(shooter_param)
         return nil
     end
     local state = self.root.weapon_action
-    state.shot_hook_entries = state.shot_hook_entries + 1
+    local metrics_enabled = self.root.performance_metrics_enabled == true
+    if metrics_enabled then
+        state.shot_hook_entries = state.shot_hook_entries + 1
+    end
     if not self:has_active_shot_route() then
-        state.shot_hot_path_skips = state.shot_hot_path_skips + 1
+        if metrics_enabled then
+            state.shot_hot_path_skips = state.shot_hot_path_skips + 1
+        end
         return nil
     end
     local shooter = self.ue:unwrap_once(shooter_param)
