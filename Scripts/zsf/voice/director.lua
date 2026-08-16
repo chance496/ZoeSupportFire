@@ -11,6 +11,7 @@ local PAL_FACIAL_COMPONENT_CLASS = "/Script/Pal.PalFacialComponent"
 local NEGATIVE_TIME = -1e9
 local HELICOPTER_BOARDING_EVENT = "helicopter_boarding"
 local HOOK_EVENT_DEDUP_SECONDS = 0.5
+local ASSET_EVENT_RETENTION_SECONDS = 5.0
 local REGION_OVERLAP_HOOK = {
     key = "zsf_voice_region_overlap",
     path = "/Script/Pal.PalRegionAreaTriggerBase:OnOverlap",
@@ -129,6 +130,8 @@ function VoiceDirector.new(root, ue, logger, options)
     root.voice = {
         asset_failures = 0,
         asset_not_ready_skips = 0,
+        asset_pending_expired = 0,
+        asset_pending_retained = 0,
         boarding_deferred_missing_asset = 0,
         boarding_last_serial = nil,
         boarding_plays = 0,
@@ -197,6 +200,7 @@ function VoiceDirector.new(root, ue, logger, options)
         next_combat_taunt_at = nil,
         priority_request = nil,
         pending_hook_events = {},
+        pending_asset_events = {},
         region_hook_installed = false,
         region_played = {},
         region_request = nil,
@@ -243,7 +247,17 @@ function VoiceDirector:update_queue_size()
     if self.priority_request ~= nil then
         queued = queued + 1
     end
+    for _ in pairs(self.pending_asset_events) do
+        queued = queued + 1
+    end
     self.root.voice.queue_size = queued
+end
+
+function VoiceDirector:has_pending_asset_work()
+    if self.priority_request ~= nil or self.region_request ~= nil then
+        return true
+    end
+    return next(self.pending_asset_events) ~= nil
 end
 
 function VoiceDirector:clear_candidates()
@@ -623,11 +637,13 @@ function VoiceDirector:request_helicopter_boarding(actor, mount_serial)
             "voice_boarding_request"
         )
     end
+    local requested_at = self:now()
     self.priority_request = {
         actor = actor,
         actor_generation = tonumber(self.root.actor_generation),
         event = HELICOPTER_BOARDING_EVENT,
-        requested_at = self:now(),
+        expires_at = requested_at + ASSET_EVENT_RETENTION_SECONDS,
+        requested_at = requested_at,
         serial = serial,
     }
     self:update_queue_size()
@@ -646,6 +662,18 @@ function VoiceDirector:play_priority_request(now)
         return Result.ok(
             false,
             "voice_priority_absent",
+            "voice_priority_play"
+        )
+    end
+    if now > request.expires_at then
+        self.priority_request = nil
+        self.root.voice.asset_pending_expired =
+            self.root.voice.asset_pending_expired + 1
+        self:update_queue_size()
+        self:record_dropped("stale", 1)
+        return Result.ok(
+            false,
+            "voice_priority_expired",
             "voice_priority_play"
         )
     end
@@ -698,6 +726,14 @@ function VoiceDirector:play_region_request(context, now)
     local request = self.region_request
     if request == nil then
         return Result.ok(false, "voice_region_absent", "voice_region_play")
+    end
+    if now - request.requested_at > ASSET_EVENT_RETENTION_SECONDS then
+        self.region_request = nil
+        self.root.voice.asset_pending_expired =
+            self.root.voice.asset_pending_expired + 1
+        self:update_queue_size()
+        self:record_dropped("stale", 1)
+        return Result.ok(false, "voice_region_expired", "voice_region_play")
     end
     if request.actor_generation ~= tonumber(self.root.actor_generation)
         or not self:is_voice_available()
@@ -968,6 +1004,7 @@ function VoiceDirector:clear(reason)
     self.priority_request = nil
     self.region_request = nil
     self.pending_hook_events = {}
+    self.pending_asset_events = {}
     self.fishing_active_by_component = {}
     self.idle_due_at = nil
     self.idle_snapshot = nil
@@ -1030,6 +1067,7 @@ function VoiceDirector:offer_event(event_name, now, metadata)
         event = event_name,
         metadata = metadata or {},
         priority = definition.priority or 0,
+        requested_at = type(metadata) == "table" and metadata.requested_at or now,
         sequence = self.event_sequence,
     }
     table.sort(self.candidates, function(left, right)
@@ -1040,6 +1078,64 @@ function VoiceDirector:offer_event(event_name, now, metadata)
     end)
     self.root.voice.events_offered = self.root.voice.events_offered + 1
     return Result.ok(true, "voice_event_offered", "voice_offer_event")
+end
+
+function VoiceDirector:retain_asset_candidate(candidate, now)
+    local metadata = candidate.metadata or {}
+    local requested_at = tonumber(candidate.requested_at)
+        or tonumber(metadata.requested_at) or now
+    if now - requested_at > ASSET_EVENT_RETENTION_SECONDS then
+        self.pending_asset_events[candidate.event] = nil
+        self.root.voice.asset_pending_expired =
+            self.root.voice.asset_pending_expired + 1
+        self:record_dropped("stale", 1)
+        self:update_queue_size()
+        return false
+    end
+    if self.pending_asset_events[candidate.event] == nil then
+        self.root.voice.asset_pending_retained =
+            self.root.voice.asset_pending_retained + 1
+    end
+    self.pending_asset_events[candidate.event] = {
+        event = candidate.event,
+        metadata = metadata,
+        priority = candidate.priority,
+        requested_at = requested_at,
+        sequence = candidate.sequence,
+    }
+    self:update_queue_size()
+    return true
+end
+
+function VoiceDirector:restore_pending_asset_events(context, now)
+    for event_name, candidate in pairs(self.pending_asset_events) do
+        local expired = now - candidate.requested_at
+            > ASSET_EVENT_RETENTION_SECONDS
+        if expired or not self:event_still_relevant(candidate, context) then
+            self.pending_asset_events[event_name] = nil
+            if expired then
+                self.root.voice.asset_pending_expired =
+                    self.root.voice.asset_pending_expired + 1
+            end
+            self:record_dropped("stale", 1)
+        elseif not self:candidate_offered(event_name) then
+            self.candidates[#self.candidates + 1] = {
+                event = candidate.event,
+                from_asset_pending = true,
+                metadata = candidate.metadata,
+                priority = candidate.priority,
+                requested_at = candidate.requested_at,
+                sequence = candidate.sequence,
+            }
+        end
+    end
+    table.sort(self.candidates, function(left, right)
+        if left.priority == right.priority then
+            return left.sequence < right.sequence
+        end
+        return left.priority > right.priority
+    end)
+    self:update_queue_size()
 end
 
 function VoiceDirector:audio_busy(now)
@@ -1394,6 +1490,10 @@ function VoiceDirector:play_candidates(context, now)
         if not self:event_still_relevant(candidate, context)
             or now - last < cooldown
         then
+            if candidate.from_asset_pending == true then
+                self.pending_asset_events[candidate.event] = nil
+                self:update_queue_size()
+            end
             self:record_dropped("stale", 1)
         else
             local actor = self:resolve_voice_actor(context)
@@ -1401,12 +1501,21 @@ function VoiceDirector:play_candidates(context, now)
             -- highest-priority fresh edge is allowed to speak. Candidates exist
             -- only inside this observation and are never retained afterward.
             self:record_dropped("superseded", #candidates - index)
-            return self:play_event(
+            local played = self:play_event(
                 candidate.event,
                 actor,
                 now,
                 candidate.metadata
             )
+            if played.ok and played.value == false
+                and played.code == "voice_asset_not_ready_skipped"
+            then
+                self:retain_asset_candidate(candidate, now)
+            else
+                self.pending_asset_events[candidate.event] = nil
+                self:update_queue_size()
+            end
+            return played
         end
     end
     return Result.ok(false, "voice_no_relevant_candidate", "voice_play_candidates")
@@ -1626,6 +1735,7 @@ function VoiceDirector:observe_hook_events(now)
                     math.floor((now - pending.requested_at) * 1000)
                 ),
                 source = pending.source,
+                requested_at = pending.requested_at,
             })
         elseif pending ~= nil then
             self:record_dropped("stale", 1)
@@ -1724,6 +1834,8 @@ function VoiceDirector:observe(context)
         then
             self:stop_current("actor_generation_changed")
             self:clear_candidates()
+            self.pending_asset_events = {}
+            self:update_queue_size()
         end
         self.last_actor_generation = actor_generation
     end
@@ -1754,6 +1866,7 @@ function VoiceDirector:observe(context)
             self.idle_snapshot = nil
         end
     end
+    self:restore_pending_asset_events(context, now)
     local region = self:play_region_request(context, now)
     if region.ok and (region.value ~= false or self.region_request ~= nil) then
         self:record_dropped("superseded", #self.candidates)

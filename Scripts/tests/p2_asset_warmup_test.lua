@@ -170,6 +170,8 @@ assert_true(
 assert_equal(world_one.spawn_count, 1, "first world must spawn exactly one helper")
 assert_equal(class_loads, 1, "helper class must load once")
 assert_equal(actions.schedules, 1, "pending warmup must schedule one poll")
+assert_equal(actions.entries.zsf_asset_warmup_status.delay_ms, 100,
+    "core warmup polls at 100 ms")
 
 assert_true(
     service:observe({ trainer = trainer_one }).ok,
@@ -179,15 +181,26 @@ assert_equal(world_one.spawn_count, 1, "same world must not respawn helper")
 assert_equal(actions.schedules, 1, "same generation poll must be coalesced")
 
 world_one.last_actor.core_ready = true
+world_one.last_actor.loaded_assets = 10
+assert_true(actions:invoke_one().ok, "core completion poll failed")
+assert_equal(actions.entries.zsf_asset_warmup_status.delay_ms, 250,
+    "voice-only warmup polls at 250 ms")
+assert_equal(root.asset_warmup.core_poll_count, 1,
+    "one 100 ms core poll is counted")
+
 world_one.last_actor.voice_ready = true
 world_one.last_actor.loaded_assets = 55
-assert_true(actions:invoke_one().ok, "completion poll failed")
+assert_true(actions:invoke_one().ok, "voice completion poll failed")
 assert_equal(root.asset_warmup.loaded_assets, 55, "loaded asset status")
 assert_equal(root.asset_warmup.expected_loaded_assets, 55,
     "catalog and Blueprint warmup counts must stay synchronized")
 assert_true(root.asset_warmup.core_ready, "core readiness was not published")
 assert_true(root.asset_warmup.voice_ready, "voice readiness was not published")
-assert_equal(actions.schedules, 1, "completed warmup must stop polling")
+assert_equal(actions.schedules, 2, "completed warmup must stop polling")
+assert_equal(root.asset_warmup.voice_poll_count, 1,
+    "one 250 ms voice poll is counted")
+assert_equal(root.asset_warmup.poll_elapsed_ms, 350,
+    "adaptive poll elapsed time is bounded explicitly")
 assert_equal(root.asset_warmup.synchronous_core_loads, 0,
     "Lua must never synchronously load core assets")
 

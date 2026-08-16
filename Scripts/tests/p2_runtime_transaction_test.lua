@@ -150,10 +150,14 @@ do
         return Result.ok(true, "scheduled", key)
     end
     local voice_observations = 0
+    local voice_pending_asset = false
     local voice = {}
     function voice:observe()
         voice_observations = voice_observations + 1
         return Result.ok(true, "voice_observed", "test")
+    end
+    function voice:has_pending_asset_work()
+        return voice_pending_asset
     end
     local observer = {}
     function observer:scan()
@@ -200,6 +204,29 @@ do
     end
     assert_equal(voice_schedules, 1,
         "watchdog never schedules an event-only voice poll")
+
+    voice_pending_asset = true
+    assert_true(root:observe_voice_tick({}).ok,
+        "event-only asset retry observes once")
+    voice_schedules = 0
+    for _, key in ipairs(scheduled_keys) do
+        if key == "zoe_voice_observer" then
+            voice_schedules = voice_schedules + 1
+        end
+    end
+    assert_equal(voice_schedules, 2,
+        "a pending exact asset schedules one bounded retry")
+    voice_pending_asset = false
+    assert_true(root:observe_voice_tick({}).ok,
+        "completed asset retry performs its final observation")
+    voice_schedules = 0
+    for _, key in ipairs(scheduled_keys) do
+        if key == "zoe_voice_observer" then
+            voice_schedules = voice_schedules + 1
+        end
+    end
+    assert_equal(voice_schedules, 2,
+        "completed asset retry returns event-only voice to sleep")
 end
 
 do

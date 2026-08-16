@@ -781,12 +781,17 @@ local function new_root(generation, logger)
             "voice_idle",
             "voice_reschedule"
         )
+        local pending_asset_work = self.voice_director_service ~= nil
+            and type(self.voice_director_service.has_pending_asset_work) == "function"
+            and self.voice_director_service:has_pending_asset_work()
         if self.active == true
-            and self.features.voice_event_only ~= true
-            and self:is_zoe_voice_available(context)
+            and ((self.features.voice_event_only ~= true
+                    and self:is_zoe_voice_available(context))
+                or pending_asset_work)
         then
             scheduled = self:schedule_voice_observation(
-                self.voice_interval_ms
+                self.voice_interval_ms,
+                pending_asset_work
             )
         end
         return Result.combine("voice_tick", { voice_result, scheduled })
@@ -1392,6 +1397,14 @@ local function new_root(generation, logger)
                 and self.asset_warmup.helper_class_loads or 0,
             asset_warmup_loaded_assets = self.asset_warmup
                 and self.asset_warmup.loaded_assets or 0,
+            asset_warmup_poll_count = self.asset_warmup
+                and self.asset_warmup.poll_count or 0,
+            asset_warmup_core_poll_count = self.asset_warmup
+                and self.asset_warmup.core_poll_count or 0,
+            asset_warmup_voice_poll_count = self.asset_warmup
+                and self.asset_warmup.voice_poll_count or 0,
+            asset_warmup_poll_elapsed_ms = self.asset_warmup
+                and self.asset_warmup.poll_elapsed_ms or 0,
             asset_warmup_expected_loaded_assets = self.asset_warmup
                 and self.asset_warmup.expected_loaded_assets or 0,
             asset_warmup_spawn_count = self.asset_warmup

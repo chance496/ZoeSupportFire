@@ -111,6 +111,7 @@ function gameplay:SpawnSoundAttached(...)
 end
 
 local sound_objects = {}
+local unavailable_sound_paths = {}
 local api = {}
 function api.StaticFindObject(path)
     if path == "/Script/Engine.Default__GameplayStatics" then
@@ -129,6 +130,9 @@ function api.StaticFindObject(path)
         return attenuation
     end
     if path:find(Catalog.sound_root, 1, true) == 1 then
+        if unavailable_sound_paths[path] == true then
+            return nil
+        end
         if sound_objects[path] == nil then
             sound_objects[path] = valid_object({ path = path })
         end
@@ -673,6 +677,105 @@ assert_equal(#priority_director.candidates, 0,
     "same-observation arbitration leaves no retained state")
 assert_equal(logs[#logs].fields.event_age_ms, 0,
     "played line reports zero event latency")
+
+-- An exact event whose asynchronously requested SoundWave is not visible yet
+-- is retained for at most five seconds. This is asset readiness recovery, not
+-- a general-purpose voice backlog.
+local pending_director, pending_root = fresh_timing_director(2550.0)
+local pending_path = Catalog.sound_object("hurt_01")
+unavailable_sound_paths[pending_path] = true
+assert_true(pending_director:offer_event("hurt", now, {
+    actor_generation = pending_root.actor_generation,
+    requested_at = now,
+}).ok, "asset-pending event is offered")
+local pending_play = pending_director:play_candidates(context, now)
+assert_equal(pending_play.code, "voice_asset_not_ready_skipped",
+    "missing async asset defers the exact event")
+assert_true(pending_director:has_pending_asset_work(),
+    "missing async asset keeps one bounded retry")
+assert_equal(pending_root.voice.asset_pending_retained, 1,
+    "asset retry is counted once")
+assert_equal(pending_root.voice.queue_size, 1,
+    "only the exact pending event is queued")
+now = 2554.0
+unavailable_sound_paths[pending_path] = nil
+local before_pending_retry = #spawn_calls
+assert_true(pending_director:observe(context).ok,
+    "asset-pending event retries after the SoundWave appears")
+assert_equal(#spawn_calls, before_pending_retry + 1,
+    "asset-pending event plays once within five seconds")
+assert_equal(pending_root.voice.last_event, "hurt",
+    "the original exact event is preserved")
+assert_equal(pending_director:has_pending_asset_work(), false,
+    "successful playback clears the bounded retry")
+
+local expired_director, expired_root = fresh_timing_director(2560.0)
+local expired_path = Catalog.sound_object("capture_success_01")
+unavailable_sound_paths[expired_path] = true
+assert_true(expired_director:offer_event("capture_success", now, {
+    actor_generation = expired_root.actor_generation,
+    requested_at = now,
+}).ok, "expiring asset event is offered")
+assert_equal(
+    expired_director:play_candidates(context, now).code,
+    "voice_asset_not_ready_skipped",
+    "expiring asset event enters the bounded retry"
+)
+now = 2565.1
+unavailable_sound_paths[expired_path] = nil
+local before_expired_retry = #spawn_calls
+assert_true(expired_director:observe(context).ok,
+    "expired asset event is safely discarded")
+assert_equal(#spawn_calls, before_expired_retry,
+    "an event older than five seconds never plays")
+assert_equal(expired_root.voice.asset_pending_expired, 1,
+    "asset retry expiration is counted")
+assert_equal(expired_director:has_pending_asset_work(), false,
+    "expired asset retry leaves no polling work")
+
+local generation_director, generation_root = fresh_timing_director(2570.0)
+unavailable_sound_paths[pending_path] = true
+assert_true(generation_director:offer_event("hurt", now, {
+    actor_generation = generation_root.actor_generation,
+    requested_at = now,
+}).ok, "generation-bound asset event is offered")
+assert_equal(
+    generation_director:play_candidates(context, now).code,
+    "voice_asset_not_ready_skipped",
+    "generation-bound asset event enters the bounded retry"
+)
+generation_director.last_actor_generation = generation_root.actor_generation
+generation_root.actor_generation = generation_root.actor_generation + 1
+now = 2571.0
+unavailable_sound_paths[pending_path] = nil
+local before_generation_retry = #spawn_calls
+assert_true(generation_director:observe(context).ok,
+    "actor replacement invalidates the old asset event")
+assert_equal(#spawn_calls, before_generation_retry,
+    "an old actor generation never receives delayed speech")
+assert_equal(generation_director:has_pending_asset_work(), false,
+    "actor replacement clears pending asset work")
+
+local boarding_director, boarding_root = fresh_timing_director(2580.0)
+local boarding_path = Catalog.sound_object("helicopter_boarding_01")
+unavailable_sound_paths[boarding_path] = true
+assert_true(boarding_director:request_helicopter_boarding(zoe, 501).ok,
+    "boarding request is retained independently of ambient polling")
+assert_true(boarding_director:observe(context).ok,
+    "missing boarding asset defers without blocking Ride")
+assert_true(boarding_director:has_pending_asset_work(),
+    "missing boarding asset keeps the priority request alive")
+now = 2585.1
+unavailable_sound_paths[boarding_path] = nil
+local before_expired_boarding = #spawn_calls
+assert_true(boarding_director:observe(context).ok,
+    "expired boarding request is discarded")
+assert_equal(#spawn_calls, before_expired_boarding,
+    "boarding speech never arrives after its five-second context window")
+assert_equal(boarding_root.voice.asset_pending_expired, 1,
+    "boarding asset timeout is counted")
+assert_equal(boarding_director:has_pending_asset_work(), false,
+    "expired boarding request stops exact-event polling")
 
 -- Production event-only mode keeps only region discovery and helicopter
 -- boarding. It installs no fishing/capture hooks and never synthesizes

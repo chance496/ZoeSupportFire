@@ -8,8 +8,9 @@ local HELPER_ASSET =
     "/Game/Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup"
 local HELPER_CLASS_NAME = "BP_ZSFAssetWarmup_C"
 local POLL_KEY = "zsf_asset_warmup_status"
-local POLL_INTERVAL_MS = 100
-local MAX_POLL_COUNT = 600
+local CORE_POLL_INTERVAL_MS = 100
+local VOICE_POLL_INTERVAL_MS = 250
+local MAX_WARMUP_MS = 60000
 local CORE_ASSET_COUNT = 10
 local EXPECTED_LOADED_ASSET_COUNT =
     CORE_ASSET_COUNT + Catalog.expected_line_count
@@ -34,6 +35,10 @@ function AssetWarmup.new(root, ue, logger, actions)
         helper_class_loads = 0,
         synchronous_core_loads = 0,
         spawn_count = 0,
+        poll_count = 0,
+        core_poll_count = 0,
+        voice_poll_count = 0,
+        poll_elapsed_ms = 0,
         world_address = nil,
         world_generation = 0,
     }
@@ -44,6 +49,8 @@ function AssetWarmup.new(root, ue, logger, actions)
         helper_class = nil,
         logger = logger,
         poll_count = 0,
+        poll_elapsed_ms = 0,
+        scheduled_poll_interval_ms = 0,
         root = root,
         ue = ue,
         world_address = nil,
@@ -91,6 +98,8 @@ end
 function AssetWarmup:reset_world_state(world_address)
     local state = self.root.asset_warmup
     self.poll_count = 0
+    self.poll_elapsed_ms = 0
+    self.scheduled_poll_interval_ms = 0
     self.completion_logged = false
     self.failure_logged = false
     self.partial_failure_logged = false
@@ -99,6 +108,10 @@ function AssetWarmup:reset_world_state(world_address)
     state.loaded_assets = 0
     state.warmup_failed = false
     state.failure_reason = nil
+    state.poll_count = 0
+    state.core_poll_count = 0
+    state.voice_poll_count = 0
+    state.poll_elapsed_ms = 0
     state.world_address = world_address
     state.world_generation = self.world_generation
 end
@@ -281,15 +294,19 @@ function AssetWarmup:read_status()
     return Result.ok(false, "asset_warmup_pending", "asset_warmup_status")
 end
 
-function AssetWarmup:schedule_poll()
+function AssetWarmup:schedule_poll(interval_ms)
     if self.active ~= true or self.root.active ~= true then
         return Result.ok(false, "asset_warmup_inactive", "asset_warmup_schedule")
     end
     local expected_world_generation = self.world_generation
+    local delay_ms = tonumber(interval_ms)
+        or (self.root.asset_warmup.core_ready == true
+            and VOICE_POLL_INTERVAL_MS or CORE_POLL_INTERVAL_MS)
+    self.scheduled_poll_interval_ms = delay_ms
     local token = self.root:make_runtime_token(self.root:next_action_id())
     return self.actions:schedule_unique(
         POLL_KEY,
-        POLL_INTERVAL_MS,
+        delay_ms,
         token,
         function()
             return self:poll(expected_world_generation)
@@ -306,17 +323,29 @@ function AssetWarmup:poll(expected_world_generation)
         )
     end
     self.poll_count = self.poll_count + 1
-    local status = self:read_status()
+    local elapsed = math.max(0, tonumber(self.scheduled_poll_interval_ms) or 0)
+    self.poll_elapsed_ms = self.poll_elapsed_ms + elapsed
     local state = self.root.asset_warmup
+    state.poll_count = self.poll_count
+    state.poll_elapsed_ms = self.poll_elapsed_ms
+    if state.core_ready == true then
+        state.voice_poll_count = state.voice_poll_count + 1
+    else
+        state.core_poll_count = state.core_poll_count + 1
+    end
+    local status = self:read_status()
     if not status.ok or state.warmup_failed == true
         or (state.core_ready == true and state.voice_ready == true)
     then
         return status
     end
-    if self.poll_count >= MAX_POLL_COUNT then
+    if self.poll_elapsed_ms >= MAX_WARMUP_MS then
         return self:fail("async warmup timed out", "asset_warmup_poll")
     end
-    return self:schedule_poll()
+    return self:schedule_poll(
+        state.core_ready == true
+            and VOICE_POLL_INTERVAL_MS or CORE_POLL_INTERVAL_MS
+    )
 end
 
 function AssetWarmup:observe(context)
@@ -364,7 +393,10 @@ function AssetWarmup:observe(context)
     if status.ok and state.warmup_failed ~= true
         and (state.core_ready ~= true or state.voice_ready ~= true)
     then
-        local scheduled = self:schedule_poll()
+        local scheduled = self:schedule_poll(
+            state.core_ready == true
+                and VOICE_POLL_INTERVAL_MS or CORE_POLL_INTERVAL_MS
+        )
         return Result.combine("asset_warmup_observe", { status, scheduled })
     end
     return status

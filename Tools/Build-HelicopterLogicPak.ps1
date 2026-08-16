@@ -5,6 +5,7 @@ param(
     [string]$CookedProxyDirectory,
     [string]$CookedVoiceDirectory,
     [string]$CookedSystemDirectory,
+    [string]$CookedModActorDirectory,
     [string]$OutputPak,
     [switch]$Force
 )
@@ -28,6 +29,10 @@ if ([string]::IsNullOrWhiteSpace($CookedVoiceDirectory)) {
 if ([string]::IsNullOrWhiteSpace($CookedSystemDirectory)) {
     $CookedSystemDirectory =
         'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\System'
+}
+if ([string]::IsNullOrWhiteSpace($CookedModActorDirectory)) {
+    $CookedModActorDirectory = Join-Path $projectRoot `
+        'NativeAssets\WarmupOwnershipAB\LuaOwned\Pal\Content\Mods\ZoeSupportFire'
 }
 
 $logicAssetFiles = @(
@@ -74,11 +79,31 @@ $systemAssetFiles = @(
     (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uasset')
     (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uexp')
 )
+$modActorFiles = @(
+    (Join-Path $CookedModActorDirectory 'ModActor.uasset')
+    (Join-Path $CookedModActorDirectory 'ModActor.uexp')
+)
 foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
-    @($voiceAssetFiles) + $systemAssetFiles) {
+    @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required LogicMods build input is missing: $required"
     }
+}
+
+$warmupOwnershipProvenance = Join-Path $projectRoot `
+    'NativeAssets\WarmupOwnershipAB\PROVENANCE.json'
+if (-not (Test-Path -LiteralPath $warmupOwnershipProvenance -PathType Leaf)) {
+    throw "Missing single-owner ModActor provenance: $warmupOwnershipProvenance"
+}
+$warmupOwnership = Get-Content -LiteralPath $warmupOwnershipProvenance `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$modActorUassetHash = (Get-FileHash -LiteralPath $modActorFiles[0] `
+    -Algorithm SHA256).Hash
+$modActorUexpHash = (Get-FileHash -LiteralPath $modActorFiles[1] `
+    -Algorithm SHA256).Hash
+if ($modActorUassetHash -ne $warmupOwnership.lua_owned_cooked_sha256.uasset `
+    -or $modActorUexpHash -ne $warmupOwnership.lua_owned_cooked_sha256.uexp) {
+    throw 'Production ModActor is not the pinned Lua-single-owner W-B asset'
 }
 
 # Reject a successfully cooked but stale generated class before it can be
@@ -181,6 +206,13 @@ foreach ($systemAssetFile in $systemAssetFiles) {
     ).TrimStart('\', '/')
     $stageAssetPath = Join-Path $systemStage $relativeAssetPath
     Copy-Item -LiteralPath $systemAssetFile -Destination $stageAssetPath -Force
+}
+
+# W-B proved that the ModActor ChildActor and Lua SpawnActor were duplicate
+# owners. Overlay the pinned child-free ModActor so Lua is the only world owner.
+$modActorStage = Join-Path $stageRoot 'Mods\ZoeSupportFire'
+foreach ($modActorFile in $modActorFiles) {
+    Copy-Item -LiteralPath $modActorFile -Destination $modActorStage -Force
 }
 
 $stageRoot = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\', '/')
