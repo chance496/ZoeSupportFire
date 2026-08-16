@@ -4019,8 +4019,9 @@ do
         "mounted health polling never refunds damage")
 end
 
--- The helicopter service owns one native game-thread loop for its entire
--- lifetime. Iterations reuse the callback and never register successors.
+-- The helicopter service owns one native game-thread loop only while Zoe is
+-- deployed or a session has pending work. Recall returns it to true dormancy;
+-- redeploy installs exactly one fresh native loop.
 do
     local service, root, actions, ue = new_fixture()
     service.active = true
@@ -4029,20 +4030,13 @@ do
     end
     root.zoe.deployment_active = false
     service.state = HelicopterService.STATES.ABSENT
-    assert_true(service:schedule_tick_driver().ok,
-        "native helicopter loop schedules")
-    local loop_entry = actions.entries.zsf_helicopter_tick
-    assert_equal(loop_entry.delay_ms, 100,
-        "absent helicopter keeps the established ten-hertz game-thread tick")
-    assert_equal(loop_entry.looping, true,
-        "the ten-hertz action uses native loop ownership")
-    assert_equal(actions.loop_registrations, 1,
-        "one native callback is registered")
-    assert_true(service:tick().ok, "absent loop iteration succeeds")
-    assert_equal(actions.entries.zsf_helicopter_tick, loop_entry,
-        "absent iteration does not replace the loop callback")
-    assert_equal(actions.loop_registrations, 1,
-        "absent iteration creates no successor")
+    local dormant = service:schedule_tick_driver()
+    assert_true(dormant.ok and dormant.value == false,
+        "absent Zoe keeps the helicopter driver dormant")
+    assert_equal(actions.entries.zsf_helicopter_tick, nil,
+        "absent Zoe registers no ten-hertz callback")
+    assert_equal(actions.loop_registrations, 0,
+        "startup dormancy creates no native callback")
 
     root.zoe.deployment_active = true
     root.observation_context = {
@@ -4052,6 +4046,15 @@ do
         self.context_actor_generation = root.actor_generation
         return Result.ok(true, "partner_current", "test")
     end
+    assert_true(service:observe(root.observation_context).ok,
+        "Zoe lifecycle observation wakes the helicopter driver")
+    local loop_entry = actions.entries.zsf_helicopter_tick
+    assert_equal(loop_entry.delay_ms, 100,
+        "deployed Zoe keeps the established ten-hertz game-thread tick")
+    assert_equal(loop_entry.looping, true,
+        "the ten-hertz action uses native loop ownership")
+    assert_equal(actions.loop_registrations, 1,
+        "one native callback is registered")
     service.update_approach = function() end
     service.state = HelicopterService.STATES.APPROACHING
     assert_true(service:tick().ok, "active flight loop iteration succeeds")
@@ -4059,6 +4062,44 @@ do
         "approach watchdog runs at ten hertz")
     assert_equal(actions.loop_registrations, 1,
         "active flight creates no successor callback")
+
+    service.state = HelicopterService.STATES.ABSENT
+    root.zoe.deployment_active = false
+    root.observation_context = nil
+    assert_true(service:observe(nil).ok,
+        "recall observation returns the helicopter driver to sleep")
+    assert_equal(actions.entries.zsf_helicopter_tick, nil,
+        "recalled Zoe leaves no ten-hertz callback")
+    assert_equal(root.helicopter.tick_driver, "dormant",
+        "recalled Zoe publishes the dormant driver state")
+    assert_equal(root.helicopter.tick_halt_count, 1,
+        "the active loop is halted exactly once")
+
+    root.zoe.actor_address = "tick_zoe"
+    service.post_dismount_reboard_lease = {
+        runtime_generation = root.runtime_generation,
+        actor_generation = root.actor_generation,
+        zoe_address = "tick_zoe",
+        session_token = nil,
+    }
+    assert_true(service:wake_tick_driver("post_dismount_reboard").ok,
+        "post-dismount lease keeps F-input sampling available")
+    assert_equal(actions.loop_registrations, 2,
+        "the exact reboard lease wakes one loop")
+    service:clear_post_dismount_reboard_lease("test_complete")
+    assert_true(service:tick().ok,
+        "expired reboard lease lets the driver return to sleep")
+    assert_equal(actions.entries.zsf_helicopter_tick, nil,
+        "no loop survives after the reboard lease is cleared")
+
+    root.zoe.deployment_active = true
+    root.observation_context = { zoe_actor = object("tick_zoe_redeployed") }
+    assert_true(service:observe(root.observation_context).ok,
+        "redeployed Zoe wakes the helicopter driver")
+    assert_equal(actions.loop_registrations, 3,
+        "redeploy registers exactly one replacement loop")
+    assert_equal(root.helicopter.tick_wake_count, 3,
+        "deploy, exact reboard lease, and redeploy are the only driver wakes")
 
     local statics = object("gameplay_statics")
     statics.GetTimeSeconds = function()

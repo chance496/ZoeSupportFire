@@ -770,7 +770,10 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_control_changes = 0,
         tick_driver = "unstarted",
         tick_driver_fallbacks = 0,
+        tick_count = 0,
+        tick_halt_count = 0,
         tick_loop_registrations = 0,
+        tick_wake_count = 0,
         partner_restriction_overrides = 0,
         partner_restriction_override_failures = 0,
         teardown_count = 0,
@@ -5447,6 +5450,7 @@ function HelicopterService:on_skill_start()
     if not self:partner_ready() then
         return Result.ok(false, "skill_start_not_ready", "helicopter_skill")
     end
+    self:wake_tick_driver("partner_skill_start")
     if self.state ~= HelicopterService.STATES.ABSENT then
         return self:begin_return("partner_skill_reactivated")
     end
@@ -5505,6 +5509,7 @@ function HelicopterService:request_resummon(source)
     }
     self.root.helicopter.resummon_requests =
         self.root.helicopter.resummon_requests + 1
+    self:wake_tick_driver("resummon_requested")
     return Result.ok(false, "helicopter_resummon_queued", "helicopter_resummon")
 end
 
@@ -5762,6 +5767,9 @@ function HelicopterService:on_otomo_active_changed(
         or unwrap(actor_parameter)
     local active = lifecycle_event and lifecycle_event.active
         or unwrap(active_parameter)
+    if active == true then
+        self:wake_tick_driver("zoe_lifecycle_active")
+    end
     local is_current_zoe = (lifecycle_event ~= nil or self:is_valid(actor))
         and self:is_valid(self.zoe)
         and self:is_same(actor, self.zoe)
@@ -10097,6 +10105,10 @@ function HelicopterService:tick()
         return TICK_INACTIVE_RESULT
     end
     self.tick_serial = (self.tick_serial or 0) + 1
+    self.root.helicopter.tick_count = self.root.helicopter.tick_count + 1
+    if not self:needs_tick_driver() then
+        return self:suspend_tick_driver("absent_without_zoe")
+    end
     local now = self:clock_now()
     local sampled_state = self.state
     local ride_active = nil
@@ -10277,10 +10289,67 @@ function HelicopterService:tick()
             )
         end
     end
+    if not self:needs_tick_driver() then
+        return self:suspend_tick_driver("work_completed")
+    end
     if self.tick_driver == "legacy_one_shot" then
         return self:schedule_tick(CONFIG.tick_ms)
     end
     return TICK_COMPLETE_RESULT
+end
+
+function HelicopterService:needs_tick_driver()
+    if not self.active or self.root.map_loading == true then
+        return false
+    end
+    if self.state ~= HelicopterService.STATES.ABSENT then
+        return true
+    end
+    if self.proxy_cleanup_pending == true
+        or type(self.resummon_request) == "table"
+    then
+        return true
+    end
+    -- Native GetOff can leave the holder flag false while the same Zoe remains
+    -- deployed. The immutable post-dismount lease is the established authority
+    -- for that short reboard window, so it must keep F-input sampling alive.
+    return self:is_zoe_available_for_session()
+end
+
+function HelicopterService:suspend_tick_driver(reason)
+    if self.tick_driver == "dormant" then
+        return Result.ok(false, "helicopter_tick_already_dormant", "helicopter_tick")
+    end
+    local previous_driver = self.tick_driver
+    local cancelled = self.actions:cancel(
+        TICK_KEY,
+        reason or "helicopter_tick_dormant"
+    )
+    self.tick_driver = "dormant"
+    self.root.helicopter.tick_driver = self.tick_driver
+    if previous_driver ~= "unstarted" and previous_driver ~= "stopped" then
+        self.root.helicopter.tick_halt_count =
+            self.root.helicopter.tick_halt_count + 1
+    end
+    if not cancelled.ok then
+        self.logger:result("WARN", "helicopter_tick_cancel_failed", cancelled, {
+            reason = reason or "unspecified",
+        })
+    end
+    return Result.ok(true, "helicopter_tick_dormant", "helicopter_tick")
+end
+
+function HelicopterService:wake_tick_driver(reason)
+    if not self:needs_tick_driver() then
+        return Result.ok(false, "helicopter_tick_wake_not_needed", "helicopter_tick")
+    end
+    local scheduled = self:schedule_tick_driver()
+    if scheduled.ok and scheduled.value ~= false then
+        self.root.helicopter.tick_wake_count =
+            self.root.helicopter.tick_wake_count + 1
+        self.root.helicopter.last_tick_wake_reason = reason or "unspecified"
+    end
+    return scheduled
 end
 
 function HelicopterService:schedule_tick(delay_ms)
@@ -10302,6 +10371,11 @@ function HelicopterService:schedule_tick_driver()
     if not self.active or self.root.map_loading == true then
         return Result.ok(false, "tick_not_scheduled", "helicopter_schedule")
     end
+    if not self:needs_tick_driver() then
+        self.tick_driver = "dormant"
+        self.root.helicopter.tick_driver = self.tick_driver
+        return Result.ok(false, "helicopter_tick_dormant", "helicopter_schedule")
+    end
     local token = self.root:make_runtime_token(self.root:next_action_id())
     local loop = self.actions:schedule_loop(
         TICK_KEY,
@@ -10314,8 +10388,10 @@ function HelicopterService:schedule_tick_driver()
     if loop.ok then
         self.tick_driver = "native_loop"
         self.root.helicopter.tick_driver = self.tick_driver
-        self.root.helicopter.tick_loop_registrations =
-            self.root.helicopter.tick_loop_registrations + 1
+        if loop.value ~= false then
+            self.root.helicopter.tick_loop_registrations =
+                self.root.helicopter.tick_loop_registrations + 1
+        end
         return loop
     end
 
@@ -10335,6 +10411,7 @@ function HelicopterService:observe(context)
         return Result.ok(false, "service_inactive", "helicopter_observe")
     end
     if type(context) == "table" and self:is_valid(context.zoe_actor) then
+        self:wake_tick_driver("zoe_context_observed")
         local deployed = self:is_zoe_available_for_session()
         local prepared = self:ensure_partner_component(context)
         if self.state == HelicopterService.STATES.MOUNTED then
@@ -10381,6 +10458,9 @@ function HelicopterService:observe(context)
         self:force_teardown("zoe_not_deployed")
     end
     self:destroy_session_partner_component()
+    if not self:needs_tick_driver() then
+        self:suspend_tick_driver("zoe_context_absent")
+    end
     return Result.ok(false, "zoe_not_deployed", "helicopter_observe")
 end
 
@@ -10397,7 +10477,8 @@ function HelicopterService:start()
     local hooks = self:install_hooks()
     local shot_observer = self:bind_shot_observer()
     -- One stable game-thread loop owns flight, cleanup and the guarded human
-    -- partner hold. The interaction hook only cancels conflicting F cycles.
+    -- partner hold while Zoe is deployed or a helicopter session has work.
+    -- Lifecycle dispatch wakes it; an absent, recalled Zoe leaves no 10 Hz loop.
     local scheduled = self:schedule_tick_driver()
     return Result.combine(
         "helicopter_start",

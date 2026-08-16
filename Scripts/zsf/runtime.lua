@@ -1644,8 +1644,14 @@ local function new_root(generation, logger)
                 and self.helicopter.tick_driver or "UNAVAILABLE",
             helicopter_tick_driver_fallbacks = self.helicopter
                 and self.helicopter.tick_driver_fallbacks or 0,
+            helicopter_tick_count = self.helicopter
+                and self.helicopter.tick_count or 0,
+            helicopter_tick_halt_count = self.helicopter
+                and self.helicopter.tick_halt_count or 0,
             helicopter_tick_loop_registrations = self.helicopter
                 and self.helicopter.tick_loop_registrations or 0,
+            helicopter_tick_wake_count = self.helicopter
+                and self.helicopter.tick_wake_count or 0,
             helicopter_ai_action_tick_isolated = self.helicopter
                 and self.helicopter.ai_action_component_tick_isolated == true,
             helicopter_ai_action_tick_suspensions = self.helicopter
