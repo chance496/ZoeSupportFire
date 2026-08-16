@@ -161,6 +161,13 @@ function Bootstrap.start(options)
             return native_target:on_zoe_lifecycle_event(event)
         end
     )
+    lifecycle:add_listener(
+        "voice",
+        nil,
+        function(event)
+            return voice:on_zoe_lifecycle_event(event)
+        end
+    )
     root:bind({
         actions = actions,
         asset_warmup = asset_warmup,

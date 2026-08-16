@@ -150,6 +150,11 @@ function VoiceDirector.new(root, ue, logger, options)
         gameplay_hook_events = 0,
         gameplay_hook_ignored = 0,
         gameplay_hook_state = "UNREGISTERED",
+        ambient_ticks = 0,
+        deadline_ticks = 0,
+        event_ticks = 0,
+        direct_events = 0,
+        lifecycle_events = 0,
         idle_offers = 0,
         last_event = nil,
         last_line = nil,
@@ -185,6 +190,7 @@ function VoiceDirector.new(root, ue, logger, options)
         idle_due_at = nil,
         idle_snapshot = nil,
         last_hook_event_at = {},
+        last_runtime_event_at = {},
         last_actor = nil,
         last_actor_generation = nil,
         last_damage_callbacks = nil,
@@ -200,6 +206,7 @@ function VoiceDirector.new(root, ue, logger, options)
         next_combat_taunt_at = nil,
         priority_request = nil,
         pending_hook_events = {},
+        pending_runtime_events = {},
         pending_asset_events = {},
         region_hook_installed = false,
         region_played = {},
@@ -420,12 +427,211 @@ end
 
 function VoiceDirector:wake_voice_observation(source)
     local scheduled = type(self.root.schedule_voice_observation) == "function"
-        and self.root:schedule_voice_observation(0, true) or nil
+        and self.root:schedule_voice_observation(0, true, source) or nil
     if type(scheduled) == "table" and scheduled.ok ~= true then
         self.logger:result("WARN", "voice_gameplay_wake_failed", scheduled, {
             source = source or "unknown",
         })
     end
+end
+
+-- Native gameplay boundaries enqueue only the exact presentation edge they
+-- observed.  The queue is bounded by event name, actor generation and the
+-- existing five-second asset-retention rule; it is not a polling backlog.
+function VoiceDirector:queue_runtime_event(event_name, metadata, source)
+    if self.active ~= true or self.root.active ~= true
+        or self.event_only == true or not self:is_voice_available()
+    then
+        return Result.ok(
+            false,
+            "voice_runtime_event_inactive",
+            "voice_runtime_event_queue"
+        )
+    end
+    if not self:event_available(event_name) then
+        return Result.err(
+            "voice_runtime_event_unavailable",
+            tostring(event_name),
+            "voice_runtime_event_queue"
+        )
+    end
+    local now = self:now()
+    local last = self.last_runtime_event_at[event_name] or NEGATIVE_TIME
+    if now - last < 0.05 then
+        return Result.ok(
+            false,
+            "voice_runtime_event_duplicate",
+            "voice_runtime_event_queue"
+        )
+    end
+    self.last_runtime_event_at[event_name] = now
+    local fields = metadata or {}
+    fields.actor_generation = tonumber(self.root.actor_generation)
+    fields.requested_at = fields.requested_at or now
+    fields.source = fields.source or source or "runtime_event"
+    self.pending_runtime_events[event_name] = fields
+    self.root.voice.direct_events = self.root.voice.direct_events + 1
+    self:reset_idle(now)
+    self:wake_voice_observation(source or event_name)
+    return Result.ok(
+        true,
+        "voice_runtime_event_queued",
+        "voice_runtime_event_queue"
+    )
+end
+
+function VoiceDirector:observe_runtime_events(now)
+    for event_name, pending in pairs(self.pending_runtime_events) do
+        self.pending_runtime_events[event_name] = nil
+        if type(pending) == "table"
+            and pending.actor_generation == tonumber(self.root.actor_generation)
+        then
+            self:offer_event(event_name, now, pending)
+        else
+            self:record_dropped("stale", 1)
+        end
+    end
+end
+
+function VoiceDirector:schedule_deadline(now)
+    if type(self.root.schedule_voice_deadline) ~= "function" then
+        return Result.ok(false, "voice_deadline_scheduler_unavailable",
+            "voice_deadline_schedule")
+    end
+    local due = nil
+    if self.combat_end_due_at ~= nil then
+        due = self.combat_end_due_at
+    end
+    if self.next_combat_taunt_at ~= nil
+        and (due == nil or self.next_combat_taunt_at < due)
+    then
+        due = self.next_combat_taunt_at
+    end
+    if due == nil then
+        if type(self.root.halt_voice_deadline) == "function" then
+            return self.root:halt_voice_deadline("voice_deadline_absent")
+        end
+        return Result.ok(false, "voice_deadline_absent",
+            "voice_deadline_schedule")
+    end
+    local delay_ms = math.max(0, math.floor((due - now) * 1000))
+    return self.root:schedule_voice_deadline(delay_ms, "combat_voice_deadline")
+end
+
+function VoiceDirector:on_combat_target_changed(current, previous, source)
+    if self.active ~= true or self.event_only == true then
+        return Result.ok(false, "voice_combat_event_inactive",
+            "voice_combat_event")
+    end
+    if current == previous then
+        return Result.ok(false, "voice_combat_target_unchanged",
+            "voice_combat_event")
+    end
+    local now = self:now()
+    self.last_target_address = current
+    if previous == nil and current ~= nil then
+        self.combat_end_due_at = nil
+        self:schedule_next_taunt(now)
+        local queued = self:queue_runtime_event("combat_start", {
+            target_address = tostring(current),
+        }, source or "target_selected")
+        self:schedule_deadline(now)
+        return queued
+    end
+    if previous ~= nil and current == nil then
+        self.combat_end_due_at = now
+            + (self.catalog.combat_end_delay_seconds or 3)
+        self.next_combat_taunt_at = nil
+        return self:schedule_deadline(now)
+    end
+    self.combat_end_due_at = nil
+    self:schedule_next_taunt(now)
+    self:schedule_deadline(now)
+    return self:queue_runtime_event("combat_start", {
+        target_address = tostring(current),
+    }, source or "target_replaced")
+end
+
+function VoiceDirector:on_zoe_lifecycle_event(event)
+    if self.active ~= true or type(event) ~= "table"
+        or event.is_zoe ~= true or type(event.active) ~= "boolean"
+    then
+        return Result.ok(false, "voice_lifecycle_event_ignored",
+            "voice_lifecycle_event")
+    end
+    self.root.voice.lifecycle_events = self.root.voice.lifecycle_events + 1
+    local now = self:now()
+    local available = self:is_voice_available()
+    local previous = self.last_deployed
+    self.last_deployed = available
+    self:snapshot_counters()
+    if available then
+        if type(event.context) == "table" then
+            local actor = self:resolve_voice_actor(event.context)
+            if actor ~= nil then
+                self.last_actor = actor
+            end
+            self:reset_idle(
+                now,
+                self:trainer_idle_snapshot(event.context.trainer)
+            )
+        end
+        if self.event_only ~= true and previous ~= true
+            and event.active == true
+        then
+            self:queue_runtime_event("summon", {
+                actor_generation = tonumber(self.root.actor_generation),
+            }, event.route or "zoe_lifecycle")
+        end
+        if self.event_only ~= true
+            and event.active == true
+            and type(self.root.schedule_voice_observation) == "function"
+        then
+            self.root:schedule_voice_observation(
+                self.root.voice_interval_ms or 1000,
+                false,
+                "zoe_deployed"
+            )
+        end
+        return Result.ok(true, "voice_lifecycle_available",
+            "voice_lifecycle_event")
+    end
+
+    self:stop_current("zoe_recalled")
+    self.pending_hook_events = {}
+    self.pending_runtime_events = {}
+    self.pending_asset_events = {}
+    self.priority_request = nil
+    self.region_request = nil
+    self.combat_end_due_at = nil
+    self.next_combat_taunt_at = nil
+    self.low_hp_latched = nil
+    self.idle_due_at = nil
+    self.idle_snapshot = nil
+    self:update_queue_size()
+    if type(self.root.halt_voice_periodic) == "function" then
+        self.root:halt_voice_periodic("zoe_recalled")
+    end
+    return Result.ok(true, "voice_lifecycle_recalled",
+        "voice_lifecycle_event")
+end
+
+function VoiceDirector:initialize_context(context)
+    local now = self:now()
+    self.last_deployed = self:is_voice_available()
+    self.last_actor_generation = tonumber(self.root.actor_generation)
+    self:snapshot_counters()
+    local actor = self:resolve_voice_actor(context)
+    if actor ~= nil then
+        self.last_actor = actor
+    end
+    if self.last_deployed == true and type(context) == "table" then
+        self:reset_idle(now, self:trainer_idle_snapshot(context.trainer))
+    else
+        self.idle_due_at = nil
+        self.idle_snapshot = nil
+    end
+    return Result.ok(true, "voice_context_initialized", "voice_context")
 end
 
 function VoiceDirector:reset_idle(now, snapshot)
@@ -1004,6 +1210,7 @@ function VoiceDirector:clear(reason)
     self.priority_request = nil
     self.region_request = nil
     self.pending_hook_events = {}
+    self.pending_runtime_events = {}
     self.pending_asset_events = {}
     self.fishing_active_by_component = {}
     self.idle_due_at = nil
@@ -1018,6 +1225,7 @@ function VoiceDirector:clear(reason)
     self.last_damage_callbacks = nil
     self.last_deployed = nil
     self.last_event_at = {}
+    self.last_runtime_event_at = {}
     self.last_line_by_event = {}
     self.last_missile_serial = nil
     self.last_rolls_started = nil
@@ -1819,13 +2027,11 @@ function VoiceDirector:observe_idle(context, now)
     end
 end
 
-function VoiceDirector:observe(context)
+function VoiceDirector:begin_observation(context, operation)
     if self.active ~= true then
-        return Result.ok(false, "voice_inactive", "voice_observe")
+        return nil, Result.ok(false, "voice_inactive", operation)
     end
     local now = self:now()
-    -- Candidates are scoped to this single observation. Nothing survives to a
-    -- later tick, so an event can never wait for another line to finish.
     self:clear_candidates()
     local actor_generation = tonumber(self.root.actor_generation)
     if actor_generation ~= nil then
@@ -1835,6 +2041,8 @@ function VoiceDirector:observe(context)
             self:stop_current("actor_generation_changed")
             self:clear_candidates()
             self.pending_asset_events = {}
+            self.pending_hook_events = {}
+            self.pending_runtime_events = {}
             self:update_queue_size()
         end
         self.last_actor_generation = actor_generation
@@ -1843,49 +2051,32 @@ function VoiceDirector:observe(context)
     if current_actor ~= nil then
         self.last_actor = current_actor
     end
+    return now, nil
+end
 
-    if self.event_only ~= true then
-        local lifecycle_changed = self:observe_lifecycle(now)
-        if self.last_deployed == true and type(context) == "table" then
-            if lifecycle_changed == true then
-                self.pending_hook_events = {}
-                self:reset_idle(
-                    now,
-                    self:trainer_idle_snapshot(context.trainer)
-                )
-            else
-                self:observe_hook_events(now)
-                self:observe_combat_counters(now)
-                self:observe_combat_state(now)
-                self:observe_hp(context, now)
-                self:observe_idle(context, now)
-            end
-        elseif self.last_deployed ~= true then
-            self.pending_hook_events = {}
-            self.idle_due_at = nil
-            self.idle_snapshot = nil
+function VoiceDirector:finish_observation(context, now, operation, exact_work)
+    if exact_work == true then
+        self:restore_pending_asset_events(context, now)
+        local region = self:play_region_request(context, now)
+        if region.ok and (region.value ~= false or self.region_request ~= nil) then
+            self:record_dropped("superseded", #self.candidates)
+            self:clear_candidates()
+            return Result.ok({
+                code = region.code,
+                played = region.value,
+                queue_size = self.root.voice.queue_size,
+            }, "voice_region_observed", operation)
         end
-    end
-    self:restore_pending_asset_events(context, now)
-    local region = self:play_region_request(context, now)
-    if region.ok and (region.value ~= false or self.region_request ~= nil) then
-        self:record_dropped("superseded", #self.candidates)
-        self:clear_candidates()
-        return Result.ok({
-            code = region.code,
-            played = region.value,
-            queue_size = self.root.voice.queue_size,
-        }, "voice_region_observed", "voice_observe")
-    end
-    local priority = self:play_priority_request(now)
-    if priority.ok and priority.value ~= false then
-        self:record_dropped("superseded", #self.candidates)
-        self:clear_candidates()
-        return Result.ok({
-            code = priority.code,
-            played = priority.value,
-            queue_size = 0,
-        }, "voice_priority_observed", "voice_observe")
+        local priority = self:play_priority_request(now)
+        if priority.ok and priority.value ~= false then
+            self:record_dropped("superseded", #self.candidates)
+            self:clear_candidates()
+            return Result.ok({
+                code = priority.code,
+                played = priority.value,
+                queue_size = 0,
+            }, "voice_priority_observed", operation)
+        end
     end
     local played = self:play_candidates(context, now)
     if not played.ok then
@@ -1896,7 +2087,7 @@ function VoiceDirector:observe(context)
             code = played.code,
             played = false,
             queue_size = self.root.voice.queue_size,
-        }, "voice_playback_skipped", "voice_observe", {
+        }, "voice_playback_skipped", operation, {
             playback_failure = played,
         })
     end
@@ -1904,7 +2095,131 @@ function VoiceDirector:observe(context)
         code = played.code,
         played = played.value,
         queue_size = self.root.voice.queue_size,
-    }, "voice_observed", "voice_observe")
+    }, "voice_observed", operation)
+end
+
+function VoiceDirector:observe_event(context)
+    local now, inactive = self:begin_observation(context, "voice_event_observe")
+    if inactive ~= nil then
+        return inactive
+    end
+    self.root.voice.event_ticks = self.root.voice.event_ticks + 1
+    if self.event_only ~= true and self:is_voice_available() then
+        self:observe_hook_events(now)
+        self:observe_runtime_events(now)
+    end
+    return self:finish_observation(
+        context,
+        now,
+        "voice_event_observe",
+        true
+    )
+end
+
+function VoiceDirector:observe_ambient(context)
+    local now, inactive = self:begin_observation(
+        context,
+        "voice_ambient_observe"
+    )
+    if inactive ~= nil then
+        return inactive
+    end
+    self.root.voice.ambient_ticks = self.root.voice.ambient_ticks + 1
+    local deployed = self.event_only ~= true
+        and type(self.root.zoe) == "table"
+        and self.root.zoe.deployment_active == true
+        and type(context) == "table"
+        and context.zoe_actor ~= nil
+    if deployed then
+        self:observe_hp(context, now)
+        self:observe_idle(context, now)
+    end
+    return self:finish_observation(
+        context,
+        now,
+        "voice_ambient_observe",
+        false
+    )
+end
+
+function VoiceDirector:observe_deadline(context)
+    local now, inactive = self:begin_observation(
+        context,
+        "voice_deadline_observe"
+    )
+    if inactive ~= nil then
+        return inactive
+    end
+    self.root.voice.deadline_ticks = self.root.voice.deadline_ticks + 1
+    if self.event_only ~= true and self:is_voice_available() then
+        local current = type(self.root.combat) == "table"
+            and self.root.combat.selected_target_address or nil
+        if current == nil and self.combat_end_due_at ~= nil
+            and now >= self.combat_end_due_at
+        then
+            self:offer_event("combat_end", now, {})
+            self.combat_end_due_at = nil
+        elseif current ~= nil then
+            self.combat_end_due_at = nil
+        end
+        if current ~= nil and self.next_combat_taunt_at ~= nil
+            and now >= self.next_combat_taunt_at
+        then
+            self:offer_event("combat_taunt", now, {
+                target_address = tostring(current),
+            })
+            self:schedule_next_taunt(now)
+        elseif current == nil then
+            self.next_combat_taunt_at = nil
+        end
+    else
+        self.combat_end_due_at = nil
+        self.next_combat_taunt_at = nil
+    end
+    local result = self:finish_observation(
+        context,
+        now,
+        "voice_deadline_observe",
+        true
+    )
+    self:schedule_deadline(now)
+    return result
+end
+
+-- Compatibility/full-observation entry point used by focused tests and local
+-- diagnostics. Production runtime scheduling calls the three narrow methods
+-- above, so this fan-out is never a steady-state polling path.
+function VoiceDirector:observe(context)
+    local now, inactive = self:begin_observation(context, "voice_observe")
+    if inactive ~= nil then
+        return inactive
+    end
+    if self.event_only ~= true then
+        local lifecycle_changed = self:observe_lifecycle(now)
+        if self.last_deployed == true and type(context) == "table" then
+            if lifecycle_changed == true then
+                self.pending_hook_events = {}
+                self.pending_runtime_events = {}
+                self:reset_idle(
+                    now,
+                    self:trainer_idle_snapshot(context.trainer)
+                )
+            else
+                self:observe_hook_events(now)
+                self:observe_runtime_events(now)
+                self:observe_combat_counters(now)
+                self:observe_combat_state(now)
+                self:observe_hp(context, now)
+                self:observe_idle(context, now)
+            end
+        elseif self.last_deployed ~= true then
+            self.pending_hook_events = {}
+            self.pending_runtime_events = {}
+            self.idle_due_at = nil
+            self.idle_snapshot = nil
+        end
+    end
+    return self:finish_observation(context, now, "voice_observe", true)
 end
 
 return VoiceDirector

@@ -295,19 +295,6 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
             { route = event.route or LIFECYCLE_ROUTE }
         )
     end
-    if event.active == true
-        and type(self.root.schedule_voice_observation) == "function"
-    then
-        local voice = self.root:schedule_voice_observation(0, true)
-        if not voice.ok then
-            self.logger:result(
-                "WARN",
-                "zoe_lifecycle_voice_schedule_failed",
-                voice,
-                { route = event.route or LIFECYCLE_ROUTE }
-            )
-        end
-    end
     return nil
 end
 

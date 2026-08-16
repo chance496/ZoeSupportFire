@@ -1026,6 +1026,20 @@ function WeaponDirector:start_native_missile_salvo(
     self:cancel_native_salvo_timers("replace_native_salvo")
     director.native_missile_salvo_serial =
         director.native_missile_salvo_serial + 1
+    if type(self.root.queue_voice_event) == "function" then
+        local voice = self.root:queue_voice_event(
+            "missile_salvo",
+            { serial = director.native_missile_salvo_serial },
+            "native_missile_salvo_started"
+        )
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "voice_missile_event_failed",
+                voice
+            )
+        end
+    end
     local record = {
         actor_generation = self.root.actor_generation,
         attempts_for_shot = 0,

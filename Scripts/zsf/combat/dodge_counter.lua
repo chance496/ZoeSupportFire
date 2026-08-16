@@ -3983,6 +3983,20 @@ function DodgeCounter:start_selected_dodge(
         and self:clock_now() or now
     self:cache_decision(key, "REJECT", cache_now, attempt)
     local grenade = self:schedule_counter_grenade(record, attempt, sample)
+    if type(self.root.queue_voice_event) == "function" then
+        local voice = self.root:queue_voice_event(
+            "dodge_counter",
+            { rolls_started = state.rolls_started },
+            "dodge_roll_started"
+        )
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "voice_dodge_event_failed",
+                voice
+            )
+        end
+    end
     self.logger:emit("INFO", "dodge_hit_rejected_before_damage_pipeline", {
         action_id = action_id,
         attacker_address = source.address,
@@ -4279,6 +4293,20 @@ function DodgeCounter:handle_direct_hit(
     local cached = self.decision_cache[key]
 
     state.damage_callbacks = state.damage_callbacks + 1
+    if type(self.root.queue_voice_event) == "function" then
+        local voice = self.root:queue_voice_event(
+            "hurt",
+            { damage_callbacks = state.damage_callbacks },
+            "direct_damage_callback"
+        )
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "voice_hurt_event_failed",
+                voice
+            )
+        end
+    end
     local active_override = self:reject_hit_during_active_roll(
         receiver_address,
         key,

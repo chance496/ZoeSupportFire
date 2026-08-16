@@ -152,6 +152,20 @@ function CombatState:select_target(candidate, action_id)
         target_epoch = self.root.combat.target_epoch,
         target_runtime_generation = self.root.combat.target_runtime_generation,
     })
+    if type(self.root.on_voice_target_changed) == "function" then
+        local voice = self.root:on_voice_target_changed(
+            address,
+            nil,
+            "combat_target_selected"
+        )
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "voice_target_selected_failed",
+                voice
+            )
+        end
+    end
     return Result.ok(true, "target_selected", "combat_select_target")
 end
 
@@ -185,6 +199,20 @@ function CombatState:clear_target(reason)
         reason = reason or "unspecified",
         target_epoch = prior_target_epoch,
     })
+    if type(self.root.on_voice_target_changed) == "function" then
+        local voice = self.root:on_voice_target_changed(
+            nil,
+            prior_address,
+            "combat_target_cleared"
+        )
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "voice_target_cleared_failed",
+                voice
+            )
+        end
+    end
     return Result.ok(true, "target_cleared", "combat_clear_target")
 end
 

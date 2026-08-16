@@ -548,4 +548,103 @@ do
         "mounted state performs no director observation")
 end
 
+-- Production voice work has three independent owners.  The 1 s ambient owner
+-- may read HP/idle only; exact gameplay wakes and combat deadlines cannot
+-- restart or replace that periodic callback.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    assert_true(root:configure_features({
+        voice_enabled = true,
+        weapon_preparation_enabled = false,
+    }, "unused").ok, "split voice runtime configures")
+
+    local scheduled = {}
+    local cancelled = {}
+    local actions = {}
+    function actions:schedule_unique(key, delay_ms)
+        scheduled[#scheduled + 1] = { key = key, delay_ms = delay_ms }
+        return Result.ok(true, "scheduled", key)
+    end
+    function actions:cancel(key)
+        cancelled[#cancelled + 1] = key
+        return Result.ok(true, "cancelled", key)
+    end
+
+    local calls = {
+        ambient = 0,
+        deadline = 0,
+        event = 0,
+        initialize = 0,
+    }
+    local voice = {}
+    function voice:initialize_context()
+        calls.initialize = calls.initialize + 1
+        return Result.ok(true, "initialized", "test")
+    end
+    function voice:observe_ambient()
+        calls.ambient = calls.ambient + 1
+        return Result.ok(true, "ambient", "test")
+    end
+    function voice:observe_deadline()
+        calls.deadline = calls.deadline + 1
+        return Result.ok(true, "deadline", "test")
+    end
+    function voice:observe_event()
+        calls.event = calls.event + 1
+        return Result.ok(true, "event", "test")
+    end
+    function voice:has_pending_asset_work()
+        return false
+    end
+
+    local context = { zoe_actor = {} }
+    root.zoe.state = "PARTY_ZOE_DEPLOYED"
+    root.zoe.deployment_active = true
+    root.observation_context = context
+    root:bind({ actions = actions, voice_director = voice })
+
+    assert_true(root:sync_voice_context(context, "test_deploy").ok,
+        "deployed context starts ambient service")
+    assert_equal(calls.initialize, 1,
+        "context initialization is a one-shot lifecycle operation")
+    assert_equal(scheduled[#scheduled].key, "zoe_voice_ambient",
+        "ambient work owns a dedicated callback")
+
+    assert_true(root:observe_voice_ambient_tick({}).ok,
+        "ambient callback succeeds")
+    assert_equal(calls.ambient, 1, "ambient callback runs only ambient work")
+    assert_equal(calls.event, 0, "ambient callback never fans out to events")
+    assert_equal(calls.deadline, 0,
+        "ambient callback never polls combat deadlines")
+
+    assert_true(root:schedule_voice_observation(0, true,
+        "test_event").ok, "exact event schedules")
+    assert_equal(scheduled[#scheduled].key, "zoe_voice_observer",
+        "exact events retain the compatibility event key")
+    assert_true(root:observe_voice_tick({}).ok,
+        "exact event callback succeeds")
+    assert_equal(calls.event, 1, "exact callback runs only event work")
+    assert_equal(calls.ambient, 1,
+        "exact callback does not restart ambient observation")
+
+    assert_true(root:schedule_voice_deadline(3000, "test_deadline").ok,
+        "combat deadline schedules")
+    assert_equal(scheduled[#scheduled].key, "zoe_voice_deadline",
+        "combat timing owns a one-shot deadline callback")
+    assert_true(root:observe_voice_deadline_tick({}).ok,
+        "deadline callback succeeds")
+    assert_equal(calls.deadline, 1,
+        "deadline callback runs only deadline work")
+
+    root.zoe.state = "PARTY_ZOE_RECALLED"
+    root.zoe.deployment_active = false
+    root.observation_context = nil
+    assert_true(root:halt_voice_periodic("test_recall").ok,
+        "recall stops periodic voice owners")
+    assert_equal(cancelled[#cancelled - 1], "zoe_voice_ambient",
+        "recall cancels ambient owner")
+    assert_equal(cancelled[#cancelled], "zoe_voice_deadline",
+        "recall cancels deadline owner")
+end
+
 print("PASS p2_runtime_transaction_test")

@@ -862,4 +862,118 @@ assert_true(event_only_director:observe(context).ok,
 assert_equal(event_only_root.voice.last_event, "region_rayne_tower",
     "region discovery remains an allowed event-only line")
 
+-- Production runtime calls narrow observers: native events wake exact work,
+-- HP/idle stay on the deployed-only ambient cadence, and combat end/taunts
+-- own one-shot deadlines.
+now = 4000.0
+parameter.hp_value = 1000000
+local split_root = {
+    active = true,
+    actor_generation = 30,
+    combat = { selected_target_address = nil },
+    dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
+    weapon_director = { native_missile_salvo_serial = 0 },
+    zoe = { deployment_active = true },
+}
+local split_wakes = {}
+function split_root:schedule_voice_observation(delay_ms, exact_event, reason)
+    split_wakes[#split_wakes + 1] = {
+        delay_ms = delay_ms,
+        exact_event = exact_event,
+        reason = reason,
+    }
+    return { ok = true, value = true }
+end
+function split_root:schedule_voice_deadline(delay_ms, reason)
+    split_wakes[#split_wakes + 1] = {
+        deadline = true,
+        delay_ms = delay_ms,
+        reason = reason,
+    }
+    return { ok = true, value = true }
+end
+function split_root:halt_voice_deadline()
+    return { ok = true, value = true }
+end
+split_root.observation_context = context
+local split_director = VoiceDirector.new(
+    split_root,
+    UE.new(api),
+    logger,
+    {
+        clock = function() return now end,
+        hooks = hooks,
+        random = function() return 0.0 end,
+    }
+)
+assert_true(split_director:start().ok, "split voice director starts")
+assert_true(split_director:initialize_context(context).ok,
+    "split voice context initializes without speech")
+local before_split = #spawn_calls
+assert_true(split_director:queue_runtime_event("hurt", {
+    damage_callbacks = 1,
+}, "native_damage").ok, "native hurt event queues")
+assert_equal(split_wakes[#split_wakes].exact_event, true,
+    "native hurt creates an exact wake")
+assert_true(split_director:observe_event(context).ok,
+    "exact event observer succeeds")
+assert_equal(#spawn_calls, before_split + 1,
+    "exact event observer plays the hurt line")
+assert_equal(split_root.voice.last_event, "hurt",
+    "exact event observer never needs counter polling")
+
+split_director:stop_current("split_hurt_complete")
+now = 4006.0
+split_root.combat.selected_target_address = "target-split"
+assert_true(split_director:on_combat_target_changed(
+    "target-split",
+    nil,
+    "native_target"
+).ok, "combat start event queues from target edge")
+assert_true(split_director:observe_event(context).ok,
+    "combat-start exact observer succeeds")
+assert_equal(split_root.voice.last_event, "combat_start",
+    "combat start is event-driven")
+
+split_director:stop_current("split_combat_start_complete")
+now = 4012.0
+split_root.combat.selected_target_address = nil
+assert_true(split_director:on_combat_target_changed(
+    nil,
+    "target-split",
+    "native_target_clear"
+).ok, "combat end deadline schedules")
+assert_true(split_wakes[#split_wakes].deadline == true,
+    "combat end owns a one-shot deadline")
+assert_equal(split_wakes[#split_wakes].delay_ms, 3000,
+    "combat end keeps the three-second delay")
+now = 4015.0
+assert_true(split_director:observe_deadline(context).ok,
+    "combat deadline observer succeeds")
+assert_equal(split_root.voice.last_event, "combat_end",
+    "combat end speaks only at its deadline")
+
+split_director:stop_current("split_combat_end_complete")
+now = 4021.0
+split_director:reset_idle(
+    now,
+    split_director:trainer_idle_snapshot(context.trainer)
+)
+assert_true(split_director:observe_ambient(context).ok,
+    "ambient HP baseline succeeds")
+parameter.hp_value = 200000
+now = 4022.0
+assert_true(split_director:observe_ambient(context).ok,
+    "ambient low-HP edge succeeds")
+assert_equal(split_root.voice.last_event, "low_hp",
+    "ambient observer retains only HP/idle presentation")
+assert_equal(split_root.voice.event_ticks, 2,
+    "only exact callbacks count as event ticks")
+assert_equal(split_root.voice.deadline_ticks, 1,
+    "only the deadline callback counts as a deadline tick")
+assert_equal(split_root.voice.ambient_ticks, 2,
+    "only deployed HP/idle callbacks count as ambient ticks")
+assert_true(split_director:clear("split_complete").ok,
+    "split voice director clears")
+
 print("p2_voice_director_test: PASS")

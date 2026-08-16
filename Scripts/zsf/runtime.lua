@@ -59,6 +59,11 @@ local function new_root(generation, logger)
         target_probe_wake_count = 0,
         transition_tick_count = 0,
         voice_tick_count = 0,
+        voice_ambient_tick_count = 0,
+        voice_deadline_tick_count = 0,
+        voice_event_tick_count = 0,
+        voice_wake_count = 0,
+        voice_last_wake_reason = "runtime_created",
         capabilities = {},
         features = {
             aim_control_enabled = false,
@@ -299,10 +304,15 @@ local function new_root(generation, logger)
         self.party_watchdog_degraded_interval_ms =
             bound.party_watchdog_degraded_interval_ms or 10000
         self.voice_interval_ms = bound.voice_interval_ms or 1000
+        self.voice_retry_interval_ms = bound.voice_retry_interval_ms or 250
         self.observation_key = bound.observation_key or "zoe_party_observer"
         self.transition_key = bound.transition_key
             or "zoe_combat_transition"
         self.voice_key = bound.voice_key or "zoe_voice_observer"
+        self.voice_ambient_key = bound.voice_ambient_key
+            or "zoe_voice_ambient"
+        self.voice_deadline_key = bound.voice_deadline_key
+            or "zoe_voice_deadline"
         return Result.ok(true, "services_bound", "runtime_bind")
     end
 
@@ -331,6 +341,45 @@ local function new_root(generation, logger)
             tostring(self.zoe.deployment_active),
             tostring(self.zoe.state or "unknown"),
         }, ":")
+    end
+
+    function root:sync_voice_context(context, reason)
+        if self.features.voice_enabled ~= true
+            or self.voice_director_service == nil
+        then
+            return Result.ok(false, "voice_director_disabled",
+                "voice_context_sync")
+        end
+        if self.features.voice_event_only == true then
+            return self:halt_voice_periodic(
+                reason or "voice_event_only_context"
+            )
+        end
+        local initialized = type(self.voice_director_service.initialize_context)
+                == "function"
+            and self.voice_director_service:initialize_context(context)
+            or self.voice_director_service:observe(context)
+        if not initialized.ok then
+            return initialized
+        end
+        if not self:is_zoe_deployed(context) then
+            local halted = self:halt_voice_periodic(
+                reason or "voice_context_inactive"
+            )
+            return Result.combine("voice_context_sync", {
+                initialized,
+                halted,
+            })
+        end
+        local scheduled = self:schedule_voice_observation(
+            self.voice_interval_ms,
+            false,
+            reason or "voice_context_active"
+        )
+        return Result.combine("voice_context_sync", {
+            initialized,
+            scheduled,
+        })
     end
 
     -- A party scan may discover a world or repair a missed lifecycle event,
@@ -393,15 +442,10 @@ local function new_root(generation, logger)
                 self.combat_action_interval_ms
             )
         end
-        if self.features.voice_event_only ~= true
-            and self:is_zoe_voice_available(context)
-        then
-            results[#results + 1] = self:observe_voice_service(
+        if self.features.voice_enabled == true then
+            results[#results + 1] = self:sync_voice_context(
                 context,
                 reason or "party_context_changed"
-            )
-            results[#results + 1] = self:schedule_voice_observation(
-                self.voice_interval_ms
             )
         end
         if #results == 0 then
@@ -726,6 +770,31 @@ local function new_root(generation, logger)
         return voice_result
     end
 
+    function root:observe_voice_profile(context, profile, stage)
+        if self.features.voice_enabled ~= true
+            or self.voice_director_service == nil
+        then
+            return Result.ok(false, "voice_director_disabled",
+                stage or "voice_service")
+        end
+        local method_name = profile == "ambient" and "observe_ambient"
+            or (profile == "deadline" and "observe_deadline"
+                or "observe_event")
+        local method = self.voice_director_service[method_name]
+        local voice_result = type(method) == "function"
+            and method(self.voice_director_service, context)
+            or self.voice_director_service:observe(context)
+        if not voice_result.ok then
+            self.logger:result(
+                "ERROR",
+                "voice_director_tick_failed",
+                voice_result,
+                { profile = profile, stage = stage or "voice_service" }
+            )
+        end
+        return voice_result
+    end
+
     -- The 100 ms loop is intentionally narrow: it only advances cached weapon
     -- state. It never scans party slots, re-probes targets, or touches voice.
     function root:observe_transition_tick(_token)
@@ -772,35 +841,87 @@ local function new_root(generation, logger)
         )
     end
 
+    function root:voice_has_pending_asset_work()
+        return self.voice_director_service ~= nil
+            and type(self.voice_director_service.has_pending_asset_work)
+                == "function"
+            and self.voice_director_service:has_pending_asset_work()
+    end
+
     function root:observe_voice_tick(_token)
         self.voice_tick_count = self.voice_tick_count + 1
+        self.voice_event_tick_count = self.voice_event_tick_count + 1
         local context = self.observation_context
-        local voice_result = self:observe_voice_service(
+        local voice_result = self:observe_voice_profile(
             context,
-            "voice_tick"
+            "event",
+            "voice_event_tick"
         )
         local scheduled = Result.ok(
             false,
-            "voice_idle",
-            "voice_reschedule"
+            "voice_event_idle",
+            "voice_event_reschedule"
         )
-        local pending_asset_work = self.voice_director_service ~= nil
-            and type(self.voice_director_service.has_pending_asset_work) == "function"
-            and self.voice_director_service:has_pending_asset_work()
-        if self.active == true
-            and ((self.features.voice_event_only ~= true
-                    and self:is_zoe_voice_available(context))
-                or pending_asset_work)
+        if self.active == true and self:voice_has_pending_asset_work() then
+            scheduled = self:schedule_voice_observation(
+                self.voice_retry_interval_ms,
+                true,
+                "asset_retry"
+            )
+        end
+        return Result.combine("voice_event_tick", {
+            voice_result,
+            scheduled,
+        })
+    end
+
+    function root:observe_voice_ambient_tick(_token)
+        self.voice_tick_count = self.voice_tick_count + 1
+        self.voice_ambient_tick_count = self.voice_ambient_tick_count + 1
+        local context = self.observation_context
+        local voice_result = self:observe_voice_profile(
+            context,
+            "ambient",
+            "voice_ambient_tick"
+        )
+        local scheduled = Result.ok(false, "voice_ambient_idle",
+            "voice_ambient_reschedule")
+        if self.active == true and self.features.voice_event_only ~= true
+            and self:is_zoe_deployed(context)
         then
             scheduled = self:schedule_voice_observation(
                 self.voice_interval_ms,
-                pending_asset_work
+                false,
+                "ambient_tick"
             )
         end
-        return Result.combine("voice_tick", { voice_result, scheduled })
+        local retry = Result.ok(false, "voice_asset_retry_idle",
+            "voice_asset_retry")
+        if self.active == true and self:voice_has_pending_asset_work() then
+            retry = self:schedule_voice_observation(
+                self.voice_retry_interval_ms,
+                true,
+                "ambient_asset_retry"
+            )
+        end
+        return Result.combine("voice_ambient_tick", {
+            voice_result,
+            scheduled,
+            retry,
+        })
     end
 
-    function root:schedule_voice_observation(delay_ms, exact_event)
+    function root:observe_voice_deadline_tick(_token)
+        self.voice_tick_count = self.voice_tick_count + 1
+        self.voice_deadline_tick_count = self.voice_deadline_tick_count + 1
+        return self:observe_voice_profile(
+            self.observation_context,
+            "deadline",
+            "voice_deadline_tick"
+        )
+    end
+
+    function root:schedule_voice_observation(delay_ms, exact_event, reason)
         if self.active ~= true or self.map_loading == true then
             return Result.err(
                 self.map_loading == true
@@ -823,14 +944,118 @@ local function new_root(generation, logger)
                 "schedule_voice_observation"
             )
         end
+        if exact_event ~= true
+            and not self:is_zoe_deployed(self.observation_context)
+        then
+            return Result.ok(false, "voice_ambient_not_deployed",
+                "schedule_voice_observation")
+        end
         local token = self:make_actor_token(self:next_action_id())
-        return self.actions:schedule_unique(
-            self.voice_key,
+        local key = exact_event == true
+            and self.voice_key or self.voice_ambient_key
+        local callback = exact_event == true
+            and function()
+                return self:observe_voice_tick(token)
+            end
+            or function()
+                return self:observe_voice_ambient_tick(token)
+            end
+        local scheduled = self.actions:schedule_unique(
+            key,
+            delay_ms,
+            token,
+            callback
+        )
+        if scheduled.ok and scheduled.value ~= false then
+            self.voice_wake_count = self.voice_wake_count + 1
+            self.voice_last_wake_reason = reason
+                or (exact_event == true and "exact_event" or "ambient")
+        end
+        return scheduled
+    end
+
+    function root:schedule_voice_deadline(delay_ms, reason)
+        if self.active ~= true or self.map_loading == true
+            or self.features.voice_enabled ~= true
+            or self.features.voice_event_only == true
+            or not self:is_zoe_voice_available(self.observation_context)
+        then
+            return Result.ok(false, "voice_deadline_idle",
+                "schedule_voice_deadline")
+        end
+        local token = self:make_actor_token(self:next_action_id())
+        local scheduled = self.actions:schedule_unique(
+            self.voice_deadline_key,
             delay_ms,
             token,
             function()
-                return self:observe_voice_tick(token)
+                return self:observe_voice_deadline_tick(token)
             end
+        )
+        if scheduled.ok and scheduled.value ~= false then
+            self.voice_wake_count = self.voice_wake_count + 1
+            self.voice_last_wake_reason = reason or "deadline"
+        end
+        return scheduled
+    end
+
+    function root:halt_voice_deadline(reason)
+        if self.actions == nil or type(self.actions.cancel) ~= "function" then
+            return Result.ok(false, "voice_deadline_idle",
+                "halt_voice_deadline")
+        end
+        return self.actions:cancel(
+            self.voice_deadline_key,
+            reason or "voice_deadline_halt"
+        )
+    end
+
+    function root:halt_voice_periodic(reason)
+        if self.actions == nil or type(self.actions.cancel) ~= "function" then
+            return Result.ok(false, "voice_periodic_idle",
+                "halt_voice_periodic")
+        end
+        return Result.combine("halt_voice_periodic", {
+            self.actions:cancel(
+                self.voice_ambient_key,
+                reason or "voice_ambient_halt"
+            ),
+            self.actions:cancel(
+                self.voice_deadline_key,
+                reason or "voice_deadline_halt"
+            ),
+        })
+    end
+
+    function root:queue_voice_event(event_name, metadata, source)
+        if self.features.voice_enabled ~= true
+            or self.voice_director_service == nil
+            or type(self.voice_director_service.queue_runtime_event)
+                ~= "function"
+        then
+            return Result.ok(false, "voice_runtime_event_disabled",
+                "voice_runtime_event")
+        end
+        return self.voice_director_service:queue_runtime_event(
+            event_name,
+            metadata,
+            source
+        )
+    end
+
+    function root:on_voice_target_changed(current, previous, source)
+        if self.features.voice_enabled ~= true
+            or self.voice_director_service == nil
+            or type(self.voice_director_service.on_combat_target_changed)
+                ~= "function"
+        then
+            return Result.ok(false, "voice_combat_event_disabled",
+                "voice_combat_event")
+        end
+        return self.voice_director_service:on_combat_target_changed(
+            current,
+            previous,
+            source
         )
     end
 
@@ -1420,6 +1645,11 @@ local function new_root(generation, logger)
                 and self.asset_warmup.warmup_failed == true,
             transition_tick_count = self.transition_tick_count or 0,
             voice_tick_count = self.voice_tick_count or 0,
+            voice_ambient_tick_count = self.voice_ambient_tick_count or 0,
+            voice_deadline_tick_count = self.voice_deadline_tick_count or 0,
+            voice_event_tick_count = self.voice_event_tick_count or 0,
+            voice_wake_count = self.voice_wake_count or 0,
+            voice_last_wake_reason = self.voice_last_wake_reason,
             gameplay_enabled = self.features.gameplay_enabled,
             gameplay_mutation_count = (self.weapon
                 and self.weapon.approved_weapon_mutation_count or 0)
@@ -1904,8 +2134,16 @@ local function new_root(generation, logger)
             voice_asset_not_ready_skips = self.voice
                 and self.voice.asset_not_ready_skips or 0,
             voice_enabled = self.features.voice_enabled,
+            voice_ambient_ticks = self.voice
+                and self.voice.ambient_ticks or 0,
+            voice_deadline_ticks = self.voice
+                and self.voice.deadline_ticks or 0,
+            voice_direct_events = self.voice
+                and self.voice.direct_events or 0,
             voice_event_only = self.features.voice_event_only == true,
             voice_event_count = self.voice and self.voice.event_count or 0,
+            voice_event_ticks = self.voice
+                and self.voice.event_ticks or 0,
             voice_failures = self.voice and self.voice.failures or 0,
             voice_gameplay_hook_events = self.voice
                 and self.voice.gameplay_hook_events or 0,
@@ -1915,6 +2153,8 @@ local function new_root(generation, logger)
             voice_last_event = self.voice
                 and self.voice.last_event or "none",
             voice_last_line = self.voice and self.voice.last_line or "none",
+            voice_lifecycle_events = self.voice
+                and self.voice.lifecycle_events or 0,
             voice_plays = self.voice and self.voice.plays or 0,
             voice_queue_size = self.voice and self.voice.queue_size or 0,
             voice_region_hook_events = self.voice
