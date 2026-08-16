@@ -102,8 +102,14 @@ function WeaponPreparation.new(root, ue, logger, options)
         active = false,
         actor = nil,
         generator = nil,
+        generator_weapon_maps_key = nil,
+        generator_weapon_maps_value = nil,
         identity = WeaponIdentity.new(ue),
         last_component_signature = nil,
+        custom_missile_class = nil,
+        custom_missile_item_id = nil,
+        custom_static_item = nil,
+        custom_static_item_actor_generation = nil,
         missile_visual_assets = nil,
         missile_visual_asset_failure = nil,
         core_asset_failure = nil,
@@ -112,6 +118,7 @@ function WeaponPreparation.new(root, ue, logger, options)
         logger = logger,
         policy = settings.policy
             or WeaponPreparation.POLICIES.ALLOW_PREPARATION_MUTATIONS,
+        pal_utility_cdo = nil,
         root = root,
         shooter = nil,
         shooter_class = nil,
@@ -373,6 +380,13 @@ end
 function WeaponPreparation:clear(reason)
     self.active = false
     local cancelled = self:cancel(reason or "clear")
+    self.custom_missile_class = nil
+    self.custom_missile_item_id = nil
+    self.custom_static_item = nil
+    self.custom_static_item_actor_generation = nil
+    self.generator_weapon_maps_key = nil
+    self.generator_weapon_maps_value = nil
+    self.pal_utility_cdo = nil
     self.shooter_class = nil
     self.core_asset_failure = nil
     self.missile_visual_asset_failure = nil
@@ -801,8 +815,64 @@ local function map_fname_text(value)
     return current:ToString()
 end
 
+function WeaponPreparation:get_custom_missile_class()
+    if self.custom_missile_class ~= nil then
+        local valid = self.ue:is_valid(self.custom_missile_class)
+        if valid.ok then
+            return Result.ok(
+                self.custom_missile_class,
+                "custom_missile_class_cached",
+                "custom_missile_blueprint_probe"
+            )
+        end
+        self.custom_missile_class = nil
+    end
+    local found = self.ue:static_find(CUSTOM_MISSILE_CLASS)
+    if found.ok then
+        self.custom_missile_class = found.value
+    end
+    return found
+end
+
+function WeaponPreparation:get_pal_utility_cdo()
+    if self.pal_utility_cdo ~= nil then
+        local valid = self.ue:is_valid(self.pal_utility_cdo)
+        if valid.ok then
+            return Result.ok(
+                self.pal_utility_cdo,
+                "pal_utility_cdo_cached",
+                "custom_static_item_probe"
+            )
+        end
+        self.pal_utility_cdo = nil
+    end
+    local found = self.ue:static_find(PAL_UTILITY_CDO)
+    if found.ok then
+        self.pal_utility_cdo = found.value
+    end
+    return found
+end
+
 function WeaponPreparation:validate_custom_static_item()
-    local utility = self.ue:static_find(PAL_UTILITY_CDO)
+    local actor_generation = self.root.actor_generation
+    if self.custom_static_item_actor_generation ~= actor_generation then
+        self.custom_static_item = nil
+        self.custom_static_item_actor_generation = nil
+    end
+    if self.custom_static_item ~= nil then
+        local cached_valid = self.ue:is_valid(self.custom_static_item)
+        if cached_valid.ok then
+            return Result.ok(
+                self.custom_static_item,
+                "custom_static_item_cached",
+                "custom_static_item_probe"
+            )
+        end
+        self.custom_static_item = nil
+        self.custom_static_item_actor_generation = nil
+    end
+
+    local utility = self:get_pal_utility_cdo()
     local manager = utility.ok
         and self.ue:method_object(
             utility.value,
@@ -814,7 +884,16 @@ function WeaponPreparation:validate_custom_static_item()
             utility.message or utility.code,
             "custom_static_item_probe"
         )
-    local item_id = self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    local item_id = self.custom_missile_item_id ~= nil
+        and Result.ok(
+            self.custom_missile_item_id,
+            "custom_missile_item_id_cached",
+            "custom_static_item_probe"
+        )
+        or self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    if item_id.ok then
+        self.custom_missile_item_id = item_id.value
+    end
     local static_item = manager.ok and item_id.ok
         and self.ue:method_object(
             manager.value,
@@ -865,11 +944,35 @@ function WeaponPreparation:validate_custom_static_item()
             "custom_static_item_probe"
         )
     end
+    self.custom_static_item = static_item.value
+    self.custom_static_item_actor_generation = actor_generation
     return Result.ok(static_item.value, "custom_static_item_valid", "custom_static_item_probe")
 end
 
 function WeaponPreparation:patch_generator_weapon_maps()
-    local item_id = self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    local generator_address = self.root.weapon.expected_generator_address
+    local cache_key = generator_address ~= nil
+        and table.concat({
+            tostring(self.root.actor_generation),
+            tostring(generator_address),
+        }, "|") or nil
+    if cache_key ~= nil and self.generator_weapon_maps_key == cache_key then
+        return Result.ok(
+            self.generator_weapon_maps_value,
+            "generator_weapon_maps_cached",
+            "generator_weapon_maps_patch"
+        )
+    end
+    local item_id = self.custom_missile_item_id ~= nil
+        and Result.ok(
+            self.custom_missile_item_id,
+            "custom_missile_item_id_cached",
+            "generator_weapon_maps_patch"
+        )
+        or self.ue:fname(CUSTOM_MISSILE_ITEM_ID)
+    if item_id.ok then
+        self.custom_missile_item_id = item_id.value
+    end
     local normal_map = self.ue:member(
         self.generator,
         "WeaponIDMap",
@@ -919,6 +1022,8 @@ function WeaponPreparation:patch_generator_weapon_maps()
             "generator_weapon_maps_patch"
         )
     end
+    self.generator_weapon_maps_key = cache_key
+    self.generator_weapon_maps_value = patched.value
     return patched
 end
 
@@ -950,7 +1055,7 @@ function WeaponPreparation:request_generation(preexisting_address)
     end
 
     if requested_type == WeaponPreparation.REQUESTS.MISSILE_LAUNCHER.weapon_type then
-        local found = self.ue:static_find(CUSTOM_MISSILE_CLASS)
+        local found = self:get_custom_missile_class()
         local level = found.ok and "INFO" or "ERROR"
         if log_enabled(self.logger, level) then
             local description = found.ok

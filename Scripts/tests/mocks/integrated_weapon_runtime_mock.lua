@@ -188,24 +188,36 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return nil
     end
     function custom_static_item:HasActorClass()
+        state.custom_static_item_probe_calls.has_actor_class =
+            state.custom_static_item_probe_calls.has_actor_class + 1
         return true
     end
     function custom_static_item:GetMaxMagazineSize()
+        state.custom_static_item_probe_calls.max_magazine_size =
+            state.custom_static_item_probe_calls.max_magazine_size + 1
         return 4
     end
     function item_id_manager:GetStaticItemData()
+        state.custom_static_item_probe_calls.get_static_item_data =
+            state.custom_static_item_probe_calls.get_static_item_data + 1
         return custom_static_item
     end
     function pal_utility_cdo:GetItemIDManager()
+        state.custom_static_item_probe_calls.get_item_id_manager =
+            state.custom_static_item_probe_calls.get_item_id_manager + 1
         return item_id_manager
     end
+    state.weapon_map_add_calls = 0
+    state.weapon_map_find_calls = 0
     local function weapon_map()
         local values = {}
         local map = object()
         function map:Add(key, value)
+            state.weapon_map_add_calls = state.weapon_map_add_calls + 1
             values[key] = value
         end
         function map:Find(key)
+            state.weapon_map_find_calls = state.weapon_map_find_calls + 1
             return values[key]
         end
         return map
@@ -255,7 +267,16 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.status_effect_events = 0
     state.damage_set_calls = 0
     state.hp_delta_set_calls = 0
+    state.static_find_counts = {}
+    state.custom_static_item_probe_calls = {
+        get_item_id_manager = 0,
+        get_static_item_data = 0,
+        has_actor_class = 0,
+        max_magazine_size = 0,
+    }
     function api.StaticFindObject(path)
+        state.static_find_counts[path] =
+            (state.static_find_counts[path] or 0) + 1
         if path == APPLICABILITY_PATH then
             return damage_boundary
         end

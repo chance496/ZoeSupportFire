@@ -19,6 +19,11 @@ end
 local now = 1000
 local MISSILE_COOLDOWN_WAKE_KEY =
     "weapon_director:missile_cooldown_wake"
+local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
+local CUSTOM_MISSILE_CLASS =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC."
+    .. "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
 local api, mock = Mock.new({
     combat = {
         candidate_sources = { zoe_native_action = true },
@@ -151,6 +156,48 @@ assert_equal(
     6,
     "each salvo completes launcher and assault weapon-change animations"
 )
+assert_equal(mock.static_find_counts[CUSTOM_MISSILE_CLASS], 1,
+    "three salvos resolve the warmed launcher class once per world")
+assert_equal(mock.static_find_counts[PAL_UTILITY_CDO], 1,
+    "three salvos resolve PalUtility once per world")
+assert_equal(mock.custom_static_item_probe_calls.get_item_id_manager, 1,
+    "three salvos resolve the item manager once per actor generation")
+assert_equal(mock.custom_static_item_probe_calls.get_static_item_data, 1,
+    "three salvos resolve static item data once per actor generation")
+assert_equal(mock.custom_static_item_probe_calls.has_actor_class, 1,
+    "three salvos validate the launcher actor class once per actor generation")
+assert_equal(mock.custom_static_item_probe_calls.max_magazine_size, 1,
+    "three salvos validate magazine size once per actor generation")
+assert_equal(mock.weapon_map_add_calls, 2,
+    "three salvos patch each generator map only once")
+assert_equal(mock.weapon_map_find_calls, 2,
+    "three salvos verify each generator map only once")
+root.actor_generation = root.actor_generation + 1
+root.weapon_preparation.actor = root.observation_context.zoe_actor
+local generation_refresh =
+    root.weapon_preparation:validate_custom_static_item()
+assert_true(generation_refresh.ok,
+    "a new Zoe generation revalidates the static launcher row")
+assert_equal(mock.custom_static_item_probe_calls.get_static_item_data, 2,
+    "the static item cache is scoped to one actor generation")
+assert_equal(mock.custom_static_item_probe_calls.has_actor_class, 2,
+    "a new actor generation rechecks the launcher actor contract")
+assert_equal(mock.custom_static_item_probe_calls.max_magazine_size, 2,
+    "a new actor generation rechecks the four-round contract")
+assert_equal(mock.static_find_counts[CUSTOM_MISSILE_CLASS], 1,
+    "actor replacement preserves the valid world launcher class cache")
+assert_equal(mock.static_find_counts[PAL_UTILITY_CDO], 1,
+    "actor replacement preserves the valid world PalUtility cache")
+root.weapon_preparation.generator = mock.objects.generator
+root.weapon.expected_generator_address =
+    tostring(mock.objects.generator.address)
+local map_refresh = root.weapon_preparation:patch_generator_weapon_maps()
+assert_true(map_refresh.ok,
+    "a new Zoe generation reapplies the generator map lease")
+assert_equal(mock.weapon_map_add_calls, 4,
+    "generator maps are patched exactly once for the new actor generation")
+assert_equal(mock.weapon_map_find_calls, 4,
+    "generator maps are reverified exactly once for the new actor generation")
 assert_true(root:teardown("native_triple_rocket_test").ok,
     "runtime teardown succeeds")
 
