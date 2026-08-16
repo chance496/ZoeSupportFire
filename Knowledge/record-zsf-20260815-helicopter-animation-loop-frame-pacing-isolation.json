@@ -1,0 +1,67 @@
+{
+  "id": "zsf-20260815-helicopter-animation-loop-frame-pacing-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T21:17:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Isolate the 0.9667 second stock helicopter animation loop from the mounted frame hitch",
+  "symptom": "The whole frame still hitches roughly once per second while Zoe is mounted and immediately recovers after dismount. The native repeating Lua action and reduced reflected hot path candidate produced no player-visible improvement.",
+  "attempt": "Compare moving-mounted, moving-dismounted, and stationary-mounted process, thread CPU, memory, page-fault, I/O, and GPU samples in the same game sessions. Inspect the live VisualProxy and its editor CDO, export the current-game AS_AttackHelicopter package, then build a one-variable A/B candidate that binds the stock first pose but never crosses the animation loop boundary.",
+  "result": "The player still perceived the hitch with the stock animation frozen. A 29.84 second mounted capture and two verified stationary-mounted captures retained an approximately 1.116 second aggregate CPU rhythm. The first stationary-mounted capture had 0.344 autocorrelation at 1.116 seconds and the second had 0.253 at 1.118 seconds. After a screenshot-verified dismount, the same-period correlation fell to 0.076 even though average CPU use was higher. The animation-loop boundary therefore did not cause the hitch.",
+  "mechanism": "BP_ZSFHelicopterVisualProxy still owns both an Actor Tick graph and a SkeletalMeshComponent tick while mounted. Freezing AS_AttackHelicopter at its first pose removed the 0.9667 second sequence wrap but left the mounted-only 1.116 second rhythm. The prior timing similarity was coincidental; the remaining boundaries are the VisualProxy Blueprint graph and skeletal component evaluation itself.",
+  "lesson": "A close period match is not proof of causation. Require a mounted-versus-dismounted live A/B after changing one evaluation boundary. Preserve ride, UI, summon, dismount, resummon, and RMB behavior while restoring every rejected variable before isolating the next one.",
+  "retry_condition": "Do not retry animation-loop suppression unless an administrator-level frame trace or Unreal profiler directly attributes the periodic stall to AS_AttackHelicopter sequence wrapping. Continue with VisualProxy Actor Tick isolation, then SkeletalMesh component Tick isolation.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "frame-pacing",
+    "animation-loop",
+    "skeletal-mesh",
+    "live-performance",
+    "a-b-isolation",
+    "0.5.0"
+  ],
+  "assets": [
+    "/Game/Pal/Model/Other/AttackHelicopter/AS_AttackHelicopter",
+    "/Game/Pal/Model/Other/AttackHelicopter/SK_AttackHelicopter",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/LivePerf-Mounted-20260815-205608/process.csv",
+    "Build/LivePerf-Dismounted-20260815-205923/process.csv",
+    "Build/LivePerf-MountedStationary-20260815-210531/process.csv",
+    "Build/LivePerf-AnimationStoppedMounted-20260815-213311/process.csv",
+    "Build/LivePerf-AnimationStoppedMountedStationary-20260815-213524/process.csv",
+    "Build/LivePerf-AnimationStoppedMountedStationaryB-20260815-213616/process.csv",
+    "Build/LivePerf-AnimationStoppedDismountedStationary-20260815-213751/process.csv",
+    "Build/AS_AttackHelicopter.stock.json"
+  ],
+  "log_events": [
+    "player confirmed no frame-pacing improvement from the 20:45 native-loop candidate",
+    "stationary VisualProxy location remained unchanged for 13.5 seconds",
+    "stationary mounted CPU periodicity approximately 1.142 seconds",
+    "stock animation SequenceLength 0.9666666388511658 at 30 fps",
+    "service.lua sha256 D96ECF028A0C2EBEF09111F59FF7EA3B35B259970711BED882384139436E767D",
+    "release zip sha256 38608B9FBE071CBB6ACC83D765FB703BC3F0CCBC5019AFDFC8D0287B7AAB68AB",
+    "LogicMods and Native PAK plus native DLL hashes unchanged",
+    "forced exact Palworld PID 16156 termination verified with no matching residual process",
+    "player confirmed the frozen-animation candidate still hitches",
+    "stationary mounted CPU periodicity approximately 1.116 seconds in two captures",
+    "same-period autocorrelation fell from 0.344 mounted to 0.076 after verified dismount",
+    "forced exact Palworld PID 65720 termination verified with zero matching process and runtime offline"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "player live observations 2026-08-15 KST",
+    "Unreal MCP VisualProxy CDO inspection 2026-08-15 KST",
+    "current-game extracted AS_AttackHelicopter package"
+  ],
+  "supersedes": []
+}

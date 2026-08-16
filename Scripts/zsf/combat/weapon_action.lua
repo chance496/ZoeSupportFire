@@ -1,4 +1,5 @@
 local Result = require("zsf.result")
+local ShooterStateLease = require("zsf.combat.shooter_state_lease")
 local WeaponIdentity = require("zsf.combat.weapon_identity")
 
 local WeaponAction = {}
@@ -18,6 +19,8 @@ WeaponAction.STATES = {
 local OWNER = "WEAPON_ACTION"
 local HOOK_KEY = "p2_weapon_shot_boundary"
 local HOOK_PATH = "/Script/Pal.PalShooterComponent:OnShootBullet"
+local SHOT_BRIDGE_KEY = "ZoeSupportFireWeaponShotBridgeV1"
+local LEGACY_SHOT_OBSERVER_KEY = "legacy"
 local RELEASE_KEY = "p2_rocket_trigger_release"
 local MAX_AIM_SAMPLES = 3
 local MAX_WEAPON_CHANGE_SAMPLES = 30
@@ -124,7 +127,8 @@ function WeaponAction:observe_same_weapon(record, operation)
     }, "same_rocket_weapon_observed", operation)
 end
 
-function WeaponAction.new(root, ue, logger, hooks, actions)
+function WeaponAction.new(root, ue, logger, hooks, actions, options)
+    local settings = options or {}
     root.weapon_action = {
         action_id = nil,
         aim_last_dot = nil,
@@ -154,6 +158,8 @@ function WeaponAction.new(root, ue, logger, hooks, actions)
         same_weapon_reload_requests = 0,
         same_weapon_reload_retry_requests = 0,
         shot_events = 0,
+        shot_observer_count = 0,
+        shot_observer_failures = 0,
         shots_observed = 0,
         shots_required = 0,
         state = WeaponAction.STATES.DORMANT,
@@ -166,13 +172,196 @@ function WeaponAction.new(root, ue, logger, hooks, actions)
     }
     return setmetatable({
         actions = actions,
+        bridge_handler = nil,
+        bridge_scope = settings.bridge_scope or _G,
         hooks = hooks,
         identity = WeaponIdentity.new(ue),
         logger = logger,
         record = nil,
         root = root,
+        shot_observers = {},
         ue = ue,
     }, WeaponAction)
+end
+
+function WeaponAction:add_shot_observer(key, observer)
+    if type(key) ~= "string" or key == "" then
+        return Result.err(
+            "invalid_shot_observer_key",
+            tostring(key),
+            "weapon_action_shot_observer"
+        )
+    end
+    if type(observer) ~= "function" then
+        return Result.err(
+            "invalid_shot_observer",
+            type(observer),
+            "weapon_action_shot_observer"
+        )
+    end
+    local replaced = self.shot_observers[key] ~= nil
+    self.shot_observers[key] = observer
+    local count = 0
+    for _ in pairs(self.shot_observers) do
+        count = count + 1
+    end
+    self.root.weapon_action.shot_observer_count = count
+    return Result.ok(
+        true,
+        replaced and "shot_observer_replaced" or "shot_observer_bound",
+        "weapon_action_shot_observer",
+        { key = key, observer_count = count }
+    )
+end
+
+function WeaponAction:remove_shot_observer(key)
+    if type(key) ~= "string" or key == "" then
+        return Result.err(
+            "invalid_shot_observer_key",
+            tostring(key),
+            "weapon_action_shot_observer"
+        )
+    end
+    local removed = self.shot_observers[key] ~= nil
+    self.shot_observers[key] = nil
+    local count = 0
+    for _ in pairs(self.shot_observers) do
+        count = count + 1
+    end
+    self.root.weapon_action.shot_observer_count = count
+    return Result.ok(
+        removed,
+        removed and "shot_observer_removed" or "shot_observer_absent",
+        "weapon_action_shot_observer",
+        { key = key, observer_count = count }
+    )
+end
+
+-- Keep the old single-observer API for callers outside this repository. It is
+-- now just one keyed entry and can coexist with the helicopter observer.
+function WeaponAction:set_shot_observer(observer)
+    if observer == nil then
+        return self:remove_shot_observer(LEGACY_SHOT_OBSERVER_KEY)
+    end
+    return self:add_shot_observer(LEGACY_SHOT_OBSERVER_KEY, observer)
+end
+
+function WeaponAction:notify_shot_observers(shooter)
+    local shooter_address = self.ue:address(shooter)
+    shooter_address = shooter_address.ok
+        and tostring(shooter_address.value) or nil
+    local keys = {}
+    for key in pairs(self.shot_observers) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+        local observer = self.shot_observers[key]
+        if type(observer) == "function" then
+            local observed = Result.call(
+                "weapon_action_shot_observer:" .. key,
+                function()
+                    return observer(shooter, shooter_address)
+                end,
+                function(value)
+                    return type(value) ~= "table" or value.ok ~= false,
+                        type(value) == "table" and value.code
+                            or "shot observer rejected the callback"
+                end
+            )
+            if not observed.ok then
+                self.root.weapon_action.shot_observer_failures =
+                    self.root.weapon_action.shot_observer_failures + 1
+                self.logger:result(
+                    "WARN",
+                    "weapon_action_shot_observer_failed",
+                    observed,
+                    { key = key }
+                )
+            end
+        end
+    end
+end
+
+function WeaponAction:install_shot_boundary()
+    local scope = self.bridge_scope
+    local bridge = rawget(scope, SHOT_BRIDGE_KEY)
+    if type(bridge) ~= "table" or bridge.path ~= HOOK_PATH then
+        bridge = {
+            callback_failures = 0,
+            installed = false,
+            path = HOOK_PATH,
+        }
+        rawset(scope, SHOT_BRIDGE_KEY, bridge)
+    end
+
+    local handler = function(shooter)
+        return self:on_shot(shooter)
+    end
+    self.bridge_handler = handler
+    bridge.handler = handler
+
+    local registered = self.hooks:register_resource(
+        HOOK_KEY,
+        "hook",
+        function()
+            if bridge.installed ~= true then
+                local before_id, after_id = self.ue.api.RegisterHook(
+                    HOOK_PATH,
+                    function()
+                        return nil
+                    end,
+                    function(shooter)
+                        local current = rawget(scope, SHOT_BRIDGE_KEY)
+                        local current_handler = type(current) == "table"
+                            and current.handler or nil
+                        if type(current_handler) ~= "function" then
+                            return nil
+                        end
+                        local returned = table.pack(
+                            pcall(current_handler, shooter)
+                        )
+                        if returned[1] ~= true then
+                            current.callback_failures =
+                                (current.callback_failures or 0) + 1
+                            return nil
+                        end
+                        return table.unpack(returned, 2, returned.n)
+                    end
+                )
+                bridge.before_id = before_id
+                bridge.after_id = after_id
+                bridge.installed = true
+            end
+            return {
+                before_id = bridge.before_id,
+                after_id = bridge.after_id,
+            }
+        end,
+        function()
+            -- Native UFunction hook removal is deferred until the next call.
+            -- Leave this one inert process-lifetime bridge installed and only
+            -- release the current runtime handler.
+            if bridge.handler == handler then
+                bridge.handler = nil
+            end
+            self.bridge_handler = nil
+            return true
+        end,
+        function(value)
+            return type(value) == "table"
+                    and (value.before_id ~= nil or value.after_id ~= nil),
+                "shot bridge returned no handles"
+        end,
+        function(value)
+            return value ~= false, "shot bridge release was rejected"
+        end
+    )
+    if not registered.ok and bridge.handler == handler then
+        bridge.handler = nil
+        self.bridge_handler = nil
+    end
+    return registered
 end
 
 function WeaponAction:start()
@@ -189,14 +378,7 @@ function WeaponAction:start()
             { cause = boundary }
         )
     end
-    local registered = self.hooks:register_hook(
-        HOOK_KEY,
-        HOOK_PATH,
-        nil,
-        function(shooter)
-            return self:on_shot(shooter)
-        end
-    )
+    local registered = self:install_shot_boundary()
     if not registered.ok then
         return registered
     end
@@ -207,6 +389,21 @@ function WeaponAction:start()
         supported = "MISSILE_LAUNCHER",
     })
     return Result.ok(true, "weapon_action_started", "weapon_action_start")
+end
+
+-- UE4SS defers native UFunction hook removal until that UFunction executes
+-- again.  Unregistering OnShootBullet at LoadMap-pre and installing a new hook
+-- at LoadMap-post therefore leaves two post callbacks alive until the first
+-- shot in the new world.  Keep the one process-lifetime boundary installed and
+-- suspend only its world-scoped consumers while travel is in progress.
+function WeaponAction:suspend(reason)
+    local finished = self:cancel(reason or "weapon_action_suspend")
+    return Result.ok(
+        finished.ok == true,
+        "weapon_action_suspended",
+        "weapon_action_suspend",
+        { cancel = finished }
+    )
 end
 
 function WeaponAction:core_current(record)
@@ -307,10 +504,18 @@ function WeaponAction:remaining_bullets(record, operation)
     end
     local salvo = self.ue:member(
         weapon.value.object,
-        "SalvoRemaining",
+        "SalvoRemaining_Zoe",
         valid_bullet_count
     )
     if salvo.ok then
+        return salvo
+    end
+    salvo = self.ue:member(
+        weapon.value.object,
+        "SalvoRemaining",
+        valid_bullet_count
+    )
+    if salvo.ok and salvo.value > 0 then
         return salvo
     end
     return self.ue:method(
@@ -436,53 +641,24 @@ function WeaponAction:aim_at_target(record)
         + direction.Y * direction.Y)
     local yaw = math.deg(math.atan(direction.Y, direction.X))
     local pitch = math.deg(math.atan(direction.Z, horizontal))
-    local control_rotation = { Pitch = pitch, Yaw = yaw, Roll = 0.0 }
-    local body_rotation = { Pitch = 0.0, Yaw = yaw, Roll = 0.0 }
     local results = {}
-    local controller = self.ue:method_object(record.attacker, "GetController")
-    if controller.ok then
-        results[#results + 1] = self.ue:method(
-            controller.value,
-            "SetControlRotation",
-            nil,
-            control_rotation
+    local lease = record.shooter_state_lease
+    if type(lease) ~= "table" then
+        return Result.err(
+            "shooter_state_lease_missing",
+            "missile aiming requires an owned shooter-state lease",
+            "weapon_action_aim"
         )
     end
-    results[#results + 1] = self.ue:method(
-        record.attacker,
-        "K2_SetActorRotation",
-        nil,
-        body_rotation,
-        false
-    )
-    results[#results + 1] = self.ue:method(
-        record.shooter,
-        "SetOverrideRotationFlags",
-        nil,
-        true,
-        false
-    )
-    results[#results + 1] = self.ue:method(
-        record.shooter,
-        "SetTargetDirection",
-        nil,
-        direction
-    )
-    results[#results + 1] = self.ue:method(
-        record.shooter,
-        "SetRequestAiming",
-        nil,
-        0,
-        true
-    )
-    results[#results + 1] = self.ue:method(
-        record.shooter,
-        "SetAiming",
-        nil,
-        0,
-        true
-    )
-    results[#results + 1] = self.ue:method(record.shooter, "StartAim", nil)
+    -- The shooter owns aim direction. Actor and controller rotations remain
+    -- entirely native so a missile action cannot leak body/camera heading into
+    -- later combat or overwrite a concurrent game-system rotation.
+    results[#results + 1] = lease:set_target_direction(direction)
+    results[#results + 1] = lease:set_request_aiming(0, true)
+    results[#results + 1] = lease:set_aiming(0, true)
+    results[#results + 1] = lease:set_override_rotation_flags(true, false)
+    local aim_started = lease:start_aim()
+    results[#results + 1] = aim_started
     local aimed = Result.combine("weapon_action_aim", results)
     if aimed.ok then
         record.aim_direction = direction
@@ -649,6 +825,22 @@ function WeaponAction:finish(terminal, reason)
     if record.released ~= true and record.release_requested ~= true then
         released = self:request_release(record, reason)
     end
+    local shooter_state_restored = Result.ok(
+        false,
+        "shooter_state_lease_absent",
+        "weapon_action_finish"
+    )
+    if type(record.shooter_state_lease) == "table" then
+        shooter_state_restored = record.shooter_state_lease:restore(
+            reason or terminal
+        )
+        self.logger:result(
+            shooter_state_restored.ok and "INFO" or "ERROR",
+            "weapon_action_shooter_state_restored",
+            shooter_state_restored,
+            { action_id = record.action_id, terminal = terminal }
+        )
+    end
     if terminal == "COMPLETED" then
         state.completed_actions = state.completed_actions + 1
     end
@@ -684,7 +876,7 @@ function WeaponAction:finish(terminal, reason)
     self.record = nil
     return Result.combine(
         "weapon_action_finish",
-        { released, reload_stopped }
+        { released, reload_stopped, shooter_state_restored }
     )
 end
 
@@ -751,6 +943,14 @@ function WeaponAction:begin(context)
             "weapon_action_begin"
         )
     end
+    local shooter_state_lease = ShooterStateLease.capture(
+        self.ue,
+        context.actor,
+        context.shooter
+    )
+    if not shooter_state_lease.ok then
+        return shooter_state_lease
+    end
     local action_id = self.root:next_action_id()
     local record = {
         action_id = action_id,
@@ -790,6 +990,7 @@ function WeaponAction:begin(context)
         saw_fire_animation = false,
         shooter = context.shooter,
         shooter_address = shooter_address.value,
+        shooter_state_lease = shooter_state_lease.value,
         shot_samples = 0,
         shot_confirmed_for_pull = false,
         shots_observed = 0,
@@ -1336,13 +1537,23 @@ function WeaponAction:observe_fire_animation(record)
 end
 
 function WeaponAction:on_shot(shooter_param)
+    if self.root.active ~= true
+        or self.root.map_loading == true
+        or self.root.weapon_action.active ~= true
+    then
+        return nil
+    end
+    local shooter = self.ue:unwrap_once(shooter_param)
+    if not shooter.ok then
+        return nil
+    end
+    self:notify_shot_observers(shooter.value)
     local record = self.record
     if record == nil then
         return nil
     end
     local current = self:core_current(record)
-    local shooter = self.ue:unwrap_once(shooter_param)
-    if not current.ok or not shooter.ok then
+    if not current.ok then
         return nil
     end
     local address = self.ue:address(shooter.value)
@@ -1540,6 +1751,8 @@ function WeaponAction:clear(reason)
         HOOK_KEY,
         reason or "weapon_action_clear"
     )
+    self.shot_observers = {}
+    self.root.weapon_action.shot_observer_count = 0
     return Result.combine("weapon_action_clear", { finished, unregistered })
 end
 

@@ -3,15 +3,66 @@ local TacticalMock =
 
 local IntegratedWeaponRuntimeMock = {}
 
-local DAMAGE_PATH =
+local APPLICABILITY_PATH =
+    "/Script/Pal.PalUtility:IsApplicableDamage"
+local ADD_HP_PATH =
     "/Script/Pal.PalCharacterParameterComponent:AddHP"
 local SHOT_PATH = "/Script/Pal.PalShooterComponent:OnShootBullet"
-local BULLET_CREATOR_CLASS = "/Script/Pal.PalBulletCreator"
+local BULLET_CREATOR_CLASS =
+    "/Game/Pal/Blueprint/System/BP_PalBulletCreator."
+    .. "BP_PalBulletCreator_C"
+local GAMEPLAY_STATICS_CLASS = "/Script/Engine.GameplayStatics"
+local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
 local GRENADE_WEAPON_ASSET =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/"
     .. "BP_ZoePinkFragGrenadeWeapon_NPC"
 local GRENADE_WEAPON_CLASS = GRENADE_WEAPON_ASSET
     .. ".BP_ZoePinkFragGrenadeWeapon_NPC_C"
+local GRENADE_PROJECTILE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/"
+    .. "BP_ZoePinkFragGrenade_NPC"
+local GRENADE_PROJECTILE_CLASS = GRENADE_PROJECTILE_ASSET
+    .. ".BP_ZoePinkFragGrenade_NPC_C"
+local GRENADE_MESH_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Meshes/"
+    .. "SM_ZoePinkFragGrenade"
+local GRENADE_MESH_OBJECT = GRENADE_MESH_ASSET .. ".SM_ZoePinkFragGrenade"
+local GRENADE_MATERIAL_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Materials/"
+    .. "MI_ZoePinkFragGrenade"
+local GRENADE_MATERIAL_OBJECT = GRENADE_MATERIAL_ASSET
+    .. ".MI_ZoePinkFragGrenade"
+local GRENADE_EXPLOSION_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/"
+    .. "BP_ZoeWazaExplosion"
+local GRENADE_EXPLOSION_CLASS = GRENADE_EXPLOSION_ASSET
+    .. ".BP_ZoeWazaExplosion_C"
+local GRENADE_BEGIN_PLAY_PATH = GRENADE_PROJECTILE_CLASS
+    .. ":ReceiveBeginPlay"
+local GRENADE_FUSE_PATH = GRENADE_PROJECTILE_CLASS
+    .. ":GetExplosionClass"
+local DODGE_ACTION_LEFT = 71
+local DODGE_ACTION_RIGHT = 72
+local PRIMITIVE_COMPONENT_CLASS = "/Script/Engine.PrimitiveComponent"
+local ASSET_REGISTRY_HELPERS =
+    "/Script/AssetRegistry.Default__AssetRegistryHelpers"
+local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
+local CUSTOM_MISSILE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+local CUSTOM_MISSILE_CLASS = CUSTOM_MISSILE_ASSET
+    .. ".BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
+local CUSTOM_MISSILE_MATERIAL_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Materials/MI_ZoeMultiGuidedMissileLauncher"
+local CUSTOM_MISSILE_MATERIAL_OBJECT = CUSTOM_MISSILE_MATERIAL_ASSET
+    .. ".MI_ZoeMultiGuidedMissileLauncher"
+local CUSTOM_MISSILE_TEXTURE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Textures/T_ZoeMultiGuidedMissileLauncher_B"
+local CUSTOM_MISSILE_TEXTURE_OBJECT = CUSTOM_MISSILE_TEXTURE_ASSET
+    .. ".T_ZoeMultiGuidedMissileLauncher_B"
+local SKELETAL_MESH_COMPONENT_CLASS = "/Script/Engine.SkeletalMeshComponent"
 
 local function object(fields)
     local value = fields or {}
@@ -51,10 +102,57 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local old_static_find = api.StaticFindObject
     local damage_boundary = object({ address = 9901 })
     local grenade_projectile_class = object({ address = 9902 })
+    local grenade_explosion_class = object({ address = 9917 })
     local grenade_weapon_class = object({ address = 9905 })
     local grenade_weapon_cdo = object({ address = 9906 })
     local bullet_creator_class = object({ address = 9903 })
     local bullet_creator = object({ address = 9904 })
+    local gameplay_statics_class = object({ address = 9907 })
+    local gameplay_statics = object({ address = 9908 })
+    local primitive_component_class = object({ address = 9918 })
+    local asset_registry_helpers = object({ address = 9919 })
+    local custom_missile_class = object({ address = 9920 })
+    local custom_missile_material = object({ address = 9928 })
+    local custom_missile_texture = object({ address = 9929 })
+    local skeletal_mesh_component_class = object({
+        address = 9930,
+        zsf_skeletal_mesh_component = true,
+    })
+    local pal_utility_cdo = object({ address = 9921 })
+    local item_id_manager = object({ address = 9922 })
+    local custom_static_item = object({ address = 9923 })
+    local grenade_mesh = object({ address = 9924 })
+    local grenade_material = object({ address = 9925 })
+    local stock_grenade_mesh = object({ address = 9926 })
+    local stock_grenade_material = object({ address = 9927 })
+    function grenade_mesh:GetFullName()
+        return "StaticMesh " .. GRENADE_MESH_OBJECT
+    end
+    function grenade_material:GetFullName()
+        return "MaterialInstanceConstant " .. GRENADE_MATERIAL_OBJECT
+    end
+    function stock_grenade_mesh:GetFullName()
+        return "StaticMesh /Game/Pal/Weapon/Grenade/SM_FragGrenade"
+    end
+    function stock_grenade_material:GetFullName()
+        return "MaterialInstanceConstant /Game/Pal/Weapon/Grenade/MI_Gray"
+    end
+    function custom_missile_material:GetFullName()
+        return "MaterialInstanceConstant " .. CUSTOM_MISSILE_MATERIAL_OBJECT
+    end
+    function custom_missile_texture:GetFullName()
+        return "Texture2D " .. CUSTOM_MISSILE_TEXTURE_OBJECT
+    end
+    state.objects.grenade_weapon_cdo = grenade_weapon_cdo
+    state.objects.bullet_creator = bullet_creator
+    state.objects.grenade_explosion_class = grenade_explosion_class
+    state.objects.grenade_mesh = grenade_mesh
+    state.objects.grenade_material = grenade_material
+    state.objects.stock_grenade_mesh = stock_grenade_mesh
+    state.objects.stock_grenade_material = stock_grenade_material
+    state.objects.custom_missile_material = custom_missile_material
+    state.objects.custom_missile_texture = custom_missile_texture
+    state.objects.skeletal_mesh_component_class = skeletal_mesh_component_class
     function grenade_weapon_class:GetCDO()
         return grenade_weapon_cdo
     end
@@ -64,44 +162,227 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function bullet_creator_class:GetCDO()
         return bullet_creator
     end
-    state.grenade_asset_loaded = settings.grenade_asset_preloaded == true
+    function gameplay_statics_class:GetCDO()
+        return gameplay_statics
+    end
+    function asset_registry_helpers:GetAsset(asset_data)
+        local package_name = asset_data and asset_data.PackageName
+        local text = package_name and package_name.text
+            or tostring(package_name or "")
+        if text == GRENADE_WEAPON_ASSET then
+            state.grenade_asset_loaded = true
+            return grenade_weapon_class
+        end
+        if text == GRENADE_PROJECTILE_ASSET then
+            state.grenade_asset_loaded = true
+            return grenade_projectile_class
+        end
+        if text == GRENADE_EXPLOSION_ASSET then
+            state.grenade_asset_loaded = true
+            return grenade_explosion_class
+        end
+        if text == CUSTOM_MISSILE_ASSET then
+            state.custom_missile_asset_loaded = true
+            return custom_missile_class
+        end
+        return nil
+    end
+    function custom_static_item:HasActorClass()
+        return true
+    end
+    function custom_static_item:GetMaxMagazineSize()
+        return 4
+    end
+    function item_id_manager:GetStaticItemData()
+        return custom_static_item
+    end
+    function pal_utility_cdo:GetItemIDManager()
+        return item_id_manager
+    end
+    local function weapon_map()
+        local values = {}
+        local map = object()
+        function map:Add(key, value)
+            values[key] = value
+        end
+        function map:Find(key)
+            return values[key]
+        end
+        return map
+    end
+    state.objects.generator.WeaponIDMap = weapon_map()
+    state.objects.generator.WeaponIDMap_Otomo = weapon_map()
+    function api.FindOrAddFName(value)
+        local fname = object({ text = tostring(value) })
+        function fname:ToString()
+            return self.text
+        end
+        return fname
+    end
+    -- Runtime tests model the world-ready async warmup by default. Individual
+    -- cache-miss tests can explicitly opt out with `..._preloaded = false`.
+    state.grenade_asset_loaded = settings.grenade_asset_preloaded ~= false
+    state.grenade_visual_assets_loaded =
+        settings.grenade_visual_assets_preloaded ~= false
+    state.custom_missile_asset_loaded =
+        settings.custom_missile_asset_preloaded ~= false
+    state.custom_missile_visual_assets_loaded =
+        settings.custom_missile_visual_assets_preloaded ~= false
+    state.load_asset_requests = 0
     state.next_bullet_address = 10000
     state.spawned_bullets = {}
+    state.spawned_explosions = {}
+    state.next_explosion_address = 12000
+    state.create_bullet_requests = 0
+    state.spawn_bullet_requests = 0
+    state.begin_deferred_actor_requests = 0
+    state.finish_spawning_requests = 0
     state.roll_active = false
     state.roll_active_sequence = settings.roll_active_sequence or {}
     state.roll_active_sequence_index = 0
     state.roll_cancel_requests = 0
+    state.current_roll_action = nil
+    state.owner_action_busy = settings.owner_action_busy == true
+    state.owner_action_preempt_requests = 0
+    state.roll_direct_play_requests = 0
     state.roll_play_requests = 0
+    state.last_dodge_action_type = nil
     state.damage_invocations = 0
+    state.applicability_invocations = 0
+    state.add_hp_invocations = 0
+    state.damage_popup_events = 0
+    state.hit_reaction_events = 0
+    state.status_effect_events = 0
     state.damage_set_calls = 0
     state.hp_delta_set_calls = 0
     function api.StaticFindObject(path)
-        if path == DAMAGE_PATH then
+        if path == APPLICABILITY_PATH then
             return damage_boundary
         end
         if path == BULLET_CREATOR_CLASS then
             return bullet_creator_class
+        end
+        if path == GAMEPLAY_STATICS_CLASS then
+            return gameplay_statics_class
+        end
+        if path == GAMEPLAY_STATICS_DEFAULT then
+            return gameplay_statics
         end
         if path == GRENADE_WEAPON_CLASS
             and state.grenade_asset_loaded == true
         then
             return grenade_weapon_class
         end
+        if path == GRENADE_PROJECTILE_CLASS
+            and state.grenade_asset_loaded == true
+        then
+            return grenade_projectile_class
+        end
+        if path == GRENADE_EXPLOSION_CLASS
+            and state.grenade_asset_loaded == true
+        then
+            return grenade_explosion_class
+        end
+        if path == GRENADE_MESH_OBJECT
+            and state.grenade_visual_assets_loaded == true
+        then
+            return grenade_mesh
+        end
+        if path == GRENADE_MATERIAL_OBJECT
+            and state.grenade_visual_assets_loaded == true
+        then
+            return grenade_material
+        end
+        if path == PRIMITIVE_COMPONENT_CLASS then
+            return primitive_component_class
+        end
+        if path == ASSET_REGISTRY_HELPERS then
+            return asset_registry_helpers
+        end
+        if path == PAL_UTILITY_CDO then
+            return pal_utility_cdo
+        end
+        if path == CUSTOM_MISSILE_CLASS
+            and state.custom_missile_asset_loaded == true
+        then
+            return custom_missile_class
+        end
+        if path == CUSTOM_MISSILE_MATERIAL_OBJECT
+            and state.custom_missile_visual_assets_loaded == true
+        then
+            return custom_missile_material
+        end
+        if path == CUSTOM_MISSILE_TEXTURE_OBJECT
+            and state.custom_missile_visual_assets_loaded == true
+        then
+            return custom_missile_texture
+        end
+        if path == SKELETAL_MESH_COMPONENT_CLASS then
+            return skeletal_mesh_component_class
+        end
         return old_static_find(path)
     end
     function api.LoadAsset(path)
+        state.load_asset_requests = state.load_asset_requests + 1
         if path == GRENADE_WEAPON_ASSET then
             state.grenade_asset_loaded = true
+        end
+        if path == GRENADE_PROJECTILE_ASSET then
+            state.grenade_asset_loaded = true
+        end
+        if path == GRENADE_EXPLOSION_ASSET then
+            state.grenade_asset_loaded = true
+        end
+        if path == GRENADE_MESH_ASSET
+            or path == GRENADE_MATERIAL_ASSET
+        then
+            state.grenade_visual_assets_loaded = true
+        end
+        if path == CUSTOM_MISSILE_ASSET then
+            state.custom_missile_asset_loaded = true
+        end
+        if path == CUSTOM_MISSILE_MATERIAL_ASSET
+            or path == CUSTOM_MISSILE_TEXTURE_ASSET
+        then
+            state.custom_missile_visual_assets_loaded = true
         end
         return true
     end
 
     local action_component = object({ address = 9910 })
+    local owner_action = object({ address = 9909, ended = false })
+    function owner_action:IsEndAction()
+        return self.ended == true
+    end
+    local function rolling_action(address, started, action_type)
+        local action = object({
+            address = address,
+            action_type = action_type,
+            ended = started ~= true,
+        })
+        function action:IsEndAction()
+            return self.ended == true
+        end
+        function action:GetFullName()
+            local side = self.action_type == DODGE_ACTION_LEFT
+                and "Left" or "Right"
+            return "BP_NPCActionStep_" .. side .. "_C /Mock/DodgeAction"
+        end
+        return action
+    end
     function action_component:HasAction(action_type)
-        return action_type == 14
+        return (action_type == DODGE_ACTION_LEFT
+                or action_type == DODGE_ACTION_RIGHT)
+            and settings.roll_action_available ~= false
     end
     function action_component:IsActiveActionType(action_type)
-        if action_type ~= 14 or state.roll_active ~= true then
+        if (action_type ~= DODGE_ACTION_LEFT
+                and action_type ~= DODGE_ACTION_RIGHT)
+            or state.roll_active ~= true
+        then
+            return false
+        end
+        if settings.roll_type_reports_active == false then
             return false
         end
         if #state.roll_active_sequence > 0 then
@@ -116,18 +397,127 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return true
     end
     function action_component:PlayActionByType(_, action_type)
-        assert(action_type == 14, "unexpected rolling action type")
+        assert(
+            action_type == DODGE_ACTION_LEFT
+                or action_type == DODGE_ACTION_RIGHT,
+            "unexpected NPC dodge action type"
+        )
         state.roll_play_requests = state.roll_play_requests + 1
-        state.roll_active = true
-        return object({ address = 9911 })
+        state.last_dodge_action_type = action_type
+        local started = settings.roll_play_starts ~= false
+        local action = rolling_action(
+            action_type == DODGE_ACTION_LEFT and 9911 or 9916,
+            started,
+            action_type
+        )
+        if started then
+            state.roll_active = true
+            state.owner_action_busy = false
+            state.current_roll_action = action
+        end
+        return action
+    end
+    function action_component:GetCurrentAction()
+        if state.roll_active == true
+            and state.current_roll_action ~= nil
+            and state.current_roll_action.ended ~= true
+        then
+            return state.current_roll_action
+        end
+        if state.owner_action_busy == true and owner_action.ended ~= true then
+            return owner_action
+        end
+        return nil
+    end
+    function action_component:ActionIsEmpty()
+        return state.owner_action_busy ~= true
+            and state.roll_active ~= true
+    end
+    function action_component:CancelAllAction()
+        state.owner_action_preempt_requests =
+            state.owner_action_preempt_requests + 1
+        owner_action.ended = true
+        state.owner_action_busy = false
+        if state.current_roll_action ~= nil then
+            state.current_roll_action.ended = true
+            state.current_roll_action = nil
+        end
+        state.roll_active = false
+        return true
+    end
+    function action_component:CancelAction(action)
+        state.roll_cancel_requests = state.roll_cancel_requests + 1
+        if action ~= nil then
+            action.ended = true
+        end
+        if state.current_roll_action == action then
+            state.current_roll_action = nil
+        end
+        if action == owner_action then
+            state.owner_action_busy = false
+        end
+        state.roll_active = false
+        return true
     end
     function action_component:CancelActionByType(action_type)
-        assert(action_type == 14, "unexpected rolling cancel type")
+        assert(
+            action_type == DODGE_ACTION_LEFT
+                or action_type == DODGE_ACTION_RIGHT,
+            "unexpected NPC dodge cancel type"
+        )
         state.roll_cancel_requests = state.roll_cancel_requests + 1
+        if state.current_roll_action ~= nil then
+            state.current_roll_action.ended = true
+            state.current_roll_action = nil
+        end
         state.roll_active = false
         return true
     end
     local zoe = state.objects.actor
+    local zoe_primitives = {
+        object({ address = 99181, collision_response = 2 }),
+        object({ address = 99182, collision_response = 2 }),
+    }
+    for _, component in ipairs(zoe_primitives) do
+        function component:GetCollisionResponseToChannel(channel)
+            assert(channel == 15, "unexpected Bullet collision channel")
+            return self.collision_response
+        end
+        function component:SetCollisionResponseToChannel(channel, response)
+            assert(channel == 15, "unexpected Bullet collision channel")
+            self.collision_response = response
+            state.zoe_bullet_collision_changes =
+                (state.zoe_bullet_collision_changes or 0) + 1
+        end
+    end
+    local primitive_array = object()
+    function primitive_array:ForEach(callback)
+        if settings.component_query_empty == true then
+            return
+        end
+        for index, component in ipairs(zoe_primitives) do
+            callback(index - 1, parameter(component))
+        end
+    end
+    function zoe:K2_GetComponentsByClass(class_value)
+        assert(class_value == primitive_component_class,
+            "unexpected component class")
+        return primitive_array
+    end
+    zoe.Mesh = zoe_primitives[1]
+    zoe.CapsuleComponent = zoe_primitives[2]
+    zoe.RootComponent = zoe_primitives[2]
+    local inherited_get_component_by_class = zoe.GetComponentByClass
+    function zoe:GetComponentByClass(class_value)
+        if class_value == primitive_component_class then
+            return zoe_primitives[2]
+        end
+        if type(inherited_get_component_by_class) == "function" then
+            return inherited_get_component_by_class(self, class_value)
+        end
+        return nil
+    end
+    state.objects.zoe_primitives = zoe_primitives
     local parameter_component = object({
         address = 9912,
         hp_value = settings.zoe_hp_value or 4900000,
@@ -151,7 +541,14 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function foreign_parameter_component:GetHP()
         return { Value = self.hp_value }
     end
+    function foreign_parameter_component:IsDead()
+        return state.target_dead == true
+    end
+    function state.objects.target:GetCharacterParameterComponent()
+        return foreign_parameter_component
+    end
     state.objects.foreign_parameter_component = foreign_parameter_component
+    state.objects.received_component = object({ address = 9914 })
     state.aim_requests = 0
     state.last_actor_rotation = nil
     state.last_control_rotation = nil
@@ -182,9 +579,19 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function state.objects.target:K2_GetActorLocation()
         return { X = 2100.0, Y = 1200.0, Z = 500.0 }
     end
+    function state.objects.target:GetActorBounds(_, origin)
+        local location = self:K2_GetActorLocation()
+        origin.X = location.X
+        origin.Y = location.Y
+        origin.Z = location.Z + 80.0
+    end
+    function state.objects.target:GetVelocity()
+        return settings.target_velocity
+            or { X = 0.0, Y = 0.0, Z = 0.0 }
+    end
 
-    function bullet_creator:SpawnBullet(
-        _,
+    local function make_bullet(
+        initialization_weapon,
         bullet_class_value,
         transform,
         collision,
@@ -198,6 +605,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         state.next_bullet_address = state.next_bullet_address + 1
         local movement = object({
             address = state.next_bullet_address + 1000,
+            MaxSpeed = 1500.0,
             Velocity = { X = 0.0, Y = 0.0, Z = 0.0 },
         })
         function movement:SetVelocityInLocalSpace(velocity)
@@ -210,14 +618,108 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         function movement:Activate()
             self.activated = true
         end
+        function movement:StopMovementImmediately()
+            self.stop_movement_requests =
+                (self.stop_movement_requests or 0) + 1
+            self.Velocity = { X = 0.0, Y = 0.0, Z = 0.0 }
+            self.stopped = true
+        end
+        function movement:Deactivate()
+            self.deactivate_requests =
+                (self.deactivate_requests or 0) + 1
+            self.activated = false
+            self.deactivated = true
+        end
+        local mesh = object({
+            address = state.next_bullet_address + 2000,
+            materials = { stock_grenade_material },
+            StaticMesh = stock_grenade_mesh,
+            static_mesh = stock_grenade_mesh,
+            visible = false,
+        })
+        function mesh:SetStaticMesh(value)
+            self.static_mesh_set_requests =
+                (self.static_mesh_set_requests or 0) + 1
+            if settings.grenade_mesh_binding_fails ~= true then
+                self.static_mesh = value
+                self.StaticMesh = value
+            end
+            return self.static_mesh == value
+        end
+        if settings.grenade_mesh_getter_unavailable ~= true then
+            function mesh:GetStaticMesh()
+                return self.static_mesh
+            end
+        end
+        function mesh:SetMaterial(index, value)
+            self.material_set_requests = (self.material_set_requests or 0) + 1
+            if settings.grenade_material_binding_fails ~= true then
+                self.materials[index + 1] = value
+            end
+        end
+        function mesh:GetMaterial(index)
+            return self.materials[index + 1]
+        end
+        function mesh:SetVisibility(visible)
+            self.visible = visible == true
+        end
+        function mesh:SetHiddenInGame(hidden)
+            self.hidden = hidden == true
+        end
+        function mesh:IsVisible()
+            return self.visible == true and self.hidden ~= true
+        end
+        local effect = object({
+            address = state.next_bullet_address + 3000,
+            activated = true,
+            visible = true,
+        })
+        function effect:SetVisibility(visible)
+            self.visible = visible == true
+        end
+        function effect:Activate()
+            self.activated = true
+        end
+        function effect:Deactivate()
+            self.deactivate_requests = (self.deactivate_requests or 0) + 1
+            self.activated = false
+        end
+        function effect:IsVisible()
+            return self.visible == true
+        end
+        local sphere = object({
+            address = state.next_bullet_address + 4000,
+            collision_enabled = 0,
+        })
+        function sphere:SetCollisionEnabled(value)
+            self.collision_enabled = value
+        end
         local bullet = object({
             address = state.next_bullet_address,
+            bHidden = false,
+            actor_collision = true,
             ProjectileMovement = movement,
+            StaticMesh = mesh,
+            NS_SkillSign02 = effect,
+            RootComponent = sphere,
             collision = collision,
             instigator = instigator,
             owner = owner,
             spawn_transform = transform,
+            initialization_weapon = initialization_weapon,
         })
+        function bullet:K2_GetRootComponent()
+            return self.RootComponent
+        end
+        state.post_destroy_projectile_accesses =
+            state.post_destroy_projectile_accesses or 0
+        function bullet:IsValid()
+            if self.destroyed == true then
+                state.post_destroy_projectile_accesses =
+                    state.post_destroy_projectile_accesses + 1
+            end
+            return self.valid == true
+        end
         function bullet:RegisterIgnoreActor(actor)
             self.ignored_actor = actor
         end
@@ -228,12 +730,222 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             self.rotation = rotation
             return true
         end
+        function bullet:K2_TeleportTo(location, rotation)
+            self.spawn_transform.Translation = {
+                X = location.X,
+                Y = location.Y,
+                Z = location.Z,
+            }
+            self.simulated_location = {
+                X = location.X,
+                Y = location.Y,
+                Z = location.Z,
+            }
+            self.elapsed = 0.0
+            self.rotation = rotation
+            self.teleported_to_launch_origin = true
+            return true
+        end
+        function bullet:IsActorBeingDestroyed()
+            if self.destroyed == true then
+                state.post_destroy_projectile_accesses =
+                    state.post_destroy_projectile_accesses + 1
+            end
+            return self.destroyed == true
+        end
+        function bullet:GetActorEnableCollision()
+            if self.destroyed == true then
+                state.post_destroy_projectile_accesses =
+                    state.post_destroy_projectile_accesses + 1
+            end
+            return self.actor_collision == true
+        end
+        function bullet:SetActorEnableCollision(enabled)
+            if self.destroyed == true then
+                state.post_destroy_projectile_accesses =
+                    state.post_destroy_projectile_accesses + 1
+            end
+            self.collision_enable_requests =
+                (self.collision_enable_requests or 0) + 1
+            self.actor_collision = enabled == true
+        end
+        function bullet:SetActorHiddenInGame(hidden)
+            if self.destroyed == true then
+                state.post_destroy_projectile_accesses =
+                    state.post_destroy_projectile_accesses + 1
+            end
+            self.hidden_in_game_requests =
+                (self.hidden_in_game_requests or 0) + 1
+            self.bHidden = hidden == true
+        end
+        function bullet:ReceiveBeginPlay()
+            self.receive_begin_play_calls =
+                (self.receive_begin_play_calls or 0) + 1
+            self.runtime_initialized = true
+            state:invoke_hook(GRENADE_BEGIN_PLAY_PATH, "after", self)
+        end
+        function bullet:ExecuteUbergraph_BP_ThrowObject_GrenadeBase(entry)
+            assert(entry == 328,
+                "unexpected parent grenade BeginPlay graph entry")
+            self.runtime_initializer_entry = entry
+            self.runtime_initializer_calls =
+                (self.runtime_initializer_calls or 0) + 1
+            self.runtime_initialized = true
+        end
+        function bullet:K2_GetActorLocation()
+            local start = self.spawn_transform.Translation
+            local velocity = self.ProjectileMovement.Velocity
+            self.simulated_location = self.simulated_location or {
+                X = start.X,
+                Y = start.Y,
+                Z = start.Z,
+            }
+            if self.ProjectileMovement.activated == true then
+                local delta = 0.05
+                self.elapsed = (self.elapsed or 0.0) + delta
+                self.simulated_location.X = self.simulated_location.X
+                    + velocity.X * delta
+                self.simulated_location.Y = self.simulated_location.Y
+                    + velocity.Y * delta
+                self.simulated_location.Z = self.simulated_location.Z
+                    + velocity.Z * delta
+                self.ProjectileMovement.Velocity.Z = velocity.Z
+                    - 1470.0 * delta
+            end
+            return {
+                X = self.simulated_location.X,
+                Y = self.simulated_location.Y,
+                Z = self.simulated_location.Z,
+            }
+        end
+        function bullet:GetTransform()
+            return self.spawn_transform
+        end
         function bullet:K2_DestroyActor()
+            self.destroy_requests = (self.destroy_requests or 0) + 1
             self.destroyed = true
+            self.actor_collision = false
+            self.bHidden = true
             self.valid = false
         end
         state.spawned_bullets[#state.spawned_bullets + 1] = bullet
         return bullet
+    end
+    function bullet_creator:CreateBullet(
+        _,
+        initialization_weapon,
+        bullet_class_value,
+        transform,
+        collision,
+        owner,
+        instigator
+    )
+        state.create_bullet_requests = state.create_bullet_requests + 1
+        local bullet = make_bullet(
+            initialization_weapon,
+            bullet_class_value,
+            transform,
+            collision,
+            owner,
+            instigator
+        )
+        bullet.finished_spawning = true
+        bullet.weapon_initialized = true
+        return bullet
+    end
+    function bullet_creator:SpawnBullet(
+        _,
+        bullet_class_value,
+        transform,
+        collision,
+        owner,
+        instigator
+    )
+        state.spawn_bullet_requests = state.spawn_bullet_requests + 1
+        return make_bullet(
+            nil,
+            bullet_class_value,
+            transform,
+            collision,
+            owner,
+            instigator
+        )
+    end
+    function gameplay_statics:BeginDeferredActorSpawnFromClass(
+        _,
+        actor_class_value,
+        transform,
+        collision,
+        owner
+    )
+        state.begin_deferred_actor_requests =
+            state.begin_deferred_actor_requests + 1
+        if actor_class_value == grenade_explosion_class then
+            state.next_explosion_address = state.next_explosion_address + 1
+            local explosion = object({
+                address = state.next_explosion_address,
+                collision = collision,
+                deferred_spawn = true,
+                kind = "grenade_explosion",
+                owner = owner,
+                spawn_transform = transform,
+            })
+            function explosion:SetPower(
+                damage,
+                rate,
+                pvp_weapon_damage,
+                pvp_building_damage,
+                pvp_guild_pal_damage,
+                unknown_flag
+            )
+                self.power = {
+                    damage = damage,
+                    rate = rate,
+                    pvp_weapon_damage = pvp_weapon_damage,
+                    pvp_building_damage = pvp_building_damage,
+                    pvp_guild_pal_damage = pvp_guild_pal_damage,
+                    unknown_flag = unknown_flag,
+                }
+            end
+            function explosion:K2_DestroyActor()
+                self.destroyed = true
+                self.valid = false
+            end
+            return explosion
+        end
+        local bullet = make_bullet(
+            nil,
+            actor_class_value,
+            transform,
+            collision,
+            owner,
+            nil
+        )
+        bullet.deferred_spawn = true
+        return bullet
+    end
+    function gameplay_statics:FinishSpawningActor(actor, transform)
+        state.finish_spawning_requests = state.finish_spawning_requests + 1
+        assert(
+            actor.deferred_spawn == true
+                and actor.finished_spawning ~= true,
+            "a deferred actor must be finished exactly once"
+        )
+        actor.finished_spawning = true
+        actor.spawn_transform = transform
+        if actor.kind == "grenade_explosion" then
+            state.spawned_explosions[#state.spawned_explosions + 1] = actor
+            if settings.grenade_damage_applies ~= false
+                and actor.power ~= nil
+            then
+                foreign_parameter_component.hp_value =
+                    foreign_parameter_component.hp_value
+                        - actor.power.damage * 1000
+            end
+        else
+            state:invoke_hook(GRENADE_BEGIN_PLAY_PATH, "after", actor)
+        end
+        return actor
     end
     state.auto_shot = settings.auto_shot ~= false
     state.can_shoot = settings.can_shoot ~= false
@@ -535,47 +1247,85 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         )
     end
 
+    function state:invoke_applicability(options)
+        local damage = type(options) == "table" and options or {}
+        local defender = damage.defender or self.objects.actor
+        local causer = damage.causer
+        if causer == nil and damage.environment ~= true then
+            causer = self.objects.target
+        end
+        local component = damage.component
+        if component == nil and damage.component_missing ~= true then
+            component = self.objects.received_component
+        end
+        local original_return = damage.original_return
+        if original_return == nil then
+            original_return = true
+        end
+        local hook = self.hooks[APPLICABILITY_PATH]
+        assert(
+            hook ~= nil and hook.after ~= nil,
+            "applicability hook unavailable"
+        )
+        self.applicability_invocations = self.applicability_invocations + 1
+        local override = hook.after(
+            parameter(damage_boundary),
+            parameter(original_return),
+            parameter(causer),
+            parameter(defender),
+            parameter(component)
+        )
+        local effective = original_return
+        if override ~= nil then
+            effective = override
+        end
+        return effective, override, defender
+    end
+
     function state:invoke_damage(options)
         local damage = type(options) == "table" and options or {}
         self.damage_invocations = self.damage_invocations + 1
         local defender = damage.defender or self.objects.actor
+        local effective, override = self:invoke_applicability(damage)
         local scale = damage.scale or settings.probe_damage_scale or 1000
         local plus_hp = damage.plus_hp
             or -(damage.native_damage or 240) * scale
-        local delta = damage.fixed_point or { Value = plus_hp }
-        local original_delta = { Value = delta.Value }
-        local delta_parameter = parameter(delta)
-        local original_set = delta_parameter.set
-        function delta_parameter:set(next_value)
-            state.damage_set_calls = state.damage_set_calls + 1
-            state.hp_delta_set_calls = state.hp_delta_set_calls + 1
-            if settings.damage_set_ignored == true then
-                self.current = original_delta
-                return true
-            end
-            return original_set(self, next_value)
+        local hp_before = self.objects.parameter_component.hp_value
+        if effective == true and defender == self.objects.actor then
+            self.add_hp_invocations = self.add_hp_invocations + 1
+            self.damage_popup_events = self.damage_popup_events + 1
+            self.hit_reaction_events = self.hit_reaction_events + 1
+            self.status_effect_events = self.status_effect_events + 1
+            self.objects.parameter_component.hp_value =
+                self.objects.parameter_component.hp_value + plus_hp
+        elseif effective == true and defender == self.objects.target then
+            self.objects.foreign_parameter_component.hp_value =
+                self.objects.foreign_parameter_component.hp_value + plus_hp
         end
-        local hook = self.hooks[DAMAGE_PATH]
-        assert(hook ~= nil and hook.before ~= nil, "damage hook unavailable")
-        local component = defender == self.objects.actor
-            and self.objects.parameter_component
-            or self.objects.foreign_parameter_component
-        if damage.component ~= nil then
-            component = damage.component
-        end
-        hook.before(parameter(component), delta_parameter)
-        local effective_delta = delta_parameter.current
-        if component == self.objects.parameter_component
-            and component.owner == self.objects.actor
-            and type(effective_delta.Value) == "number"
-        then
-            component.hp_value = component.hp_value
-                + effective_delta.Value
-        end
-        if hook.after ~= nil then
-            hook.after(parameter(component), delta_parameter)
-        end
-        return delta_parameter.current, defender
+        return {
+            applicable = effective,
+            hp_after = self.objects.parameter_component.hp_value,
+            hp_before = hp_before,
+            hp_delta = self.objects.parameter_component.hp_value - hp_before,
+            override = override,
+            plus_hp = plus_hp,
+        }, defender
+    end
+
+    function state:invoke_non_collision_damage(options)
+        local damage = type(options) == "table" and options or {}
+        local plus_hp = damage.plus_hp or -240000
+        local hp_before = self.objects.parameter_component.hp_value
+        self.add_hp_invocations = self.add_hp_invocations + 1
+        self.objects.parameter_component.hp_value = hp_before + plus_hp
+        return {
+            applicable = "BYPASSED",
+            hp_after = self.objects.parameter_component.hp_value,
+            hp_before = hp_before,
+            hp_delta = plus_hp,
+            override = nil,
+            plus_hp = plus_hp,
+        }
     end
 
     function state:invoke_functional_damage(service, options)
@@ -585,7 +1335,18 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
 
     function state:finish_roll()
+        if self.current_roll_action ~= nil then
+            self.current_roll_action.ended = true
+            self.current_roll_action = nil
+        end
         self.roll_active = false
+    end
+
+    function state:detonate_grenade(bullet)
+        local projectile = bullet or self.spawned_bullets[1]
+        assert(projectile ~= nil, "mock grenade is unavailable")
+        self:invoke_hook(GRENADE_FUSE_PATH, "after", projectile)
+        projectile.valid = false
     end
 
     function state:find_delayed_by_delay(delay_ms)
@@ -601,7 +1362,10 @@ function IntegratedWeaponRuntimeMock.new(overrides)
 end
 
 IntegratedWeaponRuntimeMock.SHOT_PATH = SHOT_PATH
-IntegratedWeaponRuntimeMock.DAMAGE_PATH = DAMAGE_PATH
+IntegratedWeaponRuntimeMock.DAMAGE_PATH = APPLICABILITY_PATH
+IntegratedWeaponRuntimeMock.APPLICABILITY_PATH = APPLICABILITY_PATH
+IntegratedWeaponRuntimeMock.ADD_HP_PATH = ADD_HP_PATH
 IntegratedWeaponRuntimeMock.GRENADE_WEAPON_CLASS = GRENADE_WEAPON_CLASS
+IntegratedWeaponRuntimeMock.GRENADE_PROJECTILE_CLASS = GRENADE_PROJECTILE_CLASS
 
 return IntegratedWeaponRuntimeMock

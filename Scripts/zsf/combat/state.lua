@@ -46,6 +46,8 @@ function CombatState.new(root, logger)
         gameplay_mutation_count = 0,
         target_runtime_generation = nil,
         observer_scan_count = 0,
+        native_target_events_merged = 0,
+        native_target_events_validated = 0,
         last_cleared_reason = nil,
         last_cleared_target_address = nil,
         last_cleared_target_epoch = nil,

@@ -1,0 +1,54 @@
+{
+  "id": "zsf-20260816-workshop-overwrite-active-test-build",
+  "kind": "attempt",
+  "area": "helicopter.deployment",
+  "outcome": "pass",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-16T00:32:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Workshop package overwrote the active local helicopter test build",
+  "symptom": "The player suspected that the subscribed Workshop copy had replaced the mounted AI action Tick test build immediately before the latest game run.",
+  "attempt": "Compare the exact staged test package against both installed mod trees, active LogicMods and native PAKs, active PalSchema, Steam Workshop content and manifest state, the known published Release package, file timestamps, and the latest UE4SS startup log. After the player unsubscribed and the game was confirmed off, redeploy the exact staged test package with a full recoverable backup and rerun installed validation.",
+  "result": "Confirmed. At 00:27:27 the Workshop installer replaced eight effective NativeMods Lua files and the active LogicMods PAK with files exactly matching Release/ZoeSupportFire-0.5.0-Workshop. It also created 29 Lua and eight PalSchema timestamped backup files. The latest UE4SS log installed the old fishing and capture voice hooks, proving that run did not contain event-only voice or the mounted PalAIActionComponent lease. Unsubscription removed Workshop item 3774098973 from both its content directory and appworkshop manifest but did not restore the local test build. Exact redeployment restored all hashes, moved 37 stale backups into the deployment archive, and passed installed validation with one activation entry in each loader and zero game processes.",
+  "mechanism": "The Workshop installer resolves the same ZoeSupportFire PackageName into the live NativeMods, LogicMods, and PalSchema locations. It backs up existing files before copying the published package, so a subscribed copy can silently replace a newer local candidate. Steam unsubscription removes the downloaded Workshop source but does not reverse files already copied into Palworld's active mod directories.",
+  "lesson": "A live comparison is invalid unless the active Logic PAK and effective NativeMods Lua hashes are checked after the last Workshop or mod-manager action. Keep Workshop item 3774098973 unsubscribed during local A/B work and redeploy the staged candidate after any subscription, update, verification, or mod-manager reinstall.",
+  "retry_condition": "If a future game run restores fishing or capture voice hooks, changes active Logic hash 230C196D85C1FCBA48C96AE186B4FAA00082D8C9C73AF56412816ABEE59CF17E, or changes service hash FC1FB7EABC1B1E33D9ADCED88C6FF1B58441E83ADDA8FE61B8D44D45E8DC5D8A, inspect Workshop item 3774098973 and rerun exact deployment before accepting any performance result.",
+  "tags": ["zoe", "helicopter", "deployment", "steam-workshop", "overwrite", "active-pak", "lua", "palschema", "invalid-test", "exact-hash", "recovered", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/ModActor",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Release/ZoeSupportFire-0.5.0-Workshop",
+    "Build/MountedAIActionIsolationRelease-20260816-001018/ZoeSupportFire-0.5.0-Workshop",
+    "Tools/Deploy-HelicopterTestBuild.ps1",
+    "Tools/Test-HelicopterRelease.ps1",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Archive/runtime-backups/20260816-003123-2c65b59b-local-full-check-deploy"
+  ],
+  "log_events": [
+    "Workshop item 3774098973 installed at 2026-08-16 00:27:27 KST",
+    "active Logic hash D827E4C3E3505C9590CEA90823BEB2A0BB49897F1DC52F0A138ECC9790808538 matched published release",
+    "effective NativeMods service hash 43CB152C3991D7EFBA6ECE32429C8B3A072933584C1C688992A773B53E36AC4A matched published release",
+    "effective NativeMods runtime hash DB82951FD80F426F08BBBEB89CEEBD80DB0B3A76FE213DCB17790DC40425151B matched published release",
+    "effective NativeMods voice director hash 401725E0639AF70DFE3F070B23BBDEBA3518C88FECE54376AA99A05C0D81E504 matched published release",
+    "latest UE4SS log registered fishing and capture voice hooks",
+    "latest run excluded from mounted AI action Tick candidate results",
+    "Workshop content directory absent after unsubscribe",
+    "Workshop manifest references to item 3774098973 equal zero",
+    "29 stale Lua backups moved to recoverable deployment archive",
+    "eight stale PalSchema backups moved to recoverable deployment archive",
+    "restored active Logic hash 230C196D85C1FCBA48C96AE186B4FAA00082D8C9C73AF56412816ABEE59CF17E",
+    "restored service hash FC1FB7EABC1B1E33D9ADCED88C6FF1B58441E83ADDA8FE61B8D44D45E8DC5D8A",
+    "installed helicopter release validation passed",
+    "PalModSettings and UE4SS activation entries each exactly one",
+    "zero Palworld processes after recovery"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/record-zsf-20260816-helicopter-ai-action-tick-isolation.json"
+  ],
+  "supersedes": []
+}

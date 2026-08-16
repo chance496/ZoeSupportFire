@@ -1,68 +1,57 @@
 # Zoe Multi-Guided Missile Launcher assets
 
-This package is isolated under:
+Assets are stored under:
 
 `/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/`
 
-It does not replace the stock launcher assets.
+## Current runtime entry
 
-## Runtime class
+PalSchema item `ZoeMultiGuidedMissileLauncher_NPC` currently resolves to:
 
-`/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC.BP_ZoeMultiGuidedMissileLauncher_NPC_C`
+`/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC`
 
-## Asset chain
+The current asset chain is:
 
-- `Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC`
-- `Blueprints/BP_ZoeMultiGuidedMissileLauncher`
-- `Meshes/SK_ZoeMultiGuidedMissileLauncher`
-- `Materials/MI_ZoeMultiGuidedMissileLauncher`
-- `Textures/T_ZoeMultiGuidedMissileLauncher_B`
+`BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC`
+-> `BP_ZoeMultiGuidedMissileLauncher_NPC`
+-> stock `BP_MultiGuidedMissileLauncher_NPC`
+-> stock `BP_MultiGuidedMissileLauncher`
 
-Runtime inheritance is:
+After the real launcher is equipped, Lua requests one stock parent
+`OnPullTrigger` pulse at a time. A pulse is counted only when the matching
+`PalShooterComponent.OnShootBullet` boundary is observed. Confirmed shots are
+spaced by 0.5 seconds; a missing confirmation is retried after 0.45 seconds,
+with three retries per shot and a five-second whole-salvo deadline. The active
+launcher exposes `bSalvoActive_Zoe`, `SalvoRemaining_Zoe`,
+`SalvoShotsFired_Zoe`, `bSalvoAwaitingShot_Zoe`, and `bSalvoFailed_Zoe` as the
+read-back state. The rifle is restored only after four actual shots or an
+explicit bounded failure.
 
-`BP_ZoeMultiGuidedMissileLauncher_NPC`
-→ `BP_ZoeMultiGuidedMissileLauncher`
-→ `/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_MultiGuidedMissileLauncher_NPC`
+`BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.OnPullTrigger` contains exactly
+one parent call. Its `OnReloadStart` override does not call the parent, and the
+active child CDO is fixed to no required ammunition plus an infinite magazine,
+so the generated inventory-less NPC launcher cannot enter a reload montage.
 
-`EditorDummy/Pal/Content/Pal/Blueprint/Weapon/NPCWeapon/BP_MultiGuidedMissileLauncher_NPC.uasset`
-exists only so Unreal Editor can compile that parent reference. Never put the
-dummy asset in the mod PAK; the game must resolve the parent to its own stock
-Blueprint at runtime.
+`BP_ZoeMultiGuidedMissileProjectile` is a current-game clone of the stock NPC
+homing missile. It preserves the stock movement, targeting, and impact logic,
+but its `GetExplosionClass` result is redirected to the isolated
+`BP_ZoeWazaExplosion`. It is packaged with the launcher so `GetBulletClass`
+always resolves.
 
-`SK_ZoeMultiGuidedMissileLauncher` is cloned from the actual multi-guided
-launcher model, `SK_Weapon_RocketLauncher_003`; do not rebuild it from the
-unrelated `RocketLauncher_004` model or from primitive cube/cylinder parts.
-Only its Base Color is recolored to a hot-pink base with blue-black accents. The stock
-003 normal map, packed material map, skeleton, physics asset, projectile
-behavior, and NPC homing missile class are reused.
+## Editor and package layout
 
-The source Blueprint contains only its `WeaponMesh` SCS component. The old
-`LauncherBody` and four primitive barrel components were removed. Because the
-pink skeletal mesh is kept as a cooked clone, the packaging step uses
-`Tools/UAssetWriter set-skeletal-mesh` after Unreal cook to bind that cooked
-mesh to `WeaponMesh_GEN_VARIABLE`. This is a structural asset reference edit;
-it does not alter Blueprint bytecode.
+The launcher uses the one inherited stock skeletal-mesh component. That mesh
+is created by the cooked stock parent and is not exposed as a child component
+template in the modding kit. Before the generated launcher is passed to
+`ChangeWeapon`, Lua now hides it, preloads the Zoe material and base texture,
+applies slot 0, and verifies the exact material identity. It repeats the
+material apply/readback after `EquipWeapon` and reveals the actor only after
+that succeeds. This blocks the stock black material from becoming the first
+visible launcher frame.
 
-The active NPC Blueprint does not override `OnPullTrigger` or `ShootBullet`.
-It inherits the stock multi-guided launcher trigger path and the stock NPC
-homing missile class. PalSchema supplies `MagazineSize = 4`, and Zoe's existing
-NPC combat AI pulls the same equipped weapon until its magazine is empty.
-
-## Discarded crash path
-
-Do not add an empty `ShootBullet` override, call `ShootBullet` directly from a
-child, duplicate it in the same frame, or replace cooked Blueprint bytecode
-expressions in JSON. The empty override masks the stock projectile spawn, while
-the cooked-JSON replacement changed instruction sizes without recalculating
-jump offsets and caused an undefined-opcode crash.
-
-## Pak
-
-Build the asset package as `Paks/ZoeSupportFire.pak` and deploy it to
-`Pal/Content/Paks/LogicMods/ZoeSupportFire.pak`. `ModActor` remains the small
-LogicMod entry asset; it does not own the missile firing loop. The weapon
-Blueprint owns normal NPC launcher fire.
-
-PalSchema separately registers the custom item key
-`ZoeMultiGuidedMissileLauncher_NPC`, maps it to the custom NPC Blueprint, and
-sets its magazine size to 4. The stock `MissileLauncher_NPC` remains unchanged.
+`T_ZoeMultiGuidedMissileLauncher_B` is cooked with `NeverStream=true`, so its
+mips live in the package rather than arriving later through a separate
+`.ubulk` streaming payload. No custom launcher mesh, second weapon-mesh
+component, flat `M_ZoeMissilePink`, overlay, or Rig is packaged. The built
+asset package is `LogicMods/ZoeSupportFire.pak`; PalSchema supplies the custom
+item mapping and four-round item value.

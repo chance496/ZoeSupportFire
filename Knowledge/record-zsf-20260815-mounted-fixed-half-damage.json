@@ -1,0 +1,53 @@
+{
+  "id": "zsf-20260815-mounted-fixed-half-damage",
+  "kind": "attempt",
+  "area": "helicopter.damage",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-15T18:35:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.4.1",
+  "title": "Mounted Zoe uses deterministic 50 percent incoming damage without the on-foot dodge path",
+  "symptom": "After the earlier helicopter regressions were confirmed fixed, the player reported that mounted Zoe felt invincible.",
+  "attempt": "Preserve the verified Ride, UI, firing, dismount, resummon, target-override, missile, and dodge paths. Change only the mounted native DamageInfo multiplier from 30 percent to 50 percent, mirror 0.50 in the reflected fallback, and keep the mounted branch before the ordinary 50 percent chance dodge callback.",
+  "result": "Lua 5.4 syntax, all 25 standalone unit tests plus the base runtime suite, the current-game native signature check, Release DLL compilation, source release validation, Workshop packaging, local deployment, and installed release validation passed. LogicMods and Native PAK hashes are unchanged. Player confirmation that mounted hits visibly reduce Zoe HP is pending.",
+  "mechanism": "damage_entry_hook asks ZSF_NativeIsMountedHelicopterDamage before lua_should_reject. An exact mounted Zoe defender is processed by the deterministic mounted branch, which scales positive DamageInfo values to 50 percent with round-up and then calls the stock damage function. The ordinary 50 percent chance damage rejection, roll, and grenade branch is therefore not run while mounted. If the native bridge was unavailable when Ride was confirmed, AdditionalEnemyReceiveDamageRate = 0.50 is the sole fallback and the Lua native query returns false so the multipliers cannot stack.",
+  "lesson": "Mounted damage reduction and the on-foot dodge counter are separate contracts. Balance changes should edit the one mounted multiplier and its fallback together without changing collision, UI, Ride ownership, or the dodge policy. If HP still does not decrease, investigate whether Zoe is the live defender and whether her native collision receives the hit before changing the multiplier again.",
+  "retry_condition": "Have the player take several clear enemy hits while mounted and observe Zoe HP. If HP remains unchanged, capture the live defender and Zoe collision/damageable state; do not alter summon, marker, Shooter, weapon, or UI ownership. If HP decreases but the balance is wrong, adjust only the shared mounted percentage and fallback.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "mounted-damage",
+    "fifty-percent",
+    "native-bridge",
+    "dodge-bypass",
+    "0.4.1"
+  ],
+  "assets": [
+    "/Script/Pal.PalDamageReactionComponent",
+    "/Script/Pal.PalCharacterParameterComponent"
+  ],
+  "files": [
+    "NativeBridge/zoe_damage_bridge.cpp",
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Workshop/.workshop.json"
+  ],
+  "log_events": [
+    "service.lua sha256 43CB152C3991D7EFBA6ECE32429C8B3A072933584C1C688992A773B53E36AC4A",
+    "native DLL sha256 5AB8CDE7DF5480EB9ADE37851A3182E75E4C8FD5FEB59C99AE59CBBC39219972",
+    "LogicMods PAK sha256 89D6971338EA7F736248577082238EB20E50C842389216EC9AB5906674F96864",
+    "Native PAK sha256 6453B0D4B8136E62B354703FDE23D2EEDCE2D55ACCC3259388548F7CB85EE295",
+    "release zip sha256 E63D21B3400678C738A954B6A2B456BFCF62F5839DB9E7168F9E68132600224A",
+    "HELICOPTER_RELEASE PASS source_only=False",
+    "local deployment backup Archive/runtime-backups/20260815-183434-839fd015-local-full-check-deploy"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "NativeBridge/zoe_damage_bridge.cpp",
+    "player live observation 2026-08-15 KST"
+  ],
+  "supersedes": []
+}

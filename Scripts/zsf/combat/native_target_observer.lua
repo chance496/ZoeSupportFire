@@ -287,7 +287,7 @@ end
 function NativeTargetObserver:schedule_director()
     -- Native events wake a short weapon-transition tick. There is no idle
     -- party scan to preserve or replace.
-    return self.root:schedule_observation(0)
+    return self.root:schedule_service_observation(0)
 end
 
 function NativeTargetObserver:is_zoe_actor(actor)
@@ -416,6 +416,19 @@ function NativeTargetObserver:on_zoe_lifecycle(
             scheduled,
             { route = LIFECYCLE_BOUNDARY.route }
         )
+    end
+    if active.value == true
+        and type(self.root.schedule_voice_observation) == "function"
+    then
+        local voice = self.root:schedule_voice_observation(0)
+        if not voice.ok then
+            self.logger:result(
+                "WARN",
+                "zoe_lifecycle_voice_schedule_failed",
+                voice,
+                { route = LIFECYCLE_BOUNDARY.route }
+            )
+        end
     end
     return nil
 end
@@ -603,6 +616,9 @@ function NativeTargetObserver:on_native_target(
     then
         return nil
     end
+    if accepted.value.changed == false then
+        return nil
+    end
 
     -- Every boundary supplies the target chosen by vanilla AI.  The two
     -- search functions are post-hooks, while AttackForEnemy is a pre-hook.
@@ -746,6 +762,13 @@ function NativeTargetObserver:probe_current_action_target(context)
     then
         return accepted
     end
+    if accepted.value.changed == false then
+        return Result.ok(
+            false,
+            "native_target_event_merged",
+            "native_target_current_action_probe"
+        )
+    end
     local reserved = self.weapon_director:reserve_automatic_missile(context)
     if reserved.ok and reserved.value ~= false then
         self.logger:emit("INFO", "current_action_target_missile_reservation", {
@@ -765,10 +788,10 @@ function NativeTargetObserver:observe(context)
             "native_target_observe"
         )
     end
-    if type(context) == "table" and context.zoe_actor ~= nil then
+    if has_deployed_zoe(self.root, context) then
         self.context = context
         self.context_actor_generation = self.root.actor_generation
-    elseif self.context == nil then
+    else
         self.context = nil
         self.context_actor_generation = nil
     end

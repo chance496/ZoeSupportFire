@@ -18,6 +18,17 @@ local CUSTOM_MISSILE_CLASS_NAME =
     "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
 local CUSTOM_MISSILE_CLASS = CUSTOM_MISSILE_ASSET
     .. "." .. CUSTOM_MISSILE_CLASS_NAME
+local CUSTOM_MISSILE_MATERIAL_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Materials/MI_ZoeMultiGuidedMissileLauncher"
+local CUSTOM_MISSILE_MATERIAL_OBJECT = CUSTOM_MISSILE_MATERIAL_ASSET
+    .. ".MI_ZoeMultiGuidedMissileLauncher"
+local CUSTOM_MISSILE_TEXTURE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Textures/T_ZoeMultiGuidedMissileLauncher_B"
+local CUSTOM_MISSILE_TEXTURE_OBJECT = CUSTOM_MISSILE_TEXTURE_ASSET
+    .. ".T_ZoeMultiGuidedMissileLauncher_B"
+local SKELETAL_MESH_COMPONENT_CLASS = "/Script/Engine.SkeletalMeshComponent"
 
 WeaponPreparation.REQUESTS = {
     ASSAULT_RIFLE = {
@@ -27,7 +38,8 @@ WeaponPreparation.REQUESTS = {
         weapon_type = 3,
     },
     MISSILE_LAUNCHER = {
-        expected_class_fragment = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+        expected_class_fragment =
+            "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
         identity = "EPalWeaponType::MissileLauncher(14)",
         item_key = "ZoeMultiGuidedMissileLauncher_NPC",
         key = "MISSILE_LAUNCHER",
@@ -74,12 +86,22 @@ end
 
 function WeaponPreparation.new(root, ue, logger, options)
     local settings = options or {}
+    local weapon_state = WeaponState.new(root, logger)
+    root.weapon.missile_visual_asset_blocked = false
+    root.weapon.missile_visual_asset_failures =
+        root.weapon.missile_visual_asset_failures or 0
+    root.weapon.core_asset_blocked = false
+    root.weapon.core_asset_failures = root.weapon.core_asset_failures or 0
     return setmetatable({
         active = false,
         actor = nil,
         generator = nil,
         identity = WeaponIdentity.new(ue),
         last_component_signature = nil,
+        missile_visual_assets = nil,
+        missile_visual_asset_failure = nil,
+        core_asset_failure = nil,
+        missile_visual_ready_address = nil,
         last_weapon_signature = nil,
         logger = logger,
         policy = settings.policy
@@ -87,7 +109,7 @@ function WeaponPreparation.new(root, ue, logger, options)
         root = root,
         shooter = nil,
         shooter_class = nil,
-        state = WeaponState.new(root, logger),
+        state = weapon_state,
         ue = ue,
         weapon = nil,
     }, WeaponPreparation)
@@ -112,7 +134,205 @@ function WeaponPreparation:clear_cached_objects()
     self.shooter = nil
     self.weapon = nil
     self.last_component_signature = nil
+    self.missile_visual_ready_address = nil
     self.last_weapon_signature = nil
+end
+
+function WeaponPreparation:block_core_asset_service(path, operation, failure)
+    if self.core_asset_failure == nil then
+        self.core_asset_failure = {
+            operation = operation,
+            path = path,
+            reason = failure and (failure.code or failure.message)
+                or "CACHE_MISS",
+        }
+        self.missile_visual_asset_failure = self.core_asset_failure.reason
+        self.root.weapon.core_asset_blocked = true
+        self.root.weapon.core_asset_failures =
+            self.root.weapon.core_asset_failures + 1
+        self.root.weapon.missile_visual_asset_blocked = true
+        self.root.weapon.missile_visual_asset_failures =
+            self.root.weapon.missile_visual_asset_failures + 1
+        self.logger:emit("ERROR", "weapon_core_asset_service_blocked", {
+            operation = operation,
+            path = path,
+            reason = self.core_asset_failure.reason,
+            synchronous_retry = false,
+        })
+    end
+    return Result.err(
+        "WEAPON_CORE_ASSET_NOT_WARMED",
+        tostring(self.core_asset_failure.path),
+        operation,
+        { failure = self.core_asset_failure }
+    )
+end
+
+function WeaponPreparation:load_custom_missile_visual_assets()
+    local cached = self.missile_visual_assets
+    if type(cached) == "table"
+        and self.ue:is_valid(cached.material).ok
+        and self.ue:is_valid(cached.texture).ok
+        and self.ue:is_valid(cached.skeletal_mesh_component_class).ok
+    then
+        return Result.ok(
+            cached,
+            "custom_missile_visual_assets_cached",
+            "custom_missile_visual_assets"
+        )
+    end
+
+    if self.core_asset_failure ~= nil then
+        return self:block_core_asset_service(
+            CUSTOM_MISSILE_MATERIAL_OBJECT,
+            "custom_missile_visual_assets"
+        )
+    end
+
+    local material = self.ue:static_find(CUSTOM_MISSILE_MATERIAL_OBJECT)
+    local texture = self.ue:static_find(CUSTOM_MISSILE_TEXTURE_OBJECT)
+    local component_class = self.ue:static_find(SKELETAL_MESH_COMPONENT_CLASS)
+    local loaded = material.ok and texture.ok and component_class.ok
+
+    self.logger:emit(loaded and "INFO" or "ERROR", "custom_missile_visual_assets", {
+        component_class_found = component_class.ok,
+        material_found = material.ok,
+        material_object = CUSTOM_MISSILE_MATERIAL_OBJECT,
+        synchronous_load = false,
+        texture_found = texture.ok,
+        texture_object = CUSTOM_MISSILE_TEXTURE_OBJECT,
+    })
+    if not loaded then
+        return self:block_core_asset_service(
+            CUSTOM_MISSILE_MATERIAL_OBJECT,
+            "custom_missile_visual_assets",
+            not material.ok and material
+                or (not texture.ok and texture or component_class)
+        )
+    end
+
+    self.missile_visual_assets = {
+        material = material.value,
+        skeletal_mesh_component_class = component_class.value,
+        texture = texture.value,
+    }
+    return Result.ok(
+        self.missile_visual_assets,
+        "custom_missile_visual_assets_ready",
+        "custom_missile_visual_assets"
+    )
+end
+
+function WeaponPreparation:apply_custom_missile_material(reference, phase)
+    local assets = self:load_custom_missile_visual_assets()
+    if not assets.ok then
+        return assets
+    end
+    local mesh = self.ue:method_object(
+        reference.object,
+        "GetComponentByClass",
+        assets.value.skeletal_mesh_component_class
+    )
+    if not mesh.ok then
+        return Result.err(
+            "CUSTOM_MISSILE_MESH_UNAVAILABLE",
+            mesh.message or mesh.code,
+            "custom_missile_visual_apply"
+        )
+    end
+    local applied = self.ue:method(
+        mesh.value,
+        "SetMaterial",
+        nil,
+        0,
+        assets.value.material
+    )
+    if not applied.ok then
+        return Result.err(
+            "CUSTOM_MISSILE_MATERIAL_APPLY_FAILED",
+            applied.message or applied.code,
+            "custom_missile_visual_apply"
+        )
+    end
+    local observed = self.ue:method_object(mesh.value, "GetMaterial", 0)
+    local description = observed.ok
+        and self.ue:describe_object(observed.value) or nil
+    local exact_material = observed.ok
+        and type(description.full_name) == "string"
+        and description.full_name:find(
+            CUSTOM_MISSILE_MATERIAL_OBJECT,
+            1,
+            true
+        ) ~= nil
+    if not exact_material then
+        return Result.err(
+            "CUSTOM_MISSILE_MATERIAL_READBACK_MISMATCH",
+            description and description.full_name or observed.code,
+            "custom_missile_visual_apply"
+        )
+    end
+    return Result.ok({
+        material_full_name = description.full_name,
+        mesh = mesh.value,
+        phase = phase,
+    }, "custom_missile_material_applied", "custom_missile_visual_apply")
+end
+
+function WeaponPreparation:hide_and_prime_custom_missile(reference)
+    local hidden = self.ue:method(
+        reference.object,
+        "SetActorHiddenInGame",
+        nil,
+        true
+    )
+    if not hidden.ok then
+        return Result.err(
+            "CUSTOM_MISSILE_HIDE_FAILED",
+            hidden.message or hidden.code,
+            "custom_missile_visual_prime"
+        )
+    end
+    local applied = self:apply_custom_missile_material(reference, "PRE_EQUIP")
+    if not applied.ok then
+        return applied
+    end
+    return Result.ok(
+        applied.value,
+        "custom_missile_hidden_and_primed",
+        "custom_missile_visual_prime"
+    )
+end
+
+function WeaponPreparation:finalize_custom_missile_visual(reference)
+    local applied = self:apply_custom_missile_material(reference, "POST_EQUIP")
+    if not applied.ok then
+        return applied
+    end
+    local revealed = self.ue:method(
+        reference.object,
+        "SetActorHiddenInGame",
+        nil,
+        false
+    )
+    if not revealed.ok then
+        return Result.err(
+            "CUSTOM_MISSILE_REVEAL_FAILED",
+            revealed.message or revealed.code,
+            "custom_missile_visual_finalize"
+        )
+    end
+    self.missile_visual_ready_address = reference.address
+    self.logger:emit("INFO", "custom_missile_visual_ready", {
+        material_full_name = applied.value.material_full_name,
+        texture_object = CUSTOM_MISSILE_TEXTURE_OBJECT,
+        visibility_sequence = "HIDE>APPLY>CHANGE>EQUIP>REAPPLY>SHOW",
+        weapon_address = reference.address,
+    })
+    return Result.ok(
+        true,
+        "custom_missile_visual_ready",
+        "custom_missile_visual_finalize"
+    )
 end
 
 function WeaponPreparation:cancel(reason)
@@ -148,6 +368,10 @@ function WeaponPreparation:clear(reason)
     self.active = false
     local cancelled = self:cancel(reason or "clear")
     self.shooter_class = nil
+    self.core_asset_failure = nil
+    self.missile_visual_asset_failure = nil
+    self.root.weapon.core_asset_blocked = false
+    self.root.weapon.missile_visual_asset_blocked = false
     return cancelled
 end
 
@@ -718,16 +942,7 @@ function WeaponPreparation:request_generation(preexisting_address)
     end
 
     if requested_type == WeaponPreparation.REQUESTS.MISSILE_LAUNCHER.weapon_type then
-        local loaded = self.ue:load_blueprint_class(
-            CUSTOM_MISSILE_ASSET,
-            CUSTOM_MISSILE_CLASS_NAME
-        )
-        local found = loaded.ok and self.ue:static_find(CUSTOM_MISSILE_CLASS)
-            or Result.err(
-                "asset_load_failed",
-                CUSTOM_MISSILE_ASSET,
-                "custom_missile_blueprint_probe"
-            )
+        local found = self.ue:static_find(CUSTOM_MISSILE_CLASS)
         local description = found.ok
             and self.ue:describe_object(found.value) or nil
         self.logger:emit(found.ok and "INFO" or "ERROR", "custom_missile_blueprint_probe", {
@@ -735,13 +950,21 @@ function WeaponPreparation:request_generation(preexisting_address)
             class_found = found.ok,
             class_full_name = description and description.full_name or "none",
             class_path = CUSTOM_MISSILE_CLASS,
-            load_dispatched = loaded.ok,
-            load_route = "AssetRegistryHelpers.GetAsset",
-            load_result_code = loaded.code,
+            load_dispatched = false,
+            load_route = "WARMUP_CACHE_ONLY",
             probe_code = found.code,
         })
         if not found.ok then
-            return self.state:fail("CUSTOM_MISSILE_BLUEPRINT_UNAVAILABLE")
+            local blocked = self:block_core_asset_service(
+                CUSTOM_MISSILE_CLASS,
+                "custom_missile_blueprint_probe",
+                found
+            )
+            return self.state:fail(blocked.code)
+        end
+        local visuals = self:load_custom_missile_visual_assets()
+        if not visuals.ok then
+            return self.state:fail(visuals.code)
         end
         local static_item = self:validate_custom_static_item()
         if not static_item.ok then
@@ -812,6 +1035,19 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         return transitioned
     end
 
+    local custom_missile_visual = requested_type
+            == WeaponPreparation.REQUESTS.MISSILE_LAUNCHER.weapon_type
+        and self:hide_and_prime_custom_missile(reference) or nil
+    if custom_missile_visual ~= nil and not custom_missile_visual.ok then
+        self.logger:result(
+            "ERROR",
+            "custom_missile_visual_prime_failed",
+            custom_missile_visual,
+            { weapon_address = reference.address }
+        )
+        return self.state:fail(custom_missile_visual.code)
+    end
+
     weapon.readiness_path = readiness_path
     weapon.change_requests = weapon.change_requests + 1
     weapon.approved_weapon_mutation_count =
@@ -857,6 +1093,18 @@ function WeaponPreparation:request_equip(reference, readiness_path)
     })
     if not equipped.ok then
         return self.state:fail("WEAPON_EQUIP_DISPATCH_FAILED")
+    end
+    if custom_missile_visual ~= nil then
+        local finalized = self:finalize_custom_missile_visual(reference)
+        if not finalized.ok then
+            self.logger:result(
+                "ERROR",
+                "custom_missile_visual_finalize_failed",
+                finalized,
+                { weapon_address = reference.address }
+            )
+            return self.state:fail(finalized.code)
+        end
     end
     weapon.wait_samples = 0
     return self.state:transition(

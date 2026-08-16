@@ -4,6 +4,7 @@ local Runtime = {}
 
 Runtime.ROOT_NAME = "ZoeSupportFireRuntimeV1"
 Runtime.ABI_VERSION = 1
+Runtime.MAP_BRIDGE_NAME = "ZoeSupportFireMapLifecycleBridgeV1"
 
 local function registry_count(registry)
     if type(registry) == "table" and type(registry.count) == "function" then
@@ -19,9 +20,20 @@ local function new_root(generation, logger)
         actor_generation = 0,
         next_action_sequence = 0,
         active = true,
+        map_hooks_registered = false,
+        map_loading = false,
+        map_cleanup_complete = false,
+        map_resume_blocked = false,
+        map_transition_serial = 0,
+        map_post_events = 0,
+        map_pre_events = 0,
         teardown_complete = false,
         logger = logger,
         observation_context = nil,
+        party_recovery_attempts = 0,
+        party_scan_count = 0,
+        transition_tick_count = 0,
+        voice_tick_count = 0,
         capabilities = {},
         features = {
             aim_control_enabled = false,
@@ -38,6 +50,8 @@ local function new_root(generation, logger)
             reload_control_enabled = false,
             runtime_mode = "P1A_TARGET_OBSERVATION_ONLY",
             native_ai_suppression_enabled = false,
+            voice_enabled = false,
+            voice_event_only = false,
             weapon_control_enabled = false,
             weapon_equip_enabled = false,
             weapon_fire_enabled = false,
@@ -84,6 +98,25 @@ local function new_root(generation, logger)
         return token
     end
 
+    -- Actor-scoped work must survive transient combat-target replacement while
+    -- still becoming stale when the runtime or the deployed Zoe actor changes.
+    -- Keep this separate from make_token so ordinary combat callbacks retain
+    -- their target-epoch safety boundary.
+    function root:make_actor_token(action_id)
+        return {
+            runtime_generation = self.runtime_generation,
+            actor_generation = self.actor_generation,
+            action_id = action_id,
+        }
+    end
+
+    function root:make_runtime_token(action_id)
+        return {
+            runtime_generation = self.runtime_generation,
+            action_id = action_id,
+        }
+    end
+
     function root:validate_token(token)
         if self.active ~= true then
             return Result.err("runtime_inactive", "runtime is not active", "validate_token")
@@ -94,7 +127,9 @@ local function new_root(generation, logger)
         if token.runtime_generation ~= self.runtime_generation then
             return Result.err("stale_runtime_generation", "runtime generation differs", "validate_token")
         end
-        if token.actor_generation ~= self.actor_generation then
+        if token.actor_generation ~= nil
+            and token.actor_generation ~= self.actor_generation
+        then
             return Result.err("stale_actor_generation", "actor generation differs", "validate_token")
         end
         if type(token.action_id) ~= "number" then
@@ -124,6 +159,10 @@ local function new_root(generation, logger)
 
     function root:configure_features(settings, preparation_policy)
         local options = settings or {}
+        local helicopter_enabled = options.helicopter_enabled == true
+        local voice_enabled = options.voice_enabled == true
+        local voice_event_only = voice_enabled
+            and options.voice_event_only == true
         local preparation_enabled = options.weapon_preparation_enabled
         if preparation_enabled == nil then
             preparation_enabled = true
@@ -135,8 +174,13 @@ local function new_root(generation, logger)
         end
         director_enabled = director_enabled == true
             and preparation_enabled == true
+        local dodge_enabled = options.dodge_counter_enabled
+        if dodge_enabled == nil then
+            dodge_enabled = director_enabled
+        end
 
-        self.features.gameplay_enabled = preparation_enabled
+        self.features.gameplay_enabled = helicopter_enabled
+            or preparation_enabled or dodge_enabled == true
         self.features.gameplay_scope = director_enabled
             and "P2_AUTOMATIC_ASSAULT_MISSILE"
             or (preparation_enabled
@@ -147,11 +191,20 @@ local function new_root(generation, logger)
                 and "P1B_WEAPON_PREPARATION_ONLY"
                 or "P1A_TARGET_OBSERVATION_ONLY")
         self.features.combat_control_enabled = director_enabled
-        self.features.firing_enabled = director_enabled
+        self.features.combat_observation_enabled = true
+        self.features.firing_enabled = director_enabled or helicopter_enabled
+        self.features.helicopter_enabled = helicopter_enabled
+        self.features.mounting_enabled = helicopter_enabled
+        self.features.movement_control_enabled = helicopter_enabled
+        self.features.voice_enabled = voice_enabled
+        self.features.voice_event_only = voice_event_only
         self.features.weapon_control_enabled = director_enabled
         self.features.weapon_director_enabled = director_enabled
+        -- The helicopter uses the same confirmed OnShootBullet boundary as
+        -- the combat director for its independent 10% rocket roll.
         self.features.weapon_action_enabled = director_enabled
-        self.features.dodge_counter_enabled = director_enabled
+            or helicopter_enabled
+        self.features.dodge_counter_enabled = dodge_enabled == true
         self.features.weapon_equip_enabled = preparation_enabled
         self.features.weapon_generation_enabled = preparation_enabled
         self.features.weapon_fire_enabled = director_enabled
@@ -169,14 +222,20 @@ local function new_root(generation, logger)
             and preparation_policy or "DISABLED"
         return Result.ok({
             director_enabled = director_enabled,
+            dodge_enabled = dodge_enabled == true,
+            helicopter_enabled = helicopter_enabled,
             preparation_enabled = preparation_enabled,
+            voice_enabled = voice_enabled,
+            voice_event_only = voice_event_only,
         }, "features_configured", "runtime_features")
     end
 
     function root:bind(services)
         local bound = services or {}
         self.actions = bound.actions
+        self.asset_warmup_service = bound.asset_warmup
         self.hooks = bound.hooks
+        self.helicopter_service = bound.helicopter
         self.observer = bound.observer
         self.combat_observer = bound.combat_observer
         self.native_target_observer = bound.native_target_observer
@@ -184,114 +243,266 @@ local function new_root(generation, logger)
         self.weapon_director_service = bound.weapon_director
         self.weapon_action_service = bound.weapon_action
         self.dodge_counter_service = bound.dodge_counter
+        self.voice_director_service = bound.voice_director
         self.combat_action_interval_ms =
             bound.combat_action_interval_ms or 100
         self.target_probe_interval_ms =
-            bound.target_probe_interval_ms or 1000
+            bound.target_probe_interval_ms or 5000
+        self.party_recovery_interval_ms =
+            bound.party_recovery_interval_ms or 500
+        self.party_recovery_limit = bound.party_recovery_limit or 10
+        self.voice_interval_ms = bound.voice_interval_ms or 1000
         self.observation_key = bound.observation_key or "zoe_party_observer"
+        self.transition_key = bound.transition_key
+            or "zoe_combat_transition"
+        self.voice_key = bound.voice_key or "zoe_voice_observer"
         return Result.ok(true, "services_bound", "runtime_bind")
     end
 
     function root:start_services()
-        local results = { self.combat_observer:start() }
-        if self.features.weapon_director_enabled == true
-            and self.native_target_observer ~= nil
-        then
-            results[#results + 1] = self.native_target_observer:start()
-        end
-        if self.features.weapon_preparation_enabled == true then
-            results[#results + 1] = self.weapon_preparation:start()
-        end
-        if self.features.dodge_counter_enabled == true then
-            results[#results + 1] = self.dodge_counter_service:start()
-        end
-        if self.features.weapon_action_enabled == true then
-            results[#results + 1] = self.weapon_action_service:start()
-        end
-        if self.features.weapon_director_enabled == true then
-            results[#results + 1] = self.weapon_director_service:start()
+        local entries = {
+            {
+                name = "helicopter",
+                enabled = self.features.helicopter_enabled == true,
+                service = self.helicopter_service,
+                stop = "clear",
+            },
+            {
+                name = "asset_warmup",
+                enabled = self.asset_warmup_service ~= nil,
+                service = self.asset_warmup_service,
+                stop = "clear",
+            },
+            {
+                name = "combat_observer",
+                enabled = self.features.combat_observation_enabled == true,
+                service = self.combat_observer,
+                stop = "clear",
+            },
+            {
+                name = "native_target_observer",
+                enabled = self.features.weapon_director_enabled == true,
+                service = self.native_target_observer,
+                stop = "clear",
+            },
+            {
+                name = "weapon_preparation",
+                enabled = self.features.weapon_preparation_enabled == true,
+                service = self.weapon_preparation,
+                stop = "clear",
+            },
+            {
+                name = "dodge_counter",
+                enabled = self.features.dodge_counter_enabled == true,
+                service = self.dodge_counter_service,
+                stop = "clear",
+            },
+            {
+                name = "weapon_action",
+                enabled = self.features.weapon_action_enabled == true,
+                service = self.weapon_action_service,
+                stop = "clear",
+            },
+            {
+                name = "weapon_director",
+                enabled = self.features.weapon_director_enabled == true,
+                service = self.weapon_director_service,
+                stop = "clear",
+            },
+            {
+                name = "voice_director",
+                enabled = self.features.voice_enabled == true,
+                service = self.voice_director_service,
+                stop = "clear",
+            },
+        }
+        local results = {}
+        local started = {}
+        for _, entry in ipairs(entries) do
+            if entry.enabled and entry.service ~= nil then
+                local dispatched, result = pcall(function()
+                    return entry.service:start()
+                end)
+                if not dispatched then
+                    result = Result.err(
+                        "service_start_dispatch_failed",
+                        result,
+                        "runtime_start_services",
+                        { service = entry.name }
+                    )
+                end
+                results[#results + 1] = result
+                if type(result) ~= "table" or result.ok ~= true then
+                    local rollback = {}
+                    local current_stopped, current_stop_result = pcall(
+                        function()
+                            return entry.service[entry.stop](
+                                entry.service,
+                                "startup_rollback"
+                            )
+                        end
+                    )
+                    rollback[#rollback + 1] = current_stopped
+                            and current_stop_result
+                        or Result.err(
+                            "service_rollback_dispatch_failed",
+                            current_stop_result,
+                            "runtime_start_services",
+                            { service = entry.name }
+                        )
+                    for index = #started, 1, -1 do
+                        local prior = started[index]
+                        local stopped, stop_result = pcall(function()
+                            return prior.service[prior.stop](
+                                prior.service,
+                                "startup_rollback"
+                            )
+                        end)
+                        rollback[#rollback + 1] = stopped and stop_result
+                            or Result.err(
+                                "service_rollback_dispatch_failed",
+                                stop_result,
+                                "runtime_start_services",
+                                { service = prior.name }
+                            )
+                    end
+                    local rollback_result = Result.combine(
+                        "runtime_start_services_rollback",
+                        rollback
+                    )
+                    return Result.err(
+                        "runtime_service_start_failed",
+                        entry.name,
+                        "runtime_start_services",
+                        { cause = result, rollback = rollback_result }
+                    )
+                end
+                if result.value ~= false then
+                    started[#started + 1] = entry
+                end
+            end
         end
         return Result.combine("runtime_start_services", results)
     end
 
-    function root:observe_tick(token)
-        local context = self.observation_context
-        local scan_result = nil
-        if type(context) == "table" and context.zoe_actor ~= nil then
-            scan_result = Result.ok(
-                context,
-                "cached_zoe_context",
-                "observer_tick"
-            )
-        else
-            scan_result = self.observer:scan()
-            if type(scan_result.value) == "table"
-                and scan_result.value.zoe_actor ~= nil
-            then
-                context = scan_result.value
-                self.observation_context = context
-            end
+    function root:is_helicopter_session_active()
+        local state = type(self.helicopter_service) == "table"
+            and self.helicopter_service.state or nil
+        if type(state) ~= "string" and type(self.helicopter) == "table" then
+            state = self.helicopter.state
         end
-        if not scan_result.ok then
-            self.logger:result("ERROR", "zoe_observation_failed", scan_result)
+        return type(state) == "string" and state ~= "ABSENT"
+    end
+
+    -- A summon may begin while Zoe is already finishing the authored
+    -- four-rocket action. During APPROACHING only, keep that existing weapon
+    -- transaction alive until it hands the exact assault rifle back. This is
+    -- deliberately narrower than resuming the ordinary weapon director: an
+    -- idle/evaluating Zoe cannot reserve a new missile while the helicopter
+    -- is inbound.
+    function root:is_helicopter_weapon_handoff_active()
+        local state = type(self.helicopter_service) == "table"
+            and self.helicopter_service.state or nil
+        if type(state) ~= "string" and type(self.helicopter) == "table" then
+            state = self.helicopter.state
         end
-        local callback_token = token
-        if type(token) == "table"
-            and token.actor_generation ~= self.actor_generation
-        then
-            callback_token = self:make_token(self:next_action_id())
-            if self.features.weapon_director_enabled == true then
-                self.weapon_director_service:decorate_callback_token(
-                    callback_token
-                )
-            elseif self.features.weapon_preparation_enabled == true then
-                self.weapon_preparation:decorate_callback_token(callback_token)
-            end
-        end
-        local native_target_result = Result.ok(
-            false,
-            "native_target_observer_disabled",
-            "observer_tick"
-        )
-        if self.features.weapon_director_enabled == true
-            and self.native_target_observer ~= nil
-        then
-            native_target_result = self.native_target_observer:observe(context)
-            if not native_target_result.ok then
-                self.logger:result(
-                    "ERROR",
-                    "native_target_observer_tick_failed",
-                    native_target_result
-                )
-            end
-        end
-        local combat_result = self.combat_observer:observe(
-            context,
-            callback_token
-        )
-        if not combat_result.ok then
-            self.logger:result(
-                "ERROR",
-                "combat_observer_tick_failed",
-                combat_result
-            )
+        if state ~= "APPROACHING" then
+            return false
         end
 
+        local director = self.weapon_director
+        if type(director) ~= "table" then
+            return false
+        end
+        local requested = director.requested_weapon
+        local exact_request_active = director.action_id ~= nil
+            and (requested == "MISSILE_LAUNCHER"
+                or requested == "ASSAULT_RIFLE")
+        return exact_request_active
+            or director.state == "MISSILE_LAUNCHER_READY"
+    end
+
+    function root:is_transition_active()
+        if self:is_helicopter_session_active()
+            and not self:is_helicopter_weapon_handoff_active()
+        then
+            return false
+        end
+        local director = self.weapon_director
+        local weapon_action = self.weapon_action
+        local weapon = self.weapon
+        local native_salvo = self.weapon_director_service
+            and self.weapon_director_service.native_salvo or nil
+        local missile_terminal = type(native_salvo) ~= "table"
+            or native_salvo.completed == true
+            or native_salvo.failed == true
+        return (type(director) == "table"
+                and (director.action_id ~= nil
+                    or (director.state == "MISSILE_LAUNCHER_READY"
+                        and missile_terminal)))
+            or (type(weapon_action) == "table"
+                and weapon_action.owner_count == 1)
+            or (type(weapon) == "table"
+                and weapon.weapon_action_id ~= nil
+                and weapon.state ~= "READY"
+                and weapon.state ~= "FAILED")
+    end
+
+    function root:is_zoe_deployed(context)
+        return self.zoe.state == "PARTY_ZOE_DEPLOYED"
+            and self.zoe.deployment_active == true
+            and type(context) == "table"
+            and context.zoe_actor ~= nil
+    end
+
+    function root:is_zoe_voice_available(context)
+        if self:is_zoe_deployed(context) then
+            return true
+        end
+        local state = type(self.helicopter_service) == "table"
+            and self.helicopter_service.state or nil
+        if type(state) ~= "string" and type(self.helicopter) == "table" then
+            state = self.helicopter.state
+        end
+        -- Native Ride removes Zoe from the holder's active slot. Keep the voice
+        -- observer alive across that stock transition and its return cleanup.
+        return state == "BOARDING" or state == "MOUNTED" or state == "RETURNING"
+    end
+
+    -- Service callbacks get their owner token at execution time. This keeps a
+    -- coalesced wake valid when a same-frame native target event changes the
+    -- director action after the delayed callback was registered.
+    function root:observe_weapon_service(context, stage)
+        if self:is_helicopter_session_active()
+            and not self:is_helicopter_weapon_handoff_active()
+        then
+            return Result.ok(
+                false,
+                "weapon_service_suspended_for_helicopter",
+                stage or "weapon_service"
+            )
+        end
+        if self.asset_warmup_service ~= nil
+            and type(self.asset_warmup) == "table"
+            and self.asset_warmup.core_ready ~= true
+            and self.asset_warmup.warmup_failed ~= true
+        then
+            return Result.ok(
+                false,
+                "core_assets_warming",
+                stage or "weapon_service"
+            )
+        end
+        local callback_token = self:make_actor_token(self:next_action_id())
         local weapon_result = Result.ok(
             false,
             "weapon_preparation_disabled",
-            "observer_tick"
+            stage or "weapon_service"
         )
-        if self.features.weapon_director_enabled == true
-            and self.dodge_counter
-            and self.dodge_counter.owner_count == 1
-        then
-            weapon_result = Result.ok(
-                false,
-                "dodge_counter_owns_movement",
-                "observer_tick"
+        if self.features.weapon_director_enabled == true then
+            self.weapon_director_service:decorate_callback_token(
+                callback_token
             )
-        elseif self.features.weapon_director_enabled == true then
             local current =
                 self.weapon_director_service:validate_callback_token(
                     callback_token
@@ -299,18 +510,14 @@ local function new_root(generation, logger)
             if current.ok then
                 weapon_result = self.weapon_director_service:observe(context)
             else
-                self.logger:result(
-                    "DEBUG",
-                    "weapon_director_callback_noop",
-                    current
-                )
                 weapon_result = Result.ok(
                     false,
                     "stale_director_callback_noop",
-                    "observer_tick"
+                    stage or "weapon_service"
                 )
             end
         elseif self.features.weapon_preparation_enabled == true then
+            self.weapon_preparation:decorate_callback_token(callback_token)
             local current = self.weapon_preparation:validate_callback_token(
                 callback_token
             )
@@ -321,69 +528,305 @@ local function new_root(generation, logger)
             end
         end
         if not weapon_result.ok then
-            self.logger:result("ERROR", "weapon_tick_failed", weapon_result)
+            self.logger:result("ERROR", "weapon_tick_failed", weapon_result, {
+                stage = stage or "weapon_service",
+            })
         end
+        return weapon_result
+    end
 
-        local schedule_result = Result.ok(false, "observer_idle",
-            "observer_reschedule")
-        local director = self.weapon_director
-        local weapon_action = self.weapon_action
-        local weapon = self.weapon
-        local transition_active = type(director) == "table"
-            and (director.action_id ~= nil
-                or director.state == "MISSILE_LAUNCHER_READY")
-        transition_active = transition_active
-            or (type(weapon_action) == "table"
-                and weapon_action.owner_count == 1)
-            or (type(weapon) == "table"
-                and weapon.weapon_action_id ~= nil
-                and weapon.state ~= "READY"
-                and weapon.state ~= "FAILED")
-        local zoe_deployed = self.zoe.state == "PARTY_ZOE_DEPLOYED"
-            and self.zoe.deployment_active == true
-            and type(context) == "table"
-            and context.zoe_actor ~= nil
-        if self.active == true and weapon_result.ok and transition_active then
-            schedule_result = self:schedule_observation(
-                self.combat_action_interval_ms
-            )
-        elseif self.active == true and zoe_deployed then
-            schedule_result = self:schedule_observation(
-                self.target_probe_interval_ms
+    function root:observe_voice_service(context, stage)
+        if self.features.voice_enabled ~= true
+            or self.voice_director_service == nil
+        then
+            return Result.ok(
+                false,
+                "voice_director_disabled",
+                stage or "voice_service"
             )
         end
-        if not schedule_result.ok then
+        local voice_result = self.voice_director_service:observe(context)
+        if not voice_result.ok then
             self.logger:result(
                 "ERROR",
-                "observer_reschedule_failed",
-                schedule_result
+                "voice_director_tick_failed",
+                voice_result,
+                { stage = stage or "voice_service" }
             )
+        end
+        return voice_result
+    end
+
+    -- The 100 ms loop is intentionally narrow: it only advances cached weapon
+    -- state. It never scans party slots, re-probes targets, or touches voice.
+    function root:observe_transition_tick(_token)
+        self.transition_tick_count = self.transition_tick_count + 1
+        local weapon_result = self:observe_weapon_service(
+            self.observation_context,
+            "transition_tick"
+        )
+        local scheduled = Result.ok(
+            false,
+            "transition_idle",
+            "transition_reschedule"
+        )
+        if self.active == true and weapon_result.ok
+            and self:is_transition_active()
+        then
+            scheduled = self:schedule_service_observation(
+                self.combat_action_interval_ms
+            )
+        end
+        return Result.combine("transition_tick", {
+            weapon_result,
+            scheduled,
+        })
+    end
+
+    function root:schedule_service_observation(delay_ms)
+        if self.active ~= true or self.map_loading == true then
+            return Result.err(
+                self.map_loading == true
+                    and "map_loading" or "runtime_inactive",
+                "cannot schedule during an inactive or loading world",
+                "schedule_service_observation"
+            )
+        end
+        local token = self:make_actor_token(self:next_action_id())
+        return self.actions:schedule_unique(
+            self.transition_key,
+            delay_ms,
+            token,
+            function()
+                return self:observe_transition_tick(token)
+            end
+        )
+    end
+
+    function root:observe_voice_tick(_token)
+        self.voice_tick_count = self.voice_tick_count + 1
+        local context = self.observation_context
+        local voice_result = self:observe_voice_service(
+            context,
+            "voice_tick"
+        )
+        local scheduled = Result.ok(
+            false,
+            "voice_idle",
+            "voice_reschedule"
+        )
+        if self.active == true
+            and self.features.voice_event_only ~= true
+            and self:is_zoe_voice_available(context)
+        then
+            scheduled = self:schedule_voice_observation(
+                self.voice_interval_ms
+            )
+        end
+        return Result.combine("voice_tick", { voice_result, scheduled })
+    end
+
+    function root:schedule_voice_observation(delay_ms, exact_event)
+        if self.active ~= true or self.map_loading == true then
+            return Result.err(
+                self.map_loading == true
+                    and "map_loading" or "runtime_inactive",
+                "cannot schedule during an inactive or loading world",
+                "schedule_voice_observation"
+            )
+        end
+        if self.features.voice_enabled ~= true then
+            return Result.ok(
+                false,
+                "voice_director_disabled",
+                "schedule_voice_observation"
+            )
+        end
+        if self.features.voice_event_only == true and exact_event ~= true then
+            return Result.ok(
+                false,
+                "voice_event_only_idle",
+                "schedule_voice_observation"
+            )
+        end
+        local token = self:make_actor_token(self:next_action_id())
+        return self.actions:schedule_unique(
+            self.voice_key,
+            delay_ms,
+            token,
+            function()
+                return self:observe_voice_tick(token)
+            end
+        )
+    end
+
+    -- The full observer is now a recovery/watchdog service. Native lifecycle
+    -- events update observation_context immediately; this scan only repairs a
+    -- missed event and runs at 0.2 Hz after the initial bounded recovery.
+    function root:observe_tick(_token)
+        -- Native Ride temporarily removes Zoe from the holder's ordinary
+        -- deployed slot. Scanning that transient party state cannot repair the
+        -- mounted session and can repeatedly fall back to the 500 ms recovery
+        -- cadence. The helicopter service has its own mounted driver, so keep
+        -- the cached context and defer this reflection-heavy watchdog instead.
+        local helicopter = self.helicopter_service
+        if type(helicopter) == "table"
+            and helicopter.state == "MOUNTED"
+        then
+            return self:schedule_observation(self.target_probe_interval_ms)
+        end
+
+        self.party_scan_count = self.party_scan_count + 1
+        local scan_result = self.observer:scan()
+        local warmup_context = type(scan_result.value) == "table"
+            and scan_result.value or self.observation_context
+        local warmup_result = Result.ok(
+            false,
+            "asset_warmup_disabled",
+            "watchdog_tick"
+        )
+        if self.asset_warmup_service ~= nil then
+            warmup_result = self.asset_warmup_service:observe(warmup_context)
+        end
+        local context = self.observation_context
+        if type(scan_result.value) == "table"
+            and scan_result.value.zoe_actor ~= nil
+        then
+            context = scan_result.value
+            self.observation_context = context
+            self.party_recovery_attempts = 0
+        elseif scan_result.ok then
+            context = nil
+            self.observation_context = nil
+            self.party_recovery_attempts = self.party_recovery_attempts + 1
+        else
+            self.party_recovery_attempts = self.party_recovery_attempts + 1
+            self.logger:result("ERROR", "zoe_observation_failed", scan_result)
+        end
+
+        local callback_token = self:make_token(self:next_action_id())
+        local helicopter_result = Result.ok(
+            false,
+            "helicopter_disabled",
+            "watchdog_tick"
+        )
+        if self.features.helicopter_enabled == true
+            and self.helicopter_service ~= nil
+        then
+            helicopter_result = self.helicopter_service:observe(context)
+        end
+        local native_target_result = Result.ok(
+            false,
+            "native_target_observer_disabled",
+            "watchdog_tick"
+        )
+        if self.features.weapon_director_enabled == true
+            and self.native_target_observer ~= nil
+        then
+            native_target_result = self.native_target_observer:observe(context)
+        end
+
+        local combat_result = Result.ok(
+            false,
+            "combat_observer_disabled",
+            "watchdog_tick"
+        )
+        if self.features.combat_observation_enabled == true then
+            combat_result = self.combat_observer:observe(
+                context,
+                callback_token
+            )
+        end
+        if not combat_result.ok then
+            self.logger:result(
+                "ERROR",
+                "combat_observer_tick_failed",
+                combat_result
+            )
+        end
+
+        local weapon_result = self:observe_weapon_service(
+            context,
+            "watchdog_tick"
+        )
+        local voice_result = Result.ok(
+            false,
+            "voice_event_only_idle",
+            "watchdog_tick"
+        )
+        if self.features.voice_event_only ~= true then
+            voice_result = self:observe_voice_service(
+                context,
+                "watchdog_tick"
+            )
+        end
+
+        local transition_schedule = Result.ok(
+            false,
+            "transition_idle",
+            "watchdog_tick"
+        )
+        if self.active == true and weapon_result.ok
+            and self:is_transition_active()
+        then
+            transition_schedule = self:schedule_service_observation(
+                self.combat_action_interval_ms
+            )
+        end
+        local voice_schedule = Result.ok(
+            false,
+            "voice_idle",
+            "watchdog_tick"
+        )
+        if self.active == true
+            and self.features.voice_event_only ~= true
+            and self:is_zoe_voice_available(context)
+        then
+            voice_schedule = self:schedule_voice_observation(
+                self.voice_interval_ms
+            )
+        end
+
+        local next_delay = self.target_probe_interval_ms
+        if self.zoe.deployment_baseline_committed ~= true
+            or (self.party_recovery_attempts < self.party_recovery_limit
+                and context == nil)
+        then
+            next_delay = self.party_recovery_interval_ms
+        end
+        local watchdog_schedule = Result.ok(
+            false,
+            "watchdog_idle",
+            "watchdog_reschedule"
+        )
+        if self.active == true then
+            watchdog_schedule = self:schedule_observation(next_delay)
         end
         return Result.combine("observer_tick", {
             scan_result,
+            warmup_result,
+            helicopter_result,
             native_target_result,
             combat_result,
             weapon_result,
-            schedule_result,
+            voice_result,
+            transition_schedule,
+            voice_schedule,
+            watchdog_schedule,
         })
     end
 
     function root:schedule_observation(delay_ms)
-        if self.active ~= true then
+        if self.active ~= true or self.map_loading == true then
             return Result.err(
-                "runtime_inactive",
-                "cannot schedule",
+                self.map_loading == true
+                    and "map_loading" or "runtime_inactive",
+                "cannot schedule during an inactive or loading world",
                 "schedule_observation"
             )
         end
-        local action_id = self:next_action_id()
-        local token = self:make_token(action_id)
-        if self.features.weapon_director_enabled == true then
-            self.weapon_director_service:decorate_callback_token(token)
-        elseif self.features.weapon_preparation_enabled == true then
-            self.weapon_preparation:decorate_callback_token(token)
-        end
-        return self.actions:schedule(
+        local token = self:make_actor_token(self:next_action_id())
+        return self.actions:schedule_unique(
             self.observation_key,
             delay_ms,
             token,
@@ -393,46 +836,263 @@ local function new_root(generation, logger)
         )
     end
 
-    function root:reset(reason)
-        if self.active ~= true then
-            return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
-        end
+    function root:clear_world_services(reason)
         local results = {}
-        if self.dodge_counter_service then
-            results[#results + 1] = self.dodge_counter_service:clear("reset")
+        if self.helicopter_service then
+            results[#results + 1] = self.helicopter_service:clear(
+                reason or "world_clear"
+            )
         end
-        results[#results + 1] = self.actions:clear("reset")
+        if self.voice_director_service then
+            results[#results + 1] = self.voice_director_service:clear(
+                reason or "world_clear"
+            )
+        end
+        if self.dodge_counter_service then
+            results[#results + 1] = self.dodge_counter_service:clear(
+                reason or "world_clear"
+            )
+        end
+        if self.asset_warmup_service then
+            results[#results + 1] = self.asset_warmup_service:clear(
+                reason or "world_clear"
+            )
+        end
+        results[#results + 1] = self.actions:clear(reason or "world_clear")
         if self.native_target_observer then
             results[#results + 1] =
-                self.native_target_observer:clear("reset")
+                self.native_target_observer:clear(reason or "world_clear")
         end
         if self.weapon_director_service then
             results[#results + 1] =
-                self.weapon_director_service:clear("reset")
+                self.weapon_director_service:clear(reason or "world_clear")
         end
         if self.weapon_action_service then
-            results[#results + 1] = self.weapon_action_service:clear("reset")
+            results[#results + 1] = self.weapon_action_service:suspend(
+                reason or "world_clear"
+            )
         end
         if self.weapon_preparation then
-            results[#results + 1] = self.weapon_preparation:clear("reset")
+            results[#results + 1] = self.weapon_preparation:clear(
+                reason or "world_clear"
+            )
         end
-        results[#results + 1] = self.combat_observer:clear("reset")
-        results[#results + 1] = self.observer:clear("reset")
+        results[#results + 1] = self.combat_observer:clear(
+            reason or "world_clear"
+        )
+        results[#results + 1] = self.observer:clear(
+            reason or "world_clear"
+        )
         self.observation_context = nil
         self:advance_actor_generation()
         self.observer.state = "WAITING_FOR_WORLD"
         self.zoe.state = "WAITING_FOR_WORLD"
-        results[#results + 1] = self:start_services()
-        if self.capabilities.mandatory_ready == true then
-            results[#results + 1] = self:schedule_observation(0)
+        return Result.combine("runtime_world_clear", results)
+    end
+
+    function root:resume_world_services(reason)
+        local started = self:start_services()
+        if not started.ok then
+            self.logger:result(
+                "ERROR",
+                "runtime_world_resume_start_failed",
+                started,
+                { reason = reason or "unspecified" }
+            )
+            return started
         end
-        local combined = Result.combine("runtime_reset", results)
+        local results = { started }
+        if self.capabilities.mandatory_ready == true then
+            local scheduled = self:schedule_observation(0)
+            results[#results + 1] = scheduled
+            if not scheduled.ok then
+                results[#results + 1] = self:clear_world_services(
+                    "resume_schedule_failed"
+                )
+            end
+        end
+        local combined = Result.combine("runtime_world_resume", results)
+        self.logger:result(
+            combined.ok and "INFO" or "ERROR",
+            "runtime_world_resumed",
+            combined,
+            { reason = reason or "unspecified" }
+        )
+        return combined
+    end
+
+    function root:reset(reason)
+        if self.active ~= true then
+            return Result.err("runtime_inactive", "cannot reset", "runtime_reset")
+        end
+        local cleared = self:clear_world_services(reason or "reset")
+        local resumed = cleared.ok
+            and self:resume_world_services(reason or "reset")
+            or Result.err(
+                "runtime_reset_clear_failed",
+                "world services were not restarted",
+                "runtime_reset"
+            )
+        local combined = Result.combine("runtime_reset", {
+            cleared,
+            resumed,
+        })
         self.logger:result(
             combined.ok and "INFO" or "ERROR",
             "runtime_reset",
             combined,
             { reason = reason or "unspecified" }
         )
+        return combined
+    end
+
+    -- UE4SS's load-map pre-hook fires while old-world UObjects are still
+    -- valid. Clear every timer and cached UObject at that boundary; waiting
+    -- for the 5 s watchdog after the player is destroyed can make even
+    -- UObject:IsValid dereference freed memory in native code.
+    function root:on_load_map_pre()
+        if self.active ~= true or self.map_loading == true then
+            return Result.ok(false, "map_pre_noop", "runtime_map_pre")
+        end
+        self.map_loading = true
+        self.map_resume_blocked = false
+        self.map_cleanup_complete = false
+        self.map_transition_serial = self.map_transition_serial + 1
+        self.map_pre_events = self.map_pre_events + 1
+        local cleared = self:clear_world_services("load_map_pre")
+        self.map_cleanup_complete = cleared.ok == true
+        if not cleared.ok then
+            self.map_resume_blocked = true
+        end
+        self.logger:result(
+            cleared.ok and "INFO" or "ERROR",
+            "runtime_map_pre",
+            cleared,
+            {
+                action_count = registry_count(self.actions),
+                map_pre_events = self.map_pre_events,
+            }
+        )
+        return cleared
+    end
+
+    function root:on_load_map_post()
+        if self.active ~= true then
+            return Result.ok(false, "map_post_inactive", "runtime_map_post")
+        end
+        if self.map_loading ~= true then
+            return Result.ok(false, "map_post_without_pre", "runtime_map_post")
+        end
+        if self.map_cleanup_complete ~= true then
+            self.map_resume_blocked = true
+            return Result.err(
+                "map_pre_cleanup_failed",
+                "world services remain suspended after failed cleanup",
+                "runtime_map_post",
+                { map_transition_serial = self.map_transition_serial }
+            )
+        end
+        self.map_loading = false
+        self.map_post_events = self.map_post_events + 1
+        local resumed = self:resume_world_services("load_map_post")
+        if not resumed.ok then
+            self.map_loading = true
+            self.map_resume_blocked = true
+        else
+            self.map_cleanup_complete = false
+            self.map_resume_blocked = false
+        end
+        self.logger:result(
+            resumed.ok and "INFO" or "ERROR",
+            "runtime_map_post",
+            resumed,
+            {
+                map_post_events = self.map_post_events,
+            }
+        )
+        return resumed
+    end
+
+    function root:install_map_lifecycle_hooks(api, scope)
+        if self.map_hooks_registered == true then
+            return Result.ok(
+                false,
+                "map_hooks_already_registered",
+                "runtime_map_hooks"
+            )
+        end
+        if type(api) ~= "table"
+            or type(api.RegisterLoadMapPreHook) ~= "function"
+            or type(api.RegisterLoadMapPostHook) ~= "function"
+        then
+            return Result.err(
+                "map_hook_api_unavailable",
+                "RegisterLoadMapPreHook/PostHook are required",
+                "runtime_map_hooks"
+            )
+        end
+        local bridge_scope = scope or _G
+        local bridge = rawget(bridge_scope, Runtime.MAP_BRIDGE_NAME)
+        if type(bridge) ~= "table" then
+            bridge = {
+                pre_installed = false,
+                post_installed = false,
+                callback_failures = 0,
+            }
+            rawset(bridge_scope, Runtime.MAP_BRIDGE_NAME, bridge)
+        end
+        local pre = Result.ok(false, "map_pre_bridge_reused", "runtime_map_hooks")
+        if bridge.pre_installed ~= true then
+            pre = Result.call("register_load_map_pre", function()
+                local handle = api.RegisterLoadMapPreHook(function()
+                    local current = bridge.root
+                    if type(current) ~= "table" or current.active ~= true then
+                        return nil
+                    end
+                    local ok = pcall(function()
+                        current:on_load_map_pre()
+                    end)
+                    if not ok then
+                        bridge.callback_failures =
+                            (bridge.callback_failures or 0) + 1
+                    end
+                    return nil
+                end)
+                bridge.pre_handle = handle
+                bridge.pre_installed = true
+                return handle
+            end)
+        end
+        local post = Result.ok(false, "map_post_bridge_reused", "runtime_map_hooks")
+        if bridge.post_installed ~= true then
+            post = Result.call("register_load_map_post", function()
+                local handle = api.RegisterLoadMapPostHook(function()
+                    local current = bridge.root
+                    if type(current) ~= "table" or current.active ~= true then
+                        return nil
+                    end
+                    local ok = pcall(function()
+                        current:on_load_map_post()
+                    end)
+                    if not ok then
+                        bridge.callback_failures =
+                            (bridge.callback_failures or 0) + 1
+                    end
+                    return nil
+                end)
+                bridge.post_handle = handle
+                bridge.post_installed = true
+                return handle
+            end)
+        end
+        local combined = Result.combine("runtime_map_hooks", { pre, post })
+        self.map_hooks_registered = combined.ok == true
+        if combined.ok then
+            bridge.root = self
+            self.map_bridge = bridge
+        elseif bridge.root == self then
+            bridge.root = nil
+        end
         return combined
     end
 
@@ -446,6 +1106,13 @@ local function new_root(generation, logger)
             action_count = registry_count(self.actions),
             actor_generation = self.actor_generation,
             active = self.active,
+            map_hooks_registered = self.map_hooks_registered == true,
+            map_cleanup_complete = self.map_cleanup_complete == true,
+            map_loading = self.map_loading == true,
+            map_resume_blocked = self.map_resume_blocked == true,
+            map_post_events = self.map_post_events or 0,
+            map_pre_events = self.map_pre_events or 0,
+            map_transition_serial = self.map_transition_serial or 0,
             aim_control_enabled = self.features.aim_control_enabled,
             aiming_enabled = self.features.aiming_enabled,
             approved_weapon_mutation_count = self.weapon
@@ -454,6 +1121,30 @@ local function new_root(generation, logger)
             combat_control_enabled = self.features.combat_control_enabled,
             combat_observation_enabled = self.features.combat_observation_enabled,
             combat_state = self.combat and self.combat.state or "UNAVAILABLE",
+            party_recovery_attempts = self.party_recovery_attempts or 0,
+            party_scan_count = self.party_scan_count or 0,
+            asset_warmup_active = self.asset_warmup
+                and self.asset_warmup.active == true,
+            asset_warmup_core_ready = self.asset_warmup
+                and self.asset_warmup.core_ready == true,
+            asset_warmup_failure_reason = self.asset_warmup
+                and self.asset_warmup.failure_reason or nil,
+            asset_warmup_helper_class_loads = self.asset_warmup
+                and self.asset_warmup.helper_class_loads or 0,
+            asset_warmup_loaded_assets = self.asset_warmup
+                and self.asset_warmup.loaded_assets or 0,
+            asset_warmup_expected_loaded_assets = self.asset_warmup
+                and self.asset_warmup.expected_loaded_assets or 0,
+            asset_warmup_spawn_count = self.asset_warmup
+                and self.asset_warmup.spawn_count or 0,
+            asset_warmup_synchronous_core_loads = self.asset_warmup
+                and self.asset_warmup.synchronous_core_loads or 0,
+            asset_warmup_voice_ready = self.asset_warmup
+                and self.asset_warmup.voice_ready == true,
+            asset_warmup_warmup_failed = self.asset_warmup
+                and self.asset_warmup.warmup_failed == true,
+            transition_tick_count = self.transition_tick_count or 0,
+            voice_tick_count = self.voice_tick_count or 0,
             gameplay_enabled = self.features.gameplay_enabled,
             gameplay_mutation_count = (self.weapon
                 and self.weapon.approved_weapon_mutation_count or 0)
@@ -472,18 +1163,125 @@ local function new_root(generation, logger)
                 and self.dodge_counter.defender_mismatches or 0,
             dodge_counter_grenade_failures = self.dodge_counter
                 and self.dodge_counter.grenade_failures or 0,
+            dodge_counter_grenade_begin_plays = self.dodge_counter
+                and self.dodge_counter.grenade_begin_plays or 0,
+            dodge_counter_grenade_fuses_observed = self.dodge_counter
+                and self.dodge_counter.grenade_fuses_observed or 0,
+            dodge_counter_grenade_detonations = self.dodge_counter
+                and self.dodge_counter.grenade_detonations or 0,
+            dodge_counter_grenade_damage_verified = self.dodge_counter
+                and self.dodge_counter.grenade_damage_verified or 0,
+            dodge_counter_grenade_direction_verified = self.dodge_counter
+                and self.dodge_counter.grenade_direction_verified or 0,
+            dodge_counter_grenade_lifecycle_verified = self.dodge_counter
+                and self.dodge_counter.grenade_lifecycle_verified or 0,
+            dodge_counter_grenade_visual_identity_verified =
+                self.dodge_counter
+                and self.dodge_counter.grenade_visual_identity_verified or 0,
+            dodge_counter_grenade_visibility_verified = self.dodge_counter
+                and self.dodge_counter.grenade_visibility_verified or 0,
             dodge_counter_grenades_scheduled = self.dodge_counter
                 and self.dodge_counter.grenades_scheduled or 0,
             dodge_counter_grenades_spawned = self.dodge_counter
                 and self.dodge_counter.grenades_spawned or 0,
+            dodge_counter_grenade_monitor_registrations = self.dodge_counter
+                and self.dodge_counter.grenade_monitor_registrations or 0,
+            dodge_counter_grenade_impact_schedules = self.dodge_counter
+                and self.dodge_counter.grenade_impact_schedules or 0,
+            dodge_counter_grenade_core_block_skips = self.dodge_counter
+                and self.dodge_counter.grenade_core_block_skips or 0,
+            dodge_counter_core_asset_blocked = self.dodge_counter
+                and self.dodge_counter.core_asset_blocked == true,
+            dodge_counter_core_asset_failures = self.dodge_counter
+                and self.dodge_counter.core_asset_failures or 0,
             dodge_counter_last_terminal = self.dodge_counter
                 and self.dodge_counter.last_terminal or "UNAVAILABLE",
             dodge_counter_owner_count = self.dodge_counter
                 and self.dodge_counter.owner_count or 0,
             dodge_counter_rolls_started = self.dodge_counter
                 and self.dodge_counter.rolls_started or 0,
+            dodge_counter_deferred_dodge_count = self.dodge_counter
+                and self.dodge_counter.deferred_dodge_count or 0,
+            dodge_counter_deferred_dodge_flushes = self.dodge_counter
+                and self.dodge_counter.deferred_dodge_flushes or 0,
+            dodge_counter_deferred_dodge_pending = self.dodge_counter
+                and self.dodge_counter.deferred_dodge_pending == true,
+            dodge_counter_deferred_hit_rejections = self.dodge_counter
+                and self.dodge_counter.deferred_hit_rejections or 0,
             dodge_counter_state = self.dodge_counter
                 and self.dodge_counter.state or "UNAVAILABLE",
+            applicability_callbacks = self.dodge_counter
+                and self.dodge_counter.applicability_callbacks or 0,
+            applicability_original_false = self.dodge_counter
+                and self.dodge_counter.applicability_original_false or 0,
+            applicability_original_true = self.dodge_counter
+                and self.dodge_counter.applicability_original_true or 0,
+            applicability_exact_zoe = self.dodge_counter
+                and self.dodge_counter.applicability_exact_zoe or 0,
+            applicability_overrides = self.dodge_counter
+                and self.dodge_counter.applicability_overrides or 0,
+            applicability_pass_through = self.dodge_counter
+                and self.dodge_counter.applicability_pass_through or 0,
+            applicability_duplicate_checks = self.dodge_counter
+                and self.dodge_counter.applicability_duplicate_checks or 0,
+            applicability_active_roll_rejections = self.dodge_counter
+                and self.dodge_counter.applicability_active_roll_rejections or 0,
+            applicability_identity_failures = self.dodge_counter
+                and self.dodge_counter.applicability_identity_failures or 0,
+            applicability_source_failures = self.dodge_counter
+                and self.dodge_counter.applicability_source_failures or 0,
+            applicability_unwrap_failures = self.dodge_counter
+                and self.dodge_counter.applicability_unwrap_failures or 0,
+            applicability_boundary_proven = self.dodge_counter
+                and self.dodge_counter.applicability_boundary_proven == true,
+            applicability_boundary_proof_events = self.dodge_counter
+                and self.dodge_counter.applicability_boundary_proof_events or 0,
+            native_bridge_callbacks = self.dodge_counter
+                and self.dodge_counter.native_bridge_callbacks or 0,
+            native_bridge_direct_callbacks = self.dodge_counter
+                and self.dodge_counter.native_bridge_direct_callbacks or 0,
+            native_bridge_filtered_callbacks = self.dodge_counter
+                and self.dodge_counter.native_bridge_filtered_callbacks or 0,
+            native_bridge_exact_zoe = self.dodge_counter
+                and self.dodge_counter.native_bridge_exact_zoe or 0,
+            native_bridge_rejections = self.dodge_counter
+                and self.dodge_counter.native_bridge_rejections or 0,
+            native_bridge_pass_through = self.dodge_counter
+                and self.dodge_counter.native_bridge_pass_through or 0,
+            native_bridge_duplicate_checks = self.dodge_counter
+                and self.dodge_counter.native_bridge_duplicate_checks or 0,
+            native_bridge_active_roll_rejections = self.dodge_counter
+                and self.dodge_counter.native_bridge_active_roll_rejections or 0,
+            native_bridge_identity_failures = self.dodge_counter
+                and self.dodge_counter.native_bridge_identity_failures or 0,
+            native_bridge_source_failures = self.dodge_counter
+                and self.dodge_counter.native_bridge_source_failures or 0,
+            native_bridge_errors = self.dodge_counter
+                and self.dodge_counter.native_bridge_errors or 0,
+            native_bridge_boundary_proven = self.dodge_counter
+                and self.dodge_counter.native_bridge_boundary_proven == true,
+            native_bridge_boundary_proof_events = self.dodge_counter
+                and self.dodge_counter.native_bridge_boundary_proof_events or 0,
+            native_bridge_ready = self.dodge_counter
+                and self.dodge_counter.native_bridge_ready == true,
+            native_bridge_ready_events = self.dodge_counter
+                and self.dodge_counter.native_bridge_ready_events or 0,
+            damage_popup_hook_active = self.dodge_counter
+                and self.dodge_counter.damage_popup_hook_active == true,
+            damage_popup_candidates = self.dodge_counter
+                and self.dodge_counter.damage_popup_candidates or 0,
+            damage_popup_detected = self.dodge_counter
+                and self.dodge_counter.damage_popup_detected or 0,
+            damage_popup_suppressed = self.dodge_counter
+                and self.dodge_counter.damage_popup_suppressed or 0,
+            damage_popup_tokens_consumed = self.dodge_counter
+                and self.dodge_counter.damage_popup_tokens_consumed or 0,
+            damage_popup_tokens_expired = self.dodge_counter
+                and self.dodge_counter.damage_popup_tokens_expired or 0,
+            applicability_fallback_active = self.dodge_counter
+                and self.dodge_counter.applicability_fallback_active == true,
+            applicability_fallback_activations = self.dodge_counter
+                and self.dodge_counter.applicability_fallback_activations or 0,
             damage_process_probe_callbacks = self.dodge_counter
                 and self.dodge_counter.damage_process_probe_callbacks or 0,
             damage_process_probe_after_callbacks = self.dodge_counter
@@ -507,6 +1305,86 @@ local function new_root(generation, logger)
             damage_boundary_proof_events = self.dodge_counter
                 and self.dodge_counter.damage_boundary_proof_events or 0,
             helicopter_enabled = self.features.helicopter_enabled,
+            helicopter_state = self.helicopter
+                and self.helicopter.state or "UNAVAILABLE",
+            helicopter_partner_skill_ready = self.helicopter
+                and self.helicopter.partner_skill_ready == true,
+            helicopter_summon_attempts = self.helicopter
+                and self.helicopter.summon_attempts or 0,
+            helicopter_summon_successes = self.helicopter
+                and self.helicopter.summon_successes or 0,
+            helicopter_mount_count = self.helicopter
+                and self.helicopter.mount_count or 0,
+            helicopter_dismount_count = self.helicopter
+                and self.helicopter.dismount_count or 0,
+            helicopter_condensation_level = self.helicopter
+                and self.helicopter.condensation_level or 0,
+            helicopter_mounted_flight_speed = self.helicopter
+                and self.helicopter.mounted_flight_speed or 0,
+            helicopter_mounted_sprint_speed = self.helicopter
+                and self.helicopter.mounted_sprint_speed or 0,
+            helicopter_propeller_starts = self.helicopter
+                and self.helicopter.propeller_starts or 0,
+            helicopter_propeller_stops = self.helicopter
+                and self.helicopter.propeller_stops or 0,
+            helicopter_propeller_failures = self.helicopter
+                and self.helicopter.propeller_failures or 0,
+            helicopter_rocket_trials = self.helicopter
+                and self.helicopter.rocket_trials or 0,
+            helicopter_rocket_shots_queued = self.helicopter
+                and self.helicopter.rocket_shots_queued or 0,
+            helicopter_rocket_pending_shots = self.helicopter
+                and self.helicopter.rocket_pending_shots or 0,
+            helicopter_rocket_queue_drops = self.helicopter
+                and self.helicopter.rocket_queue_drops or 0,
+            helicopter_rockets_fired = self.helicopter
+                and self.helicopter.rockets_fired or 0,
+            helicopter_rocket_failures = self.helicopter
+                and self.helicopter.rocket_failures or 0,
+            helicopter_boarding_voice_requests = self.helicopter
+                and self.helicopter.boarding_voice_requests or 0,
+            helicopter_boarding_voice_deferred = self.helicopter
+                and self.helicopter.boarding_voice_deferred_missing_asset or 0,
+            helicopter_relay_hits = self.helicopter
+                and self.helicopter.relay_hits or 0,
+            helicopter_relay_damage = self.helicopter
+                and self.helicopter.relay_damage or 0,
+            helicopter_clearance_rejections = self.helicopter
+                and self.helicopter.clearance_rejections or 0,
+            helicopter_blocked_rejections = self.helicopter
+                and self.helicopter.blocked_rejections or 0,
+            helicopter_boarding_weapon_waits = self.helicopter
+                and self.helicopter.boarding_weapon_waits or 0,
+            helicopter_boarding_weapon_handoffs = self.helicopter
+                and self.helicopter.boarding_weapon_handoffs or 0,
+            helicopter_damage_reaction_hook_installed =
+                self.helicopter_service
+                and self.helicopter_service.mounted_damage_reaction_hook_installed
+                    == true,
+            helicopter_damage_reaction_hook_events = self.helicopter
+                and self.helicopter.mounted_damage_reaction_hook_events or 0,
+            helicopter_damage_reaction_hook_suppressions = self.helicopter
+                and self.helicopter.mounted_damage_reaction_hook_suppressions
+                    or 0,
+            helicopter_damage_reaction_hook_failures = self.helicopter
+                and self.helicopter.mounted_damage_reaction_hook_failures or 0,
+            helicopter_tick_driver = self.helicopter
+                and self.helicopter.tick_driver or "UNAVAILABLE",
+            helicopter_tick_driver_fallbacks = self.helicopter
+                and self.helicopter.tick_driver_fallbacks or 0,
+            helicopter_tick_loop_registrations = self.helicopter
+                and self.helicopter.tick_loop_registrations or 0,
+            helicopter_ai_action_tick_isolated = self.helicopter
+                and self.helicopter.ai_action_component_tick_isolated == true,
+            helicopter_ai_action_tick_suspensions = self.helicopter
+                and self.helicopter.ai_action_component_tick_suspensions or 0,
+            helicopter_ai_action_tick_restores = self.helicopter
+                and self.helicopter.ai_action_component_tick_restores or 0,
+            helicopter_ai_action_tick_failures = self.helicopter
+                and self.helicopter.ai_action_component_tick_failures or 0,
+            retired_callback_count = self.actions
+                and type(self.actions.retired_count) == "function"
+                and self.actions:retired_count() or 0,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
             movement_control_enabled = self.features.movement_control_enabled,
@@ -530,6 +1408,10 @@ local function new_root(generation, logger)
             target_actor_generation = self.combat
                 and self.combat.target_actor_generation or "none",
             target_epoch = self.combat and self.combat.target_epoch or 0,
+            native_target_events_merged = self.combat
+                and self.combat.native_target_events_merged or 0,
+            native_target_events_validated = self.combat
+                and self.combat.native_target_events_validated or 0,
             target_verdict = self.combat
                 and self.combat.target_verdict or "UNKNOWN",
             target_runtime_generation = self.combat
@@ -659,6 +1541,23 @@ local function new_root(generation, logger)
                 and self.weapon_director.native_quiet_release_requests or 0,
             weapon_director_native_quiet_samples = self.weapon_director
                 and self.weapon_director.native_quiet_samples or 0,
+            weapon_director_native_missile_failure_reason =
+                self.weapon_director
+                and self.weapon_director.native_missile_failure_reason
+                or "none",
+            weapon_director_native_missile_dodge_pauses = self.weapon_director
+                and self.weapon_director.native_missile_dodge_pauses or 0,
+            weapon_director_native_missile_dodge_resumes = self.weapon_director
+                and self.weapon_director.native_missile_dodge_resumes or 0,
+            weapon_director_native_missile_retry_count = self.weapon_director
+                and self.weapon_director.native_missile_retry_count or 0,
+            weapon_director_native_missile_salvo_failed = self.weapon_director
+                and self.weapon_director.native_missile_salvo_failed == true,
+            weapon_director_native_missile_shots_fired = self.weapon_director
+                and self.weapon_director.native_missile_shots_fired or 0,
+            weapon_director_native_missile_watchdog_reads =
+                self.weapon_director
+                and self.weapon_director.native_missile_watchdog_reads or 0,
             weapon_director_owner = self.weapon_director
                 and self.weapon_director.owner or "none",
             weapon_director_owner_count = self.weapon_director
@@ -675,8 +1574,43 @@ local function new_root(generation, logger)
             weapon_generation_enabled = self.features.weapon_generation_enabled,
             weapon_generation_requests = self.weapon
                 and self.weapon.generation_requests or 0,
+            weapon_missile_visual_asset_blocked = self.weapon
+                and self.weapon.missile_visual_asset_blocked == true,
+            weapon_missile_visual_asset_failures = self.weapon
+                and self.weapon.missile_visual_asset_failures or 0,
+            weapon_core_asset_blocked = self.weapon
+                and self.weapon.core_asset_blocked == true,
+            weapon_core_asset_failures = self.weapon
+                and self.weapon.core_asset_failures or 0,
             weapon_preparation_enabled = self.features.weapon_preparation_enabled,
             weapon_preparation_policy = self.features.weapon_preparation_policy,
+            voice_asset_failures = self.voice
+                and self.voice.asset_failures or 0,
+            voice_asset_not_ready_skips = self.voice
+                and self.voice.asset_not_ready_skips or 0,
+            voice_enabled = self.features.voice_enabled,
+            voice_event_only = self.features.voice_event_only == true,
+            voice_event_count = self.voice and self.voice.event_count or 0,
+            voice_failures = self.voice and self.voice.failures or 0,
+            voice_gameplay_hook_events = self.voice
+                and self.voice.gameplay_hook_events or 0,
+            voice_gameplay_hook_state = self.voice
+                and self.voice.gameplay_hook_state or "UNAVAILABLE",
+            voice_idle_offers = self.voice and self.voice.idle_offers or 0,
+            voice_last_event = self.voice
+                and self.voice.last_event or "none",
+            voice_last_line = self.voice and self.voice.last_line or "none",
+            voice_plays = self.voice and self.voice.plays or 0,
+            voice_queue_size = self.voice and self.voice.queue_size or 0,
+            voice_region_hook_events = self.voice
+                and self.voice.region_hook_events or 0,
+            voice_region_hook_state = self.voice
+                and self.voice.region_hook_state or "UNAVAILABLE",
+            voice_region_interruptions = self.voice
+                and self.voice.region_interruptions or 0,
+            voice_region_plays = self.voice and self.voice.region_plays or 0,
+            voice_state = self.voice and self.voice.state or "UNAVAILABLE",
+            voice_zone_entries = self.voice and self.voice.zone_entries or 0,
             weapon_readiness_path = self.weapon
                 and self.weapon.readiness_path or "none",
             weapon_state = self.weapon and self.weapon.state or "UNAVAILABLE",
@@ -699,8 +1633,23 @@ local function new_root(generation, logger)
 
         self.active = false
         local results = {}
+        if self.helicopter_service then
+            results[#results + 1] = self.helicopter_service:clear(
+                reason or "teardown"
+            )
+        end
+        if self.voice_director_service then
+            results[#results + 1] = self.voice_director_service:clear(
+                reason or "teardown"
+            )
+        end
         if self.dodge_counter_service then
             results[#results + 1] = self.dodge_counter_service:clear(
+                reason or "teardown"
+            )
+        end
+        if self.asset_warmup_service then
+            results[#results + 1] = self.asset_warmup_service:clear(
                 reason or "teardown"
             )
         end
@@ -738,9 +1687,14 @@ local function new_root(generation, logger)
             results[#results + 1] = self.hooks:clear(reason or "teardown")
         end
         self:advance_actor_generation()
-        self.teardown_complete = true
-
         local combined = Result.combine("runtime_teardown", results)
+        self.teardown_complete = combined.ok == true
+        if type(self.map_bridge) == "table"
+            and self.map_bridge.root == self
+        then
+            self.map_bridge.root = nil
+        end
+        self.map_hooks_registered = false
         self.logger:result(
             combined.ok and "INFO" or "ERROR",
             "runtime_torn_down",
@@ -785,6 +1739,10 @@ function Runtime.acquire(environment, logger)
                 "previous_teardown"
             )
         end
+    end
+
+    if not previous_result.ok then
+        return nil, previous_result
     end
 
     local root = new_root(generation, logger)

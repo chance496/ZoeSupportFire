@@ -1,0 +1,10516 @@
+local Result = require("zsf.result")
+local ShooterStateLease = require("zsf.combat.shooter_state_lease")
+local WeaponIdentity = require("zsf.combat.weapon_identity")
+
+local HelicopterService = {}
+HelicopterService.__index = HelicopterService
+
+HelicopterService.STATES = {
+    ABSENT = "ABSENT",
+    APPROACHING = "APPROACHING",
+    BOARDING = "BOARDING",
+    MOUNTED = "MOUNTED",
+    DISMOUNTING = "DISMOUNTING",
+    RETURNING = "RETURNING",
+    DESTROYED = "DESTROYED",
+}
+
+local TICK_KEY = "zsf_helicopter_tick"
+local DESTROY_FINISH_KEY = "zsf_helicopter_destroy_finish"
+local PLAYER_VISUAL_RESTORE_KEY = "zsf_helicopter_player_visual_restore"
+local ZOE_VISUAL_RESTORE_KEY = "zsf_helicopter_zoe_visual_restore"
+local MOUNTED_CAMERA_FLAG = "ZSFHelicopter"
+local PLAYER_SHOOT_DISABLE_FLAG = "ZSFHelicopterMounted"
+local MOUNTED_KEY_GUIDE_CLASS = "WBP_PalSkill_KeyGuide_C"
+local TICK_COMPLETE_RESULT = Result.ok(
+    true,
+    "helicopter_tick_complete",
+    "helicopter_tick"
+)
+local TICK_INACTIVE_RESULT = Result.ok(
+    false,
+    "service_inactive",
+    "helicopter_tick"
+)
+
+local PLAYER_INTERACTION_HOOK = {
+    key = "zsf_helicopter_player_interaction",
+    path = "/Script/Pal.PalInteractComponent:StartTriggerInteract",
+}
+local AI_DAMAGE_REACTION_PACKAGE =
+    "/Game/Pal/Blueprint/Component/DamageReaction/BP_AIADamageReaction"
+local AI_DAMAGE_REACTION_HOOK = {
+    key = "zsf_helicopter_ai_damage_reaction",
+    path = AI_DAMAGE_REACTION_PACKAGE
+        .. ".BP_AIADamageReaction_C:OnDamageReaction",
+}
+local OTOMO_ACTIVE_CHANGED_HOOK = {
+    key = "zsf_helicopter_otomo_active_changed",
+    path = "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive",
+}
+local PARTNER_RESTRICTION_HOOK = {
+    key = "zsf_helicopter_partner_restriction",
+    path = "/Script/Pal.PalPartnerSkillParameterComponent:IsRestrictedByItems",
+}
+local PARTNER_SKILL_NAME_HOOK = {
+    key = "zsf_helicopter_partner_skill_name",
+    path = "/Script/Pal.PalUIUtility:GetPartnerSkillName",
+}
+local PARTNER_SKILL_DESCRIPTION_HOOK = {
+    key = "zsf_helicopter_partner_skill_description",
+    path = "/Script/Pal.PalUIUtility:GetPalFirstActivatedInfo",
+}
+local PARTNER_COMPONENT_CLASS =
+    "/Script/Pal.PalPartnerSkillParameterComponent"
+local ZOE_PARTNER_COMPONENT_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/Helicopter/"
+        .. "BP_ZoePartnerSkillParameterComponent"
+local ZOE_PARTNER_COMPONENT_CLASS =
+    "BP_ZoePartnerSkillParameterComponent_C"
+local PARAMETER_COMPONENT_CLASS =
+    "/Script/Pal.PalCharacterParameterComponent"
+local RIDER_COMPONENT_CLASS =
+    "/Script/Pal.PalRiderComponent"
+local RIDE_MARKER_COMPONENT_CLASS =
+    "/Script/Pal.PalRideMarkerComponent"
+local STATIC_PARAMETER_COMPONENT_CLASS =
+    "/Script/Pal.PalStaticCharacterParameterComponent"
+local MOVEMENT_COMPONENT_CLASS =
+    "/Script/Engine.CharacterMovementComponent"
+local INTERACT_COMPONENT_CLASS =
+    "/Script/Pal.PalInteractComponent"
+local CAPSULE_COMPONENT_CLASS =
+    "/Script/Engine.CapsuleComponent"
+local SHOOTER_COMPONENT_CLASS =
+    "/Script/Pal.PalShooterComponent"
+local ACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalActionComponent"
+local AI_ACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalAIActionComponent"
+local DAMAGE_REACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalDamageReactionComponent"
+local MOUNTED_DAMAGE_REACTION_FLAG = "ZSFHelicopterMounted"
+local SHOOTER_SPRING_ARM_COMPONENT_CLASS =
+    "/Script/Pal.PalShooterSpringArmComponent"
+local GAMEPLAY_STATICS_DEFAULT =
+    "/Script/Engine.Default__GameplayStatics"
+local KISMET_SYSTEM_DEFAULT =
+    "/Script/Engine.Default__KismetSystemLibrary"
+local PAL_UTILITY_DEFAULT =
+    "/Script/Pal.Default__PalUtility"
+local PAL_MASTER_DATA_TABLES_DEFAULT =
+    "/Script/Pal.Default__PalMasterDataTablesUtility"
+local PAL_GAME_SETTING_DEFAULT = "/Script/Pal.Default__PalGameSetting"
+local AK_GAMEPLAY_STATICS_DEFAULT =
+    "/Script/AkAudio.Default__AkGameplayStatics"
+
+local PROXY_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+local PROXY_CLASS = "BP_ZSFHelicopterVisualProxy_C"
+local HELICOPTER_SKELETAL_MESH_ASSET =
+    "/Game/Pal/Model/Other/AttackHelicopter/"
+        .. "SK_AttackHelicopter.SK_AttackHelicopter"
+local HELICOPTER_ANIMATION_ASSET =
+    "/Game/Pal/Model/Other/AttackHelicopter/"
+        .. "AS_AttackHelicopter.AS_AttackHelicopter"
+local ZOE_HELICOPTER_BODY_TEXTURE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Helicopter/Textures/"
+        .. "T_ZoeAttackHelicopter_B_pink.T_ZoeAttackHelicopter_B_pink"
+local ZOE_HELICOPTER_BODY_TEXTURE_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/Helicopter/Textures/"
+        .. "T_ZoeAttackHelicopter_B_pink"
+local ZOE_HELICOPTER_BODY_TEXTURE_NAME =
+    "T_ZoeAttackHelicopter_B_pink"
+local HELICOPTER_BODY_TEXTURE_PARAMETER = "Base Texture"
+local PROPELLER_EVENT_PACKAGE =
+    "/Game/Pal/Sound/Events/SE/MapObject/OilRig/Helicopter/"
+        .. "AKE_Helicopter_Propeller_Loop"
+local PROPELLER_EVENT_NAME = "AKE_Helicopter_Propeller_Loop"
+local PROPELLER_EVENT_OBJECT = PROPELLER_EVENT_PACKAGE
+    .. "." .. PROPELLER_EVENT_NAME
+
+local ROCKET_PROJECTILE_PACKAGE =
+    "/Game/Pal/Blueprint/Weapon/Bullet/BP_RocketBullet_NPC"
+local ROCKET_PROJECTILE_CLASS_NAME = "BP_RocketBullet_NPC_C"
+local ROCKET_PROJECTILE_CLASS = ROCKET_PROJECTILE_PACKAGE
+    .. "." .. ROCKET_PROJECTILE_CLASS_NAME
+local ROCKET_WEAPON_PACKAGE =
+    "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_RocketLauncher_NPC"
+local ROCKET_WEAPON_CLASS_NAME = "BP_RocketLauncher_NPC_C"
+local ROCKET_WEAPON_CLASS = ROCKET_WEAPON_PACKAGE
+    .. "." .. ROCKET_WEAPON_CLASS_NAME
+local BULLET_CREATOR_PACKAGE =
+    "/Game/Pal/Blueprint/System/BP_PalBulletCreator"
+local BULLET_CREATOR_CLASS_NAME = "BP_PalBulletCreator_C"
+local BULLET_CREATOR_CLASS = BULLET_CREATOR_PACKAGE
+    .. "." .. BULLET_CREATOR_CLASS_NAME
+local ROCKET_MUZZLE_SOCKET = "Mzl1_R"
+-- BP_RocketBullet_NPC's cooked ProjectileComp overrides the stock parent
+-- values to 6000 cm/s and 0.1 gravity.  SpawnBullet may return a pooled
+-- projectile whose movement, collision, visuals and exploded latch still
+-- reflect its previous lifetime, so every successful spawn is restored to
+-- these exact stock values before it is counted as fired.
+local ROCKET_INITIAL_SPEED = 6000.0
+local ROCKET_GRAVITY_SCALE = 0.1
+local ROCKET_MUZZLE_CLEARANCE = 120.0
+local ROCKET_MAX_POSITION_ERROR = 25.0
+local ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER = 750.0
+local HELICOPTER_SHOT_OBSERVER_KEY = "helicopter_bonus_rocket"
+local SKILL_NAME_TEXT_TABLE_ID = 16
+local PARTNER_SKILL_DISPLAY_TEXT = "헬기 탑승"
+local PARTNER_SKILL_DESCRIPTION_TEXT =
+    "무장 헬리콥터를 소환하여 탑승한다."
+local MACHINE_GUN_TEXT_ID = "ACTION_SKILL_ZoeHelicopterMachineGun"
+local MACHINE_GUN_TEXT_FALLBACK = "기관총 사격"
+
+local NATIVE_HELI_QUERY = "ZSF_NativeIsMountedHelicopterDamage"
+local NATIVE_BRIDGE_READY_LATCH = "ZSF_NativeBridgeReadyLatched"
+local CAMERA_COLLISION_CHANNEL = 4
+local COLLISION_RESPONSE_IGNORE = 0
+local FLIGHT_MODE = {
+    DORMANT = 0,
+    APPROACH = 1,
+    MOUNTED = 2,
+    RETURN = 3,
+}
+
+local CONFIG = {
+    -- The 4 Hz diagnostic produced no perceived improvement. Restore the
+    -- established input/liveness cadence so F input and Ride-loss recovery
+    -- retain their proven response time.
+    tick_ms = 100,
+    -- Shipping input does not create a PalLongPressObject for human partners.
+    -- The stable game-thread tick therefore confirms an actual held F while a
+    -- player-interaction hook cancels that whole key cycle for work/pickup use.
+    partner_hold_seconds = 0.65,
+    context_check_seconds = 0.5,
+    health_check_seconds = 0.2,
+    ride_target_observe_seconds = 0.5,
+    entry_distance = 6500.0,
+    entry_height = 2200.0,
+    boarding_height = 900.0,
+    entry_speed = 2600.0,
+    flight_speed = 1500.0,
+    flight_sprint_speed = 2000.0,
+    condensation_speed_rate = 0.05,
+    condensation_max_level = 4,
+    bonus_rocket_chance = 0.10,
+    bonus_rocket_queue_limit = 64,
+    camera_aim_distance = 100000.0,
+    boarding_confirmation_attempt_limit = 6,
+    boarding_confirmation_timeout_seconds = 0.6,
+    mounted_combat_context_attempt_limit = 20,
+    mounted_combat_context_timeout_seconds = 2.0,
+    mounted_combat_context_refresh_seconds = 0.5,
+    mounted_weapon_recovery_redispatch_seconds = 1.0,
+    mounted_player_shoot_guard_seconds = 0.5,
+    mounted_ai_action_context_check_seconds = 0.5,
+    mounted_control_observe_seconds = 0.5,
+    mounted_ride_loss_timeout_seconds = 0.3,
+    dismount_retry_limit = 20,
+    dismount_retry_seconds = 0.1,
+    dismount_retry_timeout_seconds = 2.0,
+    -- These are acceleration/deceleration rates, not per-frame velocity
+    -- writes. CharacterMovement's native CalcVelocity remains authoritative.
+    flight_acceleration = 1100.0,
+    flight_sprint_acceleration = 1400.0,
+    flight_braking_deceleration = 900.0,
+    flight_descent_multiplier = 1.35,
+    vertical_speed = 1200.0,
+    arrival_distance = 180.0,
+    clearance_tolerance = 180.0,
+    boarding_search_offset = 1200.0,
+    boarding_search_height_step = 650.0,
+    approach_timeout = 10.0,
+    blocked_timeout = 2.0,
+    return_seconds = 2.5,
+    clearance_radius = 420.0,
+    clearance_half_height = 420.0,
+    visual_offset_x = 0.0,
+    visual_offset_y = 0.0,
+    visual_offset_z = 0.0,
+    -- Use Palworld's keyed spring-camera override instead of a custom camera.
+    -- Preserve Palworld's ordinary/aim camera state change and add only a
+    -- helicopter-sized frame. The higher target shows the fuselage top and
+    -- travel direction instead of looking into the belly from below.
+    mounted_camera_arm_length = 1450.0,
+    mounted_camera_vertical_offset = 500.0,
+    mounted_camera_priority = 100,
+    mounted_camera_interp_seconds = 0.18,
+    post_getoff_visual_restore_ms = 100,
+    visual_restore_retry_limit = 20,
+    proxy_cleanup_retry_limit = 20,
+    proxy_cleanup_retry_seconds = 0.1,
+    proxy_cleanup_timeout_seconds = 2.0,
+    -- A deliberate second F hold may arrive while the detached proxy is still
+    -- completing its return or while the bounded visibility lease is active.
+    -- Retain that one intent long enough for both transitions, then fail closed.
+    resummon_request_timeout_seconds = 6.0,
+    -- Native movement remains authoritative. Any horizontal input supplies a
+    -- camera-forward heading; the pressed key still owns movement direction.
+    -- Match the stock BiggerHorse seat used by flying Pals. The marker is a
+    -- transient component on the live Zoe actor, so no version-sensitive
+    -- BP_NPC_GrassBoss asset needs to be replaced in the game PAK.
+    -- Decoded from the stock BiggerHorse marker template used by Suzaku:
+    -- FVector(10, -10, 0) and yaw 270 degrees on the Pal spine socket.
+    ride_marker_offset_x = 10.0,
+    ride_marker_offset_y = -10.0,
+    ride_marker_offset_z = 0.0,
+    ride_marker_yaw = 270.0,
+    destroyed_visual_ms = 750,
+}
+
+local function non_nil(value)
+    return value ~= nil, "expected a non-nil value"
+end
+
+local function copy_vector(value)
+    if value == nil then
+        return nil
+    end
+    return { X = value.X, Y = value.Y, Z = value.Z }
+end
+
+local function same_vector(left, right, tolerance)
+    if type(left) ~= "table" or type(right) ~= "table" then
+        return false
+    end
+    local limit = tonumber(tolerance) or 0.001
+    local lx, ly, lz = tonumber(left.X), tonumber(left.Y), tonumber(left.Z)
+    local rx, ry, rz = tonumber(right.X), tonumber(right.Y), tonumber(right.Z)
+    if lx == nil or ly == nil or lz == nil
+        or rx == nil or ry == nil or rz == nil
+    then
+        return false
+    end
+    return math.abs(lx - rx) <= limit
+        and math.abs(ly - ry) <= limit
+        and math.abs(lz - rz) <= limit
+end
+
+local function copy_fixed_point(value)
+    if value == nil then
+        return nil
+    end
+    local ok, raw = pcall(function()
+        return value.Value
+    end)
+    raw = ok and tonumber(raw) or nil
+    if raw == nil then
+        return nil
+    end
+    return { Value = raw }
+end
+
+local function add(left, right)
+    return {
+        X = left.X + right.X,
+        Y = left.Y + right.Y,
+        Z = left.Z + right.Z,
+    }
+end
+
+local function subtract(left, right)
+    return {
+        X = left.X - right.X,
+        Y = left.Y - right.Y,
+        Z = left.Z - right.Z,
+    }
+end
+
+local function length(value)
+    return math.sqrt(
+        value.X * value.X
+            + value.Y * value.Y
+            + value.Z * value.Z
+    )
+end
+
+local function distance(left, right)
+    return length(subtract(left, right))
+end
+
+local function spawn_transform(location, rotation)
+    -- Helicopter spawn rotation only uses yaw. Supplying the equivalent FQuat
+    -- keeps the deferred spawn transform native and avoids a zero/default
+    -- transform before Construction Script and BeginPlay run.
+    local half_yaw = math.rad(((rotation or {}).Yaw or 0.0) * 0.5)
+    return {
+        Rotation = {
+            X = 0.0,
+            Y = 0.0,
+            Z = math.sin(half_yaw),
+            W = math.cos(half_yaw),
+        },
+        Translation = copy_vector(location),
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+end
+
+local function direction_transform(location, direction)
+    local horizontal = math.sqrt(
+        direction.X * direction.X + direction.Y * direction.Y
+    )
+    local pitch = math.atan(direction.Z, horizontal)
+    local yaw = math.atan(direction.Y, direction.X)
+    local half_pitch = pitch * 0.5
+    local half_yaw = yaw * 0.5
+    local sp = math.sin(half_pitch)
+    local cp = math.cos(half_pitch)
+    local sy = math.sin(half_yaw)
+    local cy = math.cos(half_yaw)
+    return {
+        Rotation = {
+            X = sp * sy,
+            Y = -sp * cy,
+            Z = cp * sy,
+            W = cp * cy,
+        },
+        Translation = copy_vector(location),
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+end
+
+local function direction_rotation(direction)
+    local horizontal = math.sqrt(
+        direction.X * direction.X + direction.Y * direction.Y
+    )
+    return {
+        Pitch = math.deg(math.atan(direction.Z, horizontal)),
+        Roll = 0.0,
+        Yaw = math.deg(math.atan(direction.Y, direction.X)),
+    }
+end
+
+local function scaled(value, multiplier)
+    return {
+        X = value.X * multiplier,
+        Y = value.Y * multiplier,
+        Z = value.Z * multiplier,
+    }
+end
+
+local function normalized_direction(value)
+    if value == nil
+        or type(value.X) ~= "number"
+        or type(value.Y) ~= "number"
+        or type(value.Z) ~= "number"
+    then
+        return nil
+    end
+    local magnitude = math.sqrt(
+        value.X * value.X + value.Y * value.Y + value.Z * value.Z
+    )
+    if magnitude <= 0.001 then
+        return nil
+    end
+    return {
+        X = value.X / magnitude,
+        Y = value.Y / magnitude,
+        Z = value.Z / magnitude,
+    }
+end
+
+local function rounded_integer(value)
+    value = value or 0.0
+    if value >= 0.0 then
+        return math.floor(value + 0.5)
+    end
+    return math.ceil(value - 0.5)
+end
+
+local function unwrap(value)
+    if value == nil then
+        return nil
+    end
+    local ok, result = pcall(function()
+        return value:get()
+    end)
+    if ok then
+        return result
+    end
+    return value
+end
+
+local function exact_boolean(value)
+    return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function reflected_value_text(value)
+    local current = unwrap(value)
+    if current == nil then
+        current = value
+    end
+    if current == nil then
+        return "<nil>"
+    end
+    local converted, text = pcall(function()
+        return current:ToString()
+    end)
+    if converted and text ~= nil then
+        return tostring(text)
+    end
+    local stringified, fallback = pcall(tostring, current)
+    return stringified and fallback or "<unprintable>"
+end
+
+local function reflected_call(object, method_name, ...)
+    local arguments = table.pack(...)
+    local dispatched = table.pack(pcall(function()
+        local method = object[method_name]
+        return method(
+            object,
+            table.unpack(arguments, 1, arguments.n)
+        )
+    end))
+    if dispatched[1] ~= true then
+        return false, nil, reflected_value_text(dispatched[2])
+    end
+    return true, dispatched[2], nil
+end
+
+local function reflected_result_value(ok, value)
+    if ok then
+        return value
+    end
+    return "<unavailable>"
+end
+
+local function object_full_name(object)
+    object = unwrap(object)
+    if object == nil then
+        return "<nil>"
+    end
+    local ok, value = reflected_call(object, "GetFullName")
+    return ok and reflected_value_text(value) or "<unavailable>"
+end
+
+function HelicopterService.new(root, ue, logger, hooks, actions, options)
+    local settings = options or {}
+    local service = setmetatable({
+        root = root,
+        ue = ue,
+        logger = logger,
+        hooks = hooks,
+        actions = actions,
+        active = false,
+        hooks_installed = false,
+        mounted_damage_reaction_hook_installed = false,
+        proxy_class = nil,
+        proxy_class_generation = nil,
+        proxy_preload_attempt_generation = nil,
+        controller_actor = nil,
+        helicopter_actor = nil,
+        helicopter_visual = nil,
+        helicopter_skeletal_mesh = nil,
+        helicopter_animation = nil,
+        session_token = nil,
+        clearance_repositioned = false,
+        zoe_camera_collision_snapshot = nil,
+        zoe_state_snapshot = nil,
+        zoe_shooter_snapshot = nil,
+        ride_target_override_lease = nil,
+        mounted_camera_booms = {},
+        mounted_camera_framing_active = false,
+        player_visual_snapshot = nil,
+        player_visual_restore_snapshot = nil,
+        player_visual_owned = false,
+        zoe_visual_snapshot = nil,
+        zoe_visual_restore_snapshot = nil,
+        zoe_visual_owned = false,
+        mounted_zoe_mesh_tick_snapshot = nil,
+        visual_restore_blocked = false,
+        player = nil,
+        player_controller = nil,
+        player_interact_component = nil,
+        zoe = nil,
+        player_parameter = nil,
+        zoe_parameter = nil,
+        partner_component = nil,
+        partner_component_created = false,
+        partner_component_class = nil,
+        partner_component_class_generation = nil,
+        partner_component_deployment_active = nil,
+        partner_component_recovery_key = nil,
+        mounted_partner_component_tick_snapshot = nil,
+        mounted_ai_action_component_tick_snapshot = nil,
+        mounted_damage_reaction_lease = nil,
+        weapon_identity = WeaponIdentity.new(ue),
+        boarding_weapon_wait_signature = nil,
+        boarding_weapon_recovery_candidate_address = nil,
+        next_boarding_weapon_recovery_at = 0.0,
+        gameplay_statics = nil,
+        kismet_system = nil,
+        pal_utility = nil,
+        pal_master_data_tables = nil,
+        pal_game_setting = nil,
+        ak_gameplay_statics = nil,
+        propeller_event = nil,
+        propeller_actor = nil,
+        propeller_playing_id = nil,
+        rider_component = nil,
+        ride_marker = nil,
+        ride_marker_created = false,
+        mounted_active_skill_slot = nil,
+        mounted_active_skill_slot_address = nil,
+        mounted_player_shooter = nil,
+        mounted_player_shooter_address = nil,
+        mounted_player_shoot_blocked = false,
+        mounted_player_shoot_leases = {},
+        mounted_machinegun_shooter = nil,
+        mounted_machinegun_shooter_address = nil,
+        mounted_shooters = {},
+        mounted_machinegun_weapon = nil,
+        mounted_machinegun_weapon_address = nil,
+        mounted_weapons = {},
+        rocket_projectile_class = nil,
+        rocket_weapon = nil,
+        bullet_creator = nil,
+        shot_observer_bound = false,
+        pending_machinegun_shots = {},
+        mounted_session = nil,
+        pending_boarding = nil,
+        native_ride_lost_since = nil,
+        dismount_reason = nil,
+        dismount_next_state = nil,
+        dismount_attempts = 0,
+        dismount_blocked = false,
+        dismount_contained = false,
+        dismount_deadline = 0.0,
+        next_dismount_retry_at = 0.0,
+        proxy_cleanup_pending = false,
+        proxy_cleanup_blocked = false,
+        proxy_cleanup_actor = nil,
+        proxy_cleanup_attempts = 0,
+        proxy_cleanup_deadline = 0.0,
+        next_proxy_cleanup_at = 0.0,
+        proxy_cleanup_release_tick = 0,
+        proxy_spawn_in_progress_token = nil,
+        resummon_request = nil,
+        post_dismount_reboard_lease = nil,
+        tick_serial = 0,
+        tick_driver = "unstarted",
+        view_snapshot = nil,
+        static_parameter = nil,
+        zoe_movement_snapshot = nil,
+        ride_aim_speed_rate_snapshot = nil,
+        mounted_shooter_aim_speed_snapshots = {},
+        zoe_receive_damage_rate_snapshot = nil,
+        mounted_damage_mode = nil,
+        movement = nil,
+        state = HelicopterService.STATES.ABSENT,
+        partner_hold_armed = false,
+        partner_hold_consumed = false,
+        partner_interaction_latched = false,
+        input_keys = {},
+        previous_native_query = nil,
+        last_tick_clock = nil,
+        next_context_check_at = 0.0,
+        next_health_check_at = 0.0,
+        next_ride_target_observe_at = 0.0,
+        next_mounted_combat_context_refresh_at = 0.0,
+        next_mounted_player_shoot_guard_at = 0.0,
+        next_mounted_ai_action_context_check_at = 0.0,
+        next_mounted_control_observe_at = 0.0,
+        mounted_control_signature = nil,
+        context_actor_generation = nil,
+        last_distance = nil,
+        last_progress_at = nil,
+        approach_started_at = nil,
+        return_started_at = nil,
+        boarding_destination = nil,
+        passengers_hidden_at = nil,
+        player_attached = false,
+        zoe_attached = false,
+        partner_component_verified = false,
+        partner_toggle_ui_active = false,
+        partner_restriction_override_logged = false,
+        partner_restriction_override_failure_logged = false,
+        partner_ui_name_override_logged = false,
+        partner_ui_name_failure_logged = false,
+        partner_ui_description_override_logged = false,
+        partner_ui_description_failure_logged = false,
+        random = settings.random or math.random,
+    }, HelicopterService)
+    root.helicopter = {
+        active = false,
+        state = HelicopterService.STATES.ABSENT,
+        controller_address = nil,
+        helicopter_address = nil,
+        proxy_address = nil,
+        controller_mode = "unresolved",
+        proxy_mode = "unresolved",
+        partner_skill_ready = false,
+        partner_component_prepared = false,
+        partner_component_tick_isolated = false,
+        ai_action_component_tick_isolated = false,
+        partner_skill_name = "None",
+        partner_skill_active = false,
+        partner_skill_player_trigger = false,
+        partner_skill_toggle = false,
+        partner_skill_can_exec = false,
+        partner_skill_can_exec_coop = false,
+        summon_attempts = 0,
+        summon_successes = 0,
+        clearance_rejections = 0,
+        blocked_rejections = 0,
+        mount_count = 0,
+        boarding_confirmation_retries = 0,
+        boarding_confirmation_failures = 0,
+        mounted_combat_context_ready = false,
+        mounted_combat_context_retries = 0,
+        mounted_combat_context_failures = 0,
+        mounted_combat_context_successes = 0,
+        dismount_count = 0,
+        dismount_containments = 0,
+        dismount_failures = 0,
+        dismount_retries = 0,
+        visual_restore_repairs = 0,
+        visual_restore_failures = 0,
+        proxy_cleanup_attempts = 0,
+        proxy_cleanup_failures = 0,
+        proxy_cleanup_successes = 0,
+        resummon_requests = 0,
+        resummon_dispatches = 0,
+        resummon_expirations = 0,
+        native_getoff_calls = 0,
+        fallback_getoff_calls = 0,
+        condensation_level = 0,
+        mounted_flight_speed = CONFIG.flight_speed,
+        mounted_sprint_speed = CONFIG.flight_sprint_speed,
+        mounted_aim_speed_overrides = 0,
+        mounted_aim_speed_restores = 0,
+        mounted_aim_speed_failures = 0,
+        mounted_shooter_aim_speed_overrides = 0,
+        mounted_shooter_aim_speed_restores = 0,
+        mounted_shooter_aim_speed_failures = 0,
+        active_skill_slot_address = nil,
+        mounted_player_shoot_blocks = 0,
+        mounted_player_shoot_reapplications = 0,
+        mounted_player_shoot_restores = 0,
+        mounted_player_shoot_block_failures = 0,
+        mounted_player_shooter_replacements = 0,
+        mounted_combat_context_recoveries = 0,
+        mounted_weapon_recovery_requests = 0,
+        mounted_weapon_recovery_successes = 0,
+        mounted_weapon_recovery_failures = 0,
+        mounted_weapon_wrong_type_rejections = 0,
+        boarding_weapon_waits = 0,
+        boarding_weapon_handoffs = 0,
+        mounted_player_damage_observations = 0,
+        mounted_zoe_damage_observations = 0,
+        propeller_starts = 0,
+        propeller_stops = 0,
+        propeller_failures = 0,
+        propeller_playing_id = nil,
+        rocket_trials = 0,
+        rocket_shots_queued = 0,
+        rocket_pending_shots = 0,
+        rocket_queue_drops = 0,
+        rockets_fired = 0,
+        rocket_failures = 0,
+        rocket_projectiles_initialized = 0,
+        rocket_initial_speed = ROCKET_INITIAL_SPEED,
+        rocket_gravity_scale = ROCKET_GRAVITY_SCALE,
+        rocket_muzzle_clearance = ROCKET_MUZZLE_CLEARANCE,
+        rocket_max_muzzle_distance_from_controller =
+            ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER,
+        rocket_filtered_unmounted = 0,
+        rocket_filtered_not_aiming = 0,
+        rocket_filtered_wrong_shooter = 0,
+        rocket_filtered_wrong_weapon = 0,
+        rocket_projectile_class = ROCKET_PROJECTILE_CLASS,
+        rocket_weapon_class = ROCKET_WEAPON_CLASS,
+        rocket_muzzle = ROCKET_MUZZLE_SOCKET,
+        rocket_owner = "Zoe",
+        boarding_voice_requests = 0,
+        boarding_voice_deferred_missing_asset = 0,
+        mounted_machinegun_text_updates = 0,
+        mounted_machinegun_text_failures = 0,
+        partner_ui_name_overrides = 0,
+        partner_ui_name_failures = 0,
+        partner_ui_description_overrides = 0,
+        partner_ui_description_failures = 0,
+        mounted_heading_syncs = 0,
+        mounted_heading_sync_failures = 0,
+        mounted_zoe_mesh_tick_suspensions = 0,
+        mounted_zoe_mesh_tick_restores = 0,
+        mounted_zoe_mesh_tick_failures = 0,
+        sp_sessions = 0,
+        sp_restores = 0,
+        sp_failures = 0,
+        sp_retries = 0,
+        shooter_disable_restores = 0,
+        shooter_disable_restore_skips = 0,
+        ride_target_override_clears = 0,
+        ride_target_override_restores = 0,
+        ride_target_override_skips = 0,
+        ride_target_override_failures = 0,
+        native_ride_loss_grace_samples = 0,
+        reduced_damage_hits = 0,
+        zoe_zero_events = 0,
+        partner_toggle_dispatches = 0,
+        partner_hold_dispatches = 0,
+        partner_hold_interaction_blocks = 0,
+        partner_component_tick_suspensions = 0,
+        partner_component_tick_restores = 0,
+        partner_component_tick_failures = 0,
+        partner_component_tick_already_disabled = 0,
+        ai_action_component_tick_suspensions = 0,
+        ai_action_component_tick_reapplications = 0,
+        ai_action_component_replacements = 0,
+        ai_action_component_tick_restores = 0,
+        ai_action_component_tick_failures = 0,
+        ai_action_component_tick_already_disabled = 0,
+        mounted_character_action_preemptions = 0,
+        mounted_character_action_preempt_failures = 0,
+        mounted_damage_reaction_acquisitions = 0,
+        mounted_damage_reaction_restores = 0,
+        mounted_damage_reaction_failures = 0,
+        mounted_damage_reaction_hook_events = 0,
+        mounted_damage_reaction_hook_suppressions = 0,
+        mounted_damage_reaction_hook_failures = 0,
+        mounted_control_observations = 0,
+        mounted_control_changes = 0,
+        tick_driver = "unstarted",
+        tick_driver_fallbacks = 0,
+        tick_loop_registrations = 0,
+        partner_restriction_overrides = 0,
+        partner_restriction_override_failures = 0,
+        teardown_count = 0,
+        last_reason = "runtime_created",
+    }
+    return service
+end
+
+function HelicopterService:is_valid(object)
+    return self.ue:is_valid(object).ok
+end
+
+function HelicopterService:address(object)
+    local result = self.ue:address(object)
+    if not result.ok then
+        return nil
+    end
+    return tostring(result.value)
+end
+
+function HelicopterService:is_same(left, right)
+    if not self:is_valid(left) or not self:is_valid(right) then
+        return false
+    end
+    return self:address(left) == self:address(right)
+end
+
+function HelicopterService:is_grassboss_actor(actor)
+    actor = unwrap(actor)
+    return self:is_valid(actor)
+        and object_full_name(actor):find("BP_NPC_GrassBoss_C", 1, true) ~= nil
+end
+
+function HelicopterService:partner_component_snapshot(component, trainer)
+    local snapshot = {}
+    local function read(field, method_name, ...)
+        local ok, value, error_message = reflected_call(
+            component,
+            method_name,
+            ...
+        )
+        snapshot[field] = reflected_result_value(ok, value)
+        if not ok then
+            snapshot[field .. "_error"] = error_message
+        end
+    end
+    read("skill_name", "GetSkillName")
+    read("has_active_skill", "IsExistActiveSkill")
+    read("player_trigger", "IsPlayerTrigger")
+    read("toggle", "IsToggleKey")
+    read("can_exec", "CanExec")
+    read("can_exec_coop", "CanExecCoopSkill")
+    if self:is_valid(trainer) then
+        read("restricted", "IsRestrictedByItems", trainer)
+    end
+    snapshot.skill_name = reflected_value_text(snapshot.skill_name)
+    return snapshot
+end
+
+function HelicopterService:get_location(actor)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local ok, value = pcall(function()
+        return actor:K2_GetActorLocation()
+    end)
+    return ok and copy_vector(value) or nil
+end
+
+function HelicopterService:get_rotation(actor)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local ok, value = pcall(function()
+        return actor:K2_GetActorRotation()
+    end)
+    if not ok or value == nil then
+        return nil
+    end
+    return {
+        Pitch = value.Pitch,
+        Yaw = value.Yaw,
+        Roll = value.Roll,
+    }
+end
+
+function HelicopterService:teleport(actor, location, rotation)
+    if not self:is_valid(actor) or location == nil or rotation == nil then
+        return false
+    end
+    local teleported_ok, teleported = pcall(function()
+        return actor:K2_TeleportTo(location, rotation)
+    end)
+    if teleported_ok and teleported == true then
+        return true
+    end
+
+    -- Pal's Character-derived actors can reject K2_TeleportTo even with actor
+    -- collision disabled. The ordinary Actor transform node is the proven
+    -- fallback on this build. No sweep is intentional during the collisionless
+    -- summon approach; bTeleport preserves velocity/state cleanly.
+    local hit_result = {}
+    local moved_ok, moved = pcall(function()
+        return actor:K2_SetActorLocationAndRotation(
+            location,
+            rotation,
+            false,
+            hit_result,
+            true
+        )
+    end)
+    if moved_ok and moved == true then
+        return true
+    end
+
+    -- Some UE4SS bindings expose an out-only wrapper and return nil even when
+    -- the transform was applied. Verify the authoritative actor location rather
+    -- than treating the wrapper's missing Boolean as a failure.
+    local actual = self:get_location(actor)
+    return actual ~= nil and distance(actual, location) <= 5.0
+end
+
+function HelicopterService:get_component(actor, class_path)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local class = self.ue:static_find(class_path)
+    if not class.ok then
+        return nil
+    end
+    local component = self.ue:method_object(
+        actor,
+        "GetComponentByClass",
+        class.value
+    )
+    return component.ok and component.value or nil
+end
+
+function HelicopterService:get_components(actor, class_path)
+    if not self:is_valid(actor) then
+        return {}
+    end
+    local class = self.ue:static_find(class_path)
+    if not class.ok or not self:is_valid(class.value) then
+        return {}
+    end
+    local queried = self.ue:method(actor, "K2_GetComponentsByClass", nil, class.value)
+    if not queried.ok or queried.value == nil then
+        local first = self:get_component(actor, class_path)
+        return self:is_valid(first) and { first } or {}
+    end
+    local components = {}
+    local seen = {}
+    local function add(component)
+        component = unwrap(component)
+        if not self:is_valid(component) then
+            return
+        end
+        local key = self:address(component) or tostring(component)
+        if seen[key] == nil then
+            seen[key] = true
+            components[#components + 1] = component
+        end
+    end
+    local iterated = pcall(function()
+        if type(queried.value) == "table"
+            and type(queried.value.ForEach) ~= "function"
+        then
+            for _, component in ipairs(queried.value) do
+                add(component)
+            end
+        else
+            queried.value:ForEach(function(_, element)
+                add(element)
+            end)
+        end
+    end)
+    if not iterated then
+        local first = self:get_component(actor, class_path)
+        add(first)
+    end
+    if #components == 0 then
+        add(self:get_component(actor, class_path))
+    end
+    return components
+end
+
+function HelicopterService:get_zoe_partner_component(actor)
+    local component = self:get_component(actor, ZOE_PARTNER_COMPONENT_PACKAGE
+        .. "." .. ZOE_PARTNER_COMPONENT_CLASS)
+    if self:is_valid(component) then
+        return component
+    end
+    component = self:get_component(actor, PARTNER_COMPONENT_CLASS)
+    return self:is_valid(component) and component or nil
+end
+
+function HelicopterService:ensure_single_zoe_partner_component(actor)
+    actor = unwrap(actor)
+    if not self:is_valid(actor) then
+        return nil, "actor_invalid"
+    end
+    local components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
+    if #components > 1 then
+        self.logger:emit("ERROR", "helicopter_partner_component_duplicate", {
+            count = #components,
+            owner = self:address(actor),
+        })
+        return nil, "duplicate_detected"
+    end
+    if #components == 1 then
+        local created_by_service = self.partner_component_created == true
+            and self:is_same(components[1], self.partner_component)
+        self.partner_component = components[1]
+        self.partner_component_created = created_by_service
+        return components[1], "component_reused"
+    end
+    local created = self:create_session_partner_component(actor)
+    if not self:is_valid(created) then
+        return nil, "component_create_failed"
+    end
+    components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
+    if #components ~= 1 then
+        self.logger:emit("ERROR", "helicopter_partner_component_duplicate", {
+            count = #components,
+            owner = self:address(actor),
+        })
+        return nil, "duplicate_detected"
+    end
+    return components[1], "component_created"
+end
+
+function HelicopterService:resolve_partner_component_class(force_reload)
+    local generation = self.root.actor_generation or 0
+    if not force_reload
+        and self.partner_component_class_generation == generation
+        and self:is_valid(self.partner_component_class)
+    then
+        return self.partner_component_class
+    end
+    self.partner_component_class = nil
+    self.partner_component_class_generation = nil
+    local class = self:load_class(
+        ZOE_PARTNER_COMPONENT_PACKAGE,
+        ZOE_PARTNER_COMPONENT_CLASS
+    )
+    if self:is_valid(class) then
+        self.partner_component_class = class
+        self.partner_component_class_generation = generation
+        return class
+    end
+    return nil
+end
+
+function HelicopterService:destroy_session_partner_component()
+    local component = self.partner_component
+    local created = self.partner_component_created == true
+    if self:is_valid(component) then
+        self:set_partner_toggle_ui_state(false, "partner_component_destroyed")
+    end
+    self.partner_component = nil
+    self.partner_component_created = false
+    self.partner_component_verified = false
+    self.partner_component_deployment_active = nil
+    self.partner_component_recovery_key = nil
+    self.partner_toggle_ui_active = false
+    self.root.helicopter.partner_skill_ready = false
+    self.root.helicopter.partner_component_prepared = false
+    if not created or not self:is_valid(component) then
+        return
+    end
+
+    -- GrassBoss does not own a partner-skill component in the current stock
+    -- Blueprint. Keep the component instance-scoped instead of restoring the
+    -- incompatible whole BP_NPC_GrassBoss replacement that crashed world load.
+    pcall(function() component:K2_DestroyComponent(component) end)
+    self.logger:emit("INFO", "helicopter_transient_partner_component_destroyed", {
+        owner = "zoe_instance",
+    })
+end
+
+function HelicopterService:create_session_partner_component(actor)
+    actor = unwrap(actor) or self.zoe
+    if not self:is_valid(actor) then
+        return nil
+    end
+    if self:is_valid(self.partner_component) then
+        local owner = nil
+        pcall(function() owner = self.partner_component:GetOwner() end)
+        if self:is_same(actor, owner) then
+            return self.partner_component
+        end
+    end
+
+    local existing = self:get_zoe_partner_component(actor)
+    if self:is_valid(existing) then
+        local created_by_service = self.partner_component_created == true
+            and self:is_same(existing, self.partner_component)
+        self.partner_component = existing
+        self.partner_component_created = created_by_service
+        return existing
+    end
+
+    local component_class = self:resolve_partner_component_class(false)
+        or self:resolve_partner_component_class(true)
+    if not self:is_valid(component_class) then
+        self.logger:emit(
+            "ERROR",
+            "helicopter_partner_component_class_unavailable",
+            { class = ZOE_PARTNER_COMPONENT_CLASS }
+        )
+        return nil
+    end
+    local created = self.ue:method_object(
+        actor,
+        "AddComponentByClass",
+        component_class,
+        false,
+        spawn_transform(
+            { X = 0.0, Y = 0.0, Z = 0.0 },
+            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+        ),
+        false
+    )
+    if not created.ok or not self:is_valid(created.value) then
+        self.logger:result(
+            "ERROR",
+            "helicopter_partner_component_create_failed",
+            created
+        )
+        return nil
+    end
+
+    self.partner_component = created.value
+    self.partner_component_created = true
+    self.logger:emit("INFO", "helicopter_zoe_partner_component_ready", {
+        component_class = ZOE_PARTNER_COMPONENT_CLASS,
+        owner = "zoe_instance",
+        skill_name = "ZoeSupportFire",
+    })
+    return created.value
+end
+
+function HelicopterService:create_session_ride_marker()
+    if not self:is_valid(self.zoe) then
+        return nil
+    end
+    if self:is_valid(self.ride_marker) then
+        return self.ride_marker
+    end
+
+    -- Reuse a marker supplied by the current game build or another compatible
+    -- mod. Only create a transient marker when GrassBoss has none of its own.
+    local existing = self:get_component(self.zoe, RIDE_MARKER_COMPONENT_CLASS)
+    if self:is_valid(existing) then
+        self.ride_marker = existing
+        self.ride_marker_created = false
+        return existing
+    end
+
+    local marker_class = self.ue:static_find(RIDE_MARKER_COMPONENT_CLASS)
+    if not marker_class.ok or not self:is_valid(marker_class.value) then
+        self.logger:emit("ERROR", "helicopter_ride_marker_class_unavailable", {})
+        return nil
+    end
+    local transform = spawn_transform(
+        {
+            X = CONFIG.ride_marker_offset_x,
+            Y = CONFIG.ride_marker_offset_y,
+            Z = CONFIG.ride_marker_offset_z,
+        },
+        { Pitch = 0.0, Yaw = CONFIG.ride_marker_yaw, Roll = 0.0 }
+    )
+    local created = self.ue:method_object(
+        self.zoe,
+        "AddComponentByClass",
+        marker_class.value,
+        false,
+        transform,
+        false
+    )
+    if not created.ok or not self:is_valid(created.value) then
+        self.logger:result("ERROR", "helicopter_ride_marker_create_failed", created)
+        return nil
+    end
+
+    local marker = created.value
+    local attached_to_main_mesh = false
+    local configured = pcall(function()
+        -- EPalRidePositionType::BiggerHorseRide selects the stock large-mount
+        -- rider pose. The actor remains Zoe, so native movement, controller,
+        -- rider state and camera all keep the normal Pal ownership chain.
+        marker.RidePositionType = 2
+        marker.bIsAdjustRotation = false
+        marker.bIsFixScale = true
+        marker.bDisableRide = false
+        marker.bDisableLookAtByRide = false
+        marker.bDisableFullBodyIK_UniqueRide = false
+        marker:SetCollisionEnabled(0)
+        marker:SetGenerateOverlapEvents(false)
+    end)
+    if not configured or not self:is_valid(marker) then
+        pcall(function() marker:K2_DestroyComponent(marker) end)
+        self.logger:emit("ERROR", "helicopter_ride_marker_configure_failed", {})
+        return nil
+    end
+    local main_mesh = nil
+    pcall(function() main_mesh = self.zoe:GetMainMesh() end)
+    if self:is_valid(main_mesh) then
+        local spine_socket = self.ue:fname("spine_03")
+        if spine_socket.ok then
+            pcall(function()
+                attached_to_main_mesh = marker:K2_AttachToComponent(
+                    main_mesh,
+                    spine_socket.value,
+                    2,
+                    2,
+                    2,
+                    false
+                ) ~= false
+            end)
+        end
+    end
+    local transform_set = pcall(function()
+        marker:K2_SetRelativeTransform(transform, false, {}, true)
+    end)
+    if not transform_set then
+        pcall(function() marker:K2_DestroyComponent(marker) end)
+        self.logger:emit("ERROR", "helicopter_ride_marker_transform_failed", {})
+        return nil
+    end
+    self.ride_marker = marker
+    self.ride_marker_created = true
+    self.logger:emit("INFO", "helicopter_transient_ride_marker_ready", {
+        owner = "zoe_instance",
+        ride_position_type = "BiggerHorseRide",
+        socket = "spine_03",
+        socket_attached = attached_to_main_mesh,
+    })
+    return marker
+end
+
+function HelicopterService:destroy_session_ride_marker()
+    local marker = self.ride_marker
+    local created = self.ride_marker_created == true
+    self.ride_marker = nil
+    self.ride_marker_created = false
+    if created and self:is_valid(marker) then
+        -- Break riding state and detach before destruction. The raw component
+        -- can otherwise survive a Pal recall/redeploy as an attached remnant.
+        pcall(function() marker:SetRidingFlag(false) end)
+        pcall(function() marker:SetVisibility(false, false) end)
+        pcall(function() marker:SetHiddenInGame(true, false) end)
+        pcall(function()
+            marker:K2_DetachFromComponent(1, 1, 1, false)
+        end)
+        local destroy_dispatched = pcall(function()
+            marker:K2_DestroyComponent(marker)
+        end)
+        self.logger:emit("INFO", "helicopter_transient_ride_marker_destroyed", {
+            destroy_dispatched = destroy_dispatched,
+        })
+    end
+end
+
+function HelicopterService:capsule_component(actor)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local ok, component = pcall(function()
+        return actor:GetCapsuleComponent()
+    end)
+    if ok and self:is_valid(component) then
+        return component
+    end
+    return self:get_component(actor, CAPSULE_COMPONENT_CLASS)
+end
+
+function HelicopterService:get_property(object, name)
+    if not self:is_valid(object) then
+        return nil
+    end
+    local ok, value = pcall(function()
+        return object[name]
+    end)
+    if ok and self:is_valid(value) then
+        return value
+    end
+    return nil
+end
+
+function HelicopterService:set_bp_state(state, reason)
+    self.state = state
+    local root_state = self.root.helicopter
+    root_state.state = state
+    root_state.active = state ~= HelicopterService.STATES.ABSENT
+    root_state.last_reason = reason or "unspecified"
+    self.logger:emit("INFO", "helicopter_state_changed", {
+        state = state,
+        reason = reason or "unspecified",
+    })
+end
+
+function HelicopterService:gameplay_statics_default()
+    if self:is_valid(self.gameplay_statics) then
+        return self.gameplay_statics
+    end
+    local found = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.gameplay_statics = nil
+        return nil
+    end
+    self.gameplay_statics = found.value
+    return self.gameplay_statics
+end
+
+function HelicopterService:kismet_system_default()
+    if self:is_valid(self.kismet_system) then
+        return self.kismet_system
+    end
+    local found = self.ue:static_find(KISMET_SYSTEM_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.kismet_system = nil
+        return nil
+    end
+    self.kismet_system = found.value
+    return self.kismet_system
+end
+
+function HelicopterService:pal_utility_default()
+    if self:is_valid(self.pal_utility) then
+        return self.pal_utility
+    end
+    local found = self.ue:static_find(PAL_UTILITY_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.pal_utility = nil
+        return nil
+    end
+    self.pal_utility = found.value
+    return self.pal_utility
+end
+
+function HelicopterService:pal_master_data_tables_default()
+    if self:is_valid(self.pal_master_data_tables) then
+        return self.pal_master_data_tables
+    end
+    local found = self.ue:static_find(PAL_MASTER_DATA_TABLES_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.pal_master_data_tables = nil
+        return nil
+    end
+    self.pal_master_data_tables = found.value
+    return self.pal_master_data_tables
+end
+
+function HelicopterService:pal_game_setting_default()
+    if self:is_valid(self.pal_game_setting) then
+        return self.pal_game_setting
+    end
+    local found = self.ue:static_find(PAL_GAME_SETTING_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.pal_game_setting = nil
+        return nil
+    end
+    self.pal_game_setting = found.value
+    return self.pal_game_setting
+end
+
+function HelicopterService:apply_mounted_aim_speed_override()
+    if type(self.ride_aim_speed_rate_snapshot) == "table" then
+        return true
+    end
+    local setting = self:pal_game_setting_default()
+    if not self:is_valid(setting) then
+        self.root.helicopter.mounted_aim_speed_failures =
+            self.root.helicopter.mounted_aim_speed_failures + 1
+        return false
+    end
+    local original = nil
+    local read_ok = pcall(function()
+        original = tonumber(unwrap(setting.AimingSpeedRateInRide))
+    end)
+    if not read_ok or original == nil then
+        self.root.helicopter.mounted_aim_speed_failures =
+            self.root.helicopter.mounted_aim_speed_failures + 1
+        return false
+    end
+    local changed = pcall(function()
+        setting.AimingSpeedRateInRide = 1.0
+    end)
+    if not changed then
+        self.root.helicopter.mounted_aim_speed_failures =
+            self.root.helicopter.mounted_aim_speed_failures + 1
+        return false
+    end
+    self.ride_aim_speed_rate_snapshot = {
+        object = setting,
+        value = original,
+    }
+    self.root.helicopter.mounted_aim_speed_overrides =
+        self.root.helicopter.mounted_aim_speed_overrides + 1
+    self.logger:emit("INFO", "helicopter_mounted_aim_speed_unrestricted", {
+        original_rate = original,
+        mounted_rate = 1.0,
+    })
+    return true
+end
+
+function HelicopterService:restore_mounted_aim_speed_override(reason)
+    local snapshot = self.ride_aim_speed_rate_snapshot
+    self.ride_aim_speed_rate_snapshot = nil
+    if type(snapshot) ~= "table" or snapshot.value == nil then
+        return false
+    end
+    local restored = self:is_valid(snapshot.object) and pcall(function()
+        snapshot.object.AimingSpeedRateInRide = snapshot.value
+    end)
+    if restored then
+        self.root.helicopter.mounted_aim_speed_restores =
+            self.root.helicopter.mounted_aim_speed_restores + 1
+    else
+        self.root.helicopter.mounted_aim_speed_failures =
+            self.root.helicopter.mounted_aim_speed_failures + 1
+    end
+    self.logger:emit(
+        restored and "INFO" or "WARN",
+        restored and "helicopter_mounted_aim_speed_restored"
+            or "helicopter_mounted_aim_speed_restore_failed",
+        {
+            rate = snapshot.value,
+            reason = reason or "unspecified",
+        }
+    )
+    return restored
+end
+
+function HelicopterService:apply_mounted_shooter_aim_speed_override()
+    local applied = 0
+    local failed = 0
+    for shooter_address, shooter in pairs(self.mounted_shooters) do
+        if self.mounted_shooter_aim_speed_snapshots[shooter_address] == nil
+            and self:is_valid(shooter)
+        then
+            local original = nil
+            local read_ok = pcall(function()
+                original = tonumber(unwrap(shooter.WalkSpeedMultiplierInAim))
+            end)
+            if read_ok and original ~= nil then
+                local changed = pcall(function()
+                    shooter.WalkSpeedMultiplierInAim = 1.0
+                end)
+                if changed then
+                    self.mounted_shooter_aim_speed_snapshots[shooter_address] = {
+                        object = shooter,
+                        value = original,
+                    }
+                    applied = applied + 1
+                else
+                    failed = failed + 1
+                end
+            else
+                failed = failed + 1
+            end
+        end
+    end
+    self.root.helicopter.mounted_shooter_aim_speed_overrides =
+        self.root.helicopter.mounted_shooter_aim_speed_overrides + applied
+    self.root.helicopter.mounted_shooter_aim_speed_failures =
+        self.root.helicopter.mounted_shooter_aim_speed_failures + failed
+    if applied > 0 or failed > 0 then
+        self.logger:emit(
+            applied > 0 and "INFO" or "WARN",
+            applied > 0 and "helicopter_mounted_shooter_aim_speed_unrestricted"
+                or "helicopter_mounted_shooter_aim_speed_unavailable",
+            {
+                component_count = applied,
+                failure_count = failed,
+                mounted_multiplier = 1.0,
+            }
+        )
+    end
+    return next(self.mounted_shooter_aim_speed_snapshots) ~= nil
+end
+
+function HelicopterService:restore_mounted_shooter_aim_speed_for(
+    shooter_address,
+    reason
+)
+    local address = shooter_address and tostring(shooter_address) or nil
+    local snapshot = address
+        and self.mounted_shooter_aim_speed_snapshots[address] or nil
+    if address ~= nil then
+        self.mounted_shooter_aim_speed_snapshots[address] = nil
+    end
+    if type(snapshot) ~= "table" then
+        return true
+    end
+    local restored = self:is_valid(snapshot.object) and pcall(function()
+        snapshot.object.WalkSpeedMultiplierInAim = snapshot.value
+    end)
+    if restored then
+        self.root.helicopter.mounted_shooter_aim_speed_restores =
+            self.root.helicopter.mounted_shooter_aim_speed_restores + 1
+    else
+        self.root.helicopter.mounted_shooter_aim_speed_failures =
+            self.root.helicopter.mounted_shooter_aim_speed_failures + 1
+    end
+    self.logger:emit(
+        restored and "INFO" or "WARN",
+        restored and "helicopter_mounted_shooter_aim_speed_restored"
+            or "helicopter_mounted_shooter_aim_speed_restore_failed",
+        {
+            reason = reason or "unspecified",
+            shooter_address = address or "unavailable",
+        }
+    )
+    return restored
+end
+
+function HelicopterService:restore_mounted_shooter_aim_speed_override(reason)
+    local snapshots = self.mounted_shooter_aim_speed_snapshots
+    self.mounted_shooter_aim_speed_snapshots = {}
+    local restored = 0
+    local failed = 0
+    for _, snapshot in pairs(snapshots) do
+        if self:is_valid(snapshot.object) and pcall(function()
+            snapshot.object.WalkSpeedMultiplierInAim = snapshot.value
+        end) then
+            restored = restored + 1
+        else
+            failed = failed + 1
+        end
+    end
+    self.root.helicopter.mounted_shooter_aim_speed_restores =
+        self.root.helicopter.mounted_shooter_aim_speed_restores + restored
+    self.root.helicopter.mounted_shooter_aim_speed_failures =
+        self.root.helicopter.mounted_shooter_aim_speed_failures + failed
+    if restored > 0 or failed > 0 then
+        self.logger:emit(
+            failed == 0 and "INFO" or "WARN",
+            failed == 0 and "helicopter_mounted_shooter_aim_speed_restored"
+                or "helicopter_mounted_shooter_aim_speed_restore_failed",
+            {
+                failure_count = failed,
+                reason = reason or "unspecified",
+                restored_count = restored,
+            }
+        )
+    end
+    return failed == 0
+end
+
+function HelicopterService:mounted_machine_gun_text(world_context)
+    local utility = self:pal_master_data_tables_default()
+    local text_id = self.ue:fname(MACHINE_GUN_TEXT_ID)
+    if self:is_valid(utility) and text_id.ok then
+        local called, text_value = reflected_call(
+            utility,
+            "GetLocalizedText",
+            world_context,
+            SKILL_NAME_TEXT_TABLE_ID,
+            text_id.value
+        )
+        text_value = unwrap(text_value)
+        if called and text_value ~= nil then
+            return text_value, "localized_text_table"
+        end
+    end
+
+    local ftext = rawget(_G, "FText")
+    if ftext ~= nil then
+        local created, value = pcall(function()
+            return ftext(MACHINE_GUN_TEXT_FALLBACK)
+        end)
+        if created and value ~= nil then
+            return value, "culture_invariant_fallback"
+        end
+    end
+    return nil, "text_unavailable"
+end
+
+-- Only relabel the already-created RMB/Aim guide. Weapon Use, E and C stay
+-- visible and usable, and no input or CanUse hook is involved.
+function HelicopterService:refresh_mounted_machinegun_text()
+    if self.state ~= HelicopterService.STATES.MOUNTED then
+        return Result.ok(
+            0,
+            "mounted_machinegun_text_not_active",
+            "helicopter_machinegun_text"
+        )
+    end
+    local find_all = self.ue.api and self.ue.api.FindAllOf
+    if type(find_all) ~= "function" then
+        self.root.helicopter.mounted_machinegun_text_failures =
+            self.root.helicopter.mounted_machinegun_text_failures + 1
+        return Result.err(
+            "find_all_unavailable",
+            MOUNTED_KEY_GUIDE_CLASS,
+            "helicopter_machinegun_text"
+        )
+    end
+    local found, widgets = pcall(find_all, MOUNTED_KEY_GUIDE_CLASS)
+    if not found or type(widgets) ~= "table" then
+        self.root.helicopter.mounted_machinegun_text_failures =
+            self.root.helicopter.mounted_machinegun_text_failures + 1
+        return Result.err(
+            "mounted_key_guide_unavailable",
+            reflected_value_text(widgets),
+            "helicopter_machinegun_text"
+        )
+    end
+
+    local updated = 0
+    local text_source = "unresolved"
+    for _, widget in ipairs(widgets) do
+        if self:is_valid(widget) then
+            local entry = nil
+            pcall(function()
+                entry = unwrap(widget.WBP_PalSkillEntry_Aim)
+            end)
+            if self:is_valid(entry) then
+                local text_value, source =
+                    self:mounted_machine_gun_text(widget)
+                text_source = source
+                if text_value ~= nil and pcall(function()
+                    entry:SetSkillText(text_value)
+                end) then
+                    updated = updated + 1
+                end
+            end
+        end
+    end
+    self.root.helicopter.mounted_machinegun_text_updates =
+        self.root.helicopter.mounted_machinegun_text_updates + updated
+    if updated == 0 then
+        self.root.helicopter.mounted_machinegun_text_failures =
+            self.root.helicopter.mounted_machinegun_text_failures + 1
+        return Result.err(
+            "mounted_machinegun_text_not_updated",
+            text_source,
+            "helicopter_machinegun_text"
+        )
+    end
+    return Result.ok(
+        updated,
+        "mounted_machinegun_text_updated",
+        "helicopter_machinegun_text"
+    )
+end
+
+function HelicopterService:ak_gameplay_statics_default()
+    if self:is_valid(self.ak_gameplay_statics) then
+        return self.ak_gameplay_statics
+    end
+    local found = self.ue:static_find(AK_GAMEPLAY_STATICS_DEFAULT)
+    if not found.ok or not self:is_valid(found.value) then
+        self.ak_gameplay_statics = nil
+        return nil
+    end
+    self.ak_gameplay_statics = found.value
+    return self.ak_gameplay_statics
+end
+
+function HelicopterService:load_propeller_event()
+    if self:is_valid(self.propeller_event) then
+        return self.propeller_event
+    end
+    self.propeller_event = nil
+    local found = self.ue:static_find(PROPELLER_EVENT_OBJECT)
+    if found.ok and self:is_valid(found.value) then
+        self.propeller_event = found.value
+        return self.propeller_event
+    end
+    local loaded = self.ue:load_packaged_object(
+        PROPELLER_EVENT_PACKAGE,
+        PROPELLER_EVENT_NAME
+    )
+    if loaded.ok and self:is_valid(loaded.value) then
+        self.propeller_event = loaded.value
+        return self.propeller_event
+    end
+    local object = self:load_object(PROPELLER_EVENT_OBJECT)
+    if self:is_valid(object) then
+        self.propeller_event = object
+        return self.propeller_event
+    end
+    return nil
+end
+
+function HelicopterService:start_propeller_sound(actor)
+    if self:is_valid(self.propeller_actor)
+        and self.propeller_playing_id ~= nil
+        and self.propeller_playing_id ~= 0
+    then
+        return Result.ok(
+            false,
+            "propeller_already_playing",
+            "helicopter_propeller_start"
+        )
+    end
+    if not self:is_valid(actor) then
+        self.root.helicopter.propeller_failures =
+            self.root.helicopter.propeller_failures + 1
+        return Result.err(
+            "propeller_actor_unavailable",
+            "the helicopter proxy is unavailable",
+            "helicopter_propeller_start"
+        )
+    end
+    local statics = self:ak_gameplay_statics_default()
+    local event = self:load_propeller_event()
+    if not self:is_valid(statics) or not self:is_valid(event) then
+        self.root.helicopter.propeller_failures =
+            self.root.helicopter.propeller_failures + 1
+        return Result.err(
+            "propeller_dependency_unavailable",
+            PROPELLER_EVENT_OBJECT,
+            "helicopter_propeller_start"
+        )
+    end
+    local posted = self.ue:method(
+        statics,
+        "PostEvent",
+        function(value)
+            return tonumber(unwrap(value)) ~= nil
+                    and tonumber(unwrap(value)) ~= 0,
+                "Ak PostEvent returned an invalid playing id"
+        end,
+        event,
+        actor,
+        0,
+        nil,
+        true
+    )
+    if not posted.ok then
+        self.root.helicopter.propeller_failures =
+            self.root.helicopter.propeller_failures + 1
+        return posted
+    end
+    self.propeller_actor = actor
+    self.propeller_playing_id = tonumber(unwrap(posted.value))
+    self.root.helicopter.propeller_playing_id = self.propeller_playing_id
+    self.root.helicopter.propeller_starts =
+        self.root.helicopter.propeller_starts + 1
+    self.logger:emit("INFO", "helicopter_propeller_started", {
+        event = PROPELLER_EVENT_OBJECT,
+        playing_id = self.propeller_playing_id,
+    })
+    return Result.ok(
+        self.propeller_playing_id,
+        "propeller_started",
+        "helicopter_propeller_start"
+    )
+end
+
+function HelicopterService:stop_propeller_sound(reason)
+    local actor = self.propeller_actor
+    local was_playing = self.propeller_playing_id ~= nil
+        and self.propeller_playing_id ~= 0
+    local stopped = Result.ok(
+        false,
+        "propeller_not_playing",
+        "helicopter_propeller_stop"
+    )
+    if was_playing and self:is_valid(actor) then
+        local statics = self:ak_gameplay_statics_default()
+        if self:is_valid(statics) then
+            stopped = self.ue:method(statics, "StopActor", nil, actor)
+        else
+            stopped = Result.err(
+                "propeller_stop_dependency_unavailable",
+                AK_GAMEPLAY_STATICS_DEFAULT,
+                "helicopter_propeller_stop"
+            )
+        end
+        if stopped.ok then
+            self.root.helicopter.propeller_stops =
+                self.root.helicopter.propeller_stops + 1
+        else
+            self.root.helicopter.propeller_failures =
+                self.root.helicopter.propeller_failures + 1
+            self.logger:result("WARN", "helicopter_propeller_stop_failed", stopped, {
+                reason = reason or "unspecified",
+            })
+        end
+    end
+    self.propeller_actor = nil
+    self.propeller_playing_id = nil
+    self.root.helicopter.propeller_playing_id = nil
+    if was_playing then
+        self.logger:emit("INFO", "helicopter_propeller_stopped", {
+            reason = reason or "unspecified",
+            stop_dispatched = stopped.ok == true,
+        })
+    end
+    return stopped
+end
+
+function HelicopterService:clock_now()
+    if self:is_valid(self.player) then
+        local statics = self:gameplay_statics_default()
+        if self:is_valid(statics) then
+            local ok, seconds = pcall(function()
+                return statics:GetTimeSeconds(self.player)
+            end)
+            if ok and type(seconds) == "number" then
+                return seconds
+            end
+        end
+    end
+    return os.clock()
+end
+
+function HelicopterService:load_class(package_name, class_name)
+    local class_path = package_name .. "." .. class_name
+    local found = self.ue:static_find(class_path)
+    if found.ok and self:is_valid(found.value) then
+        return found.value
+    end
+
+    -- The custom proxy is not present in the base game's global registry.
+    -- Resolve it with the exact read-only UE5.1 FAssetData path used by the
+    -- active BPModLoaderMod, which has already loaded this PAK's ModActor.
+    local loaded = self.ue:load_blueprint_class(package_name, class_name)
+    if loaded.ok and self:is_valid(loaded.value) then
+        return loaded.value
+    end
+    return nil
+end
+
+function HelicopterService:load_object(object_path)
+    self.ue:load_asset(object_path)
+    local found = self.ue:static_find(object_path)
+    return found.ok and found.value or nil
+end
+
+function HelicopterService:resolve_proxy_class(force_reload)
+    local generation = self.root.actor_generation or 0
+    if not force_reload
+        and self.proxy_class_generation == generation
+        and self:is_valid(self.proxy_class)
+    then
+        return self.proxy_class
+    end
+
+    -- UObject wrappers can remain truthy after their underlying object has
+    -- been invalidated by a world transition. Never reuse a cache entry on
+    -- Lua truthiness alone.
+    self.proxy_class = nil
+    self.proxy_class_generation = nil
+    self.logger:emit("WARN", "helicopter_proxy_class_load_begin", {
+        requested_class = PROXY_CLASS,
+        requested_package = PROXY_PACKAGE,
+        world_generation = generation,
+    })
+    local proxy = self:load_class(PROXY_PACKAGE, PROXY_CLASS)
+    if self:is_valid(proxy) then
+        self.proxy_class = proxy
+        self.proxy_class_generation = generation
+        self.root.helicopter.controller_mode = "visual_proxy"
+        self.root.helicopter.proxy_mode = "blueprint"
+        self.logger:emit("WARN", "helicopter_proxy_class_loaded", {
+            requested_class = PROXY_CLASS,
+            requested_package = PROXY_PACKAGE,
+            world_generation = generation,
+        })
+        return proxy
+    end
+    self.root.helicopter.controller_mode = "unavailable"
+    self.root.helicopter.proxy_mode = "unavailable"
+    return nil
+end
+
+function HelicopterService:ensure_proxy_class()
+    local proxy = self:resolve_proxy_class(false)
+    if self:is_valid(proxy) then
+        return proxy
+    end
+    -- One forced re-resolution is permitted. A second failed lookup is a
+    -- stable class-load failure for this summon attempt.
+    proxy = self:resolve_proxy_class(true)
+    if self:is_valid(proxy) then
+        return proxy
+    end
+    self.logger:emit("ERROR", "class_load_failed", {
+        requested_class = PROXY_CLASS,
+        requested_package = PROXY_PACKAGE,
+        world_generation = self.root.actor_generation or 0,
+    })
+    return nil
+end
+
+function HelicopterService:preload_proxy_class()
+    local proxy = self:resolve_proxy_class(false)
+    if self:is_valid(proxy) then
+        return true
+    end
+    self.logger:emit("WARN", "helicopter_proxy_preload_deferred", {
+        requested_class = PROXY_CLASS,
+        world_generation = self.root.actor_generation or 0,
+    })
+    return false
+end
+
+function HelicopterService:load_stock_visuals()
+    if not self:is_valid(self.helicopter_skeletal_mesh) then
+        self.helicopter_skeletal_mesh = nil
+        self.helicopter_skeletal_mesh =
+            self:load_object(HELICOPTER_SKELETAL_MESH_ASSET)
+    end
+    if not self:is_valid(self.helicopter_animation) then
+        self.helicopter_animation = nil
+        self.helicopter_animation =
+            self:load_object(HELICOPTER_ANIMATION_ASSET)
+    end
+    if not self:is_valid(self.zoe_helicopter_body_texture) then
+        self.zoe_helicopter_body_texture = nil
+        local loaded_texture = self.ue:load_packaged_object(
+            ZOE_HELICOPTER_BODY_TEXTURE_PACKAGE,
+            ZOE_HELICOPTER_BODY_TEXTURE_NAME
+        )
+        if loaded_texture.ok and self:is_valid(loaded_texture.value) then
+            self.zoe_helicopter_body_texture = loaded_texture.value
+        else
+            -- Retain LoadAsset as a compatibility fallback, but pink livery is
+            -- never a prerequisite for the flight proxy itself.
+            self.zoe_helicopter_body_texture =
+                self:load_object(ZOE_HELICOPTER_BODY_TEXTURE_ASSET)
+        end
+    end
+    return self:is_valid(self.helicopter_skeletal_mesh)
+        and self:is_valid(self.helicopter_animation)
+end
+
+function HelicopterService:apply_zoe_helicopter_texture(visual)
+    if not self:is_valid(visual)
+        or not self:is_valid(self.zoe_helicopter_body_texture)
+    then
+        return false
+    end
+    local parameter_name = self.ue:fname(HELICOPTER_BODY_TEXTURE_PARAMETER)
+    if not parameter_name.ok then
+        return false
+    end
+
+    -- The stock skeletal mesh contains a glass material and a body material.
+    -- Locate the body by the parameter it actually exposes instead of relying
+    -- on a cooked material-slot order that can change between game builds.
+    local material_count = 0
+    pcall(function()
+        material_count = tonumber(unwrap(visual:GetNumMaterials())) or 0
+    end)
+    local body_slot = nil
+    for slot = 0, material_count - 1 do
+        local material = nil
+        pcall(function()
+            material = unwrap(visual:GetMaterial(slot))
+        end)
+        if self:is_valid(material) then
+            local base_texture = nil
+            pcall(function()
+                base_texture = unwrap(material:K2_GetTextureParameterValue(
+                    parameter_name.value
+                ))
+            end)
+            if self:is_valid(base_texture) then
+                body_slot = slot
+                break
+            end
+        end
+    end
+    if body_slot == nil then
+        return false
+    end
+
+    local dynamic_material = nil
+    local dynamic_ok = pcall(function()
+        dynamic_material = unwrap(
+            visual:CreateAndSetMaterialInstanceDynamic(body_slot)
+        )
+    end)
+    if not dynamic_ok or not self:is_valid(dynamic_material) then
+        return false
+    end
+    local set_ok = pcall(function()
+        dynamic_material:SetTextureParameterValue(
+            parameter_name.value,
+            self.zoe_helicopter_body_texture
+        )
+    end)
+    if not set_ok then
+        return false
+    end
+
+    local applied_texture = nil
+    pcall(function()
+        applied_texture = unwrap(dynamic_material:K2_GetTextureParameterValue(
+            parameter_name.value
+        ))
+    end)
+    if not self:is_same(applied_texture, self.zoe_helicopter_body_texture) then
+        return false
+    end
+    self.helicopter_body_material = dynamic_material
+    self.logger:emit("INFO", "helicopter_zoe_texture_applied", {
+        body_slot = body_slot,
+        parameter = HELICOPTER_BODY_TEXTURE_PARAMETER,
+        texture = ZOE_HELICOPTER_BODY_TEXTURE_ASSET,
+    })
+    return true
+end
+
+function HelicopterService:make_session_token()
+    local action_id = self.root:next_action_id()
+    return table.concat({
+        "zsf-heli",
+        tostring(self.root.runtime_generation or 0),
+        tostring(self.root.actor_generation or 0),
+        tostring(action_id),
+    }, ":")
+end
+
+function HelicopterService:world()
+    if not self:is_valid(self.player) then
+        return nil
+    end
+    local ok, world = pcall(function()
+        return self.player:GetWorld()
+    end)
+    return ok and self:is_valid(world) and world or nil
+end
+
+function HelicopterService:spawn_actor_once(
+    class,
+    location,
+    rotation,
+    session_token
+)
+    if not self:is_valid(self.player)
+        or not self:is_valid(class)
+        or location == nil
+        or rotation == nil
+        or session_token == nil
+    then
+        return Result.err(
+            "begin_spawn_failed",
+            "invalid deferred-spawn input",
+            "helicopter_spawn"
+        )
+    end
+    local statics = self:gameplay_statics_default()
+    if not self:is_valid(statics) then
+        return Result.err(
+            "begin_spawn_failed",
+            "GameplayStatics is unavailable",
+            "helicopter_spawn"
+        )
+    end
+    local transform = spawn_transform(location, rotation)
+    local owner = self:is_valid(self.player_controller)
+        and self.player_controller or self.player
+    local begun = self.ue:method_object(
+        statics,
+        "BeginDeferredActorSpawnFromClass",
+        self.player,
+        class,
+        transform,
+        1,
+        owner
+    )
+    if not begun.ok then
+        return Result.err(
+            "begin_spawn_failed",
+            begun.message or begun.code or "BeginDeferredActorSpawnFromClass failed",
+            "helicopter_spawn"
+        )
+    end
+    if not self:is_valid(begun.value) then
+        return Result.err(
+            "begin_spawn_failed",
+            "BeginDeferredActorSpawnFromClass returned an invalid proxy",
+            "helicopter_spawn"
+        )
+    end
+    local initialized = pcall(function()
+        begun.value.SessionToken = tostring(session_token)
+        begun.value.TargetActor = self.player
+        begun.value.MotionSourceActor = nil
+        begun.value.FlightMode = FLIGHT_MODE.APPROACH
+        begun.value.TargetHeight = CONFIG.boarding_height
+        begun.value.MoveSpeed = CONFIG.entry_speed
+        begun.value.ArrivalRadius = CONFIG.arrival_distance
+        begun.value.bArrived = false
+        begun.value.bFailed = false
+        begun.value.ApproachOffset = { X = 0.0, Y = 0.0, Z = 0.0 }
+    end)
+    if not initialized then
+        self:begin_proxy_cleanup(
+            begun.value,
+            "deferred_spawn_initialization_failed",
+            session_token
+        )
+        return Result.err(
+            "post_spawn_invalid",
+            "deferred proxy initialization failed",
+            "helicopter_spawn"
+        )
+    end
+    local finished = self.ue:method_object(
+        statics,
+        "FinishSpawningActor",
+        begun.value,
+        transform
+    )
+    if not finished.ok then
+        self:begin_proxy_cleanup(
+            begun.value,
+            "finish_spawning_actor_failed",
+            session_token
+        )
+        return Result.err(
+            "finish_spawn_failed",
+            finished.message or finished.code or "FinishSpawningActor failed",
+            "helicopter_spawn"
+        )
+    end
+    local actor = finished.value
+    if not self:is_valid(actor) then
+        self:begin_proxy_cleanup(
+            begun.value,
+            "finished_proxy_invalid",
+            session_token
+        )
+        return Result.err(
+            "post_spawn_invalid",
+            "FinishSpawningActor returned an invalid proxy",
+            "helicopter_spawn"
+        )
+    end
+    local actual = self:get_location(actor)
+    if actual == nil or distance(actual, location) > 5.0 then
+        -- Fail closed: never leave a controller at the world origin. This
+        -- fallback is only for bindings that finish at a default transform.
+        if not self:teleport(actor, location, rotation) then
+            self:begin_proxy_cleanup(
+                actor,
+                "spawn_transform_initialization_failed",
+                session_token
+            )
+            return Result.err(
+                "post_spawn_invalid",
+                "proxy transform could not be initialized",
+                "helicopter_spawn"
+            )
+        end
+        actual = self:get_location(actor)
+    end
+    if actual == nil or distance(actual, location) > 5.0 then
+        self:begin_proxy_cleanup(
+            actor,
+            "spawn_transform_verification_failed",
+            session_token
+        )
+        return Result.err(
+            "post_spawn_invalid",
+            "proxy spawned outside the requested transform",
+            "helicopter_spawn"
+        )
+    end
+    local retained_token = nil
+    pcall(function() retained_token = actor.SessionToken end)
+    if reflected_value_text(retained_token) ~= tostring(session_token) then
+        self:begin_proxy_cleanup(
+            actor,
+            "spawn_session_token_verification_failed",
+            session_token
+        )
+        return Result.err(
+            "post_spawn_invalid",
+            "spawned proxy did not retain its SessionToken",
+            "helicopter_spawn"
+        )
+    end
+    return Result.ok(actor, "proxy_spawned", "helicopter_spawn")
+end
+
+function HelicopterService:spawn_actor(class, location, rotation, session_token)
+    if self.proxy_spawn_in_progress_token ~= nil then
+        return Result.err(
+            "duplicate_detected",
+            "a helicopter proxy spawn is already in progress",
+            "helicopter_spawn",
+            {
+                active_token = self.proxy_spawn_in_progress_token,
+                requested_token = tostring(session_token),
+            }
+        )
+    end
+    self.proxy_spawn_in_progress_token = tostring(session_token)
+    local ok, result = pcall(
+        self.spawn_actor_once,
+        self,
+        class,
+        location,
+        rotation,
+        session_token
+    )
+    self.proxy_spawn_in_progress_token = nil
+    if not ok then
+        return Result.err(
+            "begin_spawn_failed",
+            tostring(result),
+            "helicopter_spawn"
+        )
+    end
+    return result
+end
+
+function HelicopterService:quiesce_proxy_actor(actor)
+    actor = unwrap(actor)
+    if not self:is_valid(actor) then
+        return true
+    end
+    local quiesced = true
+    local function apply(callback)
+        if not pcall(callback) then
+            quiesced = false
+        end
+    end
+    apply(function() actor.TargetActor = nil end)
+    apply(function() actor.MotionSourceActor = nil end)
+    apply(function() actor:SetActorHiddenInGame(true) end)
+    apply(function() actor:SetActorEnableCollision(false) end)
+    apply(function() actor:SetActorTickEnabled(false) end)
+    self:detach(actor)
+    return quiesced
+end
+
+function HelicopterService:destroy_actor(actor)
+    if not self:is_valid(actor) then
+        return false
+    end
+    -- K2_DestroyActor is the final operation on this wrapper. Never validate,
+    -- read or destroy it again after the dispatch. Unreal may retain the
+    -- pending-kill UObject in its global array until a later GC, so that array
+    -- is not a destruction-completion signal.
+    return pcall(function()
+        actor:K2_DestroyActor()
+    end)
+end
+
+function HelicopterService:retire_proxy_actors(primary, _session_token)
+    local actor = unwrap(primary)
+    if not self:is_valid(actor) then
+        return 0, 0, nil, true
+    end
+    local quiesced = self:quiesce_proxy_actor(actor)
+    if self:destroy_actor(actor) then
+        -- Do not access actor below this point. The caller receives no wrapper
+        -- after the one-way destruction boundary.
+        return 1, 1, nil, quiesced
+    end
+    -- No destroy dispatch crossed the boundary, so retaining this already
+    -- hidden and inert wrapper for a bounded retry remains safe.
+    return 0, 1, actor, quiesced
+end
+
+function HelicopterService:complete_proxy_cleanup()
+    local owned = self.proxy_cleanup_pending == true
+        or self.proxy_cleanup_actor ~= nil
+        or (self.proxy_cleanup_release_tick or 0) > 0
+    self.proxy_cleanup_pending = false
+    self.proxy_cleanup_blocked = false
+    self.proxy_cleanup_actor = nil
+    self.proxy_cleanup_attempts = 0
+    self.proxy_cleanup_deadline = 0.0
+    self.next_proxy_cleanup_at = 0.0
+    self.proxy_cleanup_release_tick = 0
+    if owned then
+        self.root.helicopter.proxy_cleanup_successes =
+            self.root.helicopter.proxy_cleanup_successes + 1
+    end
+    return true
+end
+
+function HelicopterService:update_proxy_cleanup(now)
+    if self.proxy_cleanup_pending ~= true then
+        return self.proxy_cleanup_blocked ~= true
+    end
+    now = tonumber(now) or self:clock_now()
+    if now < (self.next_proxy_cleanup_at or 0.0) then
+        return false
+    end
+    local actor = self.proxy_cleanup_actor
+    if actor == nil then
+        -- A successful K2_DestroyActor dispatch is fenced by one complete
+        -- service tick. The retired wrapper is never rediscovered or touched;
+        -- a long UObject GC delay therefore cannot block the next summon.
+        if (self.tick_serial or 0)
+            >= (self.proxy_cleanup_release_tick or 0)
+        then
+            return self:complete_proxy_cleanup()
+        end
+        return false
+    end
+
+    self.proxy_cleanup_attempts = self.proxy_cleanup_attempts + 1
+    self.root.helicopter.proxy_cleanup_attempts =
+        self.root.helicopter.proxy_cleanup_attempts + 1
+    self:quiesce_proxy_actor(actor)
+    if self:destroy_actor(actor) then
+        -- Never touch actor after this dispatch.
+        self.proxy_cleanup_actor = nil
+        self.proxy_cleanup_deadline = 0.0
+        self.proxy_cleanup_release_tick = (self.tick_serial or 0) + 1
+        self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
+        return false
+    end
+    local deadline_reached = (self.proxy_cleanup_deadline or 0.0) > 0.0
+        and now >= self.proxy_cleanup_deadline
+    if self.proxy_cleanup_attempts >= CONFIG.proxy_cleanup_retry_limit
+        or deadline_reached
+    then
+        self.proxy_cleanup_pending = false
+        self.proxy_cleanup_blocked = true
+        self.root.helicopter.proxy_cleanup_failures =
+            self.root.helicopter.proxy_cleanup_failures + 1
+        self.logger:emit("ERROR", "helicopter_proxy_cleanup_blocked", {
+            attempts = self.proxy_cleanup_attempts,
+            deadline_reached = deadline_reached,
+            reason = "destroy_dispatch_failed",
+        })
+        return false
+    end
+    self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
+    return false
+end
+
+function HelicopterService:begin_proxy_cleanup(actor, reason, session_token)
+    local now = self:clock_now()
+    self.proxy_cleanup_pending = true
+    self.proxy_cleanup_blocked = false
+    self.proxy_cleanup_actor = nil
+    self.proxy_cleanup_attempts = 0
+    self.proxy_cleanup_deadline = 0.0
+    self.next_proxy_cleanup_at = 0.0
+    self.proxy_cleanup_release_tick = 0
+    local retired, attempted, retry_actor, quiesced =
+        self:retire_proxy_actors(actor, session_token)
+    self.proxy_cleanup_attempts = attempted
+    self.root.helicopter.proxy_cleanup_attempts =
+        self.root.helicopter.proxy_cleanup_attempts + attempted
+    local completed = false
+    if retry_actor ~= nil then
+        self.proxy_cleanup_actor = retry_actor
+        self.proxy_cleanup_deadline =
+            now + CONFIG.proxy_cleanup_timeout_seconds
+        self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
+    elseif retired > 0 then
+        self.proxy_cleanup_release_tick = (self.tick_serial or 0) + 1
+        self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
+    else
+        completed = self:complete_proxy_cleanup()
+    end
+    self.logger:emit(completed and "INFO" or "DEBUG",
+        "helicopter_proxy_cleanup_started", {
+            reason = reason or "session_finish",
+            completed = completed,
+            destroy_dispatches = retired,
+            quiesced = quiesced,
+            retry_retained = retry_actor ~= nil,
+        })
+    return completed
+end
+
+function HelicopterService:read_view_rotation()
+    if self:is_valid(self.player_controller) then
+        local ok, rotation = pcall(function()
+            return self.player_controller:GetControlRotation()
+        end)
+        if ok and rotation ~= nil
+            and type(rotation.Pitch) == "number"
+            and type(rotation.Yaw) == "number"
+        then
+            return {
+                Pitch = rotation.Pitch,
+                Yaw = rotation.Yaw,
+                Roll = type(rotation.Roll) == "number" and rotation.Roll or 0.0,
+            }
+        end
+    end
+    local rotation = self:get_rotation(self.player)
+        or self:get_rotation(self.zoe)
+    if rotation == nil then
+        return { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+    end
+    return {
+        Pitch = type(rotation.Pitch) == "number" and rotation.Pitch or 0.0,
+        Yaw = type(rotation.Yaw) == "number" and rotation.Yaw or 0.0,
+        Roll = type(rotation.Roll) == "number" and rotation.Roll or 0.0,
+    }
+end
+
+function HelicopterService:view_rotation()
+    local snapshot = self.view_snapshot
+    if type(snapshot) == "table" and type(snapshot.rotation) == "table" then
+        return {
+            Pitch = snapshot.rotation.Pitch,
+            Yaw = snapshot.rotation.Yaw,
+            Roll = snapshot.rotation.Roll,
+        }
+    end
+    return self:read_view_rotation()
+end
+
+function HelicopterService:view_yaw()
+    return self:view_rotation().Yaw
+end
+
+function HelicopterService:view_direction()
+    local snapshot = self.view_snapshot
+    if type(snapshot) == "table" and type(snapshot.direction) == "table" then
+        return copy_vector(snapshot.direction)
+    end
+    local rotation = self:view_rotation()
+    local pitch = math.rad(rotation.Pitch)
+    local yaw = math.rad(rotation.Yaw)
+    return normalized_direction({
+        X = math.cos(pitch) * math.cos(yaw),
+        Y = math.cos(pitch) * math.sin(yaw),
+        Z = math.sin(pitch),
+    })
+end
+
+function HelicopterService:camera_location()
+    if self:is_valid(self.player_controller) then
+        local manager = nil
+        pcall(function()
+            manager = unwrap(self.player_controller.PlayerCameraManager)
+        end)
+        if self:is_valid(manager) then
+            local ok, location = pcall(function()
+                return manager:GetCameraLocation()
+            end)
+            if ok then
+                return copy_vector(location)
+            end
+        end
+    end
+    return self:get_location(self.player)
+end
+
+function HelicopterService:capture_view_snapshot()
+    local rotation = self:read_view_rotation()
+    local pitch = math.rad(rotation.Pitch)
+    local yaw = math.rad(rotation.Yaw)
+    local direction = normalized_direction({
+        X = math.cos(pitch) * math.cos(yaw),
+        Y = math.cos(pitch) * math.sin(yaw),
+        Z = math.sin(pitch),
+    })
+    local camera_location = self:camera_location()
+    if direction == nil or camera_location == nil then
+        self.view_snapshot = nil
+        return nil
+    end
+    local snapshot = {
+        camera_location = camera_location,
+        rotation = rotation,
+        direction = direction,
+        aim_point = add(
+            camera_location,
+            scaled(direction, CONFIG.camera_aim_distance)
+        ),
+        yaw = rotation.Yaw,
+    }
+    self.view_snapshot = snapshot
+    return snapshot
+end
+
+function HelicopterService:entry_location()
+    local location = self:get_location(self.player)
+    if location == nil then
+        return nil
+    end
+    local yaw = math.rad(self:view_yaw())
+    return {
+        X = location.X - math.cos(yaw) * CONFIG.entry_distance,
+        Y = location.Y - math.sin(yaw) * CONFIG.entry_distance,
+        Z = location.Z + CONFIG.entry_height,
+    }
+end
+
+function HelicopterService:boarding_location()
+    local location = self:get_location(self.player)
+    if location == nil then
+        return nil
+    end
+    location.Z = location.Z + CONFIG.boarding_height
+    return location
+end
+
+function HelicopterService:proxy_rotation()
+    return { Pitch = 0.0, Yaw = self:view_yaw(), Roll = 0.0 }
+end
+
+function HelicopterService:movement_component(actor)
+    if self:is_valid(actor) then
+        local ok, component = pcall(function()
+            return actor:GetCharacterMovement()
+        end)
+        if ok and self:is_valid(component) then
+            return component
+        end
+        -- Cooked BlueprintGeneratedClass instances do not always publish the
+        -- native accessor through UE4SS, but Character exposes the inherited
+        -- component as a reflected property. The authored SCS/native name is
+        -- kept as a second alias for this exact dedicated Blueprint.
+        component = self:get_property(actor, "CharacterMovement")
+            or self:get_property(actor, "CharMoveComp")
+        if self:is_valid(component) then
+            return component
+        end
+    end
+    return self:get_component(actor, MOVEMENT_COMPONENT_CLASS)
+end
+
+function HelicopterService:root_component(actor)
+    local root = self:get_property(actor, "RootComponent")
+    if self:is_valid(root) then
+        return root
+    end
+    return self:capsule_component(actor)
+end
+
+function HelicopterService:configure_proxy_actor(actor)
+    if not self:is_valid(actor) then
+        return false
+    end
+    if not self:load_stock_visuals() then
+        self.logger:emit("ERROR", "helicopter_visual_dependencies_missing", {
+            animation_asset = self:is_valid(self.helicopter_animation),
+            mesh_asset = self:is_valid(self.helicopter_skeletal_mesh),
+            zoe_body_texture =
+                self:is_valid(self.zoe_helicopter_body_texture),
+        })
+        return false
+    end
+    local visual = self:get_property(actor, "HelicopterVisual")
+    if not self:is_valid(visual) then
+        self.logger:emit("ERROR", "helicopter_visual_configuration_failed", {
+            blueprint_error = "skeletal_mesh_component_missing",
+        })
+        return false
+    end
+    local function configure_step(name, operation)
+        local ok, failure = pcall(operation)
+        if not ok then
+            self.logger:emit("ERROR", "helicopter_visual_configuration_failed", {
+                blueprint_error = name,
+                failure = tostring(failure),
+            })
+            return false
+        end
+        return true
+    end
+
+    -- The modding kit cannot deserialize Palworld's unversioned cooked stock
+    -- mesh. Bind the already-shipped game assets only to this spawned instance;
+    -- never mutate the Blueprint CDO or AssetRegistry at runtime. Palworld's
+    -- shipping reflection data exposes SetSkeletalMeshAsset (one argument),
+    -- not the editor-facing SetSkeletalMesh overload.
+    if not configure_step("set_skeletal_mesh_failed", function()
+        visual:SetSkeletalMeshAsset(self.helicopter_skeletal_mesh)
+    end) then return false end
+    local zoe_texture_applied = false
+    if self:is_valid(self.zoe_helicopter_body_texture) then
+        zoe_texture_applied = self:apply_zoe_helicopter_texture(visual)
+    end
+    if not zoe_texture_applied then
+        self.logger:emit("WARN", "helicopter_zoe_texture_deferred", {
+            summon_continues = true,
+            texture_asset =
+                self:is_valid(self.zoe_helicopter_body_texture),
+        })
+    end
+    if not configure_step("play_animation_failed", function()
+        visual:SetAnimationMode(1)
+        visual:PlayAnimation(self.helicopter_animation, true)
+    end) then return false end
+    if not configure_step("disable_visual_collision_failed", function()
+        visual:SetCollisionEnabled(0)
+        visual:SetGenerateOverlapEvents(false)
+    end) then return false end
+    if not configure_step("set_visual_offset_failed", function()
+        visual:K2_SetRelativeLocation(
+            {
+                X = CONFIG.visual_offset_x,
+                Y = CONFIG.visual_offset_y,
+                Z = CONFIG.visual_offset_z,
+            },
+            false,
+            {},
+            true
+        )
+    end) then return false end
+    if not configure_step("initialize_proxy_properties_failed", function()
+        actor.TargetActor = self.player
+        actor.MotionSourceActor = nil
+        actor.FlightMode = FLIGHT_MODE.APPROACH
+        actor.TargetHeight = CONFIG.boarding_height
+        actor.MoveSpeed = CONFIG.entry_speed
+        actor.ArrivalRadius = CONFIG.arrival_distance
+        actor.bArrived = false
+        actor.bFailed = false
+        actor.ApproachOffset = { X = 0.0, Y = 0.0, Z = 0.0 }
+    end) then return false end
+    pcall(function()
+        actor:SetActorHiddenInGame(false)
+        actor:SetActorEnableCollision(false)
+        actor:SetActorTickEnabled(true)
+        actor:SetReplicateMovement(false)
+        actor:SetLifeSpan(0.0)
+        if self:is_valid(self.player_controller) then
+            actor:SetOwner(self.player_controller)
+        end
+        actor.bCanBeDamaged = false
+    end)
+    self.helicopter_visual = visual
+    self.logger:emit("INFO", "helicopter_original_visual_configured", {
+        animation = HELICOPTER_ANIMATION_ASSET,
+        mesh = HELICOPTER_SKELETAL_MESH_ASSET,
+        owner = "visual_proxy_component",
+        texture = ZOE_HELICOPTER_BODY_TEXTURE_ASSET,
+        texture_applied = zoe_texture_applied,
+    })
+    self.logger:emit("INFO", "helicopter_approach_collision_disabled", {
+        target = "player_overhead",
+    })
+    return true
+end
+
+function HelicopterService:key(name)
+    if self.input_keys[name] ~= nil then
+        return self.input_keys[name]
+    end
+    local fname = self.ue:fname(name)
+    if not fname.ok then
+        return nil
+    end
+    local key = { KeyName = fname.value }
+    self.input_keys[name] = key
+    return key
+end
+
+function HelicopterService:key_down(name)
+    if not self:is_valid(self.player_controller) then
+        return false
+    end
+    local key = self:key(name)
+    if key == nil then
+        return false
+    end
+    local ok, value = pcall(function()
+        return self.player_controller:IsInputKeyDown(key)
+    end)
+    return ok and value == true
+end
+
+function HelicopterService:key_held_seconds(name)
+    if not self:is_valid(self.player_controller) then
+        return 0.0
+    end
+    local key = self:key(name)
+    if key == nil then
+        return 0.0
+    end
+    local ok, value = pcall(function()
+        return self.player_controller:GetInputKeyTimeDown(key)
+    end)
+    if not ok or type(value) ~= "number" then
+        return 0.0
+    end
+    return math.max(0.0, value)
+end
+
+function HelicopterService:character_hidden(actor, hidden, hide_actor)
+    if not self:is_valid(actor) then
+        return
+    end
+    if hide_actor ~= false then
+        pcall(function()
+            actor:SetActorHiddenInGame(hidden)
+        end)
+    end
+    pcall(function()
+        actor:SetVisibleCharacterMesh(not hidden)
+    end)
+    pcall(function()
+        actor:SetVisibleHandAttachMesh(not hidden)
+    end)
+end
+
+function HelicopterService:zoe_character_mesh()
+    if not self:is_valid(self.zoe) then
+        return nil
+    end
+    local mesh = nil
+    pcall(function()
+        mesh = unwrap(self.zoe:GetMesh())
+    end)
+    return self:is_valid(mesh) and mesh or nil
+end
+
+-- Native Ride hides Zoe but does not stop her character mesh from evaluating
+-- animation, pose, look-at and full-body IK. The helicopter has its own visible
+-- skeletal mesh, so this A/B suspends only the invisible passenger component.
+function HelicopterService:suspend_mounted_zoe_mesh_tick()
+    if type(self.mounted_zoe_mesh_tick_snapshot) == "table" then
+        return true
+    end
+    local mesh = self:zoe_character_mesh()
+    if not self:is_valid(mesh) then
+        self.root.helicopter.mounted_zoe_mesh_tick_failures =
+            (self.root.helicopter.mounted_zoe_mesh_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_mounted_zoe_mesh_unavailable", {
+            gameplay_continues = true,
+        })
+        return false
+    end
+
+    local was_enabled = true
+    local enabled_observed = false
+    local read_ok, read_value = reflected_call(
+        mesh,
+        "IsComponentTickEnabled"
+    )
+    read_value = unwrap(read_value)
+    if read_ok and type(read_value) == "boolean" then
+        was_enabled = read_value
+        enabled_observed = true
+    end
+
+    local snapshot = {
+        component = mesh,
+        component_address = self:address(mesh),
+        zoe_address = self:address(self.zoe),
+        actor_generation = self.root.actor_generation,
+        runtime_generation = self.root.runtime_generation,
+        enabled = was_enabled,
+        enabled_observed = enabled_observed,
+    }
+    local disabled = pcall(function()
+        mesh:SetComponentTickEnabled(false)
+    end)
+    if not disabled then
+        self.root.helicopter.mounted_zoe_mesh_tick_failures =
+            (self.root.helicopter.mounted_zoe_mesh_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_mounted_zoe_mesh_tick_suspend_failed", {
+            component_address = snapshot.component_address,
+            gameplay_continues = true,
+        })
+        return false
+    end
+
+    self.mounted_zoe_mesh_tick_snapshot = snapshot
+    self.root.helicopter.mounted_zoe_mesh_tick_suspensions =
+        (self.root.helicopter.mounted_zoe_mesh_tick_suspensions or 0) + 1
+    self.logger:emit("INFO", "helicopter_mounted_zoe_mesh_tick_suspended", {
+        component_address = snapshot.component_address,
+        previous_tick_enabled = was_enabled,
+    })
+    return true
+end
+
+function HelicopterService:restore_mounted_zoe_mesh_tick(reason)
+    local snapshot = self.mounted_zoe_mesh_tick_snapshot
+    if type(snapshot) ~= "table" then
+        return true
+    end
+    -- Release the lease before dispatch. A failed UObject call must never make
+    -- teardown recurse through a retained stale component wrapper.
+    self.mounted_zoe_mesh_tick_snapshot = nil
+
+    local same_context =
+        snapshot.runtime_generation == self.root.runtime_generation
+        and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.zoe_address == self:address(self.zoe)
+    local component = snapshot.component
+    local same_component = same_context
+        and self:is_valid(component)
+        and snapshot.component_address == self:address(component)
+    local restored = same_component and pcall(function()
+        component:SetComponentTickEnabled(snapshot.enabled ~= false)
+    end)
+    if restored then
+        self.root.helicopter.mounted_zoe_mesh_tick_restores =
+            (self.root.helicopter.mounted_zoe_mesh_tick_restores or 0) + 1
+        self.logger:emit("INFO", "helicopter_mounted_zoe_mesh_tick_restored", {
+            component_address = snapshot.component_address,
+            reason = reason or "unspecified",
+            tick_enabled = snapshot.enabled ~= false,
+        })
+        return true
+    end
+
+    self.root.helicopter.mounted_zoe_mesh_tick_failures =
+        (self.root.helicopter.mounted_zoe_mesh_tick_failures or 0) + 1
+    self.logger:emit("ERROR", "helicopter_mounted_zoe_mesh_tick_restore_failed", {
+        component_address = snapshot.component_address,
+        reason = reason or "unspecified",
+        same_component = same_component,
+        same_context = same_context,
+    })
+    return false
+end
+
+function HelicopterService:force_character_visible(actor)
+    actor = unwrap(actor)
+    if not self:is_valid(actor) then
+        return false
+    end
+    local restored = true
+    local function apply(callback)
+        if not pcall(callback) then
+            restored = false
+        end
+    end
+    apply(function() actor:SetActorHiddenInGame(false) end)
+    apply(function() actor:SetVisibleCharacterMesh(true) end)
+    apply(function() actor:SetVisibleHandAttachMesh(true) end)
+    local mesh = nil
+    pcall(function() mesh = actor:GetMesh() end)
+    if self:is_valid(mesh) then
+        -- Never propagate a visibility override through the mesh attachment
+        -- tree. Pal actors contain hidden helper/collision components which
+        -- become visible debug geometry when recursively unhidden.
+        apply(function() mesh:SetHiddenInGame(false, false) end)
+        apply(function() mesh:SetVisibility(true, false) end)
+    end
+    return restored
+end
+
+function HelicopterService:mounted_camera_candidates()
+    local actors = { self.player, self.zoe }
+    if self:is_valid(self.player_controller) then
+        local ok, view_target = pcall(function()
+            return unwrap(self.player_controller:GetViewTarget())
+        end)
+        if ok and self:is_valid(view_target) then
+            actors[#actors + 1] = view_target
+        end
+    end
+    local booms = {}
+    local addresses = {}
+    for _, actor in ipairs(actors) do
+        local boom = self:get_component(
+            actor,
+            SHOOTER_SPRING_ARM_COMPONENT_CLASS
+        )
+        local address = self:is_valid(boom) and self:address(boom) or nil
+        if address ~= nil and not addresses[address] then
+            addresses[address] = true
+            booms[#booms + 1] = boom
+        end
+    end
+    return booms
+end
+
+function HelicopterService:apply_mounted_camera_framing()
+    self:restore_mounted_camera_framing()
+    local booms = self:mounted_camera_candidates()
+    if #booms == 0 then
+        self.logger:emit("WARN", "helicopter_mounted_camera_boom_unavailable", {})
+        return false
+    end
+    local flag = self.ue:fname(MOUNTED_CAMERA_FLAG)
+    if not flag.ok then
+        return false
+    end
+    local offset = {
+        flagName = flag.value,
+        Priority = CONFIG.mounted_camera_priority,
+        CameraOffset = {
+            ArmLength = CONFIG.mounted_camera_arm_length,
+            CameraOffset = {
+                X = 0.0,
+                Y = 0.0,
+                Z = CONFIG.mounted_camera_vertical_offset,
+            },
+            CameraInterpTime = CONFIG.mounted_camera_interp_seconds,
+            EndCameraInterpTime = CONFIG.mounted_camera_interp_seconds,
+        },
+    }
+    local applied_booms = {}
+    for _, boom in ipairs(booms) do
+        local applied = pcall(function()
+            boom:RegisterAdditionalOffset(offset)
+            boom:ResetCameraInterp()
+        end)
+        if applied then
+            applied_booms[#applied_booms + 1] = boom
+        end
+    end
+    if #applied_booms == 0 then
+        return false
+    end
+    self.mounted_camera_booms = applied_booms
+    self.mounted_camera_framing_active = true
+    self.logger:emit("INFO", "helicopter_mounted_camera_framing_applied", {
+        arm_length = CONFIG.mounted_camera_arm_length,
+        boom_count = #applied_booms,
+        vertical_offset = CONFIG.mounted_camera_vertical_offset,
+    })
+    return true
+end
+
+function HelicopterService:restore_mounted_camera_framing()
+    local booms = self.mounted_camera_booms or {}
+    local active = self.mounted_camera_framing_active == true
+    self.mounted_camera_booms = {}
+    self.mounted_camera_framing_active = false
+    if not active or #booms == 0 then
+        return false
+    end
+    local flag = self.ue:fname(MOUNTED_CAMERA_FLAG)
+    if not flag.ok then
+        return false
+    end
+    local restored_count = 0
+    for _, boom in ipairs(booms) do
+        if self:is_valid(boom) then
+            local restored = pcall(function()
+                boom:UnregisterAdditionalOffset(flag.value)
+                boom:ResetCameraInterp()
+            end)
+            if restored then
+                restored_count = restored_count + 1
+            end
+        end
+    end
+    if restored_count > 0 then
+        self.logger:emit("INFO", "helicopter_mounted_camera_framing_restored", {
+            boom_count = restored_count,
+        })
+    end
+    return restored_count > 0
+end
+
+function HelicopterService:snapshot_character_visual(actor)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local snapshot = { actor = actor }
+    local function read(name, callback)
+        local ok, value = pcall(callback)
+        if ok then
+            snapshot[name] = unwrap(value)
+        end
+    end
+    read("actor_hidden", function()
+        local value = actor.bHidden
+        if value == nil then return nil end
+        return unwrap(value) == true
+    end)
+    local mesh = nil
+    pcall(function() mesh = actor:GetMesh() end)
+    if self:is_valid(mesh) then
+        snapshot.mesh = mesh
+        read("mesh_visible", function() return mesh:IsVisible() == true end)
+        read("mesh_hidden", function()
+            local value = mesh.bHiddenInGame
+            if value == nil then return nil end
+            return unwrap(value) == true
+        end)
+    end
+    return snapshot
+end
+
+function HelicopterService:restore_character_visual(snapshot)
+    if type(snapshot) ~= "table" or not self:is_valid(snapshot.actor) then
+        return false
+    end
+    local restored = true
+    local function apply(callback)
+        if not pcall(callback) then
+            restored = false
+        end
+    end
+    if snapshot.mesh_visible ~= nil then
+        apply(function()
+            snapshot.actor:SetVisibleCharacterMesh(snapshot.mesh_visible)
+            snapshot.actor:SetVisibleHandAttachMesh(snapshot.mesh_visible)
+        end)
+    end
+    if self:is_valid(snapshot.mesh) and snapshot.mesh_hidden ~= nil then
+        apply(function()
+            snapshot.mesh:SetHiddenInGame(snapshot.mesh_hidden, false)
+        end)
+    end
+    if snapshot.actor_hidden ~= nil then
+        apply(function()
+            snapshot.actor:SetActorHiddenInGame(snapshot.actor_hidden)
+        end)
+    end
+    return restored
+end
+
+function HelicopterService:restore_expected_character_visual(snapshot)
+    local restored = self:restore_character_visual(snapshot)
+    if type(snapshot) == "table"
+        and snapshot.actor_hidden ~= true
+        and snapshot.mesh_visible ~= false
+    then
+        restored = self:force_character_visible(snapshot.actor) and restored
+    end
+    return restored
+end
+
+function HelicopterService:visible_character_snapshot(actor)
+    actor = unwrap(actor)
+    if not self:is_valid(actor) then
+        return nil
+    end
+    local snapshot = {
+        actor = actor,
+        actor_hidden = false,
+        mesh_visible = true,
+        mesh_hidden = false,
+    }
+    pcall(function() snapshot.mesh = unwrap(actor:GetMesh()) end)
+    return snapshot
+end
+
+function HelicopterService:character_visual_matches(snapshot)
+    if type(snapshot) ~= "table" or not self:is_valid(snapshot.actor) then
+        return false
+    end
+    local expects_visible = snapshot.actor_hidden ~= true
+        and snapshot.mesh_visible ~= false
+    local actor_hidden = nil
+    pcall(function()
+        local value = snapshot.actor.bHidden
+        if value ~= nil then
+            actor_hidden = unwrap(value) == true
+        end
+    end)
+    if actor_hidden == nil then
+        local called, value = reflected_call(snapshot.actor, "IsHidden")
+        value = unwrap(value)
+        if called and type(value) == "boolean" then
+            actor_hidden = value
+        end
+    end
+    if expects_visible then
+        if actor_hidden ~= false then
+            return false
+        end
+    elseif snapshot.actor_hidden ~= nil
+        and actor_hidden ~= snapshot.actor_hidden
+    then
+        return false
+    end
+
+    if self:is_valid(snapshot.mesh) then
+        local visible = nil
+        local visible_ok, visible_value = pcall(function()
+            return snapshot.mesh:IsVisible()
+        end)
+        if visible_ok then
+            visible_value = unwrap(visible_value)
+            if type(visible_value) == "boolean" then
+                visible = visible_value
+            end
+        end
+        local hidden = nil
+        pcall(function()
+            local value = snapshot.mesh.bHiddenInGame
+            if value ~= nil then
+                hidden = unwrap(value) == true
+            end
+        end)
+        if expects_visible then
+            if visible ~= true or hidden == true then
+                return false
+            end
+        else
+            if snapshot.mesh_visible ~= nil
+                and visible ~= snapshot.mesh_visible
+            then
+                return false
+            end
+            if snapshot.mesh_hidden ~= nil
+                and hidden ~= snapshot.mesh_hidden
+            then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+function HelicopterService:schedule_character_visual_restore_attempt(
+    key,
+    snapshot_field,
+    role
+)
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    return self.actions:schedule(
+        key,
+        CONFIG.post_getoff_visual_restore_ms,
+        token,
+        function()
+            local pending = self[snapshot_field]
+            if type(pending) ~= "table" then
+                return Result.ok(
+                    false,
+                    role .. "_visual_restore_not_pending",
+                    "helicopter_visual"
+                )
+            end
+            pending.restore_attempts =
+                (pending.restore_attempts or 0) + 1
+            local matched_before = self:character_visual_matches(pending)
+            local restored = true
+            if not matched_before then
+                restored = self:restore_expected_character_visual(pending)
+                if restored then
+                    self.root.helicopter.visual_restore_repairs =
+                        self.root.helicopter.visual_restore_repairs + 1
+                end
+            end
+            local matched_after = self:character_visual_matches(pending)
+            if pending.restore_attempts
+                < CONFIG.visual_restore_retry_limit
+            then
+                return self:schedule_character_visual_restore_attempt(
+                    key,
+                    snapshot_field,
+                    role
+                )
+            end
+            if restored and matched_after then
+                self[snapshot_field] = nil
+                if self.player_visual_restore_snapshot == nil
+                    and self.zoe_visual_restore_snapshot == nil
+                then
+                    self.visual_restore_blocked = false
+                end
+                return Result.ok(
+                    true,
+                    role .. "_visual_restore_verified",
+                    "helicopter_visual"
+                )
+            end
+            self.visual_restore_blocked = true
+            self.root.helicopter.visual_restore_failures =
+                self.root.helicopter.visual_restore_failures + 1
+            return Result.err(
+                role .. "_visual_restore_unverified",
+                "visibility did not stabilize inside the bounded retry window",
+                "helicopter_visual",
+                { attempts = pending.restore_attempts }
+            )
+        end
+    )
+end
+
+function HelicopterService:schedule_character_visual_restore(
+    key,
+    snapshot_field,
+    snapshot,
+    role
+)
+    if type(snapshot) ~= "table" then
+        if type(self[snapshot_field]) == "table" then
+            return Result.ok(
+                false,
+                role .. "_visual_restore_pending_preserved",
+                "helicopter_visual"
+            )
+        end
+        return Result.ok(false, "visual_snapshot_unavailable", "helicopter_visual")
+    end
+    self.actions:cancel(key, "visual_restore_replaced")
+    snapshot.restore_attempts = 0
+    self[snapshot_field] = snapshot
+    if not self.active or self.root.map_loading == true then
+        local restored = self:restore_expected_character_visual(snapshot)
+        local verified = restored and self:character_visual_matches(snapshot)
+        if verified then
+            self[snapshot_field] = nil
+        else
+            self.visual_restore_blocked = true
+        end
+        return Result.ok(
+            verified,
+            verified and role .. "_visual_restored_immediately"
+                or role .. "_visual_restore_skipped",
+            "helicopter_visual"
+        )
+    end
+    return self:schedule_character_visual_restore_attempt(
+        key,
+        snapshot_field,
+        role
+    )
+end
+
+function HelicopterService:schedule_player_visual_restore(snapshot)
+    return self:schedule_character_visual_restore(
+        PLAYER_VISUAL_RESTORE_KEY,
+        "player_visual_restore_snapshot",
+        snapshot,
+        "player"
+    )
+end
+
+function HelicopterService:schedule_zoe_visual_restore(snapshot)
+    return self:schedule_character_visual_restore(
+        ZOE_VISUAL_RESTORE_KEY,
+        "zoe_visual_restore_snapshot",
+        snapshot,
+        "zoe"
+    )
+end
+
+function HelicopterService:component_location(component)
+    if not self:is_valid(component) then
+        return nil
+    end
+    local ok, location = pcall(function()
+        return component:K2_GetComponentLocation()
+    end)
+    return ok and copy_vector(location) or nil
+end
+
+function HelicopterService:attach_to_component(actor, component)
+    if not self:is_valid(actor) or not self:is_valid(component) then
+        return false
+    end
+    local none = self.ue:fname("None")
+    if not none.ok then
+        return false
+    end
+    local ok, attached = pcall(function()
+        return actor:K2_AttachToComponent(
+            component,
+            none.value,
+            2,
+            2,
+            2,
+            false
+        )
+    end)
+    return ok and attached ~= false
+end
+
+function HelicopterService:detach(actor)
+    if not self:is_valid(actor) then
+        return true
+    end
+    local actor_detached = pcall(function()
+        actor:K2_DetachFromActor(1, 1, 1)
+    end)
+    local component_detached = false
+    local root = self:root_component(actor)
+    if self:is_valid(root) then
+        component_detached = pcall(function()
+            root:K2_DetachFromComponent(1, 1, 1, false)
+        end)
+    end
+    local observed, parent = reflected_call(actor, "GetAttachParentActor")
+    parent = unwrap(parent)
+    if observed then
+        return not self:is_valid(parent)
+    end
+    return actor_detached or component_detached
+end
+
+function HelicopterService:ignore_zoe_camera_collision()
+    self:restore_zoe_camera_collision()
+    local capsule = self:capsule_component(self.zoe)
+    if not self:is_valid(capsule) then
+        return false
+    end
+    local previous = nil
+    local read_ok = pcall(function()
+        previous = capsule:GetCollisionResponseToChannel(
+            CAMERA_COLLISION_CHANNEL
+        )
+    end)
+    if not read_ok or type(previous) ~= "number" then
+        return false
+    end
+    if previous == COLLISION_RESPONSE_IGNORE then
+        return true
+    end
+    local changed = pcall(function()
+        capsule:SetCollisionResponseToChannel(
+            CAMERA_COLLISION_CHANNEL,
+            COLLISION_RESPONSE_IGNORE
+        )
+    end)
+    if not changed then
+        return false
+    end
+    self.zoe_camera_collision_snapshot = {
+        component = capsule,
+        response = previous,
+    }
+    return true
+end
+
+function HelicopterService:restore_zoe_camera_collision()
+    local snapshot = self.zoe_camera_collision_snapshot
+    self.zoe_camera_collision_snapshot = nil
+    if type(snapshot) ~= "table"
+        or not self:is_valid(snapshot.component)
+        or type(snapshot.response) ~= "number"
+    then
+        return false
+    end
+    return pcall(function()
+        snapshot.component:SetCollisionResponseToChannel(
+            CAMERA_COLLISION_CHANNEL,
+            snapshot.response
+        )
+    end)
+end
+
+function HelicopterService:read_zoe_shooter_disabled(shooter)
+    if not self:is_valid(shooter) then
+        return nil
+    end
+    local ok, disabled = pcall(function()
+        return unwrap(shooter.bIsDisableShootingTemporarily)
+    end)
+    if not ok or type(disabled) ~= "boolean" then
+        return nil
+    end
+    return disabled
+end
+
+function HelicopterService:write_zoe_shooter_disabled(
+    shooter,
+    disabled,
+    preserve_session_baseline
+)
+    if not self:is_valid(shooter) or type(disabled) ~= "boolean" then
+        return false
+    end
+    local snapshot = self.zoe_shooter_snapshot
+    if type(snapshot) == "table"
+        and not self:is_same(snapshot.component, shooter)
+    then
+        -- Never discard an unrestored lease merely because actor discovery now
+        -- points at a different component generation.
+        return false
+    end
+
+    local current = self:read_zoe_shooter_disabled(shooter)
+    if current == nil then
+        return false
+    end
+    if type(snapshot) ~= "table" then
+        snapshot = {
+            component = shooter,
+            disabled_original = current,
+            disabled_written = nil,
+            disabled_owned = false,
+        }
+        self.zoe_shooter_snapshot = snapshot
+    elseif snapshot.disabled_owned == true
+        and current ~= snapshot.disabled_written
+    then
+        if preserve_session_baseline ~= true then
+            -- Outside the mounted fire guard, a newer native owner wins and
+            -- becomes the conditional restoration baseline.
+            snapshot.disabled_original = current
+            snapshot.disabled_owned = false
+            snapshot.disabled_written = nil
+        end
+    end
+
+    if current == disabled then
+        return true
+    end
+    if snapshot.disabled_owned ~= true then
+        snapshot.disabled_original = current
+    end
+    local changed = pcall(function()
+        shooter.bIsDisableShootingTemporarily = disabled
+    end)
+    if not changed then
+        return false
+    end
+    snapshot.disabled_written = disabled
+    snapshot.disabled_owned = true
+    return true
+end
+
+function HelicopterService:quiesce_zoe_shooter()
+    if not self:is_valid(self.zoe) then
+        return false
+    end
+    local resolved, shooter = pcall(function()
+        return self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
+    end)
+    if not resolved or not self:is_valid(shooter) then
+        return false
+    end
+    local released = pcall(function()
+        shooter:ReleaseTrigger()
+    end)
+    if not released then
+        pcall(function()
+            shooter:ChangeIsShooting(false, false)
+        end)
+    end
+    return self:write_zoe_shooter_disabled(shooter, true)
+end
+
+function HelicopterService:restore_zoe_shooter()
+    local snapshot = self.zoe_shooter_snapshot
+    self.zoe_shooter_snapshot = nil
+    if type(snapshot) ~= "table" or not self:is_valid(snapshot.component) then
+        return false
+    end
+    if snapshot.disabled_owned ~= true then
+        return true
+    end
+    local current = self:read_zoe_shooter_disabled(snapshot.component)
+    if current == nil or current ~= snapshot.disabled_written then
+        self.root.helicopter.shooter_disable_restore_skips =
+            self.root.helicopter.shooter_disable_restore_skips + 1
+        return true
+    end
+    local restored = pcall(function()
+        snapshot.component.bIsDisableShootingTemporarily =
+            snapshot.disabled_original
+    end)
+    if restored then
+        self.root.helicopter.shooter_disable_restores =
+            self.root.helicopter.shooter_disable_restores + 1
+    end
+    return restored
+end
+
+function HelicopterService:read_native_ride_target_override(parameter)
+    if not self:is_valid(parameter) then
+        return nil
+    end
+    local observed, is_override, target_location = pcall(function()
+        return unwrap(parameter.IsOverrideTarget),
+            copy_vector(parameter.OverrideTargetLocation)
+    end)
+    if not observed or type(is_override) ~= "boolean"
+        or target_location == nil
+    then
+        return nil
+    end
+
+    -- BP_AssaultRifleBase consumes this native getter directly. Keep it in the
+    -- lease alongside the reflected fields so ownership is based on the point
+    -- that actually steers projectiles, not on Shooter.TargetDirection.
+    local considered_location = nil
+    local considered = self.ue:method(
+        parameter,
+        "GetOverrideTargetLocation_ConsiderRide",
+        nil
+    )
+    if considered.ok then
+        considered_location = copy_vector(unwrap(considered.value))
+    end
+    return {
+        is_override = is_override,
+        target_location = target_location,
+        considered_location = considered_location or copy_vector(target_location),
+    }
+end
+
+function HelicopterService:capture_native_ride_target_override()
+    if type(self.ride_target_override_lease) == "table" then
+        return true
+    end
+    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+    local snapshot = self:read_native_ride_target_override(parameter)
+    if snapshot == nil then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    local lease = {
+        parameter = parameter,
+        parameter_address = self:address(parameter),
+        original_is_override = snapshot.is_override,
+        original_target_location = snapshot.target_location,
+        original_considered_location = snapshot.considered_location,
+        session_token = self.session_token,
+        runtime_generation = self.root.runtime_generation,
+        actor_generation = self.root.actor_generation,
+        zoe_address = self:address(self.zoe),
+        rider_address = self:address(self.rider_component),
+        marker_address = self:address(self.ride_marker),
+        ride_dispatched = false,
+        ride_confirmed = false,
+        ride_owned = false,
+    }
+    self.ride_target_override_lease = lease
+    if type(self.mounted_session) == "table" then
+        self.mounted_session.ride_target_override_lease = lease
+        lease.mount_token = self.mounted_session.token
+    end
+    return true
+end
+
+function HelicopterService:observe_native_ride_target_override(
+    ride_dispatched,
+    ride_confirmed
+)
+    local lease = self.ride_target_override_lease
+    if type(lease) ~= "table" then
+        return false
+    end
+    if ride_dispatched == true then
+        lease.ride_dispatched = true
+    end
+    if ride_confirmed == true then
+        lease.ride_confirmed = true
+    end
+    local snapshot = self:read_native_ride_target_override(lease.parameter)
+    if snapshot == nil then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    local changed_from_original =
+        snapshot.is_override ~= lease.original_is_override
+        or not same_vector(
+            snapshot.target_location,
+            lease.original_target_location,
+            0.001
+        )
+        or not same_vector(
+            snapshot.considered_location,
+            lease.original_considered_location,
+            0.001
+        )
+    if lease.ride_dispatched == true and changed_from_original then
+        lease.ride_owned = true
+    end
+    if lease.ride_owned == true then
+        lease.last_owned_is_override = snapshot.is_override
+        lease.last_owned_target_location = snapshot.target_location
+        lease.last_owned_considered_location = snapshot.considered_location
+    end
+    return true
+end
+
+function HelicopterService:clear_native_ride_target_override()
+    local lease = self.ride_target_override_lease
+    if type(lease) ~= "table" then
+        return true
+    end
+    local function release_lease()
+        self.ride_target_override_lease = nil
+        if type(self.mounted_session) == "table"
+            and self.mounted_session.ride_target_override_lease == lease
+        then
+            self.mounted_session.ride_target_override_lease = nil
+        end
+    end
+    if tostring(lease.session_token) ~= tostring(self.session_token)
+        or lease.runtime_generation ~= self.root.runtime_generation
+        or lease.actor_generation ~= self.root.actor_generation
+        or lease.zoe_address ~= self:address(self.zoe)
+    then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    if lease.mount_token ~= nil then
+        local session = self.mounted_session
+        if type(session) ~= "table"
+            or session.ride_target_override_lease ~= lease
+            or tostring(session.token) ~= tostring(lease.mount_token)
+        then
+            self.root.helicopter.ride_target_override_failures =
+                self.root.helicopter.ride_target_override_failures + 1
+            return false
+        end
+    end
+    local parameter = lease.parameter
+    if not self:is_valid(parameter)
+        or lease.parameter_address == nil
+        or lease.parameter_address ~= self:address(parameter)
+    then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    local snapshot = self:read_native_ride_target_override(parameter)
+    if snapshot == nil then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    if lease.ride_owned ~= true then
+        -- Ride never changed the ballistic target observed before boarding, so
+        -- this session has no target state to unwind.
+        self.root.helicopter.ride_target_override_skips =
+            self.root.helicopter.ride_target_override_skips + 1
+        release_lease()
+        return true
+    end
+
+    if lease.original_is_override == true then
+        local still_owned =
+            snapshot.is_override == lease.last_owned_is_override
+            and same_vector(
+                snapshot.target_location,
+                lease.last_owned_target_location,
+                0.001
+            )
+            and same_vector(
+                snapshot.considered_location,
+                lease.last_owned_considered_location,
+                0.001
+            )
+        if not still_owned then
+            -- A newer combat owner replaced the mounted value after GetOff.
+            -- Preserve it instead of blindly restoring the pre-Ride snapshot.
+            self.root.helicopter.ride_target_override_skips =
+                self.root.helicopter.ride_target_override_skips + 1
+            release_lease()
+            return true
+        end
+        local restored_location = self.ue:method(
+            parameter,
+            "SetOverrideTargetLocation",
+            nil,
+            lease.original_target_location
+        )
+        local restored_flag = self.ue:method(
+            parameter,
+            "SetIsOverrideTarget",
+            nil,
+            true
+        )
+        local restored = self:read_native_ride_target_override(parameter)
+        if not restored_location.ok or not restored_flag.ok
+            or restored == nil or restored.is_override ~= true
+            or not same_vector(
+                restored.target_location,
+                lease.original_target_location,
+                0.001
+            )
+        then
+            self.root.helicopter.ride_target_override_failures =
+                self.root.helicopter.ride_target_override_failures + 1
+            return false
+        end
+        self.root.helicopter.ride_target_override_restores =
+            self.root.helicopter.ride_target_override_restores + 1
+        release_lease()
+        return true
+    end
+
+    if snapshot.is_override ~= true then
+        release_lease()
+        return true
+    end
+
+    -- The exact Ride session began with no override and synchronously owns the
+    -- transition through confirmed GetOff. Native GetOff may alter the ride
+    -- coordinate without clearing the flag, so coordinate equality here would
+    -- misclassify the stale value as a new AI owner. Ordinary combat cannot run
+    -- a new game-thread tick until this cleanup returns.
+    if lease.ride_confirmed ~= true and lease.ride_dispatched ~= true then
+        self.root.helicopter.ride_target_override_skips =
+            self.root.helicopter.ride_target_override_skips + 1
+        release_lease()
+        return true
+    end
+
+    local cleared = self.ue:method(
+        parameter,
+        "SetIsOverrideTarget",
+        nil,
+        false
+    )
+    if not cleared.ok then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    local verified = self:read_native_ride_target_override(parameter)
+    if verified == nil or verified.is_override ~= false then
+        self.root.helicopter.ride_target_override_failures =
+            self.root.helicopter.ride_target_override_failures + 1
+        return false
+    end
+    self.root.helicopter.ride_target_override_clears =
+        self.root.helicopter.ride_target_override_clears + 1
+    release_lease()
+    self.logger:emit("INFO", "helicopter_ride_target_override_cleared", {
+        session_token = lease.session_token or "unavailable",
+    })
+    return true
+end
+
+function HelicopterService:snapshot_zoe_state()
+    if not self:is_valid(self.zoe) then
+        self.zoe_state_snapshot = nil
+        return false
+    end
+    local snapshot = {}
+    local function read(name, callback)
+        local ok, value = pcall(callback)
+        if ok then
+            snapshot[name] = unwrap(value)
+        end
+    end
+    read("actor_collision", function()
+        return self.zoe:GetActorEnableCollision() == true
+    end)
+    read("can_be_damaged", function()
+        local value = self.zoe.bCanBeDamaged
+        if value == nil then return nil end
+        return unwrap(value) == true
+    end)
+    read("active_collision_movement", function()
+        local value = self.zoe.bActiveCollisionMovement
+        if value == nil then return nil end
+        return unwrap(value) == true
+    end)
+    read("otomo_collision_profile", function()
+        local value = self.zoe.bOtomoCollisionProfile
+        if value == nil then return nil end
+        return unwrap(value) == true
+    end)
+
+    local capsule = self:capsule_component(self.zoe)
+    if self:is_valid(capsule) then
+        snapshot.capsule = capsule
+        read("capsule_collision", function()
+            return capsule:GetCollisionEnabled()
+        end)
+        read("capsule_profile", function()
+            return capsule:GetCollisionProfileName()
+        end)
+    end
+
+    self.zoe_state_snapshot = snapshot
+    return true
+end
+
+function HelicopterService:restore_zoe_state(preserve_native_collision)
+    local snapshot = self.zoe_state_snapshot
+    self.zoe_state_snapshot = nil
+    if type(snapshot) ~= "table" or not self:is_valid(self.zoe) then
+        return false
+    end
+    local restored = true
+    local function apply(callback)
+        if not pcall(callback) then
+            restored = false
+        end
+    end
+    if snapshot.can_be_damaged ~= nil then
+        apply(function()
+            self.zoe.bCanBeDamaged = snapshot.can_be_damaged
+        end)
+    end
+    if preserve_native_collision ~= true then
+        if snapshot.actor_collision ~= nil then
+            apply(function()
+                self.zoe:SetActorEnableCollision(snapshot.actor_collision)
+            end)
+        end
+        if snapshot.active_collision_movement ~= nil then
+            apply(function()
+                self.zoe:SetActiveCollisionMovement(
+                    snapshot.active_collision_movement
+                )
+            end)
+        end
+        if snapshot.otomo_collision_profile ~= nil then
+            apply(function()
+                self.zoe:SetOtomoCollisionProfile(
+                    snapshot.otomo_collision_profile
+                )
+            end)
+        end
+        if self:is_valid(snapshot.capsule) then
+            if snapshot.capsule_profile ~= nil then
+                apply(function()
+                    snapshot.capsule:SetCollisionProfileName(
+                        snapshot.capsule_profile,
+                        true
+                    )
+                end)
+            end
+            if snapshot.capsule_collision ~= nil then
+                apply(function()
+                    snapshot.capsule:SetCollisionEnabled(
+                        snapshot.capsule_collision
+                    )
+                end)
+            end
+        end
+    end
+    return restored
+end
+
+function HelicopterService:restore_native_zoe_dismount_collision()
+    if not self:is_valid(self.zoe) then
+        return false
+    end
+    -- GetOffFromPal decides Zoe's position and movement mode. Only reapply the
+    -- stock deployed-Pal collision profile; never teleport her or force a Lua
+    -- falling mode, both of which can place the capsule below the floor.
+    local utility = self:pal_utility_default()
+    local profile_applied = false
+    if self:is_valid(utility) then
+        profile_applied = select(1, reflected_call(
+            utility,
+            "SetOtomoCollisionProfile",
+            self.zoe
+        ))
+    end
+    local collision_active = pcall(function()
+        self.zoe:SetActorEnableCollision(true)
+        self.zoe:SetActiveCollisionMovement(true)
+    end)
+    self.logger:emit(
+        profile_applied and collision_active and "INFO" or "WARN",
+        "helicopter_native_zoe_dismount_collision_restored",
+        {
+            active_collision = collision_active,
+            stock_profile = profile_applied,
+        }
+    )
+    return profile_applied and collision_active
+end
+
+function HelicopterService:is_local_authority()
+    if not self:is_valid(self.player) then
+        return false
+    end
+    local ok, authority = pcall(function()
+        return self.player:HasAuthority()
+    end)
+    return not ok or authority == true
+end
+
+function HelicopterService:clearance_available(location)
+    if location == nil then
+        return false
+    end
+    local system = self:kismet_system_default()
+    if not self:is_valid(system) then
+        self.logger:emit("WARN", "helicopter_clearance_query_unavailable", {
+            reason = "kismet_system_unavailable",
+            fallback = "fail_open",
+        })
+        return true
+    end
+
+    local radius = CONFIG.clearance_radius
+    local half_height = CONFIG.clearance_half_height
+    local capsule = self:capsule_component(self.zoe)
+    if self:is_valid(capsule) then
+        pcall(function()
+            radius = math.max(radius, capsule:GetScaledCapsuleRadius())
+            half_height = math.max(
+                half_height,
+                capsule:GetScaledCapsuleHalfHeight()
+            )
+        end)
+    end
+
+    local ignored = {}
+    for _, actor in ipairs({ self.player, self.zoe, self.controller_actor }) do
+        if self:is_valid(actor) then
+            table.insert(ignored, actor)
+        end
+    end
+    local out_hit = {}
+    local queried, blocked = pcall(function()
+        return system:CapsuleTraceSingle(
+            self.player,
+            location,
+            add(location, { X = 0.0, Y = 0.0, Z = 1.0 }),
+            radius,
+            half_height,
+            0,
+            false,
+            ignored,
+            0,
+            out_hit,
+            true,
+            { R = 0, G = 255, B = 0, A = 255 },
+            { R = 255, G = 0, B = 0, A = 255 },
+            0.0
+        )
+    end)
+    if not queried or type(blocked) ~= "boolean" then
+        self.logger:emit("WARN", "helicopter_clearance_query_unavailable", {
+            reason = "capsule_trace_dispatch_failed",
+            fallback = "fail_open",
+        })
+        return true
+    end
+    return blocked ~= true
+end
+
+function HelicopterService:boarding_candidates(base)
+    if base == nil then
+        return {}
+    end
+    local yaw = math.rad(self:view_yaw())
+    local forward = { X = math.cos(yaw), Y = math.sin(yaw), Z = 0.0 }
+    local right = { X = -math.sin(yaw), Y = math.cos(yaw), Z = 0.0 }
+    local offset = CONFIG.boarding_search_offset
+    local height = CONFIG.boarding_search_height_step
+    local function at(forward_scale, right_scale, height_scale)
+        return {
+            X = base.X + forward.X * offset * forward_scale
+                + right.X * offset * right_scale,
+            Y = base.Y + forward.Y * offset * forward_scale
+                + right.Y * offset * right_scale,
+            Z = base.Z + height * height_scale,
+        }
+    end
+    -- Prefer a vertical correction so the helicopter still boards over the
+    -- player. If a cliff or overhang blocks that volume, try nearby airspace
+    -- in view-relative directions instead of rejecting the skill outright.
+    return {
+        at(0.0, 0.0, 0.0),
+        at(0.0, 0.0, 1.0),
+        at(-1.0, 0.0, 0.5),
+        at(0.0, 1.0, 0.5),
+        at(0.0, -1.0, 0.5),
+        at(1.0, 0.0, 0.5),
+        at(-1.0, 1.0, 1.0),
+        at(-1.0, -1.0, 1.0),
+        at(1.0, 1.0, 1.0),
+        at(1.0, -1.0, 1.0),
+        at(0.0, 0.0, 2.0),
+    }
+end
+
+function HelicopterService:resolve_boarding_location(base)
+    for index, candidate in ipairs(self:boarding_candidates(base)) do
+        if self:clearance_available(candidate) then
+            self.logger:emit("INFO", "helicopter_boarding_clearance_selected", {
+                candidate_index = index,
+                offset_distance = math.floor(distance(base, candidate) + 0.5),
+            })
+            return candidate
+        end
+    end
+    return nil
+end
+
+function HelicopterService:spawn_session()
+    local root_state = self.root.helicopter
+    root_state.summon_attempts = root_state.summon_attempts + 1
+    if self.proxy_cleanup_pending == true
+        or self.proxy_cleanup_blocked == true
+        or self.dismount_blocked == true
+        or self.dismount_contained == true
+        or self.ride_target_override_lease ~= nil
+        or self.visual_restore_blocked == true
+        or self.player_visual_restore_snapshot ~= nil
+        or self.zoe_visual_restore_snapshot ~= nil
+    then
+        return Result.err(
+            "previous_dismount_cleanup_pending",
+            "a prior helicopter session has not completed visual cleanup",
+            "helicopter_summon"
+        )
+    end
+    if not self:is_local_authority() then
+        return Result.err(
+            "remote_client_unsupported",
+            "helicopter mounting is local-host only",
+            "helicopter_summon"
+        )
+    end
+    self.proxy_class = self:ensure_proxy_class()
+    if not self:is_valid(self.proxy_class) then
+        return Result.err(
+            "class_load_failed",
+            "visual proxy Blueprint class is unavailable",
+            "helicopter_summon"
+        )
+    end
+    local entry = self:entry_location()
+    local requested_boarding = self:boarding_location()
+    if entry == nil or requested_boarding == nil then
+        return Result.err(
+            "helicopter_location_unavailable",
+            "entry=" .. tostring(entry ~= nil)
+                .. ", boarding=" .. tostring(requested_boarding ~= nil),
+            "helicopter_summon"
+        )
+    end
+    -- The approach actor is intentionally collisionless, so an overlap probe
+    -- must not veto the summon before it can reach the player. Keep the exact
+    -- player-overhead point as the destination and perform the real clearance
+    -- check only when collision is about to be restored.
+    local boarding = requested_boarding
+    self.boarding_destination = boarding
+    self.boarding_weapon_wait_signature = nil
+    self.boarding_weapon_recovery_candidate_address = nil
+    self.next_boarding_weapon_recovery_at = 0.0
+
+    self.session_token = self:make_session_token()
+    self.clearance_repositioned = false
+    local spawned = self:spawn_actor(
+        self.proxy_class,
+        entry,
+        self:proxy_rotation(),
+        self.session_token
+    )
+    if not spawned.ok then
+        self.logger:result("ERROR", "helicopter_proxy_spawn_failed", spawned)
+        self.session_token = nil
+        return spawned
+    end
+    self.controller_actor = spawned.value
+    self.helicopter_actor = self.controller_actor
+    if not self:configure_proxy_actor(self.controller_actor) then
+        self:finish_session("proxy_visual_setup_failed")
+        return Result.err(
+            "post_spawn_invalid",
+            "visual proxy stock mesh or animation setup failed",
+            "helicopter_summon"
+        )
+    end
+    local propeller = self:start_propeller_sound(self.controller_actor)
+    if not propeller.ok then
+        -- Audio is presentation-only. Keep the summon usable while retaining
+        -- an explicit diagnostic for a missing Wwise object or binding.
+        self.logger:result(
+            "WARN",
+            "helicopter_propeller_start_failed",
+            propeller,
+            { gameplay_continues = true }
+        )
+    end
+    local bound = pcall(function()
+        self.controller_actor.SessionToken = self.session_token
+        self.controller_actor.TargetActor = self.player
+        self.controller_actor.MotionSourceActor = nil
+        self.controller_actor.FlightMode = FLIGHT_MODE.APPROACH
+        self.controller_actor.TargetHeight = CONFIG.boarding_height
+        self.controller_actor.MoveSpeed = CONFIG.entry_speed
+        self.controller_actor.ArrivalRadius = CONFIG.arrival_distance
+        self.controller_actor.bArrived = false
+        self.controller_actor.bFailed = false
+        self.controller_actor.ApproachOffset = {
+            X = 0.0,
+            Y = 0.0,
+            Z = 0.0,
+        }
+    end)
+    if not bound then
+        self:finish_session("proxy_session_bind_failed")
+        return Result.err(
+            "post_spawn_invalid",
+            "visual proxy session binding failed",
+            "helicopter_summon"
+        )
+    end
+    root_state.controller_address = self:address(self.controller_actor)
+    root_state.helicopter_address = self:address(self.helicopter_actor)
+    root_state.proxy_address = self:address(self.controller_actor)
+    root_state.summon_successes = root_state.summon_successes + 1
+    local now = self:clock_now()
+    self.approach_started_at = now
+    self.last_tick_clock = now
+    self.last_progress_at = now
+    self.last_distance = nil
+    self:set_bp_state(
+        HelicopterService.STATES.APPROACHING,
+        "partner_skill_start"
+    )
+    if type(self.root.is_helicopter_weapon_handoff_active) == "function"
+        and self.root:is_helicopter_weapon_handoff_active()
+        and type(self.root.schedule_service_observation) == "function"
+    then
+        root_state.boarding_weapon_handoffs =
+            root_state.boarding_weapon_handoffs + 1
+        local handoff = self.root:schedule_service_observation(0)
+        if not handoff.ok then
+            self.logger:result(
+                "WARN",
+                "helicopter_approach_weapon_handoff_wake_failed",
+                handoff,
+                { gameplay_continues = true }
+            )
+        end
+    end
+    self:bind_post_dismount_reboard_lease(self.session_token)
+    return Result.ok(true, "helicopter_summoned", "helicopter_summon")
+end
+
+function HelicopterService:partner_ready()
+    return self:is_valid(self.partner_component)
+        and self.partner_component_verified == true
+        and self.visual_restore_blocked ~= true
+        and self.player_visual_restore_snapshot == nil
+        and self.zoe_visual_restore_snapshot == nil
+        and self.proxy_cleanup_pending ~= true
+        and self.proxy_cleanup_blocked ~= true
+        and self.dismount_blocked ~= true
+        and self.dismount_contained ~= true
+        and self:is_zoe_available_for_session()
+end
+
+function HelicopterService:is_native_ride_active()
+    if (self.state ~= HelicopterService.STATES.BOARDING
+            and self.state ~= HelicopterService.STATES.MOUNTED)
+        or not self:is_valid(self.controller_actor)
+        or not self:is_valid(self.rider_component)
+    then
+        return false
+    end
+    local marker_state = self:rider_marker_state()
+    if marker_state ~= nil then
+        return marker_state
+    end
+    local rider_ok, rider_riding = reflected_call(
+        self.rider_component,
+        "IsRiding"
+    )
+    rider_riding = unwrap(rider_riding)
+    if rider_ok and type(rider_riding) == "boolean" then
+        return rider_riding
+    end
+    if self:is_valid(self.player_controller) then
+        local controller_ok, controller_riding = reflected_call(
+            self.player_controller,
+            "IsRiding"
+        )
+        controller_riding = unwrap(controller_riding)
+        if controller_ok and type(controller_riding) == "boolean" then
+            return controller_riding
+        end
+    end
+    return false
+end
+
+function HelicopterService:native_ride_loss_confirmed(now, sampled_ride_active)
+    if self.state ~= HelicopterService.STATES.MOUNTED then
+        self.native_ride_lost_since = nil
+        return false
+    end
+    local ride_active = sampled_ride_active
+    if type(ride_active) ~= "boolean" then
+        ride_active = self:is_native_ride_active()
+    end
+    if ride_active then
+        self.native_ride_lost_since = nil
+        return false
+    end
+    now = tonumber(now) or self:clock_now()
+    if self.native_ride_lost_since == nil then
+        self.native_ride_lost_since = now
+        self.root.helicopter.native_ride_loss_grace_samples =
+            self.root.helicopter.native_ride_loss_grace_samples + 1
+        return false
+    end
+    return now - self.native_ride_lost_since
+        >= CONFIG.mounted_ride_loss_timeout_seconds
+end
+
+function HelicopterService:clear_post_dismount_reboard_lease(_reason)
+    local cleared = type(self.post_dismount_reboard_lease) == "table"
+    self.post_dismount_reboard_lease = nil
+    return cleared
+end
+
+function HelicopterService:grant_post_dismount_reboard_lease(session)
+    if type(session) ~= "table"
+        or session.phase ~= HelicopterService.STATES.MOUNTED
+        or session.runtime_generation ~= self.root.runtime_generation
+        or session.actor_generation ~= self.root.actor_generation
+        or session.zoe_address == nil
+    then
+        self:clear_post_dismount_reboard_lease("invalid_dismount_session")
+        return false
+    end
+    self.post_dismount_reboard_lease = {
+        runtime_generation = session.runtime_generation,
+        actor_generation = session.actor_generation,
+        zoe_address = tostring(session.zoe_address),
+        -- The first successful spawn binds this one-use lease to that exact
+        -- proxy session. It remains valid during approach, then native Ride
+        -- consumes it before boarding confirmation begins.
+        session_token = nil,
+    }
+    return true
+end
+
+function HelicopterService:validated_post_dismount_reboard_lease()
+    local lease = self.post_dismount_reboard_lease
+    local actor_address = type(self.root.zoe) == "table"
+        and self.root.zoe.actor_address or nil
+    if type(lease) ~= "table"
+        or lease.runtime_generation ~= self.root.runtime_generation
+        or lease.actor_generation ~= self.root.actor_generation
+        or actor_address == nil
+        or tostring(actor_address) ~= tostring(lease.zoe_address)
+    then
+        self:clear_post_dismount_reboard_lease("identity_changed")
+        return nil
+    end
+    return lease
+end
+
+function HelicopterService:bind_post_dismount_reboard_lease(session_token)
+    local lease = self:validated_post_dismount_reboard_lease()
+    if type(lease) ~= "table"
+        or lease.session_token ~= nil
+        or session_token == nil
+    then
+        return false
+    end
+    lease.session_token = tostring(session_token)
+    return true
+end
+
+function HelicopterService:has_post_dismount_reboard_lease(session_token)
+    local lease = self:validated_post_dismount_reboard_lease()
+    if type(lease) ~= "table" then
+        return false
+    end
+    if session_token == nil then
+        return lease.session_token == nil
+    end
+    return lease.session_token == tostring(session_token)
+end
+
+function HelicopterService:is_zoe_available_for_session(sampled_ride_active)
+    -- Native Ride temporarily removes Zoe from the holder's deployed slot.
+    -- During that interval the holder flag is not a recall signal: both ends
+    -- of the stock riding relationship are the authoritative session state.
+    -- GetOff can leave the observer's lifecycle cache false even though the
+    -- same actor remains deployed. Never call a cached UObject here to repair
+    -- that cache: the post-dismount lease contains only immutable generation
+    -- and address strings captured while the mounted session was confirmed.
+    if self.root.zoe.deployment_active == true then
+        return true
+    end
+    if self.state == HelicopterService.STATES.BOARDING
+        or self.state == HelicopterService.STATES.MOUNTED
+    then
+        if type(sampled_ride_active) == "boolean" then
+            return sampled_ride_active
+        end
+        return self:is_native_ride_active()
+    end
+    if self.state == HelicopterService.STATES.APPROACHING then
+        return self:has_post_dismount_reboard_lease(self.session_token)
+    end
+    return self:has_post_dismount_reboard_lease(nil)
+end
+
+function HelicopterService:zoe_action_component()
+    if not self:is_valid(self.zoe) then
+        return nil
+    end
+    local component = self.ue:method_object(
+        self.zoe,
+        "GetActionComponent"
+    )
+    if component.ok and self:is_valid(component.value) then
+        return component.value
+    end
+    component = self:get_property(self.zoe, "ActionComponent")
+    if self:is_valid(component) then
+        return component
+    end
+    return self:get_component(self.zoe, ACTION_COMPONENT_CLASS)
+end
+
+-- A side-step or weapon-use action started during the helicopter approach can
+-- outlive native Ride and keep the character movement owner locked until that
+-- action's own timeout. End the exact character action immediately before
+-- boarding; this is separate from the controller ActionsComp Tick lease.
+function HelicopterService:preempt_zoe_character_action(reason)
+    local component = self:zoe_action_component()
+    if not self:is_valid(component) then
+        self.root.helicopter.mounted_character_action_preempt_failures =
+            self.root.helicopter.mounted_character_action_preempt_failures + 1
+        self.logger:emit("WARN", "helicopter_zoe_action_component_unavailable", {
+            phase = reason or "unspecified",
+        })
+        return false
+    end
+
+    local empty = self.ue:method(
+        component,
+        "ActionIsEmpty",
+        exact_boolean
+    )
+    if empty.ok and empty.value == true then
+        return true
+    end
+    local previous = self.ue:method_object(component, "GetCurrentAction")
+    local cancelled = self.ue:method(component, "CancelAllAction", nil)
+    local verified = self.ue:method(
+        component,
+        "ActionIsEmpty",
+        exact_boolean
+    )
+    local preempted = cancelled.ok
+        and verified.ok and verified.value == true
+    local description = previous.ok
+        and self.ue:describe_object(previous.value) or {}
+    if preempted then
+        self.root.helicopter.mounted_character_action_preemptions =
+            self.root.helicopter.mounted_character_action_preemptions + 1
+        self.logger:emit("INFO", "helicopter_zoe_character_action_preempted", {
+            phase = reason or "unspecified",
+            previous_action_address = description.address or "unavailable",
+            previous_action_class = description.class or "unavailable",
+            previous_action_full_name = description.full_name or "unavailable",
+            verification = "ACTION_COMPONENT_EMPTY",
+        })
+        return true
+    end
+
+    self.root.helicopter.mounted_character_action_preempt_failures =
+        self.root.helicopter.mounted_character_action_preempt_failures + 1
+    self.logger:emit("ERROR", "helicopter_zoe_character_action_preempt_failed", {
+        cancel_code = cancelled.code,
+        empty_code = empty.code,
+        phase = reason or "unspecified",
+        verification_code = verified.code,
+        verification_value = reflected_value_text(verified.value),
+    })
+    return false
+end
+
+-- DamageInfo reaction bytes are already filtered by the native bridge. These
+-- component-level flags close the remaining character-movement/down reaction
+-- routes that can revoke or stall Ride after the stock damage handler begins.
+function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
+    if type(self.mounted_damage_reaction_lease) == "table" then
+        return true
+    end
+    movement = self:is_valid(movement) and movement
+        or self:movement_component(self.zoe)
+    if not self:is_valid(movement) then
+        self.root.helicopter.mounted_damage_reaction_failures =
+            self.root.helicopter.mounted_damage_reaction_failures + 1
+        return false
+    end
+
+    local flag = self.ue:fname(MOUNTED_DAMAGE_REACTION_FLAG)
+    local blow = flag.ok and self.ue:method(
+        movement,
+        "SetBlowVelocityDisableFlag",
+        nil,
+        flag.value,
+        true
+    ) or flag
+    local lean = flag.ok and self.ue:method(
+        movement,
+        "SetLeanBackDisableFlag",
+        nil,
+        flag.value,
+        true
+    ) or flag
+    local reaction = self:get_component(
+        self.zoe,
+        DAMAGE_REACTION_COMPONENT_CLASS
+    )
+    local large_down_original = nil
+    local large_down_owned = false
+    if self:is_valid(reaction) then
+        local read_ok, current = pcall(function()
+            return unwrap(reaction.DisableLargeDown)
+        end)
+        if read_ok and type(current) == "boolean" then
+            large_down_original = current
+            if current ~= true then
+                local written = pcall(function()
+                    reaction.DisableLargeDown = true
+                end)
+                local verified_ok, verified = pcall(function()
+                    return unwrap(reaction.DisableLargeDown)
+                end)
+                large_down_owned = written and verified_ok
+                    and verified == true
+            end
+        end
+    end
+
+    local lease = {
+        runtime_generation = self.root.runtime_generation,
+        actor_generation = self.root.actor_generation,
+        zoe_address = self:address(self.zoe),
+        movement = movement,
+        movement_address = self:address(movement),
+        flag = flag.ok and flag.value or nil,
+        blow_owned = blow.ok == true,
+        lean_owned = lean.ok == true,
+        reaction = reaction,
+        reaction_address = self:address(reaction),
+        large_down_original = large_down_original,
+        large_down_owned = large_down_owned,
+    }
+    self.mounted_damage_reaction_lease = lease
+    local acquired = lease.blow_owned and lease.lean_owned
+        and (large_down_original == true or large_down_owned)
+    if acquired then
+        self.root.helicopter.mounted_damage_reaction_acquisitions =
+            self.root.helicopter.mounted_damage_reaction_acquisitions + 1
+    else
+        self.root.helicopter.mounted_damage_reaction_failures =
+            self.root.helicopter.mounted_damage_reaction_failures + 1
+    end
+    self.logger:emit(acquired and "INFO" or "WARN",
+        "helicopter_mounted_damage_reaction_lease_acquired", {
+            blow_velocity_disabled = lease.blow_owned,
+            damage_reaction_address = lease.reaction_address
+                or "unavailable",
+            large_down_disabled = large_down_original == true
+                or large_down_owned,
+            lean_back_disabled = lease.lean_owned,
+            movement_address = lease.movement_address or "unavailable",
+        })
+    return acquired
+end
+
+function HelicopterService:restore_mounted_damage_reaction_lease(reason)
+    local lease = self.mounted_damage_reaction_lease
+    if type(lease) ~= "table" then
+        return true
+    end
+    local same_context = lease.runtime_generation
+            == self.root.runtime_generation
+        and lease.actor_generation == self.root.actor_generation
+        and lease.zoe_address == self:address(self.zoe)
+    local movement = lease.movement
+    local movement_current = same_context
+        and self:is_valid(movement)
+        and lease.movement_address == self:address(movement)
+    local restored = true
+    if movement_current and lease.flag ~= nil then
+        if lease.blow_owned then
+            local result = self.ue:method(
+                movement,
+                "SetBlowVelocityDisableFlag",
+                nil,
+                lease.flag,
+                false
+            )
+            restored = result.ok and restored
+        end
+        if lease.lean_owned then
+            local result = self.ue:method(
+                movement,
+                "SetLeanBackDisableFlag",
+                nil,
+                lease.flag,
+                false
+            )
+            restored = result.ok and restored
+        end
+    elseif same_context and (lease.blow_owned or lease.lean_owned) then
+        restored = false
+    end
+
+    local reaction = lease.reaction
+    local reaction_current = same_context
+        and self:is_valid(reaction)
+        and lease.reaction_address == self:address(reaction)
+    if lease.large_down_owned and reaction_current then
+        local read_ok, current = pcall(function()
+            return unwrap(reaction.DisableLargeDown)
+        end)
+        if read_ok and current == true then
+            local written = pcall(function()
+                reaction.DisableLargeDown = lease.large_down_original
+            end)
+            local verified_ok, verified = pcall(function()
+                return unwrap(reaction.DisableLargeDown)
+            end)
+            restored = written and verified_ok
+                and verified == lease.large_down_original and restored
+        elseif not read_ok then
+            restored = false
+        end
+    elseif lease.large_down_owned and same_context then
+        restored = false
+    end
+
+    if restored or not same_context then
+        self.mounted_damage_reaction_lease = nil
+        self.root.helicopter.mounted_damage_reaction_restores =
+            self.root.helicopter.mounted_damage_reaction_restores + 1
+        self.logger:emit("INFO", "helicopter_mounted_damage_reaction_restored", {
+            reason = reason or "unspecified",
+            same_context = same_context,
+        })
+        return true
+    end
+
+    self.root.helicopter.mounted_damage_reaction_failures =
+        self.root.helicopter.mounted_damage_reaction_failures + 1
+    self.logger:emit("ERROR", "helicopter_mounted_damage_reaction_restore_failed", {
+        reason = reason or "unspecified",
+        same_context = same_context,
+    })
+    return false
+end
+
+-- The custom component has no Blueprint Tick graph and the helicopter does
+-- not use Pal's timed-effect/cooldown lifecycle while mounted. Native Ride,
+-- camera, movement and F input are owned elsewhere, so the inherited native
+-- component Tick can be leased off only for the confirmed MOUNTED interval.
+function HelicopterService:suppress_mounted_partner_component_tick()
+    if type(self.mounted_partner_component_tick_snapshot) == "table" then
+        return true
+    end
+    local component = self.partner_component
+    if not self:is_valid(component) then
+        self.root.helicopter.partner_component_tick_failures =
+            (self.root.helicopter.partner_component_tick_failures or 0) + 1
+        return false
+    end
+
+    local observed, was_enabled = reflected_call(
+        component,
+        "IsComponentTickEnabled"
+    )
+    was_enabled = unwrap(was_enabled)
+    if not observed or type(was_enabled) ~= "boolean" then
+        self.root.helicopter.partner_component_tick_failures =
+            (self.root.helicopter.partner_component_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_partner_component_tick_unreadable", {
+            gameplay_continues = true,
+        })
+        return false
+    end
+    if not was_enabled then
+        self.root.helicopter.partner_component_tick_already_disabled =
+            (self.root.helicopter.partner_component_tick_already_disabled or 0)
+                + 1
+        self.root.helicopter.partner_component_tick_isolated = false
+        return true
+    end
+
+    local snapshot = {
+        component = component,
+        component_address = self:address(component),
+        zoe_address = self:address(self.zoe),
+        actor_generation = self.root.actor_generation,
+        runtime_generation = self.root.runtime_generation,
+        enabled = true,
+    }
+    local disabled = pcall(function()
+        component:SetComponentTickEnabled(false)
+    end)
+    if not disabled then
+        self.root.helicopter.partner_component_tick_failures =
+            (self.root.helicopter.partner_component_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_partner_component_tick_suspend_failed", {
+            component_address = snapshot.component_address,
+            gameplay_continues = true,
+        })
+        return false
+    end
+
+    self.mounted_partner_component_tick_snapshot = snapshot
+    self.root.helicopter.partner_component_tick_isolated = true
+    self.root.helicopter.partner_component_tick_suspensions =
+        (self.root.helicopter.partner_component_tick_suspensions or 0) + 1
+    self.logger:emit("INFO", "helicopter_partner_component_tick_suspended", {
+        component_address = snapshot.component_address,
+        phase = HelicopterService.STATES.MOUNTED,
+    })
+    return true
+end
+
+function HelicopterService:restore_mounted_partner_component_tick(reason)
+    local snapshot = self.mounted_partner_component_tick_snapshot
+    self.mounted_partner_component_tick_snapshot = nil
+    self.root.helicopter.partner_component_tick_isolated = false
+    if type(snapshot) ~= "table" then
+        return true
+    end
+
+    local same_context =
+        snapshot.runtime_generation == self.root.runtime_generation
+        and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.zoe_address == self:address(self.zoe)
+    local component = snapshot.component
+    local same_component = same_context
+        and self:is_valid(component)
+        and snapshot.component_address == self:address(component)
+    local restored = same_component and pcall(function()
+        component:SetComponentTickEnabled(snapshot.enabled == true)
+    end)
+    if restored then
+        self.root.helicopter.partner_component_tick_restores =
+            (self.root.helicopter.partner_component_tick_restores or 0) + 1
+        self.logger:emit("INFO", "helicopter_partner_component_tick_restored", {
+            component_address = snapshot.component_address,
+            reason = reason or "unspecified",
+        })
+        return true
+    end
+
+    self.root.helicopter.partner_component_tick_failures =
+        (self.root.helicopter.partner_component_tick_failures or 0) + 1
+    self.logger:emit("ERROR", "helicopter_partner_component_tick_restore_failed", {
+        component_address = snapshot.component_address,
+        reason = reason or "unspecified",
+        same_component = same_component,
+        same_context = same_context,
+    })
+    return false
+end
+
+-- Native Ride owns player input, movement and mounted shooting. Zoe's normal
+-- PalAIActionComponent still retains its follow/combat/path-action tree unless
+-- it is explicitly paused, even though that tree has no authority while the
+-- player is riding. Lease only the component Tick after Ride accepts the
+-- player; do not deactivate or replace the controller itself.
+function HelicopterService:zoe_ai_action_component(controller)
+    if not self:is_valid(controller) then
+        return nil, "controller_invalid"
+    end
+
+    -- Some controller builds expose a reflected accessor, but the current
+    -- BP_MonsterAIController_Otomo instance exposes only its inherited
+    -- ActionsComp property. Prefer the accessor when present and then fall
+    -- back to the actual cooked property before doing a class lookup.
+    local called, component = reflected_call(
+        controller,
+        "GetAIActionComponent"
+    )
+    component = unwrap(component)
+    if called and self:is_valid(component) then
+        return component, "GetAIActionComponent"
+    end
+
+    local property_ok, property_component = pcall(function()
+        return unwrap(controller.ActionsComp)
+    end)
+    if property_ok and self:is_valid(property_component) then
+        return property_component, "ActionsComp"
+    end
+
+    local class_component = self:get_component(
+        controller,
+        AI_ACTION_COMPONENT_CLASS
+    )
+    if self:is_valid(class_component) then
+        return class_component, "GetComponentByClass"
+    end
+    return nil, "unavailable"
+end
+
+function HelicopterService:enforce_mounted_ai_action_component_tick(reason)
+    local snapshot = self.mounted_ai_action_component_tick_snapshot
+    if type(snapshot) ~= "table" then
+        return false
+    end
+    local same_context =
+        snapshot.runtime_generation == self.root.runtime_generation
+        and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.zoe_address == self:address(self.zoe)
+    local component = snapshot.component
+    local same_component = same_context
+        and self:is_valid(component)
+        and snapshot.component_address == self:address(component)
+    if not same_component then
+        return false
+    end
+
+    local observed, enabled = reflected_call(
+        component,
+        "IsComponentTickEnabled"
+    )
+    enabled = unwrap(enabled)
+    if not observed or type(enabled) ~= "boolean" then
+        self.root.helicopter.ai_action_component_tick_failures =
+            (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_zoe_ai_action_tick_unreadable", {
+            component_address = snapshot.component_address,
+            gameplay_continues = true,
+            reason = reason or "mounted_guard",
+        })
+        return false
+    end
+    if enabled == false then
+        self.root.helicopter.ai_action_component_tick_isolated = true
+        return true
+    end
+
+    local disabled = pcall(function()
+        component:SetComponentTickEnabled(false)
+    end)
+    local verified, current = reflected_call(
+        component,
+        "IsComponentTickEnabled"
+    )
+    current = unwrap(current)
+    if not disabled or not verified or current ~= false then
+        self.root.helicopter.ai_action_component_tick_failures =
+            (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+        self.root.helicopter.ai_action_component_tick_isolated = false
+        self.logger:emit("ERROR", "helicopter_zoe_ai_action_tick_guard_failed", {
+            component_address = snapshot.component_address,
+            gameplay_continues = true,
+            reason = reason or "mounted_guard",
+        })
+        return false
+    end
+
+    snapshot.reapplications = (snapshot.reapplications or 0) + 1
+    self.root.helicopter.ai_action_component_tick_reapplications =
+        (self.root.helicopter.ai_action_component_tick_reapplications or 0)
+            + 1
+    self.root.helicopter.ai_action_component_tick_isolated = true
+    self.logger:emit("WARN", "helicopter_zoe_ai_action_tick_reapplied", {
+        component_address = snapshot.component_address,
+        controller_address = snapshot.controller_address,
+        reapplications = snapshot.reapplications,
+        reason = reason or "mounted_guard",
+    })
+    return true
+end
+
+function HelicopterService:suppress_mounted_ai_action_component_tick(reason)
+    local existing = self.mounted_ai_action_component_tick_snapshot
+    local existing_guarded = type(existing) == "table"
+        and self:enforce_mounted_ai_action_component_tick(
+            reason or "mounted_guard"
+        ) or false
+    if not self:is_valid(self.zoe) then
+        self.root.helicopter.ai_action_component_tick_failures =
+            (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+        return existing_guarded
+    end
+
+    local controller_called, controller = reflected_call(
+        self.zoe,
+        "GetController"
+    )
+    controller = unwrap(controller)
+    if not controller_called or not self:is_valid(controller) then
+        if not existing_guarded then
+            self.root.helicopter.ai_action_component_tick_failures =
+                (self.root.helicopter.ai_action_component_tick_failures or 0)
+                    + 1
+            self.logger:emit("WARN", "helicopter_zoe_ai_controller_unavailable", {
+                gameplay_continues = true,
+                reason = reason or "mounted_guard",
+            })
+        end
+        return existing_guarded
+    end
+
+    local component, component_route =
+        self:zoe_ai_action_component(controller)
+    if not self:is_valid(component) then
+        if not existing_guarded then
+            self.root.helicopter.ai_action_component_tick_failures =
+                (self.root.helicopter.ai_action_component_tick_failures or 0)
+                    + 1
+            self.logger:emit("WARN", "helicopter_zoe_ai_action_unavailable", {
+                controller_address = self:address(controller),
+                discovery_route = component_route,
+                gameplay_continues = true,
+                reason = reason or "mounted_guard",
+            })
+        end
+        return existing_guarded
+    end
+
+    local controller_address = self:address(controller)
+    local component_address = self:address(component)
+    local exact_existing = type(existing) == "table"
+        and existing.runtime_generation == self.root.runtime_generation
+        and existing.actor_generation == self.root.actor_generation
+        and existing.zoe_address == self:address(self.zoe)
+        and existing.controller_address == controller_address
+        and existing.component_address == component_address
+        and self:is_same(existing.controller, controller)
+        and self:is_same(existing.component, component)
+    if exact_existing then
+        return existing_guarded
+    end
+
+    if type(existing) == "table" then
+        self:restore_mounted_ai_action_component_tick(
+            "mounted_ai_action_component_replaced"
+        )
+        self.root.helicopter.ai_action_component_replacements =
+            (self.root.helicopter.ai_action_component_replacements or 0) + 1
+        self.logger:emit("WARN", "helicopter_zoe_ai_action_component_replaced", {
+            from_component = existing.component_address,
+            from_controller = existing.controller_address,
+            to_component = component_address,
+            to_controller = controller_address,
+        })
+    end
+
+    local observed, was_enabled = reflected_call(
+        component,
+        "IsComponentTickEnabled"
+    )
+    was_enabled = unwrap(was_enabled)
+    if not observed or type(was_enabled) ~= "boolean" then
+        self.root.helicopter.ai_action_component_tick_failures =
+            (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+        self.logger:emit("WARN", "helicopter_zoe_ai_action_tick_unreadable", {
+            component_address = component_address,
+            gameplay_continues = true,
+            reason = reason or "mounted_guard",
+        })
+        return false
+    end
+
+    local snapshot = {
+        actor_generation = self.root.actor_generation,
+        component = component,
+        component_address = component_address,
+        controller = controller,
+        controller_address = controller_address,
+        discovery_route = component_route,
+        enabled = was_enabled,
+        reapplications = 0,
+        runtime_generation = self.root.runtime_generation,
+        zoe_address = self:address(self.zoe),
+    }
+    self.mounted_ai_action_component_tick_snapshot = snapshot
+    if was_enabled == false then
+        self.root.helicopter.ai_action_component_tick_already_disabled =
+            (self.root.helicopter.ai_action_component_tick_already_disabled
+                or 0) + 1
+        self.root.helicopter.ai_action_component_tick_isolated = true
+        return true
+    end
+
+    local disabled = pcall(function()
+        component:SetComponentTickEnabled(false)
+    end)
+    local verified, current = reflected_call(
+        component,
+        "IsComponentTickEnabled"
+    )
+    current = unwrap(current)
+    if not disabled or not verified or current ~= false then
+        self.root.helicopter.ai_action_component_tick_failures =
+            (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+        self.root.helicopter.ai_action_component_tick_isolated = false
+        self.logger:emit("WARN", "helicopter_zoe_ai_action_tick_suspend_failed", {
+            component_address = snapshot.component_address,
+            gameplay_continues = true,
+            reason = reason or "mounted_guard",
+        })
+        return false
+    end
+
+    self.root.helicopter.ai_action_component_tick_isolated = true
+    self.root.helicopter.ai_action_component_tick_suspensions =
+        (self.root.helicopter.ai_action_component_tick_suspensions or 0) + 1
+    self.logger:emit("INFO", "helicopter_zoe_ai_action_tick_suspended", {
+        component_address = snapshot.component_address,
+        controller_address = snapshot.controller_address,
+        discovery_route = snapshot.discovery_route,
+        phase = self.state,
+        reason = reason or "mounted_guard",
+    })
+    return true
+end
+
+function HelicopterService:restore_mounted_ai_action_component_tick(reason)
+    local snapshot = self.mounted_ai_action_component_tick_snapshot
+    self.mounted_ai_action_component_tick_snapshot = nil
+    self.root.helicopter.ai_action_component_tick_isolated = false
+    if type(snapshot) ~= "table" then
+        return true
+    end
+
+    local same_context =
+        snapshot.runtime_generation == self.root.runtime_generation
+        and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.zoe_address == self:address(self.zoe)
+    local controller = snapshot.controller
+    local same_controller = same_context
+        and self:is_valid(controller)
+        and snapshot.controller_address == self:address(controller)
+    local component = snapshot.component
+    local same_component = same_controller
+        and self:is_valid(component)
+        and snapshot.component_address == self:address(component)
+    local restored = same_component and pcall(function()
+        component:SetComponentTickEnabled(snapshot.enabled == true)
+    end)
+    if restored then
+        self.root.helicopter.ai_action_component_tick_restores =
+            (self.root.helicopter.ai_action_component_tick_restores or 0) + 1
+        self.logger:emit("INFO", "helicopter_zoe_ai_action_tick_restored", {
+            component_address = snapshot.component_address,
+            controller_address = snapshot.controller_address,
+            reason = reason or "unspecified",
+        })
+        return true
+    end
+
+    self.root.helicopter.ai_action_component_tick_failures =
+        (self.root.helicopter.ai_action_component_tick_failures or 0) + 1
+    self.logger:emit("ERROR", "helicopter_zoe_ai_action_tick_restore_failed", {
+        component_address = snapshot.component_address,
+        controller_address = snapshot.controller_address,
+        reason = reason or "unspecified",
+        same_component = same_component,
+        same_context = same_context,
+        same_controller = same_controller,
+    })
+    return false
+end
+
+function HelicopterService:mounted_method_object_address(object, method_name)
+    if not self:is_valid(object) then
+        return "<owner-invalid>"
+    end
+    local result = self.ue:method_object(object, method_name)
+    if result.ok and self:is_valid(result.value) then
+        return self:address(result.value) or "<address-unavailable>"
+    end
+    return "<unavailable>"
+end
+
+function HelicopterService:mounted_control_snapshot()
+    local controller = self.player_controller
+    local marker = self.ride_marker
+    local rider = self.rider_component
+    local snapshot = {
+        player = self:address(self.player) or "<unavailable>",
+        zoe = self:address(self.zoe) or "<unavailable>",
+        player_controller = self:address(controller) or "<unavailable>",
+        controller_pawn = self:mounted_method_object_address(
+            controller,
+            "GetPawn"
+        ),
+        controller_rider_character = self:mounted_method_object_address(
+            controller,
+            "GetRiderCharacter"
+        ),
+        controller_control_pal = self:mounted_method_object_address(
+            controller,
+            "GetControlPalCharacter"
+        ),
+        controller_low_body_pawn = self:mounted_method_object_address(
+            controller,
+            "GetLowBodyPawn"
+        ),
+        controller_low_body_pal = self:mounted_method_object_address(
+            controller,
+            "GetLowBodyPalCharacter"
+        ),
+        controller_default_player = self:mounted_method_object_address(
+            controller,
+            "GetDefaultPlayerCharacter"
+        ),
+        rider_marker = self:mounted_method_object_address(
+            rider,
+            "GetRideMarker"
+        ),
+        marker_rider = self:mounted_method_object_address(
+            marker,
+            "GetRiderCharacter"
+        ),
+        zoe_controller = self:mounted_method_object_address(
+            self.zoe,
+            "GetController"
+        ),
+    }
+    snapshot.signature = table.concat({
+        snapshot.player,
+        snapshot.zoe,
+        snapshot.player_controller,
+        snapshot.controller_pawn,
+        snapshot.controller_rider_character,
+        snapshot.controller_control_pal,
+        snapshot.controller_low_body_pawn,
+        snapshot.controller_low_body_pal,
+        snapshot.controller_default_player,
+        snapshot.rider_marker,
+        snapshot.marker_rider,
+        snapshot.zoe_controller,
+    }, "|")
+    return snapshot
+end
+
+function HelicopterService:observe_mounted_control_ownership(reason, force)
+    local snapshot = self:mounted_control_snapshot()
+    local previous = self.mounted_control_signature
+    local changed = previous ~= nil and previous ~= snapshot.signature
+    self.root.helicopter.mounted_control_observations =
+        (self.root.helicopter.mounted_control_observations or 0) + 1
+    if changed then
+        self.root.helicopter.mounted_control_changes =
+            (self.root.helicopter.mounted_control_changes or 0) + 1
+    end
+    self.mounted_control_signature = snapshot.signature
+    local session = self.mounted_session
+    if type(session) == "table" then
+        session.last_control_snapshot = snapshot
+    end
+    if previous == nil or changed or force == true then
+        self.logger:emit(
+            changed and "WARN" or "INFO",
+            changed and "helicopter_mounted_control_changed"
+                or "helicopter_mounted_control_observed",
+            {
+                controller_control_pal = snapshot.controller_control_pal,
+                controller_default_player =
+                    snapshot.controller_default_player,
+                controller_low_body_pal = snapshot.controller_low_body_pal,
+                controller_low_body_pawn = snapshot.controller_low_body_pawn,
+                controller_pawn = snapshot.controller_pawn,
+                controller_rider_character =
+                    snapshot.controller_rider_character,
+                marker_rider = snapshot.marker_rider,
+                player = snapshot.player,
+                player_controller = snapshot.player_controller,
+                previous_signature = previous or "<initial>",
+                reason = reason or "mounted_observe",
+                rider_marker = snapshot.rider_marker,
+                zoe = snapshot.zoe,
+                zoe_controller = snapshot.zoe_controller,
+            }
+        )
+    end
+    return snapshot
+end
+
+function HelicopterService:set_partner_toggle_ui_state(running, reason)
+    running = running == true
+    if not running then
+        -- Restore native partner bookkeeping before publishing toggle-off or
+        -- entering stock GetOff. This keeps HUD/reuse cleanup authoritative.
+        self:restore_mounted_ai_action_component_tick(
+            reason or "partner_toggle_stopped"
+        )
+        self:restore_mounted_partner_component_tick(
+            reason or "partner_toggle_stopped"
+        )
+    end
+    if not self:is_valid(self.partner_component) then
+        self.partner_toggle_ui_active = false
+        return false
+    end
+    local running_ok, running_value = reflected_call(
+        self.partner_component,
+        "IsRunning"
+    )
+    local was_running = running_ok and unwrap(running_value) == true
+    if not running_ok then
+        pcall(function()
+            was_running = unwrap(self.partner_component.bIsRunning) == true
+        end)
+    end
+    local publish_toggle = running ~= self.partner_toggle_ui_active
+        or (not running and was_running)
+    local flags_ready = pcall(function()
+        self.partner_component.bIsRunning = running
+        -- A permanent riding toggle is running, but it is never an executing
+        -- timed effect. Keeping this flag true makes the stock HUD enter its
+        -- zero-second cooldown presentation.
+        self.partner_component.bIsExecuting = false
+        self.partner_component.bIsOverheat = false
+    end)
+    -- Native Stop is deliberately not called for this permanent toggle. It
+    -- would enter the cooldown presentation even with a zero-second data row.
+    -- Publish only the same toggle state consumed by stock riding-skill HUDs.
+    local toggle_published = true
+    if publish_toggle then
+        toggle_published = select(1, reflected_call(
+            self.partner_component,
+            "CallOnToggleExecute_ToAll",
+            running
+        ))
+    end
+    local ready = flags_ready and toggle_published
+    if ready then
+        self.partner_toggle_ui_active = running
+    elseif not running then
+        self.partner_toggle_ui_active = false
+    end
+    if publish_toggle or not ready then
+        self.logger:emit(
+            ready and "INFO" or "WARN",
+            "helicopter_partner_toggle_ui_state",
+            {
+                running = running,
+                native_stop_called = false,
+                reason = reason or "partner_toggle_ui",
+                success = ready,
+                toggle_event_dispatched = publish_toggle,
+            }
+        )
+    end
+    return ready
+end
+
+function HelicopterService:ensure_partner_component(context)
+    if type(context) ~= "table" or not self:is_valid(context.zoe_actor) then
+        return Result.ok(false, "zoe_context_unavailable", "partner_component")
+    end
+    local next_controller = context.controller
+    if not self:is_valid(next_controller) and self:is_valid(context.trainer) then
+        pcall(function()
+            next_controller = context.trainer:GetController()
+        end)
+    end
+    local zoe_changed = not self:is_same(context.zoe_actor, self.zoe)
+    local player_changed = not self:is_same(context.trainer, self.player)
+    local controller_changed = not self:is_same(next_controller, self.player_controller)
+    if zoe_changed then
+        -- A world/deployment transition can replace the cached Zoe before the
+        -- next state-machine tick. Dispose the component while its old owner
+        -- is still reachable; never carry a transient marker across worlds.
+        self:destroy_session_ride_marker()
+        self:destroy_session_partner_component()
+        self.zoe_parameter = nil
+        self.static_parameter = nil
+    end
+    if player_changed then
+        self.player_parameter = nil
+        self.rider_component = nil
+        self.player_interact_component = nil
+    end
+    self.zoe = context.zoe_actor
+    self.player = context.trainer
+    self.player_controller = next_controller
+    if not self:is_valid(self.player_interact_component) then
+        self.player_interact_component = self:get_component(
+            self.player,
+            INTERACT_COMPONENT_CLASS
+        )
+    end
+    self.context_actor_generation = context.actor_generation
+        or self.root.actor_generation
+    local deployment_active = self:is_zoe_available_for_session()
+    local current_generation = self.root.actor_generation or 0
+    if self.proxy_preload_attempt_generation ~= current_generation
+        or zoe_changed or player_changed or controller_changed
+    then
+        self.proxy_preload_attempt_generation = current_generation
+        -- Diagnostic safety gate: current shipping builds can finish the Zoe
+        -- party scan before a freshly mounted mod Blueprint package is safe
+        -- to load. Keep the class cache empty here and let the explicit
+        -- partner input resolve it after the world has settled.
+        self.logger:emit("WARN", "helicopter_proxy_preload_waiting_for_input", {
+            world_generation = current_generation,
+        })
+    end
+    if not zoe_changed
+        and not player_changed
+        and not controller_changed
+        and self.partner_component_verified
+        and self:is_valid(self.partner_component)
+    then
+        local deployment_changed =
+            self.partner_component_deployment_active ~= deployment_active
+        self.partner_component_deployment_active = deployment_active
+        self.root.helicopter.partner_component_prepared = true
+        self.root.helicopter.partner_skill_ready =
+            deployment_active
+        local current = Result.ok(
+            self.partner_component,
+            "partner_component_current",
+            "partner_component"
+        )
+        if self.state == HelicopterService.STATES.ABSENT
+            and deployment_changed
+        then
+            self:set_partner_toggle_ui_state(
+                false,
+                "partner_component_current"
+            )
+        end
+        return current
+    end
+    local component = self:get_zoe_partner_component(self.zoe)
+    if not self:is_valid(component) then
+        -- This branch is a one-shot recovery for a hot reload or an already
+        -- deployed Zoe. Normal deployment is handled synchronously by the
+        -- OnChangeOtomoActive pre-hook and never reaches this watchdog path.
+        if deployment_active ~= true then
+            return Result.ok(
+                false,
+                "partner_component_waiting_for_deployment",
+                "partner_component"
+            )
+        end
+        local recovery_key = table.concat({
+            tostring(self.root.runtime_generation or 0),
+            tostring(self.root.actor_generation or 0),
+            tostring(self:address(self.zoe) or "unknown"),
+        }, ":")
+        if self.partner_component_recovery_key == recovery_key then
+            return Result.ok(
+                false,
+                "partner_component_recovery_already_attempted",
+                "partner_component"
+            )
+        end
+        self.partner_component_recovery_key = recovery_key
+        component = self:ensure_single_zoe_partner_component(self.zoe)
+    end
+    if not self:is_valid(component) then
+        self.root.helicopter.partner_skill_ready = false
+        self.root.helicopter.partner_component_prepared = false
+        return Result.err(
+            "partner_component_create_failed",
+            "Zoe partner-skill component could not be created",
+            "partner_component"
+        )
+    end
+    local component_changed = not self:is_same(component, self.partner_component)
+    self.partner_component = component
+    if component_changed then
+        self.partner_component_verified = false
+        self.partner_toggle_ui_active = false
+    elseif self.partner_component_verified then
+        self.partner_component_deployment_active = deployment_active
+        self.root.helicopter.partner_component_prepared = true
+        self.root.helicopter.partner_skill_ready = deployment_active
+        return Result.ok(component, "partner_component_current", "partner_component")
+    end
+
+    local before_name_ok, before_name_value, before_name_error =
+        reflected_call(component, "GetSkillName")
+    local before_name = before_name_ok
+        and reflected_value_text(before_name_value)
+        or "<unavailable>"
+    local name = self.ue:fname("ZoeSupportFire")
+    local set_name_ok = false
+    local set_name_value = nil
+    local set_name_error = name.ok and nil or name.code
+    if name.ok then
+        set_name_ok, set_name_value, set_name_error = reflected_call(
+            component,
+            "SetName",
+            name.value
+        )
+    end
+
+    local name_ok, name_value, name_error =
+        reflected_call(component, "GetSkillName")
+    local skill_name = name_ok
+        and reflected_value_text(name_value)
+        or "<unavailable>"
+    local active_ok, has_active_skill, active_error =
+        reflected_call(component, "IsExistActiveSkill")
+    local trigger_ok, is_player_trigger, trigger_error =
+        reflected_call(component, "IsPlayerTrigger")
+    local toggle_ok, is_toggle, toggle_error =
+        reflected_call(component, "IsToggleKey")
+    local can_exec_ok, can_exec, can_exec_error =
+        reflected_call(component, "CanExec")
+    local coop_ok, can_exec_coop, coop_error =
+        reflected_call(component, "CanExecCoopSkill")
+    local restricted_ok, restricted, restricted_error =
+        reflected_call(component, "IsRestrictedByItems", self.player)
+    local verified = skill_name:find("ZoeSupportFire", 1, true) ~= nil
+        -- IsExistActiveSkill reports the native partner-action envelope after
+        -- SetName even when the PalSchema WazaID is None. It does not identify
+        -- Zoe's unrelated Weapon_Use slot, so it cannot be a readiness gate.
+        and trigger_ok and is_player_trigger == true
+        and toggle_ok and is_toggle == true
+    self.partner_component_verified = verified
+    local root_state = self.root.helicopter
+    self.partner_component_deployment_active = deployment_active
+    root_state.partner_component_prepared = verified
+    root_state.partner_skill_ready = verified
+        and deployment_active
+    root_state.partner_skill_name = skill_name
+    root_state.partner_skill_active = has_active_skill == true
+    root_state.partner_skill_player_trigger = is_player_trigger == true
+    root_state.partner_skill_toggle = is_toggle == true
+    root_state.partner_skill_can_exec = can_exec == true
+    root_state.partner_skill_can_exec_coop = can_exec_coop == true
+
+    if component_changed then
+        self.logger:emit(
+            verified and "INFO" or "WARN",
+            "helicopter_partner_component_recovered",
+            {
+                active_error = active_error,
+                before_name = before_name,
+                before_name_error = before_name_error,
+                can_exec = reflected_result_value(can_exec_ok, can_exec),
+                can_exec_coop = reflected_result_value(
+                    coop_ok,
+                    can_exec_coop
+                ),
+                can_exec_coop_error = coop_error,
+                can_exec_error = can_exec_error,
+                has_active_skill = reflected_result_value(
+                    active_ok,
+                    has_active_skill
+                ),
+                name_error = name_error,
+                player_trigger = reflected_result_value(
+                    trigger_ok,
+                    is_player_trigger
+                ),
+                player_trigger_error = trigger_error,
+                restricted = reflected_result_value(
+                    restricted_ok,
+                    restricted
+                ),
+                restricted_error = restricted_error,
+                set_name_error = set_name_error,
+                set_name_ok = set_name_ok,
+                skill_name = skill_name,
+                toggle = reflected_result_value(toggle_ok, is_toggle),
+                toggle_error = toggle_error,
+                verified = verified,
+            }
+        )
+    end
+
+    if not verified then
+        return Result.err(
+            "partner_component_unverified",
+            "name=" .. skill_name
+                .. ", native_active_envelope=" .. tostring(has_active_skill)
+                .. ", player_trigger=" .. tostring(is_player_trigger)
+                .. ", toggle=" .. tostring(is_toggle),
+            "partner_component"
+        )
+    end
+    if self.state == HelicopterService.STATES.ABSENT then
+        self:set_partner_toggle_ui_state(false, "partner_component_ready")
+    end
+    return Result.ok(component, "partner_component_ready", "partner_component")
+end
+
+function HelicopterService:is_current_partner_component_fast(component_parameter)
+    local component = unwrap(component_parameter)
+    local current = unwrap(self.partner_component)
+    if component == nil or current == nil then
+        return false
+    end
+    -- These UI queries run inside another native ProcessEvent. Compare only
+    -- UE4SS pointer accessors here; do not invoke IsValid/GetOwner recursively.
+    local component_ok, component_address = pcall(function()
+        return component:GetAddress()
+    end)
+    local current_ok, current_address = pcall(function()
+        return current:GetAddress()
+    end)
+    return component_ok and current_ok
+        and tostring(component_address) == tostring(current_address)
+end
+
+function HelicopterService:on_partner_restriction_query(
+    component_parameter,
+    return_value_parameter,
+    _trainer_parameter
+)
+    -- ZoeSupportFire has no item requirements. The stock GrassBoss component
+    -- otherwise reports locked because human companions are outside the
+    -- ordinary ride-Pal item path.
+    if not self:is_current_partner_component_fast(component_parameter) then
+        return nil
+    end
+    local changed, error_message = pcall(function()
+        if return_value_parameter == nil then
+            error("return value parameter is unavailable")
+        end
+        return_value_parameter:set(false)
+    end)
+    local root_state = self.root.helicopter
+    if changed then
+        root_state.partner_restriction_overrides =
+            root_state.partner_restriction_overrides + 1
+        if not self.partner_restriction_override_logged then
+            self.partner_restriction_override_logged = true
+            self.logger:emit(
+                "INFO",
+                "helicopter_partner_restriction_overridden",
+                { value = false }
+            )
+        end
+    else
+        root_state.partner_restriction_override_failures =
+            root_state.partner_restriction_override_failures + 1
+        if not self.partner_restriction_override_failure_logged then
+            self.partner_restriction_override_failure_logged = true
+            self.logger:emit(
+                "WARN",
+                "helicopter_partner_restriction_override_failed",
+                { error = reflected_value_text(error_message) }
+            )
+        end
+    end
+    return nil
+end
+
+function HelicopterService:is_current_player_interact_component_fast(
+    component_parameter
+)
+    local component = unwrap(component_parameter)
+    local current = unwrap(self.player_interact_component)
+    if component == nil or current == nil then
+        return false
+    end
+    -- This predicate runs from inside the component's native ProcessEvent.
+    -- Pointer access avoids recursive reflected component or owner queries.
+    local component_ok, component_address = pcall(function()
+        return component:GetAddress()
+    end)
+    local current_ok, current_address = pcall(function()
+        return current:GetAddress()
+    end)
+    return component_ok and current_ok
+        and tostring(component_address) == tostring(current_address)
+end
+
+function HelicopterService:partner_ready_for_contextual_input(
+    sampled_ride_active
+)
+    if not self.active
+        or self.root.map_loading == true
+        or self.partner_component == nil
+        or self.partner_component_verified ~= true
+        or self.dismount_blocked == true
+        or self.dismount_contained == true
+        or self.proxy_cleanup_blocked == true
+        or self.visual_restore_blocked == true
+        or self.state == HelicopterService.STATES.DISMOUNTING
+        or self.state == HelicopterService.STATES.DESTROYED
+    then
+        return false
+    end
+    if self:is_zoe_available_for_session(sampled_ride_active) then
+        return true
+    end
+    -- This runs only on the stable service tick, never inside a native input
+    -- hook. A detached proxy may still be returning after native GetOff has
+    -- cleared the holder cache, so accept one deliberate queued summon there.
+    return self.state == HelicopterService.STATES.APPROACHING
+        or self.state == HelicopterService.STATES.BOARDING
+        or self.state == HelicopterService.STATES.MOUNTED
+        or self.state == HelicopterService.STATES.RETURNING
+end
+
+function HelicopterService:reset_partner_ready(reason)
+    self:set_partner_toggle_ui_state(false, reason or "partner_reset")
+    self.root.helicopter.last_reason = reason or "partner_reset"
+end
+
+function HelicopterService:on_skill_start()
+    if not self:partner_ready() then
+        return Result.ok(false, "skill_start_not_ready", "helicopter_skill")
+    end
+    if self.state ~= HelicopterService.STATES.ABSENT then
+        return self:begin_return("partner_skill_reactivated")
+    end
+    local dodge = self.root.dodge_counter_service
+    if type(dodge) == "table"
+        and type(dodge.cancel_for_helicopter) == "function"
+    then
+        local cancelled = dodge:cancel_for_helicopter(
+            "helicopter_session_started"
+        )
+        if type(cancelled) == "table" and cancelled.ok ~= true then
+            self.logger:result(
+                "WARN",
+                "helicopter_dodge_cancel_failed",
+                cancelled,
+                { gameplay_continues = true }
+            )
+        end
+    end
+    -- Keep ordinary combat ownership alive during the approach. In
+    -- particular, a four-shot missile salvo must be allowed to finish and
+    -- hand the Shooter back to its assault rifle before native Ride starts.
+    -- The exact Shooter trigger is quiesced synchronously in seat_passengers
+    -- after the boarding weapon gate has accepted that rifle.
+    local summoned = self:spawn_session()
+    if not summoned.ok then
+        self.logger:result("WARN", "helicopter_summon_rejected", summoned)
+        self:reset_partner_ready(summoned.code)
+    else
+        self:set_partner_toggle_ui_state(true, "partner_skill_start")
+    end
+    return summoned
+end
+
+function HelicopterService:on_skill_stop()
+    if self.state == HelicopterService.STATES.ABSENT then
+        return Result.ok(false, "already_absent", "helicopter_skill")
+    end
+    return self:begin_return("partner_skill_stop")
+end
+
+function HelicopterService:request_resummon(source)
+    if type(self.resummon_request) == "table" then
+        return Result.ok(
+            false,
+            "helicopter_resummon_already_queued",
+            "helicopter_resummon"
+        )
+    end
+    local now = self:clock_now()
+    self.resummon_request = {
+        requested_at = now,
+        deadline = now + CONFIG.resummon_request_timeout_seconds,
+        eligible_tick = (self.tick_serial or 0) + 1,
+        source = source or "unknown",
+    }
+    self.root.helicopter.resummon_requests =
+        self.root.helicopter.resummon_requests + 1
+    return Result.ok(false, "helicopter_resummon_queued", "helicopter_resummon")
+end
+
+function HelicopterService:expire_resummon_request(code, message)
+    local request = self.resummon_request
+    self.resummon_request = nil
+    self.root.helicopter.resummon_expirations =
+        self.root.helicopter.resummon_expirations + 1
+    return Result.err(
+        code or "helicopter_resummon_expired",
+        message or "the queued summon did not become safe before its deadline",
+        "helicopter_resummon",
+        {
+            source = type(request) == "table" and request.source or "unknown",
+        }
+    )
+end
+
+function HelicopterService:try_dispatch_resummon()
+    local request = self.resummon_request
+    if type(request) ~= "table" then
+        return Result.ok(false, "helicopter_resummon_not_queued", "helicopter_resummon")
+    end
+    local now = self:clock_now()
+    if now >= (request.deadline or 0.0) then
+        return self:expire_resummon_request()
+    end
+    if (self.tick_serial or 0) < (request.eligible_tick or 0) then
+        return Result.ok(
+            false,
+            "helicopter_resummon_waiting_for_next_tick",
+            "helicopter_resummon"
+        )
+    end
+    if self.dismount_blocked == true or self.dismount_contained == true then
+        return self:expire_resummon_request(
+            "helicopter_resummon_dismount_blocked",
+            "the prior native dismount remains unconfirmed"
+        )
+    end
+    if self.proxy_cleanup_blocked == true then
+        return self:expire_resummon_request(
+            "helicopter_resummon_proxy_cleanup_blocked",
+            "the retired helicopter proxy could not be verified as removed"
+        )
+    end
+    if self.visual_restore_blocked == true then
+        return self:expire_resummon_request(
+            "helicopter_resummon_visual_restore_blocked",
+            "the prior passenger visibility restore did not complete"
+        )
+    end
+    if self.state == HelicopterService.STATES.RETURNING then
+        return Result.ok(false, "helicopter_resummon_waiting_for_return", "helicopter_resummon")
+    end
+    if self.state ~= HelicopterService.STATES.ABSENT then
+        return self:expire_resummon_request(
+            "helicopter_resummon_state_changed",
+            "another helicopter session became active"
+        )
+    end
+
+    if self.proxy_cleanup_pending == true then
+        return Result.ok(
+            false,
+            "helicopter_resummon_waiting_for_proxy_cleanup",
+            "helicopter_resummon"
+        )
+    end
+
+    if self.player_visual_restore_snapshot ~= nil
+        or self.zoe_visual_restore_snapshot ~= nil
+    then
+        return Result.ok(
+            false,
+            "helicopter_resummon_waiting_for_visual_cleanup",
+            "helicopter_resummon"
+        )
+    end
+    if not self:partner_ready() then
+        return Result.ok(
+            false,
+            "helicopter_resummon_waiting_for_partner",
+            "helicopter_resummon"
+        )
+    end
+
+    self.resummon_request = nil
+    local dispatched = self:on_skill_start()
+    if dispatched.ok and dispatched.value == true then
+        self.root.helicopter.resummon_dispatches =
+            self.root.helicopter.resummon_dispatches + 1
+    end
+    return dispatched
+end
+
+function HelicopterService:schedule_partner_toggle(request, source)
+    if type(request) ~= "table"
+        or not self:partner_ready_for_contextual_input()
+    then
+        return Result.ok(
+            false,
+            "partner_toggle_not_ready",
+            "helicopter_skill_adapter"
+        )
+    end
+    self.root.helicopter.partner_toggle_dispatches =
+        self.root.helicopter.partner_toggle_dispatches + 1
+    self.logger:emit("INFO", "helicopter_partner_toggle_dispatched", {
+        desired = request.desired,
+        source = source or "unknown",
+        state = self.state,
+    })
+    -- This adapter already runs on the stable service tick. Calling the native
+    -- partner OnExec/Start lifecycle would treat the permanent ride as a timed
+    -- zero-second skill, immediately emit OnOverheat, and paint the HUD as a
+    -- purple 0-second cooldown. The helicopter owns only its summon state and
+    -- publishes the separate toggle delegate in set_partner_toggle_ui_state.
+    if request.desired == "stop" then
+        return self:on_skill_stop()
+    end
+    local transition_pending = self.state == HelicopterService.STATES.RETURNING
+        or self.proxy_cleanup_pending == true
+        or self.player_visual_restore_snapshot ~= nil
+        or self.zoe_visual_restore_snapshot ~= nil
+    if not transition_pending then
+        return self:on_skill_start()
+    end
+    self:request_resummon(source)
+    return self:try_dispatch_resummon()
+end
+
+function HelicopterService:on_player_interaction_started(context)
+    if not self.active or self.root.map_loading == true then
+        return nil
+    end
+    if self:is_current_player_interact_component_fast(context) then
+        -- Consume the entire F-key cycle in the stable service tick. This hook
+        -- never performs reflected calls from inside native ProcessEvent.
+        self.partner_interaction_latched = true
+    end
+    return nil
+end
+
+function HelicopterService:is_partner_interaction_active()
+    -- Mounted F is the explicit toggle-off command. Nearby world interaction
+    -- must not prevent the rider from leaving the helicopter.
+    if self.state == HelicopterService.STATES.MOUNTED then
+        return false, nil
+    end
+
+    if self.partner_interaction_latched then
+        return true, "interaction_started"
+    end
+
+    local checks = {
+        { self.player_controller, "IsCooping", "controller_coop" },
+        { self.player, "IsCooping", "player_coop" },
+        {
+            self.player_interact_component,
+            "IsInteracting",
+            "interacting",
+        },
+        {
+            self.player_interact_component,
+            "IsOnePushInteracting",
+            "one_push_interacting",
+        },
+        {
+            self.player_interact_component,
+            "IsToggleInteracting",
+            "toggle_interacting",
+        },
+    }
+    for _, check in ipairs(checks) do
+        if self:is_valid(check[1]) then
+            local ok, value = reflected_call(check[1], check[2])
+            if ok and unwrap(value) == true then
+                return true, check[3]
+            end
+        end
+    end
+
+    local construction_open = false
+    if self:is_valid(self.player_controller) then
+        pcall(function()
+            construction_open =
+                unwrap(self.player_controller.isOpenConstructionMenu) == true
+        end)
+    end
+    if construction_open then
+        return true, "construction_menu"
+    end
+    return false, nil
+end
+
+function HelicopterService:update_partner_hold_adapter(sampled_ride_active)
+    local ready = self:partner_ready_for_contextual_input(sampled_ride_active)
+    local down = ready and self:key_down("F")
+    if not ready or not down then
+        -- A released key arms the next cycle. A key that was already held when
+        -- Zoe became ready can therefore never become an accidental summon.
+        self.partner_hold_armed = ready
+        self.partner_hold_consumed = false
+        self.partner_interaction_latched = false
+        return false
+    end
+    if not self.partner_hold_armed then
+        return false
+    end
+    if self.partner_hold_consumed then
+        return false
+    end
+
+    local interacting, interaction_reason =
+        self:is_partner_interaction_active()
+    if interacting then
+        self.partner_hold_consumed = true
+        self.root.helicopter.partner_hold_interaction_blocks =
+            self.root.helicopter.partner_hold_interaction_blocks + 1
+        self.logger:emit(
+            "INFO",
+            "helicopter_partner_hold_blocked_by_interaction",
+            { reason = interaction_reason or "interaction" }
+        )
+        return false
+    end
+
+    local held_seconds = self:key_held_seconds("F")
+    if held_seconds < CONFIG.partner_hold_seconds then
+        return false
+    end
+
+    self.partner_hold_consumed = true
+    self.root.helicopter.partner_hold_dispatches =
+        self.root.helicopter.partner_hold_dispatches + 1
+    return self:schedule_partner_toggle({
+        desired = (self.state == HelicopterService.STATES.ABSENT
+                or self.state == HelicopterService.STATES.RETURNING)
+            and "start" or "stop",
+    }, "human_partner_guarded_hold")
+end
+
+function HelicopterService:on_otomo_active_changed(
+    _holder_parameter,
+    actor_parameter,
+    active_parameter
+)
+    if not self.active or self.root.map_loading == true then
+        return nil
+    end
+    local actor = unwrap(actor_parameter)
+    local active = unwrap(active_parameter)
+    local is_current_zoe = self:is_valid(actor)
+        and self:is_valid(self.zoe)
+        and self:is_same(actor, self.zoe)
+    if is_current_zoe and active == false
+        and self.state == HelicopterService.STATES.ABSENT
+    then
+        -- A later stock recall invalidates an unused post-GetOff reboard
+        -- permission. The false event emitted synchronously by GetOff occurs
+        -- while DISMOUNTING, before that permission is granted.
+        self:clear_post_dismount_reboard_lease("zoe_recalled_while_absent")
+    end
+    if is_current_zoe and type(active) == "boolean"
+        and self:is_valid(self.partner_component)
+    then
+        local observer = self.root.observer
+        local context = self.root.observation_context
+        if type(observer) == "table"
+            and type(observer.accept_lifecycle_context) == "function"
+            and type(context) == "table"
+        then
+            local accepted = observer:accept_lifecycle_context(
+                context,
+                active
+            )
+            if not accepted.ok then
+                self.logger:result(
+                    "WARN",
+                    "helicopter_partner_lifecycle_rejected",
+                    accepted
+                )
+            end
+        end
+        -- The pre-hook has already attached and named the component. The stock
+        -- activation handler owns HUD discovery and widget construction.
+        local available = active or self:is_native_ride_active()
+        self.partner_component_deployment_active = available
+        self.root.helicopter.partner_skill_ready =
+            available and self.partner_component_verified == true
+    end
+    -- Keep the observer authoritative for actor identity and recall teardown.
+    -- This is a repair/watchdog wake, not the source of the UI component.
+    if type(self.root.schedule_observation) == "function" then
+        local scheduled = self.root:schedule_observation(0)
+        if not scheduled.ok then
+            self.logger:result(
+                "WARN",
+                "helicopter_partner_ui_wake_failed",
+                scheduled
+            )
+        end
+    end
+    return nil
+end
+
+function HelicopterService:on_otomo_active_changing(
+    holder_parameter,
+    actor_parameter,
+    active_parameter
+)
+    if not self.active or self.root.map_loading == true then
+        return nil
+    end
+    local holder = unwrap(holder_parameter)
+    local actor = unwrap(actor_parameter)
+    local active = unwrap(active_parameter)
+    if active ~= true or not self:is_grassboss_actor(actor) then
+        return nil
+    end
+
+    local trainer = nil
+    local trainer_ok, trainer_value = reflected_call(
+        holder,
+        "TryGetOwnerControlledCharacter"
+    )
+    if trainer_ok then
+        trainer = unwrap(trainer_value)
+    end
+    local controller = nil
+    local controller_ok, controller_value = reflected_call(
+        trainer,
+        "GetController"
+    )
+    if controller_ok then
+        controller = unwrap(controller_value)
+    end
+    local previous_context = self.root.observation_context
+    local context = {
+        controller = self:is_valid(controller) and controller
+            or (type(previous_context) == "table"
+                and previous_context.controller or nil),
+        holder = holder,
+        trainer = self:is_valid(trainer) and trainer
+            or (type(previous_context) == "table"
+                and previous_context.trainer or nil),
+        zoe_actor = actor,
+    }
+    self.root.observation_context = context
+    self.zoe = actor
+    self.player = context.trainer
+    self.player_controller = context.controller
+    self.context_actor_generation = self.root.actor_generation
+
+    local component = self:get_zoe_partner_component(actor)
+    local component_existed = self:is_valid(component)
+    local ensure_reason = "component_reused"
+    if not component_existed then
+        component, ensure_reason =
+            self:ensure_single_zoe_partner_component(actor)
+    else
+        local components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
+        if #components ~= 1 then
+            component = nil
+            ensure_reason = "duplicate_detected"
+        else
+            component = components[1]
+            self.partner_component = component
+            self.partner_component_created = false
+        end
+    end
+    if not self:is_valid(component) then
+        self.logger:emit("ERROR", "helicopter_partner_pre_activation_failed", {
+            reason = ensure_reason or "component_unavailable",
+        })
+        return nil
+    end
+
+    local before = self:partner_component_snapshot(component, context.trainer)
+    local name = self.ue:fname("ZoeSupportFire")
+    local set_name_ok = false
+    local set_name_error = name.ok and nil or name.code
+    if name.ok then
+        set_name_ok, _, set_name_error = reflected_call(
+            component,
+            "SetName",
+            name.value
+        )
+    end
+    local after = self:partner_component_snapshot(component, context.trainer)
+    self.partner_component = component
+    self.partner_component_deployment_active = false
+    self.partner_component_recovery_key = table.concat({
+        tostring(self.root.runtime_generation or 0),
+        tostring(self.root.actor_generation or 0),
+        tostring(self:address(actor) or "unknown"),
+    }, ":")
+    self.logger:emit("INFO", "helicopter_partner_pre_activation_prepared", {
+        after_active = after.has_active_skill,
+        after_can_exec = after.can_exec,
+        after_name = after.skill_name,
+        after_player_trigger = after.player_trigger,
+        after_toggle = after.toggle,
+        before_name = before.skill_name,
+        component_existed = component_existed,
+        ensure_reason = ensure_reason,
+        set_name_error = set_name_error,
+        set_name_ok = set_name_ok,
+        timing = "OnChangeOtomoActive_pre",
+    })
+    return nil
+end
+
+function HelicopterService:observe_partner_after_vanilla_activation(
+    actor_parameter,
+    active_parameter
+)
+    local actor = unwrap(actor_parameter)
+    local active = unwrap(active_parameter)
+    if active ~= true or not self:is_grassboss_actor(actor) then
+        return
+    end
+    local component = self:get_zoe_partner_component(actor)
+    if not self:is_valid(component) then
+        self.logger:emit("ERROR", "helicopter_partner_post_activation_missing", {})
+        return
+    end
+    self.partner_component = component
+    local snapshot = self:partner_component_snapshot(component, self.player)
+    local verified = snapshot.skill_name:find("ZoeSupportFire", 1, true) ~= nil
+        and snapshot.player_trigger == true
+        and snapshot.toggle == true
+    self.partner_component_verified = verified
+    self.partner_component_deployment_active = true
+    self.root.helicopter.partner_component_prepared = verified
+    self.root.helicopter.partner_skill_ready = verified
+    self.root.helicopter.partner_skill_name = snapshot.skill_name
+    self.root.helicopter.partner_skill_active = snapshot.has_active_skill == true
+    self.root.helicopter.partner_skill_player_trigger =
+        snapshot.player_trigger == true
+    self.root.helicopter.partner_skill_toggle = snapshot.toggle == true
+    self.root.helicopter.partner_skill_can_exec = snapshot.can_exec == true
+    self.root.helicopter.partner_skill_can_exec_coop =
+        snapshot.can_exec_coop == true
+    self.logger:emit(verified and "INFO" or "WARN",
+        "helicopter_partner_post_activation_observed", {
+            can_exec = snapshot.can_exec,
+            can_exec_coop = snapshot.can_exec_coop,
+            has_active_skill = snapshot.has_active_skill,
+            player_trigger = snapshot.player_trigger,
+            skill_name = snapshot.skill_name,
+            timing = "OnChangeOtomoActive_post",
+            toggle = snapshot.toggle,
+            verified = verified,
+        })
+end
+
+function HelicopterService:write_mounted_player_shoot_flag(
+    shooter,
+    blocked
+)
+    if not self:is_valid(shooter) then
+        return Result.err(
+            "mounted_player_shooter_invalid",
+            "player Shooter is unavailable",
+            "mounted_player_shoot_flag"
+        )
+    end
+    local flag = self.ue:fname(PLAYER_SHOOT_DISABLE_FLAG)
+    return flag.ok and self.ue:method(
+        shooter,
+        "SetDisableShootFlag",
+        nil,
+        flag.value,
+        blocked == true
+    ) or flag
+end
+
+function HelicopterService:acquire_mounted_player_shoot_block(
+    shooter,
+    reason
+)
+    local shooter_address = self:is_valid(shooter)
+        and self:address(shooter) or nil
+    if shooter_address == nil then
+        self.root.helicopter.mounted_player_shoot_block_failures =
+            self.root.helicopter.mounted_player_shoot_block_failures + 1
+        return false
+    end
+    local leases = self.mounted_player_shoot_leases
+    if type(leases) ~= "table" then
+        leases = {}
+        self.mounted_player_shoot_leases = leases
+    end
+    local existing = leases[shooter_address]
+    local reacquired = type(existing) == "table"
+        and self:is_same(existing.object, shooter)
+    local changed = self:write_mounted_player_shoot_flag(shooter, true)
+    if not changed.ok then
+        self.root.helicopter.mounted_player_shoot_block_failures =
+            self.root.helicopter.mounted_player_shoot_block_failures + 1
+        self.logger:result(
+            "WARN",
+            "helicopter_player_weapon_block_failed",
+            changed,
+            {
+                reason = reason or "unspecified",
+                shooter_address = shooter_address,
+            }
+        )
+        return false
+    end
+    leases[shooter_address] = {
+        address = shooter_address,
+        object = shooter,
+    }
+    self.mounted_shooters[shooter_address] = shooter
+    if reacquired then
+        self.root.helicopter.mounted_player_shoot_reapplications =
+            self.root.helicopter.mounted_player_shoot_reapplications + 1
+    else
+        self.root.helicopter.mounted_player_shoot_blocks =
+            self.root.helicopter.mounted_player_shoot_blocks + 1
+        self.logger:emit("INFO", "helicopter_player_weapon_blocked", {
+            reason = reason or "unspecified",
+            shooter_address = shooter_address,
+        })
+    end
+    return true
+end
+
+function HelicopterService:refresh_mounted_player_shoot_blocks(reason)
+    local shooters = {}
+    local seen = {}
+    local function add(shooter)
+        local address = self:is_valid(shooter) and self:address(shooter) or nil
+        if address ~= nil and seen[address] == nil then
+            seen[address] = true
+            shooters[#shooters + 1] = shooter
+        end
+    end
+    add(self:get_component(self.player, SHOOTER_COMPONENT_CLASS))
+    for _, shooter in ipairs(
+        self:get_components(self.player, SHOOTER_COMPONENT_CLASS)
+    ) do
+        add(shooter)
+    end
+
+    local previous_address = self.mounted_player_shooter_address
+    local primary = nil
+    local primary_address = nil
+    local acquired = 0
+    for _, shooter in ipairs(shooters) do
+        if self:acquire_mounted_player_shoot_block(shooter, reason) then
+            acquired = acquired + 1
+            if primary == nil then
+                primary = shooter
+                primary_address = self:address(shooter)
+            end
+        end
+    end
+    self.mounted_player_shooter = primary
+    self.mounted_player_shooter_address = primary_address
+    self.mounted_player_shoot_blocked =
+        next(self.mounted_player_shoot_leases) ~= nil
+    if previous_address ~= nil and primary_address ~= nil
+        and previous_address ~= primary_address
+    then
+        self.root.helicopter.mounted_player_shooter_replacements =
+            self.root.helicopter.mounted_player_shooter_replacements + 1
+        self.logger:emit("INFO", "helicopter_player_shooter_replaced", {
+            from = previous_address,
+            reason = reason or "unspecified",
+            to = primary_address,
+        })
+    end
+    if acquired == 0 then
+        self.root.helicopter.mounted_player_shoot_block_failures =
+            self.root.helicopter.mounted_player_shoot_block_failures + 1
+        return false
+    end
+    return true
+end
+
+function HelicopterService:release_mounted_player_shoot_blocks(reason)
+    local leases = self.mounted_player_shoot_leases
+    if type(leases) ~= "table" then
+        leases = {}
+    end
+    if next(leases) == nil and self:is_valid(self.mounted_player_shooter) then
+        local address = self:address(self.mounted_player_shooter)
+        if address ~= nil then
+            leases[address] = {
+                address = address,
+                object = self.mounted_player_shooter,
+            }
+        end
+    end
+    local remaining = {}
+    local failed = 0
+    for shooter_address, lease in pairs(leases) do
+        local shooter = type(lease) == "table" and lease.object or nil
+        if self:is_valid(shooter)
+            and self:address(shooter) == tostring(shooter_address)
+        then
+            local changed = self:write_mounted_player_shoot_flag(
+                shooter,
+                false
+            )
+            if changed.ok then
+                self.root.helicopter.mounted_player_shoot_restores =
+                    self.root.helicopter.mounted_player_shoot_restores + 1
+                self.logger:emit("INFO", "helicopter_player_weapon_restored", {
+                    reason = reason or "unspecified",
+                    shooter_address = tostring(shooter_address),
+                })
+            else
+                failed = failed + 1
+                remaining[tostring(shooter_address)] = lease
+                self.root.helicopter.mounted_player_shoot_block_failures =
+                    self.root.helicopter.mounted_player_shoot_block_failures + 1
+                self.logger:result(
+                    "WARN",
+                    "helicopter_player_weapon_restore_failed",
+                    changed,
+                    {
+                        reason = reason or "unspecified",
+                        shooter_address = tostring(shooter_address),
+                    }
+                )
+            end
+        end
+        if remaining[tostring(shooter_address)] == nil then
+            self.mounted_shooters[tostring(shooter_address)] = nil
+        end
+    end
+    self.mounted_player_shoot_leases = remaining
+    self.mounted_player_shooter = nil
+    self.mounted_player_shooter_address = nil
+    self.mounted_player_shoot_blocked = next(remaining) ~= nil
+    return failed == 0
+end
+
+function HelicopterService:set_mounted_player_shoot_blocked(blocked, reason)
+    if blocked == true then
+        return self:refresh_mounted_player_shoot_blocks(reason)
+    end
+    return self:release_mounted_player_shoot_blocks(reason)
+end
+
+function HelicopterService:release_mounted_machinegun_context(
+    reason,
+    restore_zoe_snapshot
+)
+    self:clear_pending_machinegun_shots(reason or "mounted_context_released")
+    local session = self.mounted_session
+    if type(session) == "table"
+        and type(session.shooter_state_lease) == "table"
+    then
+        local restored = session.shooter_state_lease:restore(
+            reason or "mounted_context_released"
+        )
+        if not restored.ok then
+            self.logger:result(
+                "WARN",
+                "helicopter_shooter_state_restore_failed",
+                restored
+            )
+        end
+        session.shooter_state_lease = nil
+    end
+    local shooter_address = self.mounted_machinegun_shooter_address
+    self:restore_mounted_shooter_aim_speed_for(
+        shooter_address,
+        reason or "mounted_context_released"
+    )
+    if shooter_address ~= nil then
+        self.mounted_weapons[shooter_address] = nil
+        if self.mounted_player_shoot_leases[shooter_address] == nil then
+            self.mounted_shooters[shooter_address] = nil
+        end
+    end
+    self.mounted_machinegun_shooter = nil
+    self.mounted_machinegun_shooter_address = nil
+    self.mounted_machinegun_weapon = nil
+    self.mounted_machinegun_weapon_address = nil
+    if restore_zoe_snapshot == true then
+        self:restore_zoe_shooter()
+    end
+    if type(session) == "table" then
+        session.machinegun_shooter_address = nil
+        session.machinegun_weapon_address = nil
+        session.combat_context_ready = false
+        session.combat_context_exhausted = false
+    end
+    self.root.helicopter.mounted_combat_context_ready = false
+end
+
+function HelicopterService:clear_mounted_combat_context()
+    self:release_mounted_machinegun_context("mounted_context_cleared", false)
+    self:release_mounted_player_shoot_blocks("mounted_context_cleared")
+    self.mounted_active_skill_slot = nil
+    self.mounted_active_skill_slot_address = nil
+    self.mounted_shooters = {}
+    self.mounted_weapons = {}
+    self.next_mounted_combat_context_refresh_at = 0.0
+    self.next_mounted_player_shoot_guard_at = 0.0
+    local session = self.mounted_session
+    if type(session) == "table" then
+        session.weapon_recovery_pending = false
+        session.weapon_recovery_candidate_address = nil
+        session.weapon_recovery_rejected_candidate_address = nil
+        session.next_weapon_recovery_dispatch_at = nil
+        session.weapon_recovery_unavailable_logged = false
+    end
+    self.root.helicopter.active_skill_slot_address = nil
+    self.root.helicopter.mounted_combat_context_ready = false
+end
+
+function HelicopterService:observe_machinegun_weapon(weapon)
+    if not self:is_valid(weapon) then
+        return nil, "weapon_invalid"
+    end
+    local observed = self.weapon_identity:observe(weapon)
+    if not observed.ok or type(observed.value) ~= "table" then
+        return nil, observed.code or "weapon_identity_unavailable"
+    end
+    local identity = observed.value
+    if identity.exact ~= true
+        or identity.status ~= WeaponIdentity.STATUS.ASSAULT_RIFLE
+    then
+        return identity, "weapon_not_assault_rifle"
+    end
+    return identity, "exact_assault_rifle"
+end
+
+function HelicopterService:generator_assault_rifle_candidate()
+    local generator = self:get_property(self.zoe, "WeaponGenerator")
+    local candidate = self:is_valid(generator)
+        and self:get_property(generator, "WeaponActorBP") or nil
+    if not self:is_valid(generator) or not self:is_valid(candidate) then
+        return nil, nil, nil, "generator_weapon_unavailable"
+    end
+    local identity, reason = self:observe_machinegun_weapon(candidate)
+    if reason ~= "exact_assault_rifle" then
+        return generator, candidate, identity, reason
+    end
+    return generator, candidate, identity, reason
+end
+
+-- Native Ride must never inherit the transient missile launcher. Let the
+-- ordinary weapon director finish its salvo/assault handoff during approach;
+-- only repair a genuinely empty Shooter slot when the generator already owns
+-- an exact assault-rifle instance.
+function HelicopterService:boarding_machinegun_ready(now)
+    local shooter = self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
+    if not self:is_valid(shooter) then
+        return false, "boarding_shooter_unavailable", nil
+    end
+    local weapon, route = self:read_mounted_shooter_weapon(shooter)
+    if self:is_valid(weapon) then
+        local identity, reason = self:observe_machinegun_weapon(weapon)
+        return reason == "exact_assault_rifle", reason, {
+            identity = identity,
+            route = route,
+            shooter = shooter,
+            weapon = weapon,
+        }
+    end
+
+    local generator, candidate, identity, candidate_reason =
+        self:generator_assault_rifle_candidate()
+    if candidate_reason ~= "exact_assault_rifle" then
+        return false, candidate_reason, {
+            identity = identity,
+            route = route,
+            shooter = shooter,
+            weapon = candidate,
+        }
+    end
+
+    now = tonumber(now) or self:clock_now()
+    local candidate_address = self:address(candidate)
+    if candidate_address
+            ~= self.boarding_weapon_recovery_candidate_address
+        or now >= (self.next_boarding_weapon_recovery_at or 0.0)
+    then
+        self.boarding_weapon_recovery_candidate_address = candidate_address
+        self.next_boarding_weapon_recovery_at = now
+            + CONFIG.mounted_weapon_recovery_redispatch_seconds
+        local changed = self.ue:method(
+            shooter,
+            "ChangeWeapon",
+            nil,
+            candidate,
+            true
+        )
+        local equipped = self.ue:method(generator, "EquipWeapon", nil)
+        self.logger:emit((changed.ok or equipped.ok) and "INFO" or "WARN",
+            "helicopter_boarding_rifle_recovery_requested", {
+                candidate_address = candidate_address or "unavailable",
+                change_weapon_code = changed.code,
+                change_weapon_ok = changed.ok,
+                equip_weapon_code = equipped.code,
+                equip_weapon_ok = equipped.ok,
+            })
+    end
+
+    local recovered, recovered_route =
+        self:read_mounted_shooter_weapon(shooter)
+    local recovered_identity, recovered_reason =
+        self:observe_machinegun_weapon(recovered)
+    return recovered_reason == "exact_assault_rifle", recovered_reason, {
+        identity = recovered_identity,
+        route = recovered_route,
+        shooter = shooter,
+        weapon = recovered,
+    }
+end
+
+function HelicopterService:read_mounted_shooter_weapon(shooter)
+    if not self:is_valid(shooter) then
+        return nil, "shooter_invalid"
+    end
+    local equipped = self.ue:method_object(shooter, "GetHasWeapon")
+    if equipped.ok and self:is_valid(equipped.value) then
+        return equipped.value, "GetHasWeapon"
+    end
+    local member = self:get_property(shooter, "HasWeapon")
+    if self:is_valid(member) then
+        return member, "HasWeapon"
+    end
+    return nil, equipped.code or "weapon_reference_unavailable"
+end
+
+function HelicopterService:complete_mounted_weapon_recovery(weapon, route)
+    local session = self.mounted_session
+    if type(session) ~= "table"
+        or session.weapon_recovery_pending ~= true
+        or not self:is_valid(weapon)
+    then
+        return
+    end
+    session.weapon_recovery_pending = false
+    session.weapon_recovery_unavailable_logged = false
+    session.weapon_recovery_rejected_candidate_address = nil
+    self.root.helicopter.mounted_weapon_recovery_successes =
+        self.root.helicopter.mounted_weapon_recovery_successes + 1
+    self.logger:emit("INFO", "helicopter_mounted_weapon_recovered", {
+        candidate_address = session.weapon_recovery_candidate_address
+            or "unavailable",
+        route = route or "unknown",
+        weapon_address = self:address(weapon) or "unavailable",
+    })
+end
+
+function HelicopterService:recover_mounted_machinegun_weapon(shooter, now)
+    local session = self.mounted_session
+    if type(session) ~= "table" or not self:is_valid(shooter) then
+        return nil, "recovery_context_invalid"
+    end
+    local generator = self:get_property(self.zoe, "WeaponGenerator")
+    local candidate = self:is_valid(generator)
+        and self:get_property(generator, "WeaponActorBP") or nil
+    if not self:is_valid(generator) or not self:is_valid(candidate) then
+        if session.weapon_recovery_unavailable_logged ~= true then
+            session.weapon_recovery_unavailable_logged = true
+            self.root.helicopter.mounted_weapon_recovery_failures =
+                self.root.helicopter.mounted_weapon_recovery_failures + 1
+            self.logger:emit("WARN", "helicopter_mounted_weapon_recovery_unavailable", {
+                generator_address = self:address(generator) or "unavailable",
+                native_ride_preserved = true,
+            })
+        end
+        return nil, "generator_weapon_unavailable"
+    end
+
+    local candidate_identity, candidate_reason =
+        self:observe_machinegun_weapon(candidate)
+    if candidate_reason ~= "exact_assault_rifle" then
+        local rejected_address = self:address(candidate)
+        if session.weapon_recovery_rejected_candidate_address
+            ~= rejected_address
+        then
+            session.weapon_recovery_rejected_candidate_address =
+                rejected_address
+            self.root.helicopter.mounted_weapon_wrong_type_rejections =
+                self.root.helicopter.mounted_weapon_wrong_type_rejections + 1
+            self.logger:emit("WARN",
+                "helicopter_mounted_weapon_recovery_wrong_type", {
+                    candidate_address = rejected_address or "unavailable",
+                    candidate_identity = type(candidate_identity) == "table"
+                        and candidate_identity.identity or "unavailable",
+                    candidate_status = type(candidate_identity) == "table"
+                        and candidate_identity.status or "unavailable",
+                    native_ride_preserved = true,
+                })
+        end
+        return nil, "generator_weapon_not_assault_rifle"
+    end
+
+    now = tonumber(now) or self:clock_now()
+    local candidate_address = self:address(candidate)
+    local same_candidate = session.weapon_recovery_candidate_address
+        == candidate_address
+    if same_candidate
+        and now < (session.next_weapon_recovery_dispatch_at or 0.0)
+    then
+        return nil, "recovery_dispatch_throttled"
+    end
+
+    session.weapon_recovery_candidate_address = candidate_address
+    session.next_weapon_recovery_dispatch_at = now
+        + CONFIG.mounted_weapon_recovery_redispatch_seconds
+    session.weapon_recovery_pending = true
+    session.weapon_recovery_unavailable_logged = false
+    self.root.helicopter.mounted_weapon_recovery_requests =
+        self.root.helicopter.mounted_weapon_recovery_requests + 1
+    local changed = self.ue:method(
+        shooter,
+        "ChangeWeapon",
+        nil,
+        candidate,
+        true
+    )
+    local equipped = self.ue:method(generator, "EquipWeapon", nil)
+    local dispatched = changed.ok or equipped.ok
+    self.logger:emit(dispatched and "INFO" or "WARN",
+        "helicopter_mounted_weapon_recovery_requested", {
+            candidate_address = candidate_address or "unavailable",
+            change_weapon_code = changed.code,
+            change_weapon_ok = changed.ok,
+            equip_weapon_code = equipped.code,
+            equip_weapon_ok = equipped.ok,
+        })
+    if not dispatched then
+        self.root.helicopter.mounted_weapon_recovery_failures =
+            self.root.helicopter.mounted_weapon_recovery_failures + 1
+        return nil, "weapon_recovery_dispatch_failed"
+    end
+
+    local recovered, route = self:read_mounted_shooter_weapon(shooter)
+    if self:is_valid(recovered) then
+        self:complete_mounted_weapon_recovery(recovered, route)
+        return recovered, route
+    end
+    return nil, "weapon_recovery_pending"
+end
+
+function HelicopterService:cache_mounted_combat_context(
+    marker,
+    now,
+    player_weapon_blocked
+)
+    if type(player_weapon_blocked) ~= "boolean" then
+        player_weapon_blocked = self:refresh_mounted_player_shoot_blocks(
+            "mounted_input_guard"
+        )
+    end
+    self:apply_mounted_shooter_aim_speed_override()
+    if self:is_valid(marker) then
+        local slot = self.ue:method_object(marker, "GetActiveSkillSlot")
+        if slot.ok then
+            self.mounted_active_skill_slot = slot.value
+            self.mounted_active_skill_slot_address = self:address(slot.value)
+            self.root.helicopter.active_skill_slot_address =
+                self.mounted_active_skill_slot_address
+        end
+    end
+
+    local shooter = self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
+    local shooter_address = self:is_valid(shooter)
+        and self:address(shooter) or nil
+    if shooter_address == nil then
+        return false
+    end
+
+    local previous_shooter_address = self.mounted_machinegun_shooter_address
+    local shooter_changed = previous_shooter_address ~= nil
+        and (previous_shooter_address ~= shooter_address
+            or not self:is_same(self.mounted_machinegun_shooter, shooter))
+    if shooter_changed then
+        self:release_mounted_machinegun_context(
+            "mounted_machinegun_shooter_replaced",
+            true
+        )
+    end
+    local snapshot = self.zoe_shooter_snapshot
+    if type(snapshot) == "table"
+        and not self:is_same(snapshot.component, shooter)
+    then
+        self:restore_zoe_shooter()
+    end
+
+    local weapon, weapon_route = self:read_mounted_shooter_weapon(shooter)
+    if not self:is_valid(weapon) then
+        weapon, weapon_route = self:recover_mounted_machinegun_weapon(
+            shooter,
+            now
+        )
+    end
+    local weapon_address = self:is_valid(weapon)
+        and self:address(weapon) or nil
+    if weapon_address == nil then
+        return false
+    end
+    local weapon_identity, weapon_identity_reason =
+        self:observe_machinegun_weapon(weapon)
+    if weapon_identity_reason ~= "exact_assault_rifle" then
+        local session = self.mounted_session
+        if type(session) == "table"
+            and session.mounted_wrong_weapon_address ~= weapon_address
+        then
+            session.mounted_wrong_weapon_address = weapon_address
+            self.root.helicopter.mounted_weapon_wrong_type_rejections =
+                self.root.helicopter.mounted_weapon_wrong_type_rejections + 1
+            self.logger:emit("WARN",
+                "helicopter_mounted_combat_wrong_weapon", {
+                    weapon_address = weapon_address,
+                    weapon_identity = type(weapon_identity) == "table"
+                        and weapon_identity.identity or "unavailable",
+                    weapon_status = type(weapon_identity) == "table"
+                        and weapon_identity.status or "unavailable",
+                })
+        end
+        self:release_mounted_machinegun_context(
+            "mounted_non_machinegun_weapon_rejected",
+            false
+        )
+        self:quiesce_zoe_shooter()
+        return false
+    end
+    if type(self.mounted_session) == "table" then
+        self.mounted_session.mounted_wrong_weapon_address = nil
+    end
+    -- Release the exact Zoe Shooter only after the equipped object is proven
+    -- to be an assault rifle. A missile launcher must never receive Ride fire
+    -- input while combat restoration is crossing an empty weapon slot.
+    local shooter_enabled = self:write_zoe_shooter_disabled(
+        shooter,
+        false,
+        true
+    )
+    self:complete_mounted_weapon_recovery(weapon, weapon_route)
+
+    local previous_weapon_address = self.mounted_machinegun_weapon_address
+    local weapon_changed = previous_weapon_address ~= nil
+        and previous_weapon_address ~= weapon_address
+    if weapon_changed then
+        self:release_mounted_machinegun_context(
+            "mounted_machinegun_weapon_replaced",
+            false
+        )
+    end
+
+    local context_reused = self.mounted_machinegun_shooter_address
+            == shooter_address
+        and self.mounted_machinegun_weapon_address == weapon_address
+        and self:is_same(self.mounted_machinegun_shooter, shooter)
+        and self:is_same(self.mounted_machinegun_weapon, weapon)
+    local machinegun_enabled = context_reused and shooter_enabled
+    if not context_reused then
+        machinegun_enabled = pcall(function()
+            shooter:ReleaseTrigger()
+        end) and shooter_enabled
+        if machinegun_enabled then
+            self.mounted_machinegun_shooter = shooter
+            self.mounted_machinegun_shooter_address = shooter_address
+            self.mounted_machinegun_weapon = weapon
+            self.mounted_machinegun_weapon_address = weapon_address
+            self.mounted_shooters[shooter_address] = shooter
+            self.mounted_weapons[shooter_address] = {
+                address = weapon_address,
+                object = weapon,
+                provisional = true,
+            }
+            self:apply_mounted_shooter_aim_speed_override()
+        end
+    end
+    if not context_reused then
+        self.logger:emit("INFO", "helicopter_mounted_combat_context_cached", {
+            active_skill_slot_address =
+                self.mounted_active_skill_slot_address or "unavailable",
+            machinegun_shooter_address =
+                self.mounted_machinegun_shooter_address or "unavailable",
+            machinegun_weapon_address =
+                self.mounted_machinegun_weapon_address or "unavailable",
+            machinegun_enabled = machinegun_enabled,
+            machinegun_weapon_route = weapon_route or "unavailable",
+            player_shooter_address =
+                self.mounted_player_shooter_address or "unavailable",
+            player_weapon_blocked = player_weapon_blocked,
+        })
+    end
+    -- The active skill slot is HUD/skill state owned by the native ride and may
+    -- legitimately be absent while Zoe is already fighting. It is diagnostic,
+    -- not mounted-combat authority. Exact shooter, weapon and input isolation
+    -- are acquired after native Ride ownership has already been confirmed.
+    return self.mounted_machinegun_shooter_address ~= nil
+        and self.mounted_machinegun_weapon_address ~= nil
+        and machinegun_enabled
+        and player_weapon_blocked
+end
+
+-- PalUIUtility caches the stock GrassBoss partner-skill name independently of
+-- the patched human parameter tables. Override only that one native result;
+-- every other character continues through the stock UI path unchanged.
+function HelicopterService:on_partner_skill_name(
+    _context_parameter,
+    _return_value_parameter,
+    character_id_parameter,
+    out_text_parameter
+)
+    local character_id = reflected_value_text(character_id_parameter)
+    if character_id ~= "GrassBoss" then
+        return nil
+    end
+
+    local changed, error_message = pcall(function()
+        if out_text_parameter == nil then
+            error("partner skill name output parameter is unavailable")
+        end
+        local ftext = rawget(_G, "FText")
+        if ftext == nil then
+            error("FText is unavailable")
+        end
+        out_text_parameter:set(ftext(PARTNER_SKILL_DISPLAY_TEXT))
+    end)
+    if changed then
+        self.root.helicopter.partner_ui_name_overrides =
+            self.root.helicopter.partner_ui_name_overrides + 1
+        if not self.partner_ui_name_override_logged then
+            self.partner_ui_name_override_logged = true
+            self.logger:emit("INFO", "helicopter_partner_ui_name_overridden", {
+                character_id = character_id,
+                display_name = PARTNER_SKILL_DISPLAY_TEXT,
+            })
+        end
+    else
+        self.root.helicopter.partner_ui_name_failures =
+            self.root.helicopter.partner_ui_name_failures + 1
+        if not self.partner_ui_name_failure_logged then
+            self.partner_ui_name_failure_logged = true
+            self.logger:emit("WARN", "helicopter_partner_ui_name_override_failed", {
+                error = reflected_value_text(error_message),
+            })
+        end
+    end
+    return nil
+end
+
+-- The partner detail panels resolve their body text through a separate native
+-- helper from the skill name. Patch only GrassBoss's output so a stale cached
+-- text ID can never be rendered as PARTNERSKILL_ZoeSupportFire.
+function HelicopterService:on_partner_skill_description(
+    _context_parameter,
+    _world_context_parameter,
+    character_id_parameter,
+    out_text_parameter
+)
+    local character_id = reflected_value_text(character_id_parameter)
+    if character_id ~= "GrassBoss" then
+        return nil
+    end
+
+    local changed, error_message = pcall(function()
+        if out_text_parameter == nil then
+            error("partner skill description output parameter is unavailable")
+        end
+        local ftext = rawget(_G, "FText")
+        if ftext == nil then
+            error("FText is unavailable")
+        end
+        out_text_parameter:set(ftext(PARTNER_SKILL_DESCRIPTION_TEXT))
+    end)
+    if changed then
+        self.root.helicopter.partner_ui_description_overrides =
+            self.root.helicopter.partner_ui_description_overrides + 1
+        if not self.partner_ui_description_override_logged then
+            self.partner_ui_description_override_logged = true
+            self.logger:emit(
+                "INFO",
+                "helicopter_partner_ui_description_overridden",
+                {
+                    character_id = character_id,
+                    description = PARTNER_SKILL_DESCRIPTION_TEXT,
+                }
+            )
+        end
+    else
+        self.root.helicopter.partner_ui_description_failures =
+            self.root.helicopter.partner_ui_description_failures + 1
+        if not self.partner_ui_description_failure_logged then
+            self.partner_ui_description_failure_logged = true
+            self.logger:emit(
+                "WARN",
+                "helicopter_partner_ui_description_override_failed",
+                { error = reflected_value_text(error_message) }
+            )
+        end
+    end
+    return nil
+end
+
+function HelicopterService:mounted_damage_reaction_pawn(component)
+    if not self:is_valid(component) then
+        return nil
+    end
+    local pawn = self.ue:method_object(component, "GetSelfPawn")
+    if pawn.ok and self:is_valid(pawn.value) then
+        return pawn.value
+    end
+    local owner = self.ue:method_object(component, "GetOwner")
+    if not owner.ok or not self:is_valid(owner.value) then
+        return nil
+    end
+    local controlled = self.ue:method_object(owner.value, "K2_GetPawn")
+    return controlled.ok and self:is_valid(controlled.value)
+        and controlled.value or nil
+end
+
+-- The stock AI damage component receives a by-value reaction description
+-- after HP processing. Even with BlowVelocity/LeanBack disabled, its Blueprint
+-- can still push BP_AIAction_BlowAway_C directly from this delegate and stall
+-- native Ride. Clear only that exact mounted Zoe reaction description before
+-- the Blueprint chooses an AI action; no combat action is cancelled and all
+-- ordinary damage, HP and non-mounted reactions remain stock.
+function HelicopterService:on_mounted_damage_reaction(
+    context_parameter,
+    reaction_info_parameter
+)
+    if not self.active or self.state ~= HelicopterService.STATES.MOUNTED then
+        return nil
+    end
+    local component = unwrap(context_parameter)
+    local pawn = self:mounted_damage_reaction_pawn(component)
+    if not self:is_same(pawn, self.zoe) then
+        return nil
+    end
+
+    self.root.helicopter.mounted_damage_reaction_hook_events =
+        self.root.helicopter.mounted_damage_reaction_hook_events + 1
+    local reaction_info = unwrap(reaction_info_parameter)
+    if reaction_info == nil then
+        self.root.helicopter.mounted_damage_reaction_hook_failures =
+            self.root.helicopter.mounted_damage_reaction_hook_failures + 1
+        return nil
+    end
+
+    local original = {}
+    local written, write_error = pcall(function()
+        original.is_blow = unwrap(reaction_info.IsBlow)
+        original.is_large_down = unwrap(reaction_info.IsLargeDown)
+        original.is_lean_back = unwrap(reaction_info.IsLeanBackAnime)
+        original.is_stun = unwrap(reaction_info.IsStan)
+        reaction_info.IsBlow = false
+        reaction_info.IsLargeDown = false
+        reaction_info.IsLeanBackAnime = false
+        reaction_info.IsStan = false
+        local velocity = unwrap(reaction_info.BlowVelocity)
+        if velocity ~= nil then
+            velocity.X = 0.0
+            velocity.Y = 0.0
+            velocity.Z = 0.0
+        end
+
+        -- Hook parameters expose set() on current UE4SS builds. Struct field
+        -- writes already target the parameter storage; the explicit set keeps
+        -- compatibility with builds that return a temporary struct wrapper.
+        local setter = reaction_info_parameter
+            and reaction_info_parameter.set or nil
+        if type(setter) == "function" then
+            reaction_info_parameter:set(reaction_info)
+        end
+    end)
+    local verified_ok, verified = pcall(function()
+        return unwrap(reaction_info.IsBlow) == false
+            and unwrap(reaction_info.IsLargeDown) == false
+            and unwrap(reaction_info.IsLeanBackAnime) == false
+            and unwrap(reaction_info.IsStan) == false
+    end)
+    if not written or not verified_ok or verified ~= true then
+        self.root.helicopter.mounted_damage_reaction_hook_failures =
+            self.root.helicopter.mounted_damage_reaction_hook_failures + 1
+        self.logger:emit("WARN",
+            "helicopter_mounted_damage_reaction_hook_failed", {
+                error = reflected_value_text(write_error),
+                reaction_component = self:address(component)
+                    or "unavailable",
+            })
+        return nil
+    end
+
+    self.root.helicopter.mounted_damage_reaction_hook_suppressions =
+        self.root.helicopter.mounted_damage_reaction_hook_suppressions + 1
+    self.logger:emit("INFO",
+        "helicopter_mounted_damage_reaction_suppressed", {
+            original_is_blow = original.is_blow,
+            original_is_large_down = original.is_large_down,
+            original_is_lean_back = original.is_lean_back,
+            original_is_stun = original.is_stun,
+            reaction_component = self:address(component) or "unavailable",
+        })
+    return nil
+end
+
+function HelicopterService:install_hooks()
+    if self.hooks_installed then
+        return Result.ok(false, "hooks_already_installed", "helicopter_hooks")
+    end
+    local results = {
+        self.hooks:register_hook(
+            OTOMO_ACTIVE_CHANGED_HOOK.key,
+            OTOMO_ACTIVE_CHANGED_HOOK.path,
+            function(...)
+                return self:on_otomo_active_changing(...)
+            end,
+            function(...)
+                self:on_otomo_active_changed(...)
+                self:observe_partner_after_vanilla_activation(
+                    select(2, ...),
+                    select(3, ...)
+                )
+                return nil
+            end
+        ),
+        self.hooks:register_hook(
+            PLAYER_INTERACTION_HOOK.key,
+            PLAYER_INTERACTION_HOOK.path,
+            function(context)
+                return self:on_player_interaction_started(context)
+            end,
+            nil
+        ),
+        self.hooks:register_hook(
+            PARTNER_RESTRICTION_HOOK.key,
+            PARTNER_RESTRICTION_HOOK.path,
+            nil,
+            function(...)
+                return self:on_partner_restriction_query(...)
+            end
+        ),
+        self.hooks:register_hook(
+            PARTNER_SKILL_NAME_HOOK.key,
+            PARTNER_SKILL_NAME_HOOK.path,
+            nil,
+            function(...)
+                return self:on_partner_skill_name(...)
+            end
+        ),
+        self.hooks:register_hook(
+            PARTNER_SKILL_DESCRIPTION_HOOK.key,
+            PARTNER_SKILL_DESCRIPTION_HOOK.path,
+            nil,
+            function(...)
+                return self:on_partner_skill_description(...)
+            end
+        ),
+    }
+    -- This stock Blueprint is normally already loaded with Zoe's AI
+    -- controller. Loading it here is read-only and makes the optional hook
+    -- deterministic on worlds where no other Pal has taken damage yet.
+    if type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(
+            AI_DAMAGE_REACTION_PACKAGE .. ".BP_AIADamageReaction"
+        )
+    end
+    local reaction_hook = self.hooks:register_hook(
+        AI_DAMAGE_REACTION_HOOK.key,
+        AI_DAMAGE_REACTION_HOOK.path,
+        function(...)
+            return self:on_mounted_damage_reaction(...)
+        end,
+        nil
+    )
+    self.mounted_damage_reaction_hook_installed = reaction_hook.ok == true
+    if not reaction_hook.ok then
+        self.root.helicopter.mounted_damage_reaction_hook_failures =
+            self.root.helicopter.mounted_damage_reaction_hook_failures + 1
+        self.logger:result(
+            "WARN",
+            "helicopter_damage_reaction_hook_unavailable",
+            reaction_hook,
+            { gameplay_continues = true }
+        )
+    end
+    local combined = Result.combine("helicopter_hooks", results)
+    self.hooks_installed = combined.ok == true
+    return combined
+end
+
+function HelicopterService:install_native_callbacks()
+    if self.native_query_callback ~= nil then
+        return Result.ok(false, "native_callbacks_installed", "helicopter_native")
+    end
+    self.previous_native_query = rawget(_G, NATIVE_HELI_QUERY)
+    self.native_query_callback = function(
+        defender,
+        damage_info_address,
+        native_damage,
+        base_power
+    )
+        local ok, mounted = pcall(
+            self.before_native_damage,
+            self,
+            defender,
+            damage_info_address,
+            native_damage,
+            base_power
+        )
+        if not ok then
+            self.logger:emit("ERROR", "helicopter_native_pre_failed", {
+                error = tostring(mounted),
+            })
+            return false
+        end
+        return mounted == true
+    end
+    rawset(_G, NATIVE_HELI_QUERY, self.native_query_callback)
+    return Result.ok(true, "native_callbacks_installed", "helicopter_native")
+end
+
+function HelicopterService:remove_native_callbacks()
+    if self.native_query_callback == nil then
+        return Result.ok(false, "native_callbacks_absent", "helicopter_native")
+    end
+    if rawget(_G, NATIVE_HELI_QUERY) == self.native_query_callback then
+        rawset(_G, NATIVE_HELI_QUERY, self.previous_native_query)
+    end
+    self.native_query_callback = nil
+    self.previous_native_query = nil
+    return Result.ok(true, "native_callbacks_removed", "helicopter_native")
+end
+
+function HelicopterService:bind_shot_observer()
+    if self.shot_observer_bound then
+        return Result.ok(
+            false,
+            "helicopter_shot_observer_already_bound",
+            "helicopter_shot_observer"
+        )
+    end
+    local action = self.root.weapon_action_service
+    if action == nil or type(action.add_shot_observer) ~= "function" then
+        return Result.err(
+            "weapon_action_shot_observer_unavailable",
+            "the actual-shot boundary is unavailable",
+            "helicopter_shot_observer"
+        )
+    end
+    local bound = action:add_shot_observer(
+        HELICOPTER_SHOT_OBSERVER_KEY,
+        function(shooter, shooter_address)
+            return self:on_mounted_machinegun_shot(shooter, shooter_address)
+        end
+    )
+    self.shot_observer_bound = bound.ok == true
+    return bound
+end
+
+function HelicopterService:unbind_shot_observer()
+    local action = self.root.weapon_action_service
+    local was_bound = self.shot_observer_bound
+    self.shot_observer_bound = false
+    if action == nil or type(action.remove_shot_observer) ~= "function" then
+        return Result.ok(
+            false,
+            "helicopter_shot_observer_action_absent",
+            "helicopter_shot_observer"
+        )
+    end
+    local removed = action:remove_shot_observer(HELICOPTER_SHOT_OBSERVER_KEY)
+    if not was_bound and removed.ok then
+        return Result.ok(
+            false,
+            "helicopter_shot_observer_not_bound",
+            "helicopter_shot_observer"
+        )
+    end
+    return removed
+end
+
+function HelicopterService:random_sample()
+    local ok, value = pcall(self.random)
+    value = ok and tonumber(value) or nil
+    if value == nil or value < 0 then
+        return nil
+    end
+    if value >= 1.0 then
+        return 0.999999
+    end
+    return value
+end
+
+function HelicopterService:clear_pending_machinegun_shots(_reason)
+    local cleared = #self.pending_machinegun_shots
+    self.pending_machinegun_shots = {}
+    self.root.helicopter.rocket_pending_shots = 0
+    return cleared
+end
+
+function HelicopterService:load_runtime_class(
+    package_name,
+    class_name,
+    object_path
+)
+    local found = self.ue:static_find(object_path)
+    if found.ok and self:is_valid(found.value) then
+        return found.value
+    end
+    local loaded = self:load_class(package_name, class_name)
+    return self:is_valid(loaded) and loaded or nil
+end
+
+function HelicopterService:load_rocket_projectile_class()
+    if self:is_valid(self.rocket_projectile_class) then
+        return self.rocket_projectile_class
+    end
+    -- The current cooked BP_RocketLauncher_NPC.GetBulletClass bytecode returns
+    -- BP_RocketBullet_NPC_C. UE4SS does not return that Blueprint class output
+    -- when invoking GetBulletClass on the CDO, so resolve the verified class
+    -- directly. BP_Ammo_Rocket is only the launcher's decorative child Actor.
+    self.rocket_projectile_class = self:load_runtime_class(
+        ROCKET_PROJECTILE_PACKAGE,
+        ROCKET_PROJECTILE_CLASS_NAME,
+        ROCKET_PROJECTILE_CLASS
+    )
+    return self.rocket_projectile_class
+end
+
+function HelicopterService:load_rocket_weapon_cdo()
+    if self:is_valid(self.rocket_weapon) then
+        return self.rocket_weapon
+    end
+    local class = self:load_runtime_class(
+        ROCKET_WEAPON_PACKAGE,
+        ROCKET_WEAPON_CLASS_NAME,
+        ROCKET_WEAPON_CLASS
+    )
+    if not self:is_valid(class) then
+        return nil
+    end
+    local weapon = self.ue:method_object(class, "GetCDO")
+    self.rocket_weapon = weapon.ok and weapon.value or nil
+    return self.rocket_weapon
+end
+
+function HelicopterService:get_bullet_creator()
+    if self:is_valid(self.bullet_creator) then
+        return self.bullet_creator
+    end
+    local class = self:load_runtime_class(
+        BULLET_CREATOR_PACKAGE,
+        BULLET_CREATOR_CLASS_NAME,
+        BULLET_CREATOR_CLASS
+    )
+    if not self:is_valid(class) then
+        return nil
+    end
+    local creator = self.ue:method_object(class, "GetCDO")
+    self.bullet_creator = creator.ok and creator.value or nil
+    return self.bullet_creator
+end
+
+function HelicopterService:is_mounted_machinegun_shooter(shooter)
+    if not self:is_valid(shooter) then
+        return false
+    end
+    local address = self:address(shooter)
+    if address ~= nil
+        and address == self.mounted_machinegun_shooter_address
+        and self:is_same(shooter, self.mounted_machinegun_shooter)
+    then
+        return true
+    end
+    -- Defensive late resolution remains Zoe-only. A player-owned shooter is
+    -- always the equipped player weapon and can never be a helicopter shot.
+    local owner = self.ue:method_object(shooter, "GetOwner")
+    if not owner.ok or not self:is_same(owner.value, self.zoe) then
+        return false
+    end
+    local exact = self:get_component(owner.value, SHOOTER_COMPONENT_CLASS)
+    if not self:is_same(exact, shooter) or address == nil then
+        return false
+    end
+    self.mounted_shooters[address] = shooter
+    self.mounted_machinegun_shooter = shooter
+    self.mounted_machinegun_shooter_address = address
+    return true
+end
+
+function HelicopterService:mounted_machinegun_context(shooter)
+    if self.state ~= HelicopterService.STATES.MOUNTED then
+        self.root.helicopter.rocket_filtered_unmounted =
+            self.root.helicopter.rocket_filtered_unmounted + 1
+        return nil, "unmounted"
+    end
+    if not self:is_mounted_machinegun_shooter(shooter) then
+        self.root.helicopter.rocket_filtered_wrong_shooter =
+            self.root.helicopter.rocket_filtered_wrong_shooter + 1
+        return nil, "wrong_shooter"
+    end
+    local weapon = self:read_mounted_shooter_weapon(shooter)
+    if not self:is_valid(weapon) then
+        self.root.helicopter.rocket_filtered_wrong_weapon =
+            self.root.helicopter.rocket_filtered_wrong_weapon + 1
+        return nil, "weapon_unavailable"
+    end
+    local shooter_address = self:address(shooter)
+    local weapon_address = self:address(weapon)
+    local cached = shooter_address and self.mounted_weapons[shooter_address]
+    if cached ~= nil
+        and cached.provisional ~= true
+        and cached.address ~= weapon_address
+    then
+        self.root.helicopter.rocket_filtered_wrong_weapon =
+            self.root.helicopter.rocket_filtered_wrong_weapon + 1
+        return nil, "wrong_weapon"
+    end
+    if shooter_address ~= nil and weapon_address ~= nil
+        and (cached == nil
+            or cached.provisional == true)
+    then
+        self.mounted_weapons[shooter_address] = {
+            address = weapon_address,
+            object = weapon,
+            provisional = false,
+        }
+    end
+    -- Keep the bonus projectile on the same camera ray as the machine gun.
+    -- The launch origin is the helicopter socket, so derive a fresh world
+    -- direction from that muzzle to the cached camera aim point.
+    local snapshot = self.view_snapshot or self:capture_view_snapshot()
+    local muzzle = self:rocket_muzzle_location()
+    local direction = type(snapshot) == "table" and muzzle ~= nil
+        and normalized_direction(subtract(snapshot.aim_point, muzzle)) or nil
+    if direction == nil then
+        return nil, "direction_unavailable"
+    end
+    return {
+        direction = direction,
+        shooter = shooter,
+        weapon = weapon,
+    }, nil
+end
+
+function HelicopterService:rocket_muzzle_location()
+    if not self:is_valid(self.helicopter_visual) then
+        return nil
+    end
+    local socket_name = self.ue:fname(ROCKET_MUZZLE_SOCKET)
+    if not socket_name.ok then
+        return nil
+    end
+    local socket = self.ue:method(
+        self.helicopter_visual,
+        "GetSocketTransform",
+        non_nil,
+        socket_name.value,
+        0
+    )
+    if not socket.ok or socket.value == nil then
+        return nil
+    end
+    local ok, translation = pcall(function()
+        return copy_vector(socket.value.Translation)
+    end)
+    return ok and translation or nil
+end
+
+function HelicopterService:apply_stock_rocket_defaults(bullet, weapon)
+    if not self:is_valid(bullet) or not self:is_valid(weapon) then
+        return Result.err(
+            "bonus_rocket_stock_defaults_invalid",
+            "the ordinary rocket or stock rocket launcher default is invalid",
+            "helicopter_bonus_rocket_stock_defaults"
+        )
+    end
+
+    -- BP_PalBulletCreator.CreateBullet normally copies these values after its
+    -- position-correcting trace. We intentionally use the native SpawnBullet
+    -- primitive below, so mirror the stock launcher's scalar combat defaults
+    -- without reintroducing that trace from a class-default weapon at world
+    -- origin. Explosion type and lifetime remain native to BP_RocketBullet_NPC.
+    local damage_read = self.ue:method(weapon, "GetWeaponDamage", nil)
+    local damage = damage_read.ok and tonumber(unwrap(damage_read.value)) or nil
+    if damage == nil then
+        return Result.err(
+            "bonus_rocket_stock_damage_unavailable",
+            damage_read.message or "the stock rocket damage could not be read",
+            "helicopter_bonus_rocket_stock_defaults",
+            { damage_read = damage_read }
+        )
+    end
+    local damage_set = self.ue:method(
+        bullet,
+        "SetWeaponDamage",
+        nil,
+        rounded_integer(damage)
+    )
+    if not damage_set.ok then
+        return Result.err(
+            "bonus_rocket_stock_damage_apply_failed",
+            damage_set.message or damage_set.code,
+            "helicopter_bonus_rocket_stock_defaults",
+            { damage_set = damage_set }
+        )
+    end
+
+    local applied = { damage = true }
+    local function copy_numeric_method(getter, setter, key)
+        local read = self.ue:method(weapon, getter, nil)
+        local value = read.ok and tonumber(unwrap(read.value)) or nil
+        if value == nil then
+            applied[key] = false
+            return
+        end
+        applied[key] = self.ue:method(bullet, setter, nil, value).ok
+    end
+    local pvp_damage = self.ue:member(weapon, "PvPDamageRate", non_nil)
+    local pvp_damage_value = pvp_damage.ok
+        and tonumber(unwrap(pvp_damage.value)) or nil
+    if pvp_damage_value ~= nil then
+        applied.pvp_weapon = self.ue:method(
+            bullet,
+            "SetPvPWeaponDamageRate",
+            nil,
+            pvp_damage_value
+        ).ok
+    else
+        applied.pvp_weapon = false
+    end
+    copy_numeric_method(
+        "GetPvPBuildingDamageRate",
+        "SetPvPBuildingDamageRate",
+        "pvp_building"
+    )
+    copy_numeric_method(
+        "GetPvPPlayerToGuildPalDamageRate",
+        "SetPvPPlayerToGuildPalDamageRate",
+        "pvp_guild_pal"
+    )
+    copy_numeric_method(
+        "GetSneakAttackRate",
+        "SetSneakAttackRate",
+        "sneak_attack"
+    )
+
+    local reaction = self.ue:member(
+        weapon,
+        "weaponBulletDamageReactionType",
+        non_nil
+    )
+    if reaction.ok then
+        applied.damage_reaction = Result.call(
+            "helicopter_bonus_rocket_damage_reaction",
+            function()
+                bullet.weaponBulletDamageReactionType = unwrap(reaction.value)
+                return true
+            end,
+            function(value)
+                return value == true, "damage reaction was not copied"
+            end
+        ).ok
+    else
+        applied.damage_reaction = false
+    end
+
+    -- Preserve the stock item attribution when its reflected struct is
+    -- available. This is supplementary metadata; failure here must not turn a
+    -- correctly spawned ordinary rocket into another retry/explosion path.
+    local item_id = self.ue:method(weapon, "GetItemId", nil)
+    local static_id = nil
+    if item_id.ok and item_id.value ~= nil then
+        local static_id_ok, value = pcall(function()
+            return unwrap(item_id.value.StaticId)
+        end)
+        static_id = static_id_ok and value or nil
+    end
+    applied.owner_item = static_id ~= nil and self.ue:method(
+        bullet,
+        "SetOwnerStaticItemId",
+        nil,
+        static_id
+    ).ok or false
+
+    return Result.ok(
+        bullet,
+        "bonus_rocket_stock_defaults_applied",
+        "helicopter_bonus_rocket_stock_defaults",
+        {
+            applied = applied,
+            damage = rounded_integer(damage),
+        }
+    )
+end
+
+function HelicopterService:bonus_rocket_component(
+    bullet,
+    candidates,
+    operation
+)
+    local failures = {}
+    for _, member_name in ipairs(candidates) do
+        local member = self.ue:member(bullet, member_name, non_nil)
+        if member.ok and self:is_valid(member.value) then
+            return Result.ok(
+                member.value,
+                "bonus_rocket_component_found",
+                operation,
+                { member = member_name }
+            ), member_name
+        end
+        failures[#failures + 1] = member
+    end
+    return Result.err(
+        "bonus_rocket_component_unavailable",
+        table.concat(candidates, ",") .. " is not a valid component",
+        operation,
+        { failures = failures }
+    ), "none"
+end
+
+function HelicopterService:initialize_bonus_rocket(
+    bullet,
+    launch_location,
+    direction
+)
+    if not self:is_valid(bullet) then
+        return Result.err(
+            "bonus_rocket_projectile_invalid",
+            "SpawnBullet returned an invalid projectile",
+            "helicopter_bonus_rocket_initialize"
+        )
+    end
+    direction = normalized_direction(direction)
+    if launch_location == nil or direction == nil then
+        return Result.err(
+            "bonus_rocket_launch_transform_invalid",
+            "the launch position or direction is unavailable",
+            "helicopter_bonus_rocket_initialize"
+        )
+    end
+
+    -- BP_AttackBulletBase assigns these public pointers to the generated SCS
+    -- components.  Prefer the concrete Blueprint member first because a
+    -- pooled rocket can retain a cleared inherited pointer after impact.
+    local movement, movement_member = self:bonus_rocket_component(
+        bullet,
+        { "ProjectileComp", "ProjectileMovement" },
+        "helicopter_bonus_rocket_movement"
+    )
+    local collision, collision_member = self:bonus_rocket_component(
+        bullet,
+        { "SphereComp", "CollisionComp" },
+        "helicopter_bonus_rocket_collision"
+    )
+    local mesh, mesh_member = self:bonus_rocket_component(
+        bullet,
+        { "StaticMesh", "StaticMesh_GEN_VARIABLE" },
+        "helicopter_bonus_rocket_mesh"
+    )
+    local effect, effect_member = self:bonus_rocket_component(
+        bullet,
+        { "Niagara", "Niagara_GEN_VARIABLE" },
+        "helicopter_bonus_rocket_effect"
+    )
+    local components = Result.combine(
+        "helicopter_bonus_rocket_components",
+        { movement, collision, mesh, effect }
+    )
+    if not components.ok then
+        return Result.err(
+            "bonus_rocket_components_unavailable",
+            "the ordinary rocket's movement, collision, mesh, or trail is unavailable",
+            "helicopter_bonus_rocket_initialize",
+            { components = components }
+        )
+    end
+
+    local collision_pointer = Result.call(
+        "helicopter_bonus_rocket_collision_pointer",
+        function()
+            bullet.CollisionComp = collision.value
+            return bullet.CollisionComp
+        end,
+        function(value)
+            return self:is_valid(value),
+                "CollisionComp did not retain SphereComp"
+        end
+    )
+    local movement_pointer = Result.call(
+        "helicopter_bonus_rocket_movement_pointer",
+        function()
+            bullet.ProjectileMovement = movement.value
+            return bullet.ProjectileMovement
+        end,
+        function(value)
+            return self:is_valid(value),
+                "ProjectileMovement did not retain ProjectileComp"
+        end
+    )
+    local base_pointers = Result.combine(
+        "helicopter_bonus_rocket_base_pointers",
+        { collision_pointer, movement_pointer }
+    )
+    if not base_pointers.ok then
+        return Result.err(
+            "bonus_rocket_base_pointer_restore_failed",
+            "the ordinary rocket's native collision or movement pointer was not restored",
+            "helicopter_bonus_rocket_initialize",
+            { base_pointers = base_pointers }
+        )
+    end
+
+    -- SpawnBullet can hand back a previously exploded pooled object.  Keep
+    -- it hidden and collisionless while its stock state is restored, then
+    -- expose it only after placement and ownership exclusions are complete.
+    local hidden_for_setup = self.ue:method(
+        bullet,
+        "SetActorHiddenInGame",
+        nil,
+        true
+    )
+    local collision_disabled_for_setup = self.ue:method(
+        bullet,
+        "SetActorEnableCollision",
+        nil,
+        false
+    )
+    local tick_enabled = self.ue:method(
+        bullet,
+        "SetActorTickEnabled",
+        nil,
+        true
+    )
+    local exploded_reset = Result.call(
+        "helicopter_bonus_rocket_reset_exploded",
+        function()
+            bullet.IsExploded = false
+            return bullet.IsExploded
+        end,
+        function(value)
+            return value == false, "rocket remained exploded"
+        end
+    )
+    local life_reset = self.ue:method(
+        bullet,
+        "ResetLifeTimer",
+        nil
+    )
+    local setup_state = Result.combine(
+        "helicopter_bonus_rocket_setup_state",
+        {
+            hidden_for_setup,
+            collision_disabled_for_setup,
+            tick_enabled,
+            exploded_reset,
+            life_reset,
+        }
+    )
+    if not setup_state.ok then
+        return Result.err(
+            "bonus_rocket_pool_state_reset_failed",
+            "the pooled ordinary rocket could not be reset",
+            "helicopter_bonus_rocket_initialize",
+            { setup_state = setup_state }
+        )
+    end
+
+    local rotation = direction_rotation(direction)
+    local positioned = Result.call(
+        "helicopter_bonus_rocket_position",
+        function()
+            return self:teleport(bullet, launch_location, rotation)
+        end,
+        function(value)
+            return value == true, "rocket teleport was not confirmed"
+        end
+    )
+    local actual_location = self:get_location(bullet)
+    local position_error = actual_location ~= nil
+        and distance(actual_location, launch_location) or math.huge
+    if not positioned.ok or position_error > ROCKET_MAX_POSITION_ERROR then
+        return Result.err(
+            "bonus_rocket_positioning_failed",
+            "the ordinary rocket was not placed at its helicopter muzzle",
+            "helicopter_bonus_rocket_initialize",
+            {
+                position_error = position_error,
+                positioned = positioned,
+            }
+        )
+    end
+
+    local collision_mode = self.ue:method(
+        collision.value,
+        "SetCollisionEnabled",
+        nil,
+        1
+    )
+    local overlaps_enabled = self.ue:method(
+        collision.value,
+        "SetGenerateOverlapEvents",
+        nil,
+        true
+    )
+    local collision_activated = self.ue:method(
+        collision.value,
+        "Activate",
+        nil,
+        true
+    )
+    local updated_component = self.ue:method(
+        movement.value,
+        "SetUpdatedComponent",
+        nil,
+        collision.value
+    )
+    local movement_tick = self.ue:method(
+        movement.value,
+        "SetComponentTickEnabled",
+        nil,
+        true
+    )
+    local world_velocity = scaled(direction, ROCKET_INITIAL_SPEED)
+    local velocity_set = Result.call(
+        "helicopter_bonus_rocket_velocity",
+        function()
+            movement.value.InitialSpeed = ROCKET_INITIAL_SPEED
+            movement.value.MaxSpeed = math.max(
+                tonumber(movement.value.MaxSpeed) or 0.0,
+                ROCKET_INITIAL_SPEED
+            )
+            movement.value.ProjectileGravityScale = ROCKET_GRAVITY_SCALE
+            movement.value.bSimulationEnabled = true
+            movement.value.bSweepCollision = true
+            movement.value.bIsHomingProjectile = false
+            movement.value.bInitialVelocityInLocalSpace = false
+            movement.value.Velocity = world_velocity
+            return movement.value.Velocity
+        end,
+        non_nil
+    )
+    local movement_activated = self.ue:method(
+        movement.value,
+        "Activate",
+        nil,
+        true
+    )
+    local observed_velocity = self.ue:member(
+        movement.value,
+        "Velocity",
+        non_nil
+    )
+    local observed_speed = 0.0
+    if observed_velocity.ok then
+        local read_ok, value = pcall(function()
+            return length(observed_velocity.value)
+        end)
+        observed_speed = read_ok and value or 0.0
+    end
+    local movement_ready = Result.combine(
+        "helicopter_bonus_rocket_movement_ready",
+        {
+            collision_mode,
+            overlaps_enabled,
+            collision_activated,
+            updated_component,
+            movement_tick,
+            velocity_set,
+            movement_activated,
+            observed_velocity,
+        }
+    )
+    if not movement_ready.ok or observed_speed <= 1.0 then
+        return Result.err(
+            "bonus_rocket_movement_initialization_failed",
+            "the ordinary rocket did not retain a non-zero stock velocity",
+            "helicopter_bonus_rocket_initialize",
+            {
+                movement_ready = movement_ready,
+                observed_speed = observed_speed,
+            }
+        )
+    end
+
+    local mesh_visible = self.ue:method(
+        mesh.value,
+        "SetVisibility",
+        nil,
+        true,
+        true
+    )
+    local mesh_unhidden = self.ue:method(
+        mesh.value,
+        "SetHiddenInGame",
+        nil,
+        false,
+        true
+    )
+    local effect_visible = self.ue:method(
+        effect.value,
+        "SetVisibility",
+        nil,
+        true,
+        true
+    )
+    local effect_unhidden = self.ue:method(
+        effect.value,
+        "SetHiddenInGame",
+        nil,
+        false,
+        true
+    )
+    -- ResetSystem is useful for a reused Niagara component but not required on
+    -- first allocation. Activate(true) is the authoritative trail start.
+    local effect_reset = self.ue:method(
+        effect.value,
+        "ResetSystem",
+        nil
+    )
+    local effect_activated = self.ue:method(
+        effect.value,
+        "Activate",
+        nil,
+        true
+    )
+    local actor_visible = self.ue:method(
+        bullet,
+        "SetActorHiddenInGame",
+        nil,
+        false
+    )
+    local actor_collision = self.ue:method(
+        bullet,
+        "SetActorEnableCollision",
+        nil,
+        true
+    )
+    local visuals_ready = Result.combine(
+        "helicopter_bonus_rocket_visuals_ready",
+        {
+            mesh_visible,
+            mesh_unhidden,
+            effect_visible,
+            effect_unhidden,
+            effect_activated,
+            actor_visible,
+            actor_collision,
+        }
+    )
+    if not visuals_ready.ok then
+        return Result.err(
+            "bonus_rocket_visual_initialization_failed",
+            "the ordinary rocket mesh, trail, or collision did not activate",
+            "helicopter_bonus_rocket_initialize",
+            {
+                effect_reset = effect_reset,
+                visuals_ready = visuals_ready,
+            }
+        )
+    end
+
+    local description = self.ue:describe_object(bullet)
+    self.root.helicopter.rocket_projectiles_initialized =
+        self.root.helicopter.rocket_projectiles_initialized + 1
+    self.logger:emit("DEBUG", "helicopter_bonus_rocket_initialized", {
+        collision_component = collision_member,
+        effect_component = effect_member,
+        effect_reset = effect_reset.ok,
+        mesh_component = mesh_member,
+        movement_component = movement_member,
+        position_error = position_error,
+        projectile_address = description.address,
+        projectile_class = description.class,
+        projectile_full_name = description.full_name,
+        speed = observed_speed,
+    })
+    return Result.ok(
+        bullet,
+        "bonus_rocket_initialized",
+        "helicopter_bonus_rocket_initialize",
+        {
+            launch_location = actual_location,
+            speed = observed_speed,
+        }
+    )
+end
+
+function HelicopterService:spawn_bonus_rocket(context)
+    local weapon = self:load_rocket_weapon_cdo()
+    local projectile = self:load_rocket_projectile_class()
+    local creator = self:get_bullet_creator()
+    local muzzle = self:rocket_muzzle_location()
+    local controller_location = self:get_location(self.controller_actor)
+    local muzzle_distance = muzzle ~= nil and controller_location ~= nil
+        and distance(muzzle, controller_location) or math.huge
+    local dependency_state = {
+        projectile = self:is_valid(projectile),
+        weapon = self:is_valid(weapon),
+        creator = self:is_valid(creator),
+        muzzle = muzzle ~= nil,
+        controller_location = controller_location ~= nil,
+        muzzle_distance = muzzle_distance,
+        muzzle_near_controller = muzzle_distance
+            <= ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER,
+        zoe = self:is_valid(self.zoe),
+    }
+    if not dependency_state.projectile
+        or not dependency_state.weapon
+        or not dependency_state.creator
+        or not dependency_state.muzzle
+        or not dependency_state.controller_location
+        or not dependency_state.muzzle_near_controller
+        or not dependency_state.zoe
+    then
+        self.logger:emit(
+            "WARN",
+            "helicopter_bonus_rocket_dependency_unavailable",
+            dependency_state
+        )
+        return Result.err(
+            "bonus_rocket_dependency_unavailable",
+            "stock rocket projectile, launcher defaults, creator, helicopter-local muzzle, or Zoe is unavailable",
+            "helicopter_bonus_rocket",
+            dependency_state
+        )
+    end
+    -- BP_Ammo_Rocket is only the visible ChildActor mounted on the launcher; it
+    -- derives directly from Actor and is not a PalBullet. The cooked stock
+    -- launcher fires BP_RocketBullet_NPC, the ordinary non-guided projectile.
+    -- Its Blueprint CreateBullet wrapper traces from the weapon shoot root to
+    -- the requested transform before spawning. A CDO has no helicopter-local
+    -- shoot root, so that wrapper can relocate and explode the projectile near
+    -- world geometry before Lua receives it. Call the same creator's native
+    -- SpawnBullet primitive at the verified helicopter socket instead.
+    local launch_location = add(
+        muzzle,
+        scaled(context.direction, ROCKET_MUZZLE_CLEARANCE)
+    )
+    self.logger:emit("DEBUG", "helicopter_bonus_rocket_create_started", {
+        attacker = "Zoe",
+        direction_x = context.direction.X,
+        direction_y = context.direction.Y,
+        direction_z = context.direction.Z,
+        launch_x = launch_location.X,
+        launch_y = launch_location.Y,
+        launch_z = launch_location.Z,
+        muzzle_distance = muzzle_distance,
+        muzzle_x = muzzle.X,
+        muzzle_y = muzzle.Y,
+        muzzle_z = muzzle.Z,
+        muzzle = ROCKET_MUZZLE_SOCKET,
+        projectile_class = ROCKET_PROJECTILE_CLASS,
+        route = "PalBulletCreator.SpawnBullet",
+        weapon_class = ROCKET_WEAPON_CLASS,
+    })
+    local bullet = self.ue:method_object(
+        creator,
+        "SpawnBullet",
+        self.zoe,
+        projectile,
+        direction_transform(launch_location, context.direction),
+        1,
+        self.zoe,
+        self.zoe
+    )
+    if not bullet.ok then
+        return bullet
+    end
+    local stock_defaults = self:apply_stock_rocket_defaults(
+        bullet.value,
+        weapon
+    )
+    if not stock_defaults.ok then
+        self.ue:method(bullet.value, "K2_DestroyActor", nil)
+        return stock_defaults
+    end
+    local ignore_results = {}
+    for _, actor in ipairs({ self.zoe, self.player, self.controller_actor }) do
+        if self:is_valid(actor) then
+            ignore_results[#ignore_results + 1] = self.ue:method(
+                bullet.value,
+                "RegisterIgnoreActor",
+                nil,
+                actor
+            )
+        end
+    end
+    for _, ignored in ipairs(ignore_results) do
+        if not ignored.ok then
+            self.ue:method(bullet.value, "K2_DestroyActor", nil)
+            return Result.err(
+                "bonus_rocket_self_collision_exclusion_failed",
+                ignored.message or ignored.code,
+                "helicopter_bonus_rocket",
+                { ignore = ignored }
+            )
+        end
+    end
+    local initialized = self:initialize_bonus_rocket(
+        bullet.value,
+        launch_location,
+        context.direction
+    )
+    if not initialized.ok then
+        self.ue:method(bullet.value, "K2_DestroyActor", nil)
+        return initialized
+    end
+    self.root.helicopter.rockets_fired =
+        self.root.helicopter.rockets_fired + 1
+    self.logger:emit("DEBUG", "helicopter_bonus_rocket_fired", {
+        attacker = "Zoe",
+        chance = CONFIG.bonus_rocket_chance,
+        direction_x = context.direction.X,
+        direction_y = context.direction.Y,
+        direction_z = context.direction.Z,
+        initialization = "stock_pooled_projectile_restored",
+        launch_x = initialized.meta.launch_location.X,
+        launch_y = initialized.meta.launch_location.Y,
+        launch_z = initialized.meta.launch_location.Z,
+        muzzle = ROCKET_MUZZLE_SOCKET,
+        muzzle_distance = muzzle_distance,
+        projectile_class = ROCKET_PROJECTILE_CLASS,
+        route = "PalBulletCreator.SpawnBullet",
+        speed = initialized.meta.speed,
+        stock_damage = stock_defaults.meta.damage,
+        weapon_class = ROCKET_WEAPON_CLASS,
+    })
+    return Result.ok(
+        bullet.value,
+        "bonus_rocket_fired",
+        "helicopter_bonus_rocket"
+    )
+end
+
+function HelicopterService:on_mounted_machinegun_shot(shooter, shooter_address)
+    -- OnShootBullet is a native post-hook.  Calling another reflected gameplay
+    -- UFunction here re-enters ProcessEvent while the shooter still owns its
+    -- firing stack and can crash UE4SS.  Capture only the already-unwrapped
+    -- pointer and resolve/validate it on the helicopter's next game-thread tick.
+    if self.state ~= HelicopterService.STATES.MOUNTED then
+        self.root.helicopter.rocket_filtered_unmounted =
+            self.root.helicopter.rocket_filtered_unmounted + 1
+        return Result.ok(
+            false,
+            "bonus_rocket_shot_filtered",
+            "helicopter_bonus_rocket"
+        )
+    end
+    if shooter_address == nil then
+        self.root.helicopter.rocket_filtered_wrong_shooter =
+            self.root.helicopter.rocket_filtered_wrong_shooter + 1
+        return Result.ok(
+            false,
+            "bonus_rocket_shooter_address_unavailable",
+            "helicopter_bonus_rocket"
+        )
+    end
+    local session = self.mounted_session
+    if type(session) ~= "table"
+        or session.phase ~= HelicopterService.STATES.MOUNTED
+        or tostring(shooter_address)
+            ~= tostring(session.machinegun_shooter_address)
+        or self.mounted_machinegun_weapon_address == nil
+    then
+        self.root.helicopter.rocket_filtered_wrong_shooter =
+            self.root.helicopter.rocket_filtered_wrong_shooter + 1
+        return Result.ok(
+            false,
+            "bonus_rocket_wrong_shooter",
+            "helicopter_bonus_rocket"
+        )
+    end
+    if #self.pending_machinegun_shots >= CONFIG.bonus_rocket_queue_limit then
+        self.root.helicopter.rocket_queue_drops =
+            self.root.helicopter.rocket_queue_drops + 1
+        return Result.ok(
+            false,
+            "bonus_rocket_queue_full",
+            "helicopter_bonus_rocket"
+        )
+    end
+    self.pending_machinegun_shots[#self.pending_machinegun_shots + 1] = {
+        actor_generation = self.root.actor_generation,
+        mount_serial = self.root.helicopter.mount_count,
+        runtime_generation = self.root.runtime_generation,
+        session_token = session.token,
+        shooter_address = tostring(shooter_address),
+        weapon_address = self.mounted_machinegun_weapon_address,
+    }
+    self.root.helicopter.rocket_shots_queued =
+        self.root.helicopter.rocket_shots_queued + 1
+    self.root.helicopter.rocket_pending_shots =
+        #self.pending_machinegun_shots
+    return Result.ok(
+        true,
+        "bonus_rocket_shot_queued",
+        "helicopter_bonus_rocket"
+    )
+end
+
+function HelicopterService:process_pending_machinegun_shots()
+    if #self.pending_machinegun_shots == 0 then
+        return Result.ok(
+            false,
+            "bonus_rocket_queue_empty",
+            "helicopter_bonus_rocket"
+        )
+    end
+    local pending = self.pending_machinegun_shots
+    self.pending_machinegun_shots = {}
+    self.root.helicopter.rocket_pending_shots = 0
+    local processed = 0
+    local fired_count = 0
+    for _, shot in ipairs(pending) do
+        local current = self.state == HelicopterService.STATES.MOUNTED
+            and type(self.mounted_session) == "table"
+            and shot.session_token == self.mounted_session.token
+            and shot.runtime_generation == self.root.runtime_generation
+            and shot.actor_generation == self.root.actor_generation
+            and shot.mount_serial == self.root.helicopter.mount_count
+        if not current then
+            self.root.helicopter.rocket_queue_drops =
+                self.root.helicopter.rocket_queue_drops + 1
+        else
+            local shooter = shot.shooter_address
+                    == self.mounted_machinegun_shooter_address
+                and shot.weapon_address
+                    == self.mounted_machinegun_weapon_address
+                and self.mounted_machinegun_shooter or nil
+            local context = self:mounted_machinegun_context(shooter)
+            if context ~= nil then
+                processed = processed + 1
+                self.root.helicopter.rocket_trials =
+                    self.root.helicopter.rocket_trials + 1
+                local sample = self:random_sample()
+                if sample ~= nil and sample < CONFIG.bonus_rocket_chance then
+                    local fired = self:spawn_bonus_rocket(context)
+                    if fired.ok then
+                        fired_count = fired_count + 1
+                    else
+                        self.root.helicopter.rocket_failures =
+                            self.root.helicopter.rocket_failures + 1
+                        self.logger:result(
+                            "WARN",
+                            "helicopter_bonus_rocket_failed",
+                            fired,
+                            {}
+                        )
+                    end
+                end
+            end
+        end
+    end
+    return Result.ok(
+        true,
+        "bonus_rocket_queue_processed",
+        "helicopter_bonus_rocket",
+        { fired = fired_count, processed = processed }
+    )
+end
+
+function HelicopterService:parameter(actor)
+    return self:get_component(actor, PARAMETER_COMPONENT_CLASS)
+end
+
+function HelicopterService:cached_parameter(actor, field)
+    local cached = self[field]
+    if self:is_valid(cached) then
+        return cached
+    end
+    cached = self:parameter(actor)
+    if self:is_valid(cached) then
+        self[field] = cached
+        return cached
+    end
+    self[field] = nil
+    return nil
+end
+
+function HelicopterService:begin_mounted_sp_session(session)
+    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+    if type(session) ~= "table" or not self:is_valid(parameter) then
+        self.root.helicopter.sp_failures =
+            self.root.helicopter.sp_failures + 1
+        return false
+    end
+    local sp = self.ue:method(parameter, "GetSP", non_nil)
+    local snapshot = {
+        parameter = parameter,
+        sp = sp.ok and copy_fixed_point(sp.value) or nil,
+        infinity = nil,
+        overheat = nil,
+    }
+    pcall(function()
+        snapshot.infinity = unwrap(parameter.bIsInfinitySP)
+        snapshot.overheat = unwrap(parameter.IsSPOverheat)
+    end)
+    if snapshot.sp == nil
+        or type(snapshot.infinity) ~= "boolean"
+        or type(snapshot.overheat) ~= "boolean"
+    then
+        self.root.helicopter.sp_failures =
+            self.root.helicopter.sp_failures + 1
+        return false
+    end
+    session.sp_snapshot = snapshot
+    local reset = self.ue:method(parameter, "ResetSP", nil)
+    local flags = pcall(function()
+        parameter.bIsInfinitySP = true
+        parameter.IsSPOverheat = false
+    end)
+    if not reset.ok or not flags then
+        self.root.helicopter.sp_failures =
+            self.root.helicopter.sp_failures + 1
+        self:restore_mounted_sp_session(session)
+        return false
+    end
+    self.root.helicopter.sp_sessions = self.root.helicopter.sp_sessions + 1
+    return true
+end
+
+function HelicopterService:restore_mounted_sp_session(session)
+    local snapshot = type(session) == "table" and session.sp_snapshot or nil
+    if type(snapshot) ~= "table" then
+        return true
+    end
+    session.sp_snapshot = nil
+    if not self:is_valid(snapshot.parameter) then
+        self.root.helicopter.sp_failures =
+            self.root.helicopter.sp_failures + 1
+        return false
+    end
+    local restored_sp = self.ue:method(
+        snapshot.parameter,
+        "SetSP",
+        nil,
+        snapshot.sp
+    )
+    local restored_flags = pcall(function()
+        snapshot.parameter.bIsInfinitySP = snapshot.infinity
+        snapshot.parameter.IsSPOverheat = snapshot.overheat
+    end)
+    if not restored_sp.ok or not restored_flags then
+        self.root.helicopter.sp_failures =
+            self.root.helicopter.sp_failures + 1
+        return false
+    end
+    self.root.helicopter.sp_restores =
+        self.root.helicopter.sp_restores + 1
+    return true
+end
+
+function HelicopterService:try_begin_mounted_sp_session(session, now)
+    if type(session) ~= "table" or session.phase ~= HelicopterService.STATES.MOUNTED then
+        return false
+    end
+    if session.sp_ready == true or type(session.sp_snapshot) == "table" then
+        session.sp_ready = true
+        return true
+    end
+    if session.sp_exhausted == true then
+        return false
+    end
+
+    now = tonumber(now) or self:clock_now()
+    session.sp_attempts = (session.sp_attempts or 0) + 1
+    if self:begin_mounted_sp_session(session) then
+        session.sp_ready = true
+        self.logger:emit("INFO", "helicopter_mounted_sp_ready", {
+            attempts = session.sp_attempts,
+            gameplay_continues = true,
+        })
+        return true
+    end
+
+    local deadline = tonumber(session.sp_deadline) or now
+    local retry_allowed = session.sp_attempts
+            < CONFIG.mounted_combat_context_attempt_limit
+        and now < deadline
+    if retry_allowed then
+        self.root.helicopter.sp_retries =
+            self.root.helicopter.sp_retries + 1
+        return false
+    end
+
+    session.sp_exhausted = true
+    self.logger:emit("WARN", "helicopter_mounted_sp_unavailable", {
+        attempts = session.sp_attempts,
+        gameplay_continues = true,
+    })
+    return false
+end
+
+function HelicopterService:try_prepare_mounted_combat_context(now, marker)
+    local session = self.mounted_session
+    if self.state ~= HelicopterService.STATES.MOUNTED
+        or type(session) ~= "table"
+        or session.phase ~= HelicopterService.STATES.MOUNTED
+    then
+        return false
+    end
+
+    now = tonumber(now) or self:clock_now()
+    local player_weapon_blocked = self:refresh_mounted_player_shoot_blocks(
+        "mounted_input_guard"
+    )
+    self.next_mounted_player_shoot_guard_at = now
+        + CONFIG.mounted_player_shoot_guard_seconds
+    self:try_begin_mounted_sp_session(session, now)
+    marker = marker or self.ride_marker
+    local exact_session = session.runtime_generation
+            == self.root.runtime_generation
+        and session.actor_generation == self.root.actor_generation
+        and session.player_address == self:address(self.player)
+        and session.zoe_address == self:address(self.zoe)
+        and session.rider_address == self:address(self.rider_component)
+        and session.marker_address == self:address(marker)
+    local was_ready = session.combat_context_ready == true
+    local previous_shooter_address = session.machinegun_shooter_address
+    local previous_weapon_address = session.machinegun_weapon_address
+    local context_ready = exact_session
+        and self:cache_mounted_combat_context(
+            marker,
+            now,
+            player_weapon_blocked
+        ) or false
+    local lease = session.shooter_state_lease
+    local lease_current = context_ready
+        and type(lease) == "table"
+        and self:is_same(lease.shooter, self.mounted_machinegun_shooter)
+    local context_changed = previous_shooter_address
+            ~= self.mounted_machinegun_shooter_address
+        or previous_weapon_address ~= self.mounted_machinegun_weapon_address
+    if context_ready and not lease_current then
+        if type(lease) == "table" then
+            lease:restore("mounted_combat_context_replaced")
+            session.shooter_state_lease = nil
+        end
+        local captured = ShooterStateLease.capture(
+            self.ue,
+            self.zoe,
+            self.mounted_machinegun_shooter
+        )
+        if type(captured) == "table" and captured.ok == true then
+            session.shooter_state_lease = captured.value
+            lease_current = true
+        else
+            self:release_mounted_machinegun_context(
+                "mounted_combat_lease_capture_failed",
+                false
+            )
+            context_ready = false
+        end
+    end
+    if context_ready and lease_current then
+        session.machinegun_shooter_address =
+            self.mounted_machinegun_shooter_address
+        session.machinegun_weapon_address =
+            self.mounted_machinegun_weapon_address
+        session.combat_context_ready = true
+        session.combat_context_exhausted = false
+        session.combat_context_failure_started_at = nil
+        local recovered = session.combat_context_failure_reported == true
+        session.combat_context_failure_reported = false
+        session.combat_context_attempts = 0
+        session.combat_context_deadline = now
+            + CONFIG.mounted_combat_context_timeout_seconds
+        self.next_mounted_combat_context_refresh_at = now
+            + CONFIG.mounted_combat_context_refresh_seconds
+        self.root.helicopter.mounted_combat_context_ready = true
+        local aim_speed_ready =
+            self:apply_mounted_shooter_aim_speed_override()
+        session.shooter_aim_speed_ready = aim_speed_ready
+        if not was_ready or context_changed then
+            self.root.helicopter.mounted_combat_context_successes =
+                self.root.helicopter.mounted_combat_context_successes + 1
+            if recovered then
+                self.root.helicopter.mounted_combat_context_recoveries =
+                    self.root.helicopter.mounted_combat_context_recoveries + 1
+            end
+            self.logger:emit("INFO", "helicopter_mounted_combat_ready", {
+                aim_speed_ready = aim_speed_ready,
+                context_changed = context_changed,
+                recovered = recovered,
+                shooter_address = session.machinegun_shooter_address,
+                weapon_address = session.machinegun_weapon_address,
+            })
+        end
+        return true
+    end
+
+    -- Player-input isolation is an independent lease and deliberately remains
+    -- acquired while Zoe's Shooter or weapon is temporarily unavailable.
+    -- Retry at a fixed low cadence instead of terminally disabling mounted
+    -- combat for the rest of the Ride session.
+    if session.combat_context_failure_started_at == nil then
+        session.combat_context_failure_started_at = now
+        session.combat_context_attempts = 0
+        session.combat_context_deadline = now
+            + CONFIG.mounted_combat_context_timeout_seconds
+        session.combat_context_failure_reported = false
+    end
+    session.combat_context_attempts =
+        (session.combat_context_attempts or 0) + 1
+    session.combat_context_ready = false
+    session.combat_context_exhausted = false
+    self.root.helicopter.mounted_combat_context_ready = false
+    self.root.helicopter.mounted_combat_context_retries =
+        self.root.helicopter.mounted_combat_context_retries + 1
+    self.next_mounted_combat_context_refresh_at = now
+        + CONFIG.mounted_combat_context_refresh_seconds
+    local deadline = tonumber(session.combat_context_deadline) or now
+    local prolonged = session.combat_context_attempts
+            >= CONFIG.mounted_combat_context_attempt_limit
+        or now >= deadline
+    if prolonged and session.combat_context_failure_reported ~= true then
+        session.combat_context_failure_reported = true
+        self.root.helicopter.mounted_combat_context_failures =
+            self.root.helicopter.mounted_combat_context_failures + 1
+        self.logger:emit("WARN", "helicopter_mounted_combat_unavailable", {
+            attempts = session.combat_context_attempts,
+            exact_session = exact_session,
+            gameplay_continues = true,
+            native_ride_preserved = true,
+            retrying = true,
+        })
+    end
+    return false
+end
+
+function HelicopterService:read_hp_raw(parameter)
+    if not self:is_valid(parameter) then
+        return nil
+    end
+    local ok, hp = pcall(function()
+        return parameter:GetHP()
+    end)
+    if not ok or hp == nil then
+        return nil
+    end
+    local numeric = tonumber(hp)
+    if numeric ~= nil then
+        return numeric
+    end
+    local member_ok, member = pcall(function()
+        return hp.Value
+    end)
+    return member_ok and tonumber(member) or nil
+end
+
+function HelicopterService:is_mounted()
+    return self.state == HelicopterService.STATES.MOUNTED
+end
+
+function HelicopterService:is_session_active()
+    return self.state ~= HelicopterService.STATES.ABSENT
+        and self.state ~= HelicopterService.STATES.DESTROYED
+end
+
+function HelicopterService:is_mounted_damage_target(actor)
+    return self:is_mounted() and self:is_same(actor, self.zoe)
+end
+
+function HelicopterService:before_native_damage(
+    defender,
+    _,
+    native_damage,
+    base_power
+)
+    if not self.active or not self:is_mounted() then
+        return false
+    end
+    local defender_is_zoe = self:is_same(defender, self.zoe)
+    local defender_is_player = self:is_same(defender, self.player)
+    if defender_is_player then
+        self.root.helicopter.mounted_player_damage_observations =
+            self.root.helicopter.mounted_player_damage_observations + 1
+        self.logger:emit("INFO", "helicopter_mounted_player_damage_observed", {
+            base_power = tonumber(base_power) or 0,
+            defender_address = self:address(defender) or "unavailable",
+            native_damage = tonumber(native_damage) or 0,
+            reaction_suppressed = false,
+        })
+        return false
+    end
+    if not defender_is_zoe then
+        return false
+    end
+    self.root.helicopter.mounted_zoe_damage_observations =
+        self.root.helicopter.mounted_zoe_damage_observations + 1
+    -- Exactly one path owns the 50% multiplier. When the native bridge is
+    -- ready it scales the incoming DamageInfo before stock HP processing. If
+    -- the bridge was unavailable at mount time, the reflected character rate
+    -- is the fallback and this callback must return false to avoid 50% x 50%.
+    if self.mounted_damage_mode ~= "native_bridge" then
+        return false
+    end
+    self.root.helicopter.reduced_damage_hits =
+        self.root.helicopter.reduced_damage_hits + 1
+    self.logger:emit("INFO", "helicopter_zoe_damage_reduced", {
+        defender_address = self:address(defender) or "unavailable",
+        multiplier = 0.50,
+        native_damage = tonumber(native_damage) or 0,
+        base_power = tonumber(base_power) or 0,
+    })
+    return true
+end
+
+function HelicopterService:ride_components()
+    self.rider_component = self:is_valid(self.rider_component)
+        and self.rider_component
+        or self:get_component(self.player, RIDER_COMPONENT_CLASS)
+    self.ride_marker = self:is_valid(self.ride_marker)
+        and self.ride_marker
+        or self:create_session_ride_marker()
+    self.static_parameter = self:is_valid(self.static_parameter)
+        and self.static_parameter
+        or self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
+    return self.rider_component, self.ride_marker, self.static_parameter
+end
+
+function HelicopterService:snapshot_zoe_flight(movement, static_parameter)
+    local snapshot = {}
+    pcall(function() snapshot.movement_type = static_parameter.MovementType end)
+    pcall(function() snapshot.override_fly_speed = movement.OverrideFlySpeed end)
+    pcall(function()
+        snapshot.override_fly_sprint_speed = movement.OverrideFlySprintSpeed
+    end)
+    -- PalCharacterMovementComponent::SetupDatabaseSpeed copies the Pal data
+    -- table values into these two fields during Ride(). GetMaxSpeed reads the
+    -- copied values on the current game build, not OverrideFlySpeed directly.
+    pcall(function() snapshot.fly_speed_default = movement.FlySpeed_Default end)
+    pcall(function()
+        snapshot.fly_sprint_speed_default = movement.FlySprintSpeed_Default
+    end)
+    pcall(function()
+        snapshot.descent_multiplier = movement.FlyingRideDescentSpeedMultiplier
+    end)
+    pcall(function()
+        snapshot.orient_to_movement = movement.bOrientRotationToMovement
+    end)
+    pcall(function() snapshot.max_fly_speed = movement.MaxFlySpeed end)
+    pcall(function() snapshot.sprint_max_speed = movement.SprintMaxSpeed end)
+    pcall(function() snapshot.max_acceleration = movement.MaxAcceleration end)
+    pcall(function()
+        snapshot.sprint_max_acceleration = movement.SprintMaxAcceleration
+    end)
+    pcall(function()
+        snapshot.braking_deceleration_flying =
+            movement.BrakingDecelerationFlying
+    end)
+    pcall(function() snapshot.movement_mode = movement.MovementMode end)
+    pcall(function()
+        snapshot.custom_movement_mode = movement.CustomMovementMode
+    end)
+    self.zoe_movement_snapshot = snapshot
+end
+
+function HelicopterService:configure_zoe_as_flying_mount(
+    movement,
+    static_parameter
+)
+    if not self:is_valid(movement) or not self:is_valid(static_parameter) then
+        return false
+    end
+    self:snapshot_zoe_flight(movement, static_parameter)
+    -- EPalMonsterMovementType::Fly. From this point PalPlayerController and
+    -- BP_ActionRideBase own every movement axis, landing/takeoff transition,
+    -- and the normal ride camera. We never force Flying again from a timer.
+    local movement_type_ok = pcall(function()
+        static_parameter.MovementType = 1
+    end)
+    if not movement_type_ok then
+        self.zoe_movement_snapshot = nil
+        return false
+    end
+    local mode_ok = pcall(function()
+        movement:StopMovementImmediately()
+        movement:SetMovementMode(5, 0)
+    end)
+    if not mode_ok then
+        self:restore_zoe_flight()
+        return false
+    end
+    return true
+end
+
+function HelicopterService:read_condensation_level()
+    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+    if not self:is_valid(parameter) then
+        return 0
+    end
+    local individual = nil
+    for _, method_name in ipairs({
+        "GetIndividualParameter",
+        "TryGetIndividualParameter",
+    }) do
+        local ok, value = reflected_call(parameter, method_name)
+        value = unwrap(value)
+        if ok and self:is_valid(value) then
+            individual = value
+            break
+        end
+    end
+    if not self:is_valid(individual) then
+        return 0
+    end
+    local ok, rank = reflected_call(individual, "GetRank")
+    if not ok then
+        return 0
+    end
+    rank = tonumber(unwrap(rank))
+    if rank == nil then
+        return 0
+    end
+    return math.max(
+        0,
+        math.min(
+            CONFIG.condensation_max_level,
+            math.floor(rank) - 1
+        )
+    )
+end
+
+function HelicopterService:mounted_flight_speeds()
+    local level = self:read_condensation_level()
+    local multiplier = 1.0 + CONFIG.condensation_speed_rate * level
+    return math.floor(CONFIG.flight_speed * multiplier + 0.5),
+        math.floor(CONFIG.flight_sprint_speed * multiplier + 0.5),
+        level
+end
+
+function HelicopterService:apply_zoe_flight_tuning(movement)
+    if not self:is_valid(movement) then
+        return false
+    end
+    local flight_speed, sprint_speed, condensation_level =
+        self:mounted_flight_speeds()
+    self.root.helicopter.condensation_level = condensation_level
+    self.root.helicopter.mounted_flight_speed = flight_speed
+    self.root.helicopter.mounted_sprint_speed = sprint_speed
+    -- Ride() initializes the Pal movement action and may refresh its cached
+    -- database speeds. Apply the helicopter caps exactly once *after* native
+    -- Ride has been confirmed, so they cannot be overwritten during boarding.
+    local required_ok = pcall(function()
+        movement.OverrideFlySpeed = flight_speed
+        movement.OverrideFlySprintSpeed = sprint_speed
+        -- Ride() just refreshed these database-backed runtime caches (420/500
+        -- for GrassBoss in the current build). Update them once here so native
+        -- GetMaxSpeed resolves the rank-scaled values without a timer.
+        movement.FlySpeed_Default = flight_speed
+        movement.FlySprintSpeed_Default = sprint_speed
+        movement.FlyingRideDescentSpeedMultiplier =
+            CONFIG.flight_descent_multiplier
+        -- The proxy root ignores Zoe rotation, so stock landing/ride code may
+        -- freely change the Pal root without snapping the helicopter visual.
+        movement.bOrientRotationToMovement = false
+    end)
+    if not required_ok then
+        return false
+    end
+    -- Keep CharacterMovement acceleration and braking instead of driving
+    -- velocity from Lua. MaxFlySpeed/SprintMaxSpeed are engine-level fallbacks
+    -- for paths that do not consult Pal's OverrideFly* values.
+    pcall(function() movement.MaxFlySpeed = flight_speed end)
+    pcall(function() movement.SprintMaxSpeed = sprint_speed end)
+    pcall(function() movement.MaxAcceleration = CONFIG.flight_acceleration end)
+    pcall(function()
+        movement.SprintMaxAcceleration = CONFIG.flight_sprint_acceleration
+    end)
+    pcall(function()
+        movement.BrakingDecelerationFlying =
+            CONFIG.flight_braking_deceleration
+    end)
+
+    -- Ride() can put the Pal back into MOVE_Walking after the pre-Ride setup.
+    -- Confirm MOVE_Flying once, here, after Ride has succeeded. Landing later
+    -- remains entirely vanilla; no tick or watchdog ever forces this again.
+    local mode_ok = pcall(function()
+        movement:StopMovementImmediately()
+        movement:SetMovementMode(5, 0)
+    end)
+    if not mode_ok then
+        return false
+    end
+
+    local observed = {
+        braking = "<unavailable>",
+        max_acceleration = "<unavailable>",
+        max_speed = "<unavailable>",
+        fly_speed_default = "<unavailable>",
+        fly_sprint_speed_default = "<unavailable>",
+        override_speed = "<unavailable>",
+        override_sprint_speed = "<unavailable>",
+        sprint_acceleration = "<unavailable>",
+        movement_mode = "<unavailable>",
+    }
+    pcall(function() observed.max_speed = movement:GetMaxSpeed() end)
+    pcall(function()
+        observed.max_acceleration = movement:GetMaxAcceleration()
+    end)
+    pcall(function()
+        observed.braking = movement:GetMaxBrakingDeceleration()
+    end)
+    pcall(function() observed.override_speed = movement.OverrideFlySpeed end)
+    pcall(function()
+        observed.override_sprint_speed = movement.OverrideFlySprintSpeed
+    end)
+    pcall(function() observed.fly_speed_default = movement.FlySpeed_Default end)
+    pcall(function()
+        observed.fly_sprint_speed_default = movement.FlySprintSpeed_Default
+    end)
+    pcall(function()
+        observed.sprint_acceleration = movement.SprintMaxAcceleration
+    end)
+    pcall(function()
+        observed.movement_mode = reflected_value_text(movement.MovementMode)
+    end)
+    observed.condensation_level = condensation_level
+    observed.expected_normal_speed = flight_speed
+    observed.expected_sprint_speed = sprint_speed
+    self.logger:emit("INFO", "helicopter_flight_tuning_applied", observed)
+    local observed_max_speed = tonumber(unwrap(observed.max_speed))
+    if observed_max_speed == nil
+        or observed_max_speed < flight_speed - 0.5
+    then
+        -- Keep this diagnostic non-fatal so a binding/readback problem never
+        -- ejects an otherwise valid rider. The cache fields above are the
+        -- authoritative fix; the motion sampler provides a second live proof.
+        self.logger:emit("WARN", "helicopter_flight_tuning_readback_mismatch", {
+            expected_normal_speed = flight_speed,
+            observed_max_speed = observed.max_speed,
+            observed_movement_mode = observed.movement_mode,
+        })
+    end
+    return true
+end
+
+function HelicopterService:restore_zoe_flight()
+    local movement = self:movement_component(self.zoe)
+    local static_parameter = self.static_parameter
+    local snapshot = self.zoe_movement_snapshot
+    self.zoe_movement_snapshot = nil
+    if not self:is_valid(movement)
+        or not self:is_valid(static_parameter)
+        or type(snapshot) ~= "table"
+    then
+        return false
+    end
+    local restored = true
+    local function restore(callback)
+        if not pcall(callback) then
+            restored = false
+        end
+    end
+    if snapshot.movement_type ~= nil then
+        restore(function()
+            static_parameter.MovementType = snapshot.movement_type
+        end)
+    end
+    if snapshot.override_fly_speed ~= nil then
+        restore(function()
+            movement.OverrideFlySpeed = snapshot.override_fly_speed
+        end)
+    end
+    if snapshot.override_fly_sprint_speed ~= nil then
+        restore(function()
+            movement.OverrideFlySprintSpeed = snapshot.override_fly_sprint_speed
+        end)
+    end
+    if snapshot.fly_speed_default ~= nil then
+        restore(function()
+            movement.FlySpeed_Default = snapshot.fly_speed_default
+        end)
+    end
+    if snapshot.fly_sprint_speed_default ~= nil then
+        restore(function()
+            movement.FlySprintSpeed_Default = snapshot.fly_sprint_speed_default
+        end)
+    end
+    if snapshot.descent_multiplier ~= nil then
+        restore(function()
+            movement.FlyingRideDescentSpeedMultiplier = snapshot.descent_multiplier
+        end)
+    end
+    if snapshot.orient_to_movement ~= nil then
+        restore(function()
+            movement.bOrientRotationToMovement = snapshot.orient_to_movement
+        end)
+    end
+    if snapshot.max_fly_speed ~= nil then
+        restore(function() movement.MaxFlySpeed = snapshot.max_fly_speed end)
+    end
+    if snapshot.sprint_max_speed ~= nil then
+        restore(function() movement.SprintMaxSpeed = snapshot.sprint_max_speed end)
+    end
+    if snapshot.max_acceleration ~= nil then
+        restore(function() movement.MaxAcceleration = snapshot.max_acceleration end)
+    end
+    if snapshot.sprint_max_acceleration ~= nil then
+        restore(function()
+            movement.SprintMaxAcceleration = snapshot.sprint_max_acceleration
+        end)
+    end
+    if snapshot.braking_deceleration_flying ~= nil then
+        restore(function()
+            movement.BrakingDecelerationFlying =
+                snapshot.braking_deceleration_flying
+        end)
+    end
+    restore(function()
+        movement:SetMovementMode(
+            snapshot.movement_mode or 1,
+            snapshot.custom_movement_mode or 0
+        )
+    end)
+    return restored
+end
+
+function HelicopterService:rider_marker_state()
+    local rider = self.rider_component
+    if not self:is_valid(rider) then
+        return false
+    end
+    -- RidingMarker is the replicated ownership field on PalRiderComponent.
+    -- Prefer it over BP_PalPlayerController.IsRiding(), whose cached value can
+    -- remain true for a later game-thread tick after GetOffFromPal succeeds.
+    local called, marker = reflected_call(rider, "GetRideMarker")
+    marker = unwrap(marker)
+    if not called then
+        return nil
+    end
+    if not self:is_valid(marker) then
+        return false
+    end
+    if self:is_valid(self.ride_marker) then
+        return self:is_same(marker, self.ride_marker)
+    end
+    return true
+end
+
+function HelicopterService:mounted_rider_state()
+    local marker_state = self:rider_marker_state()
+    if marker_state == true then
+        return true
+    end
+    local observed = false
+    local has_observation = false
+    for _, value in ipairs({
+        self.rider_component,
+        self.player_controller,
+    }) do
+        if self:is_valid(value) then
+            local called, riding = reflected_call(value, "IsRiding")
+            riding = unwrap(riding)
+            if called and type(riding) == "boolean" then
+                has_observation = true
+                if riding then
+                    return true
+                end
+                observed = false
+            end
+        end
+    end
+    if has_observation then
+        return observed
+    end
+    return marker_state
+end
+
+function HelicopterService:dismount_rider_state()
+    local marker_state = self:rider_marker_state()
+    if marker_state == true then
+        return true
+    end
+    if self:is_valid(self.rider_component) then
+        local called, riding = reflected_call(self.rider_component, "IsRiding")
+        riding = unwrap(riding)
+        if called and type(riding) == "boolean" then
+            return riding
+        end
+    end
+    if marker_state == false then
+        return false
+    end
+    -- Controller state is only a compatibility fallback when the owning rider
+    -- component exposes neither its marker nor IsRiding result.
+    if self:is_valid(self.player_controller) then
+        local called, riding = reflected_call(
+            self.player_controller,
+            "IsRiding"
+        )
+        riding = unwrap(riding)
+        if called and type(riding) == "boolean" then
+            return riding
+        end
+    end
+    return nil
+end
+
+function HelicopterService:native_get_off(reason)
+    local rider = self.rider_component
+    if not self:is_valid(rider) then
+        return self:clear_native_ride_target_override()
+    end
+    local riding_before = self:dismount_rider_state()
+    if riding_before == false then
+        return self:clear_native_ride_target_override()
+    end
+    -- Refresh the last value owned by this exact native Ride before GetOff.
+    -- The baseline was captured before Ride, so cleanup can distinguish the
+    -- mounted ballistic target from a target Zoe already owned beforehand.
+    if not self:observe_native_ride_target_override(nil, true) then
+        self.logger:emit("WARN", "helicopter_ride_target_override_observe_failed", {
+            reason = reason or "unspecified",
+        })
+    end
+
+    -- BP_PalPlayerController.GetOffSupportPal obtains the rider character from
+    -- the controller and calls PalUtility.GetOffFromPal(rider, true, false).
+    -- Use that exact stock Blueprint path, but intentionally omit the
+    -- Blueprint's later SetActiveActor(false): Zoe must remain deployed.
+    local rider_actor = self.player
+    if self:is_valid(self.player_controller) then
+        local rider_called, candidate = reflected_call(
+            self.player_controller,
+            "GetRiderCharacter"
+        )
+        candidate = unwrap(candidate)
+        if rider_called and self:is_valid(candidate) then
+            rider_actor = candidate
+        end
+    end
+    local utility = self:pal_utility_default()
+    if self:is_valid(utility) and self:is_valid(rider_actor) then
+        local called, returned, dispatch_error = reflected_call(
+            utility,
+            "GetOffFromPal",
+            rider_actor,
+            true,
+            false
+        )
+        returned = unwrap(returned)
+        local riding_after = self:dismount_rider_state()
+        if called and (returned == true or riding_after == false)
+        then
+            self.root.helicopter.native_getoff_calls =
+                self.root.helicopter.native_getoff_calls + 1
+            self.logger:emit("INFO", "helicopter_native_getoff_completed", {
+                path = "pal_utility",
+                reason = reason or "unspecified",
+            })
+            if not self:clear_native_ride_target_override() then
+                self.logger:emit(
+                    "WARN",
+                    "helicopter_ride_target_override_cleanup_pending",
+                    { reason = reason or "unspecified" }
+                )
+                return false
+            end
+            return true
+        end
+        self.logger:emit("WARN", "helicopter_native_getoff_unconfirmed", {
+            dispatch_error = dispatch_error or "<none>",
+            reason = reason or "unspecified",
+            returned = reflected_value_text(returned),
+            riding_after = riding_after,
+        })
+    end
+
+    -- Defensive compatibility fallback only. The Boolean pair still matches
+    -- the stock Blueprint (skip animation, allow animation cancellation).
+    local called, returned, dispatch_error = reflected_call(
+        rider,
+        "GetOff",
+        true,
+        false
+    )
+    returned = unwrap(returned)
+    local riding_after = self:dismount_rider_state()
+    local completed = called and (returned == true or riding_after == false)
+    if completed then
+        self.root.helicopter.fallback_getoff_calls =
+            self.root.helicopter.fallback_getoff_calls + 1
+        if not self:clear_native_ride_target_override() then
+            self.logger:emit(
+                "WARN",
+                "helicopter_ride_target_override_cleanup_pending",
+                { reason = reason or "unspecified" }
+            )
+            return false
+        end
+    end
+    self.logger:emit(
+        completed and "WARN" or "ERROR",
+        completed and "helicopter_getoff_fallback_completed"
+            or "helicopter_getoff_failed",
+        {
+            dispatch_error = dispatch_error or "<none>",
+            reason = reason or "unspecified",
+            returned = reflected_value_text(returned),
+            riding_after = riding_after,
+        }
+    )
+    return completed
+end
+
+function HelicopterService:request_boarding_voice(mount_serial)
+    self.root.helicopter.boarding_voice_requests =
+        self.root.helicopter.boarding_voice_requests + 1
+    local voice = self.root.voice_director_service
+    if voice == nil
+        or type(voice.request_helicopter_boarding) ~= "function"
+    then
+        self.root.helicopter.boarding_voice_deferred_missing_asset =
+            self.root.helicopter.boarding_voice_deferred_missing_asset + 1
+        return Result.ok(
+            false,
+            "boarding_voice_director_unavailable",
+            "helicopter_boarding_voice"
+        )
+    end
+    local requested = voice:request_helicopter_boarding(
+        self.zoe,
+        mount_serial
+    )
+    if requested.code == "voice_boarding_asset_pending" then
+        self.root.helicopter.boarding_voice_deferred_missing_asset =
+            self.root.helicopter.boarding_voice_deferred_missing_asset + 1
+        self.logger:emit("INFO", "helicopter_boarding_voice_deferred", {
+            mount_serial = mount_serial,
+            reason = "user_audio_pending",
+        })
+    elseif not requested.ok then
+        self.logger:result(
+            "WARN",
+            "helicopter_boarding_voice_request_failed",
+            requested,
+            { gameplay_continues = true, mount_serial = mount_serial }
+        )
+    end
+    return requested
+end
+
+function HelicopterService:rollback_boarding_visuals(reason)
+    local zoe_snapshot = self.zoe_visual_snapshot
+    local player_snapshot = self.player_visual_snapshot
+    if type(player_snapshot) ~= "table" and self.player_visual_owned then
+        player_snapshot = self:visible_character_snapshot(self.player)
+    end
+    if type(zoe_snapshot) ~= "table" and self.zoe_visual_owned then
+        zoe_snapshot = self:visible_character_snapshot(self.zoe)
+    end
+    self.zoe_visual_snapshot = nil
+    self.player_visual_snapshot = nil
+    self:restore_expected_character_visual(zoe_snapshot)
+    self:restore_expected_character_visual(player_snapshot)
+    local player_scheduled = self:schedule_player_visual_restore(player_snapshot)
+    local zoe_scheduled = self:schedule_zoe_visual_restore(zoe_snapshot)
+    if not player_scheduled.ok or not zoe_scheduled.ok then
+        self.visual_restore_blocked = true
+    end
+    self.player_visual_owned = false
+    self.zoe_visual_owned = false
+end
+
+function HelicopterService:retain_failed_boarding_dismount(reason)
+    local now = self:clock_now()
+    self:set_bp_state(
+        HelicopterService.STATES.DISMOUNTING,
+        reason or "boarding_dismount_unconfirmed"
+    )
+    self.dismount_next_state = HelicopterService.STATES.ABSENT
+    self.dismount_reason = reason or "boarding_dismount_unconfirmed"
+    self.dismount_attempts = math.max(self.dismount_attempts or 0, 1)
+    self.dismount_deadline = now + CONFIG.dismount_retry_timeout_seconds
+    self.next_dismount_retry_at = now + CONFIG.dismount_retry_seconds
+end
+
+function HelicopterService:seat_passengers()
+    if not self:is_valid(self.player)
+        or not self:is_valid(self.zoe)
+        or not self:is_valid(self.controller_actor)
+    then
+        return false
+    end
+    local rider, marker, static_parameter = self:ride_components()
+    local zoe_movement = self:movement_component(self.zoe)
+    if not self:is_valid(rider)
+        or not self:is_valid(marker)
+        or not self:is_valid(static_parameter)
+        or not self:is_valid(zoe_movement)
+    then
+        return false
+    end
+    local mount_location = self:get_location(self.controller_actor)
+    local mount_rotation = self:get_rotation(self.controller_actor)
+        or { Pitch = 0.0, Yaw = self:view_yaw(), Roll = 0.0 }
+    local pending_player_visual = self.player_visual_restore_snapshot
+    local pending_zoe_visual = self.zoe_visual_restore_snapshot
+    if type(pending_player_visual) == "table" then
+        self:restore_expected_character_visual(pending_player_visual)
+        if not self:character_visual_matches(pending_player_visual) then
+            self.visual_restore_blocked = true
+            return false
+        end
+    end
+    if type(pending_zoe_visual) == "table" then
+        self:restore_expected_character_visual(pending_zoe_visual)
+        if not self:character_visual_matches(pending_zoe_visual) then
+            self.visual_restore_blocked = true
+            return false
+        end
+    end
+    self.actions:cancel(PLAYER_VISUAL_RESTORE_KEY, "new_boarding_started")
+    self.actions:cancel(ZOE_VISUAL_RESTORE_KEY, "new_boarding_started")
+    self.player_visual_restore_snapshot = nil
+    self.zoe_visual_restore_snapshot = nil
+    self.visual_restore_blocked = false
+    self:snapshot_zoe_state()
+    -- Freeze Zoe's combat trigger before Ride changes action ownership. This
+    -- prevents a pre-existing AI fire hold from continuing invisibly in air.
+    self:quiesce_zoe_shooter()
+    if not self:preempt_zoe_character_action("pre_ride") then
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        return false
+    end
+    -- Capture both actors before teleport or native Ride can alter render
+    -- flags. The stock Pal return effect is deliberately not used for the
+    -- human rider because it accepts Pal characters, not player characters.
+    self.zoe_visual_snapshot = self:snapshot_character_visual(self.zoe)
+    self.player_visual_snapshot = self:snapshot_character_visual(self.player)
+    self.player_visual_owned = type(self.player_visual_snapshot) == "table"
+        and self.player_visual_snapshot.actor_hidden ~= true
+        and self.player_visual_snapshot.mesh_visible ~= false
+    self.zoe_visual_owned = type(self.zoe_visual_snapshot) == "table"
+        and self.zoe_visual_snapshot.actor_hidden ~= true
+        and self.zoe_visual_snapshot.mesh_visible ~= false
+    if mount_location == nil
+        or not self:teleport(self.zoe, mount_location, mount_rotation)
+        or not self:configure_zoe_as_flying_mount(zoe_movement, static_parameter)
+    then
+        self:restore_zoe_flight()
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        self:rollback_boarding_visuals("mount_setup_failed")
+        return false
+    end
+    self:ignore_zoe_camera_collision()
+    pcall(function()
+        self.zoe:SetActorEnableCollision(true)
+        self.zoe:SetActiveCollisionMovement(true)
+        self.zoe:SetOtomoCollisionProfile(true)
+        self.controller_actor:SetActorEnableCollision(false)
+    end)
+    if not self:attach_to_component(
+        self.controller_actor,
+        self:root_component(self.zoe)
+    ) then
+        self:restore_zoe_flight()
+        self:restore_zoe_camera_collision()
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        self:rollback_boarding_visuals("proxy_attach_failed")
+        return false
+    end
+    -- Follow Zoe's location, but never inherit the Pal root's instantaneous
+    -- native yaw. The proxy Blueprint is the only owner of helicopter yaw.
+    pcall(function()
+        local proxy_root = self:root_component(self.controller_actor)
+        if self:is_valid(proxy_root) then
+            proxy_root:SetAbsolute(false, true, false)
+        end
+    end)
+    self:teleport(self.controller_actor, mount_location, mount_rotation)
+    -- BP_AssaultRifleBase reads GetOverrideTargetLocation_ConsiderRide. Capture
+    -- Zoe's pre-Ride state before the native call can replace that ballistic
+    -- point; this is an ownership lease, not a blind dismount snapshot.
+    if not self:capture_native_ride_target_override() then
+        self.logger:emit("WARN", "helicopter_ride_target_override_capture_failed", {
+            gameplay_continues = true,
+            phase = "pre_ride",
+        })
+    end
+    local ride_ok, mounted = pcall(function()
+        return rider:Ride(marker, true)
+    end)
+    mounted = unwrap(mounted)
+    self:observe_native_ride_target_override(ride_ok, false)
+    local rider_check_ok, rider_riding = pcall(function()
+        return unwrap(rider:IsRiding())
+    end)
+    local controller_check_ok, controller_riding = pcall(function()
+        return unwrap(self.player_controller:IsRiding())
+    end)
+    local rider_observed = ride_ok
+        and rider_check_ok and rider_riding == true
+    local controller_observed = ride_ok
+        and controller_check_ok and controller_riding == true
+    -- Rider and controller replication can settle on different game-thread
+    -- ticks, especially when combat owns a partner action. Only a failed Ride
+    -- dispatch or an explicit false result with no observed rider rolls back
+    -- here; all positive confirmation is bounded in confirm_boarding().
+    local ride_rejected = not ride_ok
+        or (mounted == false and not rider_observed and not controller_observed)
+    if ride_rejected then
+        if rider_observed or controller_observed then
+            if not self:native_get_off("ride_rejected") then
+                self:retain_failed_boarding_dismount("ride_rejected")
+                return false
+            end
+        else
+            -- Even a rejected Ride dispatch can synchronously change the
+            -- parameter target. Release only that observed transition.
+            self:clear_native_ride_target_override()
+        end
+        self:detach(self.controller_actor)
+        self:restore_zoe_flight()
+        self:restore_zoe_camera_collision()
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        self:rollback_boarding_visuals("ride_rejected")
+        self.logger:emit("ERROR", "helicopter_native_ride_rejected", {
+            controller_observed = controller_observed,
+            ride_call_ok = ride_ok,
+            ride_return = reflected_value_text(mounted),
+            rider_observed = rider_observed,
+        })
+        return false
+    end
+    local damage_reaction_suppressed =
+        self:acquire_mounted_damage_reaction_lease(zoe_movement)
+    if not damage_reaction_suppressed then
+        self.logger:emit("WARN", "helicopter_mounted_reaction_guard_partial", {
+            gameplay_continues = true,
+        })
+    end
+    -- Ride has now accepted the player, but the old Otomo combat action can
+    -- still Tick before the next confirmation sample and write movement back
+    -- onto Zoe. Acquire the exact ActionsComp Tick lease in this same
+    -- game-thread callback so native Ride is the only mounted movement owner.
+    local ai_action_component_tick_suppressed =
+        self:suppress_mounted_ai_action_component_tick("ride_accepted")
+    if not self:apply_zoe_flight_tuning(zoe_movement) then
+        self:restore_mounted_damage_reaction_lease(
+            "flight_tuning_failed"
+        )
+        self:restore_mounted_ai_action_component_tick(
+            "flight_tuning_failed"
+        )
+        if not self:native_get_off("flight_tuning_failed") then
+            self:retain_failed_boarding_dismount("flight_tuning_failed")
+            return false
+        end
+        self:detach(self.controller_actor)
+        self:restore_zoe_flight()
+        self:restore_zoe_camera_collision()
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        self:rollback_boarding_visuals("flight_tuning_failed")
+        self.logger:emit("ERROR", "helicopter_flight_tuning_failed", {})
+        return false
+    end
+    local proxy_mounted = pcall(function()
+        self.controller_actor.TargetActor = nil
+        self.controller_actor.MotionSourceActor = self.zoe
+        self.controller_actor.FlightMode = FLIGHT_MODE.MOUNTED
+        self.controller_actor.bArrived = false
+        self.controller_actor.bFailed = false
+        self.controller_actor:SetActorEnableCollision(false)
+        -- The live Actor Tick and SkeletalMesh Tick A/Bs both left the hitch
+        -- unchanged. Keep the whole proxy visual path stock from this point.
+        self.controller_actor:SetActorTickEnabled(true)
+        self.helicopter_visual:SetComponentTickEnabled(true)
+    end)
+    if not proxy_mounted then
+        self:restore_mounted_damage_reaction_lease(
+            "visual_proxy_mount_failed"
+        )
+        self:restore_mounted_ai_action_component_tick(
+            "visual_proxy_mount_failed"
+        )
+        if not self:native_get_off("visual_proxy_mount_failed") then
+            self:retain_failed_boarding_dismount(
+                "visual_proxy_mount_failed"
+            )
+            return false
+        end
+        self:detach(self.controller_actor)
+        self:restore_zoe_flight()
+        self:restore_zoe_camera_collision()
+        self:restore_zoe_state()
+        self:restore_zoe_shooter()
+        self:rollback_boarding_visuals("visual_proxy_mount_failed")
+        return false
+    end
+    self.player_attached = true
+    self.zoe_attached = false
+    -- Keep the native player/rider actor for input and camera ownership, but
+    -- render none of its body, equipment or hand attachments while mounted.
+    self:character_hidden(self.player, true, true)
+    self:character_hidden(self.zoe, true, false)
+    local camera_framing_applied = self:apply_mounted_camera_framing()
+    self.passengers_hidden_at = self:clock_now()
+    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+    local bridge_ready = rawget(_G, NATIVE_BRIDGE_READY_LATCH) == true
+    self.mounted_damage_mode = bridge_ready
+        and "native_bridge" or "reflected_fallback"
+    local mounted_receive_damage_rate = "<unchanged>"
+    if self:is_valid(parameter) then
+        pcall(function()
+            self.zoe_receive_damage_rate_snapshot =
+                parameter.AdditionalEnemyReceiveDamageRate
+            if not bridge_ready then
+                -- Fallback only. The native callback returns false for this
+                -- session, so the two 50% paths can never stack.
+                parameter.AdditionalEnemyReceiveDamageRate = 0.50
+            end
+            mounted_receive_damage_rate =
+                parameter.AdditionalEnemyReceiveDamageRate
+        end)
+    elseif not bridge_ready then
+        self.mounted_damage_mode = "stock_unscaled"
+        self.logger:emit("WARN", "helicopter_damage_fallback_unavailable", {})
+    end
+    local pending_serial = self.root.helicopter.mount_count + 1
+    local session = {
+        token = tostring(self.session_token) .. ":mount:" .. pending_serial,
+        phase = HelicopterService.STATES.BOARDING,
+        runtime_generation = self.root.runtime_generation,
+        actor_generation = self.root.actor_generation,
+        player_address = self:address(self.player),
+        zoe_address = self:address(self.zoe),
+        rider_address = self:address(rider),
+        marker_address = self:address(marker),
+        ride_target_override_lease = self.ride_target_override_lease,
+        serial = pending_serial,
+    }
+    self.mounted_session = session
+    if type(self.ride_target_override_lease) == "table" then
+        self.ride_target_override_lease.mount_token = session.token
+    end
+    local confirmation_started_at = self:clock_now()
+    self.pending_boarding = {
+        marker = marker,
+        static_parameter = static_parameter,
+        controller_observed = controller_observed,
+        rider_observed = rider_observed,
+        camera_framing_applied = camera_framing_applied,
+        ai_action_component_tick_suppressed =
+            ai_action_component_tick_suppressed,
+        mounted_receive_damage_rate = mounted_receive_damage_rate,
+        damage_reaction_suppressed = damage_reaction_suppressed,
+        confirmation_attempts = 0,
+        confirmation_started_at = confirmation_started_at,
+        confirmation_deadline = confirmation_started_at
+            + CONFIG.boarding_confirmation_timeout_seconds,
+    }
+    self:set_bp_state(
+        HelicopterService.STATES.BOARDING,
+        "native_ride_pending_confirmation"
+    )
+    self:clear_post_dismount_reboard_lease("native_ride_confirmed")
+    self.view_snapshot = nil
+    return true
+end
+
+function HelicopterService:confirm_boarding(now)
+    now = tonumber(now) or self:clock_now()
+    local pending = self.pending_boarding
+    local session = self.mounted_session
+    if type(pending) == "table" then
+        pending.confirmation_attempts =
+            (pending.confirmation_attempts or 0) + 1
+    end
+    local rider_ready = self:mounted_rider_state() == true
+    local exact_objects = type(session) == "table"
+        and type(pending) == "table"
+        and session.phase == HelicopterService.STATES.BOARDING
+        and session.runtime_generation == self.root.runtime_generation
+        and session.actor_generation == self.root.actor_generation
+        and session.player_address == self:address(self.player)
+        and session.zoe_address == self:address(self.zoe)
+        and session.rider_address == self:address(self.rider_component)
+        and session.marker_address == self:address(pending.marker)
+    if not exact_objects or not rider_ready then
+        local attempts = type(pending) == "table"
+            and (pending.confirmation_attempts or 0) or 0
+        local deadline = type(pending) == "table"
+            and (pending.confirmation_deadline or now) or now
+        local retry_allowed = exact_objects
+            and attempts < CONFIG.boarding_confirmation_attempt_limit
+            and now < deadline
+        if retry_allowed then
+            self.root.helicopter.boarding_confirmation_retries =
+                self.root.helicopter.boarding_confirmation_retries + 1
+            return false
+        end
+        self.root.helicopter.blocked_rejections =
+            self.root.helicopter.blocked_rejections + 1
+        self.root.helicopter.boarding_confirmation_failures =
+            self.root.helicopter.boarding_confirmation_failures + 1
+        self.dismount_next_state = HelicopterService.STATES.ABSENT
+        self.dismount_reason = "boarding_confirmation_failed"
+        if self:restore_passengers("boarding_confirmation_failed") then
+            self:finish_session("boarding_confirmation_failed")
+        end
+        return false
+    end
+
+    self.root.helicopter.mount_count = session.serial
+    session.phase = HelicopterService.STATES.MOUNTED
+    if not self:observe_native_ride_target_override(nil, true) then
+        self.logger:emit("WARN", "helicopter_ride_target_override_confirm_failed", {
+            gameplay_continues = true,
+            mount_serial = session.serial,
+        })
+    end
+    self.next_ride_target_observe_at = now
+        + CONFIG.ride_target_observe_seconds
+    session.combat_context_ready = false
+    session.combat_context_exhausted = false
+    session.combat_context_attempts = 0
+    session.combat_context_failure_started_at = nil
+    session.combat_context_failure_reported = false
+    session.combat_context_deadline = now
+        + CONFIG.mounted_combat_context_timeout_seconds
+    self.next_mounted_combat_context_refresh_at = now
+    self.next_mounted_player_shoot_guard_at = now
+        + CONFIG.mounted_player_shoot_guard_seconds
+    self.next_mounted_ai_action_context_check_at = now
+        + CONFIG.mounted_ai_action_context_check_seconds
+    self.next_mounted_control_observe_at = now
+        + CONFIG.mounted_control_observe_seconds
+    self.mounted_control_signature = nil
+    session.sp_ready = false
+    session.sp_exhausted = false
+    session.sp_attempts = 0
+    session.sp_deadline = now
+        + CONFIG.mounted_combat_context_timeout_seconds
+    self.pending_boarding = nil
+    self.native_ride_lost_since = nil
+    self:set_bp_state(HelicopterService.STATES.MOUNTED, "native_pal_ride")
+    local zoe_mesh_tick_suspended =
+        self:suspend_mounted_zoe_mesh_tick()
+    if not zoe_mesh_tick_suspended then
+        self.logger:emit("WARN", "helicopter_mounted_zoe_mesh_tick_active", {
+            gameplay_continues = true,
+            mount_serial = session.serial,
+        })
+    end
+    local ai_action_component_tick_initially_suppressed =
+        pending.ai_action_component_tick_suppressed == true
+    -- Ride and a combat action can re-enable ActionsComp after the immediate
+    -- post-Ride write. Re-read the actual component state at confirmation;
+    -- the renewable mounted guard continues validating it afterwards.
+    local ai_action_component_tick_suppressed =
+        self:suppress_mounted_ai_action_component_tick(
+            "boarding_confirmation"
+        )
+    if not ai_action_component_tick_suppressed then
+        self.logger:emit("WARN", "helicopter_zoe_ai_action_tick_active", {
+            gameplay_continues = true,
+            mount_serial = session.serial,
+        })
+    end
+    local partner_component_tick_suppressed =
+        self:suppress_mounted_partner_component_tick()
+    if not partner_component_tick_suppressed then
+        self.logger:emit("WARN", "helicopter_partner_component_tick_active", {
+            gameplay_continues = true,
+            mount_serial = session.serial,
+        })
+    end
+    -- Native Ride ownership is the sole boarding authority. Shooter, weapon,
+    -- player-input isolation and SP can settle later during combat; acquire
+    -- those leases separately without ever converting readiness failure into
+    -- a GetOff request.
+    local combat_ready = self:try_prepare_mounted_combat_context(
+        now,
+        pending.marker
+    )
+    self:observe_mounted_control_ownership(
+        "boarding_confirmation",
+        true
+    )
+    local global_aim_speed_unrestricted =
+        self:apply_mounted_aim_speed_override()
+    local shooter_aim_speed_unrestricted =
+        session.shooter_aim_speed_ready == true
+    local aim_speed_unrestricted = global_aim_speed_unrestricted
+        and shooter_aim_speed_unrestricted
+    if not aim_speed_unrestricted then
+        self.logger:emit("WARN", "helicopter_mounted_aim_speed_unavailable", {
+            gameplay_continues = true,
+            global_rate = global_aim_speed_unrestricted,
+            shooter_multiplier = shooter_aim_speed_unrestricted,
+        })
+    end
+    -- Keep the stock toggle running for the full ride. This is what makes the
+    -- partner icon and F guide behave like every other riding Pal; the toggle
+    -- is released only by begin_return after an actual dismount request.
+    local machinegun_text = self:refresh_mounted_machinegun_text()
+    if not machinegun_text.ok then
+        self.logger:result(
+            "WARN",
+            "helicopter_machinegun_text_update_failed",
+            machinegun_text,
+            { gameplay_continues = true }
+        )
+    end
+    self:request_boarding_voice(session.serial)
+    local movement_type_value = "<unavailable>"
+    pcall(function()
+        movement_type_value = reflected_value_text(
+            pending.static_parameter.MovementType
+        )
+    end)
+    self.logger:emit("INFO", "helicopter_native_ride_confirmed", {
+        movement_type = movement_type_value,
+        controller_observed = pending.controller_observed,
+        camera_framing_applied = pending.camera_framing_applied,
+        aim_speed_unrestricted = aim_speed_unrestricted,
+        proxy_tick_enabled = true,
+        damage_mode = self.mounted_damage_mode,
+        damage_reaction_suppressed =
+            pending.damage_reaction_suppressed == true,
+        receive_damage_rate = pending.mounted_receive_damage_rate,
+        rider_observed = pending.rider_observed,
+        combat_ready = combat_ready,
+        native_ride_preserved = true,
+        zoe_mesh_tick_suspended = zoe_mesh_tick_suspended,
+        ai_action_component_tick_suppressed =
+            ai_action_component_tick_suppressed,
+        ai_action_component_tick_initially_suppressed =
+            ai_action_component_tick_initially_suppressed,
+        partner_component_tick_suppressed =
+            partner_component_tick_suppressed,
+    })
+    return true
+end
+
+function HelicopterService:restore_passengers(reason)
+    if self.state ~= HelicopterService.STATES.DISMOUNTING then
+        local now = self:clock_now()
+        self:set_bp_state(
+            HelicopterService.STATES.DISMOUNTING,
+            reason or "passengers_restoring"
+        )
+        self.dismount_reason = reason or "passengers_restoring"
+        self.dismount_attempts = 0
+        self.dismount_contained = false
+        self.dismount_deadline = now
+            + CONFIG.dismount_retry_timeout_seconds
+        self.next_dismount_retry_at = 0.0
+        -- Stop any mounted fire before the native ownership transition. The
+        -- shoot-disable flag is restored only when it still equals this mod's
+        -- last successful write after GetOff.
+        self:quiesce_zoe_shooter()
+        self.native_ride_lost_since = nil
+    end
+    self:clear_pending_machinegun_shots("dismount_started")
+    -- Remove only the unique mounted reaction keys before stock GetOff needs
+    -- the ordinary character movement/down behavior again.
+    self:restore_mounted_damage_reaction_lease(
+        reason or "passengers_restored"
+    )
+    -- The stock GetOff path expects a live Zoe pose. Restore the exact
+    -- pre-mount component Tick state before transferring native ownership.
+    self:restore_mounted_ai_action_component_tick(
+        reason or "passengers_restored"
+    )
+    self:restore_mounted_zoe_mesh_tick(reason or "passengers_restored")
+    self:restore_mounted_partner_component_tick(
+        reason or "passengers_restored"
+    )
+    self.dismount_attempts = self.dismount_attempts + 1
+    if not self:native_get_off(reason or "passengers_restored") then
+        self.root.helicopter.dismount_retries =
+            self.root.helicopter.dismount_retries + 1
+        self.next_dismount_retry_at = self:clock_now()
+            + CONFIG.dismount_retry_seconds
+        return false
+    end
+
+    local player_visual_snapshot = self.player_visual_snapshot
+    local zoe_visual_snapshot = self.zoe_visual_snapshot
+    if type(player_visual_snapshot) ~= "table"
+        and self.player_visual_owned
+    then
+        player_visual_snapshot = self:visible_character_snapshot(self.player)
+    end
+    if type(zoe_visual_snapshot) ~= "table" and self.zoe_visual_owned then
+        zoe_visual_snapshot = self:visible_character_snapshot(self.zoe)
+    end
+    self.player_visual_snapshot = nil
+    self.zoe_visual_snapshot = nil
+    local mounted_session = self.mounted_session
+    if type(mounted_session) == "table"
+        and type(mounted_session.shooter_state_lease) == "table"
+    then
+        local restored = mounted_session.shooter_state_lease:restore(
+            reason or "passengers_restored"
+        )
+        if not restored.ok then
+            self.logger:result(
+                "WARN",
+                "helicopter_shooter_state_restore_failed",
+                restored
+            )
+        end
+        mounted_session.shooter_state_lease = nil
+    end
+    self:restore_mounted_sp_session(mounted_session)
+    self:restore_mounted_shooter_aim_speed_override(
+        reason or "passengers_restored"
+    )
+    self:restore_mounted_aim_speed_override(reason or "passengers_restored")
+    -- Exact shooter/weapon references remain live until native GetOff has
+    -- completed; only now may the mounted combat context be discarded.
+    self:clear_mounted_combat_context()
+    self:restore_mounted_camera_framing()
+    self:restore_zoe_camera_collision()
+    self.boarding_destination = nil
+    self:restore_expected_character_visual(player_visual_snapshot)
+    -- GetOff may enqueue a vanilla visibility update after returning. Reapply
+    -- the exact pre-Ride flags once after that callback has unwound, then
+    -- explicitly unhide the ordinary visible-player case. Pal's GetOff path
+    -- can otherwise leave a stale hidden actor or child mesh flag behind.
+    local player_visual_scheduled =
+        self:schedule_player_visual_restore(player_visual_snapshot)
+    if not player_visual_scheduled.ok then
+        self.visual_restore_blocked = true
+    end
+    self:destroy_session_ride_marker()
+    self:detach(self.controller_actor)
+    if self:is_valid(self.helicopter_visual) then
+        pcall(function()
+            self.helicopter_visual:SetComponentTickEnabled(true)
+        end)
+    end
+    if self:is_valid(self.controller_actor) then
+        pcall(function()
+            self.controller_actor:SetActorTickEnabled(true)
+        end)
+    end
+    if self:is_valid(self.zoe) then
+        self:restore_zoe_flight()
+        if type(self.zoe_state_snapshot) == "table" then
+            -- Preserve GetOffFromPal's authoritative collision result. The
+            -- snapshot restores only non-visual state and never relocates Zoe.
+            self:restore_zoe_state(true)
+        end
+        self:restore_native_zoe_dismount_collision()
+        if type(zoe_visual_snapshot) == "table" then
+            self:restore_expected_character_visual(zoe_visual_snapshot)
+            -- Native GetOff can enqueue one later render-state callback. This
+            -- delayed pass is visibility-only: it never writes location,
+            -- movement mode, active ownership or collision.
+            local zoe_visual_scheduled =
+                self:schedule_zoe_visual_restore(zoe_visual_snapshot)
+            if not zoe_visual_scheduled.ok then
+                self.visual_restore_blocked = true
+            end
+        else
+            self:character_hidden(self.zoe, false, false)
+        end
+    else
+        self.zoe_state_snapshot = nil
+    end
+    -- Keep Zoe's trigger disabled until the native rider has fully detached
+    -- and her ordinary movement/visibility state has been restored. Releasing
+    -- it before GetOff can let an AI-owned trigger resume during dismount.
+    self:restore_zoe_shooter()
+    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+    if self:is_valid(parameter) then
+        if self.zoe_receive_damage_rate_snapshot ~= nil then
+            pcall(function()
+                parameter.AdditionalEnemyReceiveDamageRate =
+                    self.zoe_receive_damage_rate_snapshot
+            end)
+        end
+    end
+    self.zoe_receive_damage_rate_snapshot = nil
+    self.mounted_damage_mode = nil
+    self.player_visual_owned = false
+    self.zoe_visual_owned = false
+    self.player_attached = false
+    self.zoe_attached = false
+    self.passengers_hidden_at = nil
+    self.view_snapshot = nil
+    self.pending_boarding = nil
+    self.native_ride_lost_since = nil
+    if self.dismount_next_state == HelicopterService.STATES.RETURNING then
+        self:grant_post_dismount_reboard_lease(mounted_session)
+    end
+    self.mounted_session = nil
+    self.root.helicopter.dismount_count =
+        self.root.helicopter.dismount_count + 1
+    self.root.helicopter.last_reason = reason or "passengers_restored"
+    return true
+end
+
+function HelicopterService:start_return_motion(reason)
+    if self:is_valid(self.controller_actor) then
+        if not self:detach(self.controller_actor) then
+            local actor = self.controller_actor
+            self:quiesce_proxy_actor(actor)
+            self:finish_session(reason or "return_proxy_detach_failed")
+            return Result.err(
+                "return_proxy_detach_failed",
+                "the helicopter proxy remained attached after GetOff",
+                "helicopter_return"
+            )
+        end
+        self.return_started_at = self:clock_now()
+        local configured = pcall(function()
+            self.controller_actor.TargetActor = nil
+            self.controller_actor.MotionSourceActor = nil
+            self.controller_actor.FlightMode = FLIGHT_MODE.RETURN
+            self.controller_actor.ReturnSpeed = CONFIG.vertical_speed
+            self.controller_actor.bArrived = false
+            self.controller_actor.bFailed = false
+            self.controller_actor:SetActorEnableCollision(false)
+            self.controller_actor:SetActorTickEnabled(true)
+        end)
+        if not configured then
+            local actor = self.controller_actor
+            self:quiesce_proxy_actor(actor)
+            self:finish_session(reason or "return_proxy_setup_failed")
+            return Result.err(
+                "return_proxy_setup_failed",
+                "the detached helicopter proxy could not enter return mode",
+                "helicopter_return"
+            )
+        end
+        self:set_bp_state(
+            HelicopterService.STATES.RETURNING,
+            reason or "return"
+        )
+    else
+        self:finish_session(reason or "return_without_controller")
+    end
+    return Result.ok(true, "helicopter_return_started", "helicopter_return")
+end
+
+function HelicopterService:continue_after_dismount()
+    local next_state = self.dismount_next_state
+    local reason = self.dismount_reason or "dismount_completed"
+    self.dismount_next_state = nil
+    self.dismount_reason = nil
+    self.dismount_attempts = 0
+    self.dismount_contained = false
+    self.dismount_deadline = 0.0
+    self.next_dismount_retry_at = 0.0
+    if next_state == HelicopterService.STATES.RETURNING then
+        return self:start_return_motion(reason)
+    end
+    if next_state == HelicopterService.STATES.DESTROYED then
+        self:start_destroyed_visual(reason)
+        return Result.ok(true, "helicopter_destroy_started", "helicopter_destroy")
+    end
+    self:finish_session(reason)
+    return Result.ok(true, "helicopter_dismount_completed", "helicopter_dismount")
+end
+
+function HelicopterService:contain_unconfirmed_dismount(reason)
+    if self.dismount_contained == true then
+        return true
+    end
+    self.dismount_contained = true
+    self.root.helicopter.dismount_containments =
+        (self.root.helicopter.dismount_containments or 0) + 1
+    self:restore_mounted_ai_action_component_tick(
+        reason or "dismount_unconfirmed"
+    )
+    self:restore_mounted_zoe_mesh_tick(
+        reason or "dismount_unconfirmed"
+    )
+    self:restore_mounted_partner_component_tick(
+        reason or "dismount_unconfirmed"
+    )
+
+    -- The native ownership objects and ride marker remain retained for
+    -- diagnostics and a later teardown attempt. Only user-facing state owned
+    -- by this mod is released so a failed confirmation cannot leave an
+    -- invisible player or an active visual proxy indefinitely.
+    self:clear_pending_machinegun_shots("dismount_unconfirmed")
+    local mounted_session = self.mounted_session
+    if type(mounted_session) == "table"
+        and type(mounted_session.shooter_state_lease) == "table"
+    then
+        pcall(function()
+            mounted_session.shooter_state_lease:restore(
+                reason or "dismount_unconfirmed"
+            )
+        end)
+        mounted_session.shooter_state_lease = nil
+    end
+    self:restore_mounted_sp_session(mounted_session)
+    self:restore_mounted_shooter_aim_speed_override(
+        reason or "dismount_unconfirmed"
+    )
+    self:restore_mounted_aim_speed_override(
+        reason or "dismount_unconfirmed"
+    )
+    self:clear_mounted_combat_context()
+    self:restore_mounted_camera_framing()
+    self:restore_zoe_camera_collision()
+
+    local player_visual_snapshot = self.player_visual_snapshot
+    if type(player_visual_snapshot) ~= "table" and self.player_visual_owned then
+        player_visual_snapshot = self:visible_character_snapshot(self.player)
+    end
+    if type(player_visual_snapshot) == "table" then
+        self:restore_expected_character_visual(player_visual_snapshot)
+        local scheduled = self:schedule_player_visual_restore(
+            player_visual_snapshot
+        )
+        if not scheduled.ok then
+            self.visual_restore_blocked = true
+        end
+    elseif self:is_valid(self.player) then
+        self:character_hidden(self.player, false, false)
+    end
+
+    local zoe_visual_snapshot = self.zoe_visual_snapshot
+    if type(zoe_visual_snapshot) ~= "table" and self.zoe_visual_owned then
+        zoe_visual_snapshot = self:visible_character_snapshot(self.zoe)
+    end
+    if self:is_valid(self.zoe) then
+        self:restore_zoe_flight()
+        if type(self.zoe_state_snapshot) == "table" then
+            self:restore_zoe_state(true)
+        end
+        self:restore_native_zoe_dismount_collision()
+        if type(zoe_visual_snapshot) == "table" then
+            self:restore_expected_character_visual(zoe_visual_snapshot)
+            local scheduled = self:schedule_zoe_visual_restore(
+                zoe_visual_snapshot
+            )
+            if not scheduled.ok then
+                self.visual_restore_blocked = true
+            end
+        else
+            self:character_hidden(self.zoe, false, false)
+        end
+    end
+    if self:clear_native_ride_target_override() then
+        self:restore_zoe_shooter()
+    else
+        -- The bounded dismount timeout deliberately leaves Zoe unable to fire
+        -- rather than re-enable a weapon that still owns the mounted aim point.
+        self.logger:emit(
+            "ERROR",
+            "helicopter_ride_target_override_cleanup_contained",
+            { reason = reason or "dismount_unconfirmed" }
+        )
+    end
+
+    self.player_attached = false
+    self.zoe_attached = false
+    self.view_snapshot = nil
+    local proxy = self.controller_actor
+    self:begin_proxy_cleanup(proxy, reason or "dismount_unconfirmed")
+    self.logger:emit("ERROR", "helicopter_dismount_contained", {
+        attempts = self.dismount_attempts,
+        reason = reason or "dismount_unconfirmed",
+    })
+    return true
+end
+
+function HelicopterService:update_dismount(now)
+    if self.state ~= HelicopterService.STATES.DISMOUNTING then
+        return false
+    end
+    local deadline_reached = (self.dismount_deadline or 0.0) > 0.0
+        and now >= self.dismount_deadline
+    if self.dismount_attempts >= CONFIG.dismount_retry_limit
+        or deadline_reached
+    then
+        if self.dismount_blocked ~= true then
+            self.dismount_blocked = true
+            self.root.helicopter.dismount_failures =
+                self.root.helicopter.dismount_failures + 1
+            self.logger:emit("ERROR", "helicopter_dismount_blocked", {
+                attempts = self.dismount_attempts,
+                deadline_reached = deadline_reached,
+                reason = self.dismount_reason or "unspecified",
+            })
+            self:contain_unconfirmed_dismount(
+                self.dismount_reason or "dismount_unconfirmed"
+            )
+        end
+        return false
+    end
+    if now < (self.next_dismount_retry_at or 0.0) then
+        return false
+    end
+    if self:restore_passengers(self.dismount_reason) then
+        self.dismount_blocked = false
+        self:continue_after_dismount()
+        return true
+    end
+    return false
+end
+
+function HelicopterService:begin_return(reason)
+    if self.state == HelicopterService.STATES.ABSENT then
+        return Result.ok(false, "already_absent", "helicopter_return")
+    end
+    if self.state == HelicopterService.STATES.RETURNING then
+        return Result.ok(false, "return_already_started", "helicopter_return")
+    end
+    self:set_partner_toggle_ui_state(false, reason or "return")
+    if self.state == HelicopterService.STATES.MOUNTED
+        or self.state == HelicopterService.STATES.BOARDING
+        or self.state == HelicopterService.STATES.DISMOUNTING
+    then
+        self.dismount_next_state = HelicopterService.STATES.RETURNING
+        self.dismount_reason = reason or "return"
+        if self:restore_passengers(reason) then
+            return self:continue_after_dismount()
+        end
+        return Result.ok(
+            false,
+            "helicopter_dismount_pending",
+            "helicopter_return"
+        )
+    end
+    return self:start_return_motion(reason)
+end
+
+function HelicopterService:start_destroyed_visual(reason)
+    self:set_bp_state(
+        HelicopterService.STATES.DESTROYED,
+        reason or "zoe_hp_zero"
+    )
+    pcall(function()
+        self.controller_actor:SetActorHiddenInGame(true)
+        self.controller_actor:SetActorEnableCollision(false)
+    end)
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    local scheduled = self.actions:schedule(
+        DESTROY_FINISH_KEY,
+        CONFIG.destroyed_visual_ms,
+        token,
+        function()
+            self:finish_session("zoe_hp_zero")
+            return Result.ok(true, "destroyed_visual_complete", "helicopter_destroy")
+        end
+    )
+    if not scheduled.ok then
+        self:finish_session("zoe_hp_zero_schedule_failed")
+    end
+end
+
+function HelicopterService:on_zoe_zero_hp()
+    if self.state ~= HelicopterService.STATES.MOUNTED then
+        return
+    end
+    self.root.helicopter.zoe_zero_events =
+        self.root.helicopter.zoe_zero_events + 1
+    self:set_partner_toggle_ui_state(false, "zoe_hp_zero")
+    self.dismount_next_state = HelicopterService.STATES.DESTROYED
+    self.dismount_reason = "zoe_hp_zero"
+    if self:restore_passengers("zoe_hp_zero") then
+        self:continue_after_dismount()
+    end
+end
+
+function HelicopterService:finish_session(reason)
+    self.actions:cancel(DESTROY_FINISH_KEY, reason or "session_finish")
+    self:set_partner_toggle_ui_state(false, reason or "session_finish")
+    self:restore_mounted_ai_action_component_tick(reason or "session_finish")
+    self:restore_mounted_zoe_mesh_tick(reason or "session_finish")
+    self:restore_mounted_partner_component_tick(reason or "session_finish")
+    -- Every mounted path must restore Zoe's transient movement/damage state
+    -- before cached component references are cleared.
+    if self.zoe_movement_snapshot ~= nil
+        or self.zoe_receive_damage_rate_snapshot ~= nil
+        or self.ride_aim_speed_rate_snapshot ~= nil
+        or self.zoe_state_snapshot ~= nil
+        or self.player_visual_snapshot ~= nil
+        or self.zoe_visual_snapshot ~= nil
+        or self.mounted_session ~= nil
+        or self.ride_target_override_lease ~= nil
+        or self.mounted_damage_reaction_lease ~= nil
+    then
+        self.dismount_next_state = HelicopterService.STATES.ABSENT
+        self.dismount_reason = reason or "session_finish"
+        if not self:restore_passengers(reason or "session_finish") then
+            return false
+        end
+    end
+    self:restore_mounted_shooter_aim_speed_override(
+        reason or "session_finish"
+    )
+    self:restore_mounted_aim_speed_override(reason or "session_finish")
+    self:restore_mounted_camera_framing()
+    self:clear_mounted_combat_context()
+    self:restore_zoe_camera_collision()
+    self:restore_zoe_shooter()
+    self:destroy_session_ride_marker()
+    local actor = self.controller_actor
+    local session_token = self.session_token
+    -- Stop the Wwise loop while the attachment actor is still valid. This
+    -- single teardown path also covers map changes and exceptional cleanup.
+    self:stop_propeller_sound(reason or "session_finish")
+    -- Quiesce and destroy the exact session proxy while its wrapper is still
+    -- live. A pure one-tick fence separates the next spawn; no global lookup
+    -- may rediscover the pending-kill wrapper after K2_DestroyActor.
+    if actor ~= nil or session_token ~= nil then
+        self:begin_proxy_cleanup(
+            actor,
+            reason or "session_finish",
+            session_token
+        )
+    end
+    local reboard_lease = self.post_dismount_reboard_lease
+    if type(reboard_lease) == "table"
+        and reboard_lease.session_token ~= nil
+        and tostring(reboard_lease.session_token) == tostring(session_token)
+    then
+        self:clear_post_dismount_reboard_lease("bound_session_finished")
+    end
+    self.helicopter_actor = nil
+    self.controller_actor = nil
+    self.session_token = nil
+    self.clearance_repositioned = false
+    self.movement = nil
+    self.helicopter_visual = nil
+    self.boarding_destination = nil
+    self.last_distance = nil
+    self.last_tick_clock = nil
+    self.next_context_check_at = 0.0
+    self.next_health_check_at = 0.0
+    self.next_ride_target_observe_at = 0.0
+    self.next_mounted_combat_context_refresh_at = 0.0
+    self.next_mounted_player_shoot_guard_at = 0.0
+    self.next_mounted_ai_action_context_check_at = 0.0
+    self.next_mounted_control_observe_at = 0.0
+    self.boarding_weapon_wait_signature = nil
+    self.boarding_weapon_recovery_candidate_address = nil
+    self.next_boarding_weapon_recovery_at = 0.0
+    self.mounted_control_signature = nil
+    self.context_actor_generation = nil
+    self.last_progress_at = nil
+    self.approach_started_at = nil
+    self.return_started_at = nil
+    self.player_parameter = nil
+    self.zoe_parameter = nil
+    self.rider_component = nil
+    self.ride_marker = nil
+    self.ride_marker_created = false
+    self.static_parameter = nil
+    self.zoe_movement_snapshot = nil
+    self.ride_aim_speed_rate_snapshot = nil
+    self.mounted_shooter_aim_speed_snapshots = {}
+    self.zoe_state_snapshot = nil
+    self.player_visual_snapshot = nil
+    self.zoe_visual_snapshot = nil
+    self.mounted_zoe_mesh_tick_snapshot = nil
+    self.mounted_partner_component_tick_snapshot = nil
+    self.mounted_ai_action_component_tick_snapshot = nil
+    self.mounted_damage_reaction_lease = nil
+    self.root.helicopter.ai_action_component_tick_isolated = false
+    self.root.helicopter.partner_component_tick_isolated = false
+    self.player_visual_owned = false
+    self.zoe_visual_owned = false
+    self.mounted_camera_booms = {}
+    self.mounted_camera_framing_active = false
+    self.zoe_receive_damage_rate_snapshot = nil
+    self.mounted_damage_mode = nil
+    self.view_snapshot = nil
+    self.pending_boarding = nil
+    self.mounted_session = nil
+    self.ride_target_override_lease = nil
+    self.native_ride_lost_since = nil
+    self.dismount_next_state = nil
+    self.dismount_reason = nil
+    self.dismount_attempts = 0
+    self.dismount_blocked = false
+    self.dismount_contained = false
+    self.dismount_deadline = 0.0
+    self.next_dismount_retry_at = 0.0
+    self.root.helicopter.controller_address = nil
+    self.root.helicopter.helicopter_address = nil
+    self.root.helicopter.proxy_address = nil
+    if type(self.resummon_request) == "table" then
+        self.resummon_request.eligible_tick = math.max(
+            tonumber(self.resummon_request.eligible_tick) or 0,
+            (self.tick_serial or 0) + 1
+        )
+    end
+    self:set_bp_state(
+        HelicopterService.STATES.ABSENT,
+        reason or "session_finished"
+    )
+    return true
+end
+
+function HelicopterService:force_teardown(reason)
+    if self.state == HelicopterService.STATES.MOUNTED
+        or self.state == HelicopterService.STATES.BOARDING
+        or self.state == HelicopterService.STATES.DISMOUNTING
+        or self.mounted_session ~= nil
+    then
+        self.dismount_next_state = HelicopterService.STATES.ABSENT
+        self.dismount_reason = reason or "forced_teardown"
+        if not self:restore_passengers(reason or "forced_teardown") then
+            return false
+        end
+    end
+    self.root.helicopter.teardown_count =
+        self.root.helicopter.teardown_count + 1
+    return self:finish_session(reason or "forced_teardown")
+end
+
+function HelicopterService:update_approach(now)
+    if not self:is_valid(self.controller_actor) then
+        self:force_teardown("approach_context_lost")
+        self:reset_partner_ready("approach_context_lost")
+        return
+    end
+    if now - (self.approach_started_at or now) >= CONFIG.approach_timeout then
+        self:force_teardown("approach_timeout")
+        self:reset_partner_ready("approach_timeout")
+        return
+    end
+
+    local flags_ok, arrived, failed = pcall(function()
+        return unwrap(self.controller_actor.bArrived),
+            unwrap(self.controller_actor.bFailed)
+    end)
+    if not flags_ok then
+        self:force_teardown("approach_state_unreadable")
+        self:reset_partner_ready("approach_state_unreadable")
+        return
+    end
+    if failed == true then
+        self:force_teardown("proxy_approach_failed")
+        self:reset_partner_ready("proxy_approach_failed")
+        return
+    end
+    if arrived ~= true then
+        return
+    end
+
+    local base = self:boarding_location()
+    local current = self:get_location(self.controller_actor)
+    if base == nil or current == nil then
+        self:force_teardown("approach_context_lost")
+        self:reset_partner_ready("approach_context_lost")
+        return
+    end
+    local destination = nil
+    if self.clearance_repositioned then
+        -- Once the selected candidate has been reached, validate that exact
+        -- moving-player-relative location. Re-running the candidate search
+        -- from its first entry here could send the same proxy back to the
+        -- formerly blocked overhead point.
+        if self:clearance_available(current) then
+            destination = current
+        else
+            destination = self:resolve_boarding_location(base)
+        end
+    else
+        destination = self:resolve_boarding_location(base)
+    end
+    if destination == nil then
+        self.root.helicopter.clearance_rejections =
+            self.root.helicopter.clearance_rejections + 1
+        self:finish_session("boarding_clearance_unavailable")
+        self:reset_partner_ready("boarding_clearance_unavailable")
+        return
+    end
+
+    if distance(current, destination) > CONFIG.arrival_distance then
+        local rebound = pcall(function()
+            self.controller_actor.ApproachOffset = subtract(destination, base)
+            self.controller_actor.bArrived = false
+            self.controller_actor.bFailed = false
+            self.controller_actor.FlightMode = FLIGHT_MODE.APPROACH
+            self.controller_actor:SetActorEnableCollision(false)
+            self.controller_actor:SetActorTickEnabled(true)
+        end)
+        if not rebound then
+            self:finish_session("clearance_reapproach_bind_failed")
+            self:reset_partner_ready("clearance_reapproach_bind_failed")
+            return
+        end
+        self.boarding_destination = destination
+        self.clearance_repositioned = true
+        self.logger:emit("INFO", "helicopter_clearance_reapproach_started", {
+            distance = math.floor(distance(current, destination) + 0.5),
+        })
+        return
+    end
+
+    local machinegun_ready, weapon_reason, weapon_evidence =
+        self:boarding_machinegun_ready(now)
+    if not machinegun_ready then
+        self.root.helicopter.boarding_weapon_waits =
+            self.root.helicopter.boarding_weapon_waits + 1
+        local identity = type(weapon_evidence) == "table"
+            and weapon_evidence.identity or nil
+        local weapon = type(weapon_evidence) == "table"
+            and weapon_evidence.weapon or nil
+        local signature = table.concat({
+            tostring(weapon_reason or "unknown"),
+            tostring(self:address(weapon) or "none"),
+            tostring(type(identity) == "table"
+                and identity.status or "unavailable"),
+        }, ":")
+        if signature ~= self.boarding_weapon_wait_signature then
+            self.boarding_weapon_wait_signature = signature
+            self.logger:emit("INFO",
+                "helicopter_boarding_waiting_for_machinegun", {
+                    reason = weapon_reason or "unknown",
+                    weapon_address = self:address(weapon) or "unavailable",
+                    weapon_identity = type(identity) == "table"
+                        and identity.identity or "unavailable",
+                    weapon_status = type(identity) == "table"
+                        and identity.status or "unavailable",
+                })
+        end
+        return
+    end
+    if self.boarding_weapon_wait_signature ~= nil then
+        self.logger:emit("INFO", "helicopter_boarding_machinegun_ready", {
+            previous_wait = self.boarding_weapon_wait_signature,
+        })
+        self.boarding_weapon_wait_signature = nil
+    end
+
+    pcall(function()
+        self.controller_actor:SetActorEnableCollision(false)
+    end)
+    self:set_bp_state(
+        HelicopterService.STATES.BOARDING,
+        self.clearance_repositioned
+            and "clearance_reapproach_complete" or "arrival_threshold"
+    )
+    if not self:seat_passengers() then
+        self.root.helicopter.blocked_rejections =
+            self.root.helicopter.blocked_rejections + 1
+        self:finish_session("automatic_boarding_failed")
+        self:reset_partner_ready("automatic_boarding_failed")
+    end
+end
+
+function HelicopterService:update_return(now)
+    if now - (self.return_started_at or now) >= CONFIG.return_seconds then
+        self:finish_session("return_complete")
+    end
+end
+
+function HelicopterService:tick()
+    if not self.active then
+        return TICK_INACTIVE_RESULT
+    end
+    self.tick_serial = (self.tick_serial or 0) + 1
+    local now = self:clock_now()
+    local sampled_state = self.state
+    local ride_active = nil
+    if sampled_state == HelicopterService.STATES.BOARDING
+        or sampled_state == HelicopterService.STATES.MOUNTED
+    then
+        -- Rider/marker reflection is one of the mounted hot-path calls. Sample
+        -- it once and reuse the answer across context, input and lifecycle work.
+        ride_active = self:is_native_ride_active()
+    end
+    if self.proxy_cleanup_pending == true then
+        self:update_proxy_cleanup(now)
+    end
+    local context = self.root.observation_context
+    if type(context) == "table" and self:is_valid(context.zoe_actor) then
+        local deployed = self:is_zoe_available_for_session(ride_active)
+        local context_due = now >= (self.next_context_check_at or 0.0)
+            or self.context_actor_generation ~= self.root.actor_generation
+            or not self:is_valid(self.partner_component)
+            or self.partner_component_deployment_active ~= deployed
+        if context_due then
+            self:ensure_partner_component(context)
+            self.next_context_check_at = now + CONFIG.context_check_seconds
+        end
+        if not deployed then
+            if self.state == HelicopterService.STATES.MOUNTED then
+                -- The mounted branch below owns the bounded Ride-loss check.
+            elseif self.state == HelicopterService.STATES.BOARDING
+                and ride_active == true
+            then
+                -- Native Ride may temporarily clear the holder's deployed
+                -- flag before the next-tick boarding confirmation.
+            elseif self.state == HelicopterService.STATES.DISMOUNTING then
+                -- GetOff is allowed to clear the holder while restoration is
+                -- still being confirmed.
+            elseif self.state == HelicopterService.STATES.RETURNING then
+                -- GetOff legitimately clears the holder's active slot while
+                -- the detached proxy completes its timed return animation.
+            elseif self.state ~= HelicopterService.STATES.ABSENT then
+                self:force_teardown("zoe_recalled")
+            else
+                self.root.helicopter.partner_skill_ready = false
+            end
+        end
+    elseif self.state == HelicopterService.STATES.RETURNING
+        and self:is_valid(self.controller_actor)
+    then
+        -- The Zoe observation can disappear immediately after native GetOff;
+        -- retain only the proxy until update_return reaches its 2.5 s limit.
+    elseif self.state == HelicopterService.STATES.MOUNTED
+        and self.context_actor_generation == self.root.actor_generation
+    then
+        -- The mounted branch below owns the bounded Ride-loss check.
+    elseif ride_active == true
+        and self.context_actor_generation == self.root.actor_generation
+    then
+        self.root.helicopter.partner_skill_ready =
+            self.partner_component_verified == true
+    elseif self.state ~= HelicopterService.STATES.ABSENT then
+        self:force_teardown("zoe_recalled_or_world_lost")
+        self:destroy_session_partner_component()
+    else
+        self:destroy_session_partner_component()
+    end
+    self:update_partner_hold_adapter(ride_active)
+    if self.state == HelicopterService.STATES.APPROACHING then
+        self:update_approach(now)
+    elseif self.state == HelicopterService.STATES.BOARDING then
+        self:confirm_boarding(now)
+    elseif self.state == HelicopterService.STATES.MOUNTED then
+        if not self:is_valid(self.player)
+            or not self:is_valid(self.zoe)
+            or not self:is_valid(self.controller_actor)
+            or not self:is_valid(self.helicopter_actor)
+        then
+            self:force_teardown("mounted_object_lost")
+        elseif ride_active ~= true then
+            if self:native_ride_loss_confirmed(now, false) then
+                self:force_teardown("native_ride_lost")
+            end
+        else
+            self.native_ride_lost_since = nil
+            if now >= (self.next_ride_target_observe_at or 0.0) then
+                -- Normal GetOff refreshes this lease synchronously. This
+                -- low-frequency watchdog only covers an external Ride loss.
+                self:observe_native_ride_target_override(nil, true)
+                self.next_ride_target_observe_at = now
+                    + CONFIG.ride_target_observe_seconds
+            end
+
+            -- Keep the exact cached ActionsComp disabled on every service
+            -- Tick. The more expensive controller/component identity lookup
+            -- runs only at 2 Hz so a replaced controller is also leased.
+            self:enforce_mounted_ai_action_component_tick(
+                "mounted_fast_guard"
+            )
+            if now >= (
+                self.next_mounted_ai_action_context_check_at or 0.0
+            ) then
+                self.next_mounted_ai_action_context_check_at = now
+                    + CONFIG.mounted_ai_action_context_check_seconds
+                self:suppress_mounted_ai_action_component_tick(
+                    "mounted_identity_guard"
+                )
+            end
+            if now >= (self.next_mounted_control_observe_at or 0.0) then
+                self.next_mounted_control_observe_at = now
+                    + CONFIG.mounted_control_observe_seconds
+                self:observe_mounted_control_ownership(
+                    "mounted_watchdog",
+                    false
+                )
+            end
+
+            -- Player input and Zoe's mounted weapon are separate renewable
+            -- leases. Both checks are limited to cached actors/components at
+            -- 2 Hz and never invoke the full party observer scan.
+            local session = self.mounted_session
+            local combat_context_due = type(session) == "table"
+                and now >= (
+                    self.next_mounted_combat_context_refresh_at or 0.0
+                )
+            if combat_context_due then
+                self:try_prepare_mounted_combat_context(now)
+            elseif now >= (
+                self.next_mounted_player_shoot_guard_at or 0.0
+            ) then
+                self.next_mounted_player_shoot_guard_at = now
+                    + CONFIG.mounted_player_shoot_guard_seconds
+                self:refresh_mounted_player_shoot_blocks(
+                    "mounted_input_guard"
+                )
+            end
+            local alive = true
+            if now >= (self.next_health_check_at or 0.0) then
+                self.next_health_check_at = now + CONFIG.health_check_seconds
+                local player_parameter = self:cached_parameter(
+                    self.player,
+                    "player_parameter"
+                )
+                local player_hp = self:read_hp_raw(player_parameter)
+                local zoe_parameter = self:cached_parameter(
+                    self.zoe,
+                    "zoe_parameter"
+                )
+                -- Read-only liveness check. Incoming damage is reduced once by
+                -- either the native bridge or the reflected fallback selected
+                -- at mount time; this loop never grants HP or immortality.
+                local zoe_hp = self:read_hp_raw(zoe_parameter)
+                if type(player_hp) == "number" and player_hp <= 0 then
+                    alive = false
+                    self:force_teardown("player_dead")
+                elseif type(zoe_hp) == "number" and zoe_hp <= 0 then
+                    alive = false
+                    self:on_zoe_zero_hp()
+                end
+            end
+            if alive and #self.pending_machinegun_shots > 0 then
+                -- The camera ray is needed only for an actual bonus-rocket
+                -- trial. One fresh sample owns the whole queued batch.
+                self.view_snapshot = nil
+                self:process_pending_machinegun_shots()
+                self.view_snapshot = nil
+            end
+        end
+    elseif self.state == HelicopterService.STATES.DISMOUNTING then
+        self:update_dismount(now)
+    elseif self.state == HelicopterService.STATES.RETURNING then
+        self:update_return(now)
+    end
+    if type(self.resummon_request) == "table" then
+        local resummon = self:try_dispatch_resummon()
+        if not resummon.ok then
+            self.logger:result(
+                "WARN",
+                "helicopter_resummon_failed",
+                resummon
+            )
+        end
+    end
+    if self.tick_driver == "legacy_one_shot" then
+        return self:schedule_tick(CONFIG.tick_ms)
+    end
+    return TICK_COMPLETE_RESULT
+end
+
+function HelicopterService:schedule_tick(delay_ms)
+    if not self.active or self.root.map_loading == true then
+        return Result.ok(false, "tick_not_scheduled", "helicopter_schedule")
+    end
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    return self.actions:schedule_unique(
+        TICK_KEY,
+        delay_ms,
+        token,
+        function()
+            return self:tick()
+        end
+    )
+end
+
+function HelicopterService:schedule_tick_driver()
+    if not self.active or self.root.map_loading == true then
+        return Result.ok(false, "tick_not_scheduled", "helicopter_schedule")
+    end
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    local loop = self.actions:schedule_loop(
+        TICK_KEY,
+        CONFIG.tick_ms,
+        token,
+        function()
+            return self:tick()
+        end
+    )
+    if loop.ok then
+        self.tick_driver = "native_loop"
+        self.root.helicopter.tick_driver = self.tick_driver
+        self.root.helicopter.tick_loop_registrations =
+            self.root.helicopter.tick_loop_registrations + 1
+        return loop
+    end
+
+    self.tick_driver = "legacy_one_shot"
+    self.root.helicopter.tick_driver = self.tick_driver
+    self.root.helicopter.tick_driver_fallbacks =
+        self.root.helicopter.tick_driver_fallbacks + 1
+    self.logger:emit("WARN", "helicopter_tick_loop_fallback", {
+        code = loop.code or "unknown",
+        delay_ms = CONFIG.tick_ms,
+    })
+    return self:schedule_tick(CONFIG.tick_ms)
+end
+
+function HelicopterService:observe(context)
+    if not self.active then
+        return Result.ok(false, "service_inactive", "helicopter_observe")
+    end
+    if type(context) == "table" and self:is_valid(context.zoe_actor) then
+        local deployed = self:is_zoe_available_for_session()
+        local prepared = self:ensure_partner_component(context)
+        if self.state == HelicopterService.STATES.MOUNTED then
+            if self:native_ride_loss_confirmed(self:clock_now()) then
+                self:force_teardown("native_ride_lost")
+            end
+        elseif not deployed
+            and self.state ~= HelicopterService.STATES.ABSENT
+            and self.state ~= HelicopterService.STATES.RETURNING
+        then
+            self:force_teardown("zoe_not_deployed")
+        end
+        return prepared
+    end
+    if self.state == HelicopterService.STATES.RETURNING
+        and self:is_valid(self.controller_actor)
+    then
+        return Result.ok(
+            true,
+            "helicopter_return_in_progress",
+            "helicopter_observe"
+        )
+    end
+    if self.state == HelicopterService.STATES.MOUNTED
+        and self.context_actor_generation == self.root.actor_generation
+        and not self:native_ride_loss_confirmed(self:clock_now())
+    then
+        return Result.ok(
+            true,
+            "mounted_native_ride_pending_or_active",
+            "helicopter_observe"
+        )
+    end
+    if self:is_native_ride_active()
+        and self.context_actor_generation == self.root.actor_generation
+    then
+        return Result.ok(
+            true,
+            "mounted_native_ride_active",
+            "helicopter_observe"
+        )
+    end
+    if self.state ~= HelicopterService.STATES.ABSENT then
+        self:force_teardown("zoe_not_deployed")
+    end
+    self:destroy_session_partner_component()
+    return Result.ok(false, "zoe_not_deployed", "helicopter_observe")
+end
+
+function HelicopterService:start()
+    if self.active then
+        return Result.ok(false, "already_started", "helicopter_start")
+    end
+    self.active = true
+    -- Runtime acquisition refuses to publish a replacement root unless the
+    -- previous service teardown succeeds. Do not scan the global object array
+    -- here: it can still contain an old pending-kill proxy whose Lua wrapper
+    -- must never be dereferenced after K2_DestroyActor.
+    local callbacks = self:install_native_callbacks()
+    local hooks = self:install_hooks()
+    local shot_observer = self:bind_shot_observer()
+    -- One stable game-thread loop owns flight, cleanup and the guarded human
+    -- partner hold. The interaction hook only cancels conflicting F cycles.
+    local scheduled = self:schedule_tick_driver()
+    return Result.combine(
+        "helicopter_start",
+        { callbacks, hooks, shot_observer, scheduled }
+    )
+end
+
+function HelicopterService:clear(reason)
+    self.active = false
+    self.resummon_request = nil
+    self:clear_post_dismount_reboard_lease(reason or "helicopter_clear")
+    self:restore_mounted_ai_action_component_tick(reason or "helicopter_clear")
+    self:restore_mounted_zoe_mesh_tick(reason or "helicopter_clear")
+    self:restore_mounted_partner_component_tick(reason or "helicopter_clear")
+    local shot_observer = self:unbind_shot_observer()
+    self.actions:cancel(TICK_KEY, reason or "helicopter_clear")
+    self.tick_driver = "stopped"
+    self.root.helicopter.tick_driver = self.tick_driver
+    self.actions:cancel(DESTROY_FINISH_KEY, reason or "helicopter_clear")
+    local teardown_completed = self:force_teardown(
+        reason or "helicopter_clear"
+    )
+    if teardown_completed ~= true then
+        return Result.err(
+            "helicopter_dismount_unconfirmed",
+            "mounted references were retained for a later teardown retry",
+            "helicopter_clear",
+            { shot_observer = shot_observer }
+        )
+    end
+    if self.proxy_cleanup_pending == true
+        and self.proxy_cleanup_actor == nil
+    then
+        -- Teardown has already crossed the one-way destroy boundary. With no
+        -- callback or wrapper retained, the pure next-tick fence may be
+        -- released synchronously before this root is retired.
+        self:complete_proxy_cleanup()
+    elseif self.proxy_cleanup_pending == true then
+        self:update_proxy_cleanup(self:clock_now())
+    end
+    if self.proxy_cleanup_pending == true
+        or self.proxy_cleanup_blocked == true
+    then
+        return Result.err(
+            "helicopter_proxy_cleanup_unconfirmed",
+            "the retired helicopter proxy remains valid but is hidden and inert",
+            "helicopter_clear",
+            { shot_observer = shot_observer }
+        )
+    end
+    self:restore_mounted_camera_framing()
+    self.actions:cancel(PLAYER_VISUAL_RESTORE_KEY, reason or "helicopter_clear")
+    self.actions:cancel(ZOE_VISUAL_RESTORE_KEY, reason or "helicopter_clear")
+    self:restore_expected_character_visual(
+        self.player_visual_restore_snapshot
+    )
+    self:restore_expected_character_visual(self.zoe_visual_restore_snapshot)
+    self:restore_expected_character_visual(self.player_visual_snapshot)
+    self:restore_expected_character_visual(self.zoe_visual_snapshot)
+    self.player_visual_restore_snapshot = nil
+    self.zoe_visual_restore_snapshot = nil
+    self.player_visual_snapshot = nil
+    self.zoe_visual_snapshot = nil
+    self.player_visual_owned = false
+    self.zoe_visual_owned = false
+    self.visual_restore_blocked = false
+    self:destroy_session_partner_component()
+    self.partner_hold_armed = false
+    self.partner_hold_consumed = false
+    self.partner_interaction_latched = false
+    self.partner_toggle_ui_active = false
+    self.player = nil
+    self.player_controller = nil
+    self.player_interact_component = nil
+    self.zoe = nil
+    self.player_parameter = nil
+    self.zoe_parameter = nil
+    self.gameplay_statics = nil
+    self.kismet_system = nil
+    self.pal_utility = nil
+    self.pal_master_data_tables = nil
+    self.pal_game_setting = nil
+    self.ak_gameplay_statics = nil
+    self.propeller_event = nil
+    self.propeller_actor = nil
+    self.propeller_playing_id = nil
+    self.proxy_class = nil
+    self.proxy_class_generation = nil
+    self.proxy_preload_attempt_generation = nil
+    self.proxy_spawn_in_progress_token = nil
+    self.proxy_cleanup_release_tick = 0
+    self.helicopter_skeletal_mesh = nil
+    self.helicopter_animation = nil
+    self.rider_component = nil
+    self.ride_marker = nil
+    self.ride_marker_created = false
+    self.static_parameter = nil
+    self:clear_mounted_combat_context()
+    self.rocket_projectile_class = nil
+    self.rocket_weapon = nil
+    self.bullet_creator = nil
+    self.zoe_movement_snapshot = nil
+    self.zoe_state_snapshot = nil
+    self:restore_zoe_shooter()
+    self.mounted_camera_booms = {}
+    self.mounted_camera_framing_active = false
+    self.zoe_receive_damage_rate_snapshot = nil
+    self.mounted_damage_mode = nil
+    self.view_snapshot = nil
+    self.pending_boarding = nil
+    self.mounted_session = nil
+    self.ride_target_override_lease = nil
+    self.native_ride_lost_since = nil
+    self.dismount_contained = false
+    self.next_context_check_at = 0.0
+    self.next_health_check_at = 0.0
+    self.next_ride_target_observe_at = 0.0
+    self.next_mounted_combat_context_refresh_at = 0.0
+    self.next_mounted_player_shoot_guard_at = 0.0
+    self.next_mounted_ai_action_context_check_at = 0.0
+    self.next_mounted_control_observe_at = 0.0
+    self.mounted_control_signature = nil
+    self.context_actor_generation = nil
+    self.root.helicopter.partner_skill_ready = false
+    if self.root.active ~= true then
+        self:remove_native_callbacks()
+    end
+    return Result.ok(
+        true,
+        "helicopter_cleared",
+        "helicopter_clear",
+        { shot_observer = shot_observer }
+    )
+end
+
+return HelicopterService

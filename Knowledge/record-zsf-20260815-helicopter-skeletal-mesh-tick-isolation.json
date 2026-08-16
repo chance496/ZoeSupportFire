@@ -1,0 +1,45 @@
+{
+  "id": "zsf-20260815-helicopter-skeletal-mesh-tick-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T22:16:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "SkeletalMeshComponent Tick is not the primary mounted hitch boundary",
+  "symptom": "The player continued to perceive the mounted hitch while the helicopter rotor and skeletal evaluation were frozen.",
+  "attempt": "Restore VisualProxy Actor Tick and disable only HelicopterVisual SkeletalMeshComponent Tick while mounted, then restore it on dismount.",
+  "result": "The player reported no improvement. A 20 Hz desktop-cadence probe captured 600 stationary samples and 500 moving samples; neither capture contained an identical-screen run longer than 50 ms. The frozen rotor showed that the intended skeletal isolation was active. The exact Palworld PID 67260 was force-terminated and zero matching processes remained.",
+  "mechanism": "Animation, pose, bone refresh, cloth, bounds, and related evaluation of the visible HelicopterVisual component are not sufficient to produce the perceived mounted-only hitch because the symptom remained when that exact component tick boundary was removed.",
+  "lesson": "Do not retry the visible helicopter SkeletalMeshComponent boundary for this symptom. This A/B did not stop Zoe's separate hidden character mesh, so it cannot exclude the native Ride passenger evaluation path. The screen probe can reject a full one-second visual freeze, but it is not a PresentMon frametime trace and cannot measure short present spikes precisely.",
+  "retry_condition": "Retry only if an administrator-level frametime or CPU stack trace directly attributes a periodic stall to the visible HelicopterVisual skeletal component. Do not treat this result as a test of Zoe's hidden character mesh.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "skeletal-mesh", "component-tick", "a-b-isolation", "rejected", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy",
+    "/Game/Pal/Model/Other/AttackHelicopter/SK_AttackHelicopter",
+    "/Game/Pal/Model/Other/AttackHelicopter/AS_AttackHelicopter"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Tools/Measure-PalworldFrameCadence.ps1",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/RuntimeDiagnostics/20260815-220943-mesh-tick-stationary/frames.csv",
+    "Build/RuntimeDiagnostics/20260815-221045-mesh-tick-moving/frames.csv"
+  ],
+  "log_events": [
+    "mounted rotor frozen by HelicopterVisual component Tick isolation",
+    "player perceived hitch unchanged",
+    "stationary maximum identical-screen run 50 ms",
+    "moving maximum identical-screen run 50 ms",
+    "exact Palworld PID 67260 terminated",
+    "candidate reverted"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": ["zsf-20260815-helicopter-visual-proxy-actor-tick-isolation"]
+}

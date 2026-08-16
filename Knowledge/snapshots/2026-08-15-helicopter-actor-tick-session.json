@@ -1,0 +1,35 @@
+{
+  "snapshot_id": "zsf-session-20260815-helicopter-actor-tick",
+  "captured_date": "2026-08-15",
+  "timezone": "Asia/Seoul",
+  "relationship": {
+    "reason_for_new_snapshot": "Preserve the completed VisualProxy Actor Tick A/B before a later Palworld launch replaces the mutable UE4SS.log"
+  },
+  "current_runtime_log": {
+    "path": "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log",
+    "sha256": "98C4574FC50E2E98C72ECF40A1F65030E0A4788C2D7A2D61DE900099A7FF8BC8",
+    "bytes": 147394,
+    "last_write_local": "2026-08-15T21:50:04.8313325+09:00",
+    "runtime_session_id": "1786798169-690649",
+    "palworld_process_id": 19644,
+    "palworld_process_running_at_capture": false
+  },
+  "runtime_observations": {
+    "helicopter": {
+      "mounted_confirmed_by_game_window_capture": true,
+      "visual_proxy_present": true,
+      "visual_proxy_candidate_count": 1,
+      "visual_proxy_actor_tick_enabled": false,
+      "player_reported_hitch": true,
+      "classification": "VISUAL_PROXY_ACTOR_TICK_REJECTED"
+    },
+    "termination": {
+      "exact_process_force_terminated": true,
+      "matching_processes_after_settle": 0
+    }
+  },
+  "interpretation_limits": [
+    "the live inspector cannot directly read SkeletalMeshComponent Tick state",
+    "the new component-tick candidate still requires player-visible confirmation"
+  ]
+}

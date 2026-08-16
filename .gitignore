@@ -4,6 +4,17 @@ Archive/
 # Generated build output
 Tools/UAssetWriter/bin/
 Tools/UAssetWriter/obj/
+Build/
+Release/
+LogicMods/
+
+# Generated and experimental package artifacts
+Paks/Inactive/
+Paks/ZoeSupportFire.helper-stage1.pak
+Paks/ZoeSupportFire.isolated*.pak
+Paks/ZoeSupportFire.overlay-*.pak
+Paks/ZoeSupportFire_Native_P.pak
+vc140.pdb
 
 # Local validation output
 TestResults/

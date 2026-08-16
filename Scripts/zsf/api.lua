@@ -2,14 +2,22 @@ local Api = {}
 
 local API_NAMES = {
     "CancelDelayedAction",
+    "ExecuteInGameThread",
     "ExecuteInGameThreadWithDelay",
+    "ExecuteWithDelay",
+    "FindAllOf",
+    "FindOrAddFName",
     "FindFirstOf",
     "LoadAsset",
+    "LoopInGameThreadWithDelay",
     "RegisterConsoleCommandHandler",
     "RegisterHook",
+    "RegisterLoadMapPostHook",
+    "RegisterLoadMapPreHook",
     "StaticFindObject",
     "UnregisterConsoleCommandHandler",
     "UnregisterHook",
+    "Key",
 }
 
 function Api.capture(environment)

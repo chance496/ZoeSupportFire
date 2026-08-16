@@ -1,0 +1,65 @@
+{
+  "id": "zsf-20260809-zoe-texture-trigger-projectile-packaged",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "partial",
+  "state": "investigate",
+  "confidence": "high",
+  "observed_at": "2026-08-09T21:53:29+09:00",
+  "game_build": "v1.0.2.101103",
+  "mod_version": "0.2.33",
+  "title": "One post-equip trigger starts the packaged four-shot Zoe launcher",
+  "symptom": "The prior build showed the wrong flat appearance and no projectile because the empty launcher never started its Blueprint sequence and its returned projectile class was absent from the PAK.",
+  "attempt": "Restored exactly one OnPullTrigger call after the exact Salvo launcher is equipped. Kept all four 0.5-second stock-parent calls inside BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC. Changed the one inherited mesh material reference to MI_ZoeMultiGuidedMissileLauncher, packaged the existing T_ZoeMultiGuidedMissileLauncher_B texture, and added BP_ZoeMultiGuidedMissileProjectile, which directly inherits the stock NPC homing missile. Removed M_ZoeMissilePink, custom launcher mesh, overlay, Rig, and native missile reload/action restart from the active package and Lua path.",
+  "result": "Both Blueprints compiled and cook completed with zero errors. Cooked hierarchy resolves the parent OnPullTrigger to BP_MultiGuidedMissileLauncher_C; bytecode contains four parent calls and four 0.5-second delays. The NPC cooked asset references MI_ZoeMultiGuidedMissileLauncher and BP_ZoeMultiGuidedMissileProjectile. The deployed 35-entry PAK contains the projectile plus Zoe MI/texture and none of the forbidden flat-material, duplicate-mesh, overlay, Rig, ActionLauncher, Helper, Proof, Isolated, or NativeLauncher assets. Lua syntax passed for 54 files and focused automatic interval, weapon Blueprint salvo, weapon swap, and rifle restore tests passed. Player runtime verification is pending.",
+  "mechanism": "GenerateWeapn supplies the real launcher actor but not an inventory-backed magazine. One bridge call enters the concrete weapon override directly; the weapon Blueprint then owns its guarded four-shot sequence and calls the verified stock multi-guided implementation for each projectile. Lua only observes bSalvoActive_Zoe and SalvoRemaining_Zoe and restores the rifle at zero or when the target ends.",
+  "lesson": "Keep the single trigger bridge, concrete Salvo class, stock parent-function owner, returned projectile class, and MI/texture PAK assets synchronized as one unit. Do not add a native launcher reload, repeated Lua trigger, flat material, custom visual mesh, or second weapon component.",
+  "retry_condition": "Player checks one automatic cycle after 15 seconds. Promote only if the established textured Zoe launcher appears without flicker, four guided missiles leave from one weapon-owned sequence, no reload motion interrupts that sequence, and the new assault rifle resumes normal combat afterward.",
+  "tags": [
+    "zoe",
+    "missile",
+    "weapon-owned-salvo",
+    "single-trigger",
+    "four-shot",
+    "projectile-packaged",
+    "zoe-texture",
+    "runtime-pending"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Materials/MI_ZoeMultiGuidedMissileLauncher",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Textures/T_ZoeMultiGuidedMissileLauncher_B"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/tests/p2_native_missile_window_test.lua",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/README.md",
+    "Build/ZoeTextureWeaponSalvo-FinalContent-20260809-2149",
+    "Build/ZoeSupportFire.zoe-texture-weapon-salvo-20260809-2149.pak",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "Blueprint compile saved=true for NPC and Salvo",
+    "Cook Success - 0 error(s)",
+    "four stock-parent OnPullTrigger calls and four Delay values=0.5",
+    "PAK_ALLOWLIST_PASS entries=35 required=4 forbidden=0",
+    "LUA_SYNTAX_PASS files=54",
+    "P2_AUTOMATIC_MISSILE_INTERVAL_TEST PASS interval_seconds=15",
+    "P2_WEAPON_BLUEPRINT_SALVO_TEST PASS",
+    "P2_NATIVE_WEAPON_SWAP_ROUTE_TEST PASS",
+    "P2_ASSAULT_RESTORE_RELOAD_RETRY_TEST PASS",
+    "deployed PAK SHA256=C01BFD6B7841CDCBF7DDBEEAF84D44533D25BEF9DE914BDEB5B247B68085D663"
+  ],
+  "source_refs": [
+    "Intermediate/Cook-ZoeTextureWeaponSalvo-20260809.log",
+    "Build/AuditZoeTextureWeaponSalvo-20260809-2149/BP_ZoeMultiGuidedMissileLauncher_NPC.json",
+    "Build/AuditZoeTextureWeaponSalvo-20260809-2149/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.json",
+    "Build/AuditZoeTextureWeaponSalvo-20260809-2149/BP_ZoeMultiGuidedMissileProjectile.json",
+    "Build/ZoeTextureWeaponSalvo-PakResponse-20260809-2149.txt"
+  ],
+  "supersedes": [
+    "zsf-20260809-weapon-owned-four-shot-salvo"
+  ]
+}

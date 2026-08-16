@@ -1,0 +1,45 @@
+{
+  "id": "zsf-20260809-native-owner-action-restore",
+  "kind": "attempt",
+  "area": "weapon.restore",
+  "outcome": "pass",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-09T17:22:19+09:00",
+  "game_build": "current local Palworld build",
+  "mod_version": "working tree",
+  "title": "Request the native owner weapon action after assault-rifle restore",
+  "symptom": "After every successful four-missile cycle the exact new GrassBoss assault rifle equipped at 0/15, but Zoe idled or shook instead of resuming rifle combat.",
+  "attempt": "Removed the invalid PalShooterComponent.OnStartOwnerAction(PalAIActionCombat_Standard) call. After delayed AttackForEnemy target refresh, the living PalAIActionCombat_Standard now calls SetTargetAndNextAction(target) and StartNextAction_Event(GetActorActionComponentRef()), then makes at most one ReloadWeapon request if the generated rifle remains empty and is not already reloading.",
+  "result": "The player confirmed the complete live sequence: automatic missile transition after 15 seconds, assault-rifle return, reload animation, and continued native aiming, movement, and automatic rifle fire without the former idle/shaking lock. The resumed response is slightly sluggish but acceptable.",
+  "mechanism": "ObjectDump proves PalShooterComponent.OnStartOwnerAction accepts PalActionBase, while PalAIActionCombat_Standard is PalAIActionBase. BP_NPCAction_WeaponUse is the missing PalActionBase owner action and must be requested through the existing combat parent's native next-action route.",
+  "lesson": "Do not pass a PalAIActionBase combat parent to PalShooterComponent.OnStartOwnerAction. Keep the parent alive and ask it to create its normal PalActionBase weapon action.",
+  "retry_condition": "Reinspect only if a future build again leaves Zoe idle or shaking after assault-rifle restore; first inspect the current PalActionComponent action before adding cancellation, trigger, or reload loops.",
+  "tags": [
+    "assault-rifle",
+    "restore",
+    "native-ai",
+    "BP_NPCAction_WeaponUse"
+  ],
+  "assets": [
+    "/Script/Pal.PalAIActionCombat_Standard",
+    "/Game/Pal/Blueprint/Action/NPC/BP_NPCAction_WeaponUse",
+    "/Script/Pal.PalShooterComponent"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/tests/p2_assault_restore_reload_retry_test.lua"
+  ],
+  "log_events": [
+    "native_missile_salvo_completed",
+    "weapon_ready",
+    "assault_rifle_combat_resumed",
+    "assault_rifle_native_weapon_action_requested"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2026-08-09 16:49:58",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS_ObjectDump.txt:PalShooterComponent.OnStartOwnerAction",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS_ObjectDump.txt:PalAIActionCombatBase.StartNextAction_Event"
+  ],
+  "supersedes": []
+}

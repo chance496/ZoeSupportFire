@@ -1,16 +1,17 @@
 local Api = require("zsf.api")
+local AssetWarmup = require("zsf.asset_warmup")
 local AsyncRegistry = require("zsf.async_registry")
 local Capabilities = require("zsf.capabilities")
-local Commands = require("zsf.commands")
 local CombatObserver = require("zsf.combat.observer")
-local Diagnostics = require("zsf.diagnostics")
 local DodgeCounter = require("zsf.combat.dodge_counter")
 local HookRegistry = require("zsf.hook_registry")
+local HelicopterService = require("zsf.helicopter.service")
 local Logger = require("zsf.logger")
 local NativeTargetObserver = require("zsf.combat.native_target_observer")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
+local VoiceDirector = require("zsf.voice.director")
 local WeaponDirector = require("zsf.combat.weapon_director")
 local WeaponAction = require("zsf.combat.weapon_action")
 local WeaponPreparation = require("zsf.combat.weapon_preparation")
@@ -18,7 +19,10 @@ local ZoeObserver = require("zsf.zoe_observer")
 
 local Bootstrap = {}
 local COMBAT_ACTION_INTERVAL_MS = 100
-local TARGET_PROBE_INTERVAL_MS = 1000
+local TARGET_PROBE_INTERVAL_MS = 5000
+local PARTY_RECOVERY_INTERVAL_MS = 500
+local PARTY_RECOVERY_LIMIT = 10
+local VOICE_INTERVAL_MS = 1000
 local OBSERVATION_KEY = "zoe_party_observer"
 
 local function default_sink(line)
@@ -29,19 +33,25 @@ function Bootstrap.start(options)
     local settings = options or {}
     local environment = settings.environment or _G
     local api = settings.api or Api.capture(environment)
+    local log_level = settings.log_level
+    if log_level == nil then
+        log_level = settings.diagnostics_enabled == false and "OFF" or "INFO"
+    end
     local logger = Logger.new(
         settings.sink or default_sink,
-        settings.log_level or "INFO"
+        log_level
     )
     local root, previous = Runtime.acquire(environment, logger)
     if not previous.ok then
         logger:result("ERROR", "previous_runtime_teardown_failed", previous)
+        return previous
     end
     local configured = root:configure_features(
         settings,
         WeaponPreparation.POLICIES.ALLOW_PREPARATION_MUTATIONS
     )
     if not configured.ok then
+        root:teardown("feature_configuration_failed")
         return configured
     end
     logger:set_context_provider(function()
@@ -56,6 +66,21 @@ function Bootstrap.start(options)
     local actions = AsyncRegistry.new(root, api, logger)
     local ue = UE.new(api)
     local observer = ZoeObserver.new(root, ue, logger)
+    local helicopter = HelicopterService.new(
+        root,
+        ue,
+        logger,
+        hooks,
+        actions,
+        {
+            bridge_scope = environment,
+            random = settings.helicopter_random,
+        }
+    )
+    local asset_warmup = nil
+    if settings.asset_warmup_enabled == true then
+        asset_warmup = AssetWarmup.new(root, ue, logger, actions)
+    end
     local combat = CombatObserver.new(root, ue, logger)
     local preparation = WeaponPreparation.new(root, ue, logger, {
         policy = root.features.weapon_preparation_policy,
@@ -66,14 +91,22 @@ function Bootstrap.start(options)
         logger,
         hooks,
         actions,
-        { random = settings.dodge_random }
+        {
+            combat = combat,
+            clock = settings.clock,
+            applicability_fallback_enabled =
+                settings.dodge_applicability_fallback_enabled,
+            random = settings.dodge_random,
+            safety = combat.safety,
+        }
     )
     local weapon_action = WeaponAction.new(
         root,
         ue,
         logger,
         hooks,
-        actions
+        actions,
+        { bridge_scope = environment }
     )
     local director = WeaponDirector.new(
         root,
@@ -96,28 +129,51 @@ function Bootstrap.start(options)
         combat,
         director
     )
+    local voice = VoiceDirector.new(root, ue, logger, {
+        clock = settings.voice_clock or settings.clock,
+        event_only = settings.voice_event_only == true,
+        hooks = hooks,
+        random = settings.voice_random,
+    })
     root:bind({
         actions = actions,
+        asset_warmup = asset_warmup,
         combat_action_interval_ms = COMBAT_ACTION_INTERVAL_MS,
         target_probe_interval_ms = TARGET_PROBE_INTERVAL_MS,
+        party_recovery_interval_ms = PARTY_RECOVERY_INTERVAL_MS,
+        party_recovery_limit = PARTY_RECOVERY_LIMIT,
+        voice_interval_ms = VOICE_INTERVAL_MS,
         combat_observer = combat,
         dodge_counter = dodge_counter,
         hooks = hooks,
+        helicopter = helicopter,
         native_target_observer = native_target,
         observation_key = OBSERVATION_KEY,
         observer = observer,
+        voice_director = voice,
         weapon_director = director,
         weapon_action = weapon_action,
         weapon_preparation = preparation,
     })
 
+    local map_hooks = root:install_map_lifecycle_hooks(api, environment)
+    if not map_hooks.ok then
+        logger:result("ERROR", "map_lifecycle_hook_install_failed", map_hooks)
+        root:teardown("map_lifecycle_hook_install_failed")
+        return map_hooks
+    end
+
     local started = root:start_services()
     if not started.ok then
+        root:teardown("service_start_failed")
         return started
     end
-    local commands = Commands.install(root, api, hooks, logger)
-    if not commands.ok then
-        logger:result("ERROR", "diagnostic_command_install_failed", commands)
+    if settings.diagnostics_enabled ~= false then
+        local Commands = require("zsf.commands")
+        local commands = Commands.install(root, api, hooks, logger)
+        if not commands.ok then
+            logger:result("ERROR", "diagnostic_command_install_failed", commands)
+        end
     end
     local scheduled = Result.ok(false, "observer_disabled", "bootstrap")
     if root.capabilities.mandatory_ready == true then
@@ -129,19 +185,25 @@ function Bootstrap.start(options)
     end
     if not scheduled.ok then
         logger:result("ERROR", "initial_observer_schedule_failed", scheduled)
+        root:teardown("initial_observer_schedule_failed")
+        return scheduled
     end
 
-    Diagnostics.log_status(root, logger, "startup")
+    if settings.diagnostics_enabled ~= false then
+        local Diagnostics = require("zsf.diagnostics")
+        Diagnostics.log_status(root, logger, "startup")
+    end
     logger:emit("INFO", "runtime_started", {
         combat_control_enabled = root.features.combat_control_enabled,
         firing_enabled = root.features.firing_enabled,
         gameplay_scope = root.features.gameplay_scope,
-        helicopter_enabled = false,
-        movement_control_enabled = false,
-        mounting_enabled = false,
+        helicopter_enabled = root.features.helicopter_enabled,
+        movement_control_enabled = root.features.movement_control_enabled,
+        mounting_enabled = root.features.mounting_enabled,
         native_ai_suppression_enabled = false,
         reload_control_enabled = false,
         runtime_mode = root.features.runtime_mode,
+        voice_enabled = root.features.voice_enabled,
         weapon_control_enabled = root.features.weapon_control_enabled,
         weapon_director_enabled = root.features.weapon_director_enabled,
         weapon_fire_enabled = root.features.weapon_fire_enabled,

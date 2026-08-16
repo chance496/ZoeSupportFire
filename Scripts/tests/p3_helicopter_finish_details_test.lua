@@ -1,0 +1,359 @@
+package.path = "./?.lua;./?/init.lua;" .. package.path
+
+local HelicopterService = require("zsf.helicopter.service")
+local Result = require("zsf.result")
+
+local function assert_equal(actual, expected, message)
+    if actual ~= expected then
+        error((message or "values differ") .. ": expected="
+            .. tostring(expected) .. " actual=" .. tostring(actual))
+    end
+end
+
+local function assert_true(value, message)
+    if value ~= true then
+        error(message or "expected true")
+    end
+end
+
+local function read(path)
+    local handle = assert(io.open(path, "rb"))
+    local content = handle:read("*a")
+    handle:close()
+    return content
+end
+
+local service_source = read("zsf/helicopter/service.lua")
+local weapon_source = read("zsf/combat/weapon_action.lua")
+local lease_source = read("zsf/combat/shooter_state_lease.lua")
+local runtime_source = read("zsf/runtime.lua")
+local hook_source = read("zsf/hook_registry.lua")
+
+for _, required in ipairs({
+    'DISMOUNTING = "DISMOUNTING"',
+    "function HelicopterService:confirm_boarding(now)",
+    "boarding_confirmation_attempt_limit = 6",
+    "boarding_confirmation_timeout_seconds = 0.6",
+    "mounted_combat_context_attempt_limit = 20",
+    "mounted_combat_context_timeout_seconds = 2.0",
+    "mounted_combat_context_refresh_seconds = 0.5",
+    "function HelicopterService:try_prepare_mounted_combat_context(now, marker)",
+    "function HelicopterService:refresh_mounted_player_shoot_blocks(reason)",
+    "function HelicopterService:release_mounted_player_shoot_blocks(reason)",
+    "mounted_player_shoot_leases = {}",
+    "function HelicopterService:try_begin_mounted_sp_session(session, now)",
+    "native_ride_preserved = true",
+    "mounted_ride_loss_timeout_seconds = 0.3",
+    "function HelicopterService:update_dismount(now)",
+    "dismount_retry_timeout_seconds = 2.0",
+    "function HelicopterService:rider_marker_state()",
+    "function HelicopterService:dismount_rider_state()",
+    "returned == true or riding_after == false",
+    "function HelicopterService:contain_unconfirmed_dismount(reason)",
+    "visual_restore_retry_limit = 20",
+    "function HelicopterService:character_visual_matches(snapshot)",
+    "function HelicopterService:update_proxy_cleanup(now)",
+    "self:quiesce_proxy_actor(actor)",
+    "function HelicopterService:capture_view_snapshot()",
+    "RIDE_MARKER_COMPONENT_CLASS",
+    "/Script/Pal.PalRideMarkerComponent",
+    '"AddComponentByClass"',
+    "marker.RidePositionType = 2",
+    "marker:K2_DestroyComponent(marker)",
+    "self.ride_marker_created = true",
+    "function HelicopterService:capture_native_ride_target_override()",
+    "function HelicopterService:clear_native_ride_target_override()",
+    "current ~= snapshot.disabled_written",
+    "function HelicopterService:refresh_mounted_machinegun_text()",
+    "entry:SetSkillText(text_value)",
+    "function HelicopterService:begin_mounted_sp_session(session)",
+    "parameter.bIsInfinitySP = true",
+    "session.shooter_state_lease = captured.value",
+    "session.combat_context_exhausted = false",
+    "retrying = true",
+}) do
+    assert_true(service_source:find(required, 1, true) ~= nil,
+        "missing mounted-session contract: " .. required)
+end
+
+local confirm_start = assert(service_source:find(
+    "function HelicopterService:confirm_boarding(now)",
+    1,
+    true
+))
+local confirm_finish = assert(service_source:find(
+    "function HelicopterService:restore_passengers(reason)",
+    confirm_start,
+    true
+))
+local confirm_source = service_source:sub(confirm_start, confirm_finish - 1)
+assert_true(confirm_source:find(
+    "if not exact_objects or not rider_ready then",
+    1,
+    true
+) ~= nil, "native Ride identity is the only boarding authority")
+
+local combat_start = assert(service_source:find(
+    "function HelicopterService:try_prepare_mounted_combat_context(now, marker)",
+    1,
+    true
+))
+local combat_finish = assert(service_source:find(
+    "function HelicopterService:read_hp_raw(parameter)",
+    combat_start,
+    true
+))
+local combat_source = service_source:sub(combat_start, combat_finish - 1)
+for _, forbidden in ipairs({
+    "restore_passengers",
+    "native_get_off",
+    "finish_session",
+    "clear_mounted_combat_context",
+    "combat_context_exhausted == true",
+}) do
+    assert_equal(combat_source:find(forbidden, 1, true), nil,
+        "combat readiness cannot revoke Ride: " .. forbidden)
+end
+
+for _, retired in ipairs({
+    "sync_mounted_view_heading",
+    "maintain_passengers",
+    "helicopter_machinegun_shot_queued",
+    "helicopter_bonus_rocket_trials_processed",
+    "BP_AssaultRifleBase_C:ShootBullet",
+    "BP_AssaultRifleBase_C:GetTargetPosition",
+    'equipped.value, "OnPullTrigger"',
+    '"OnReleaseTrigger"',
+    "WBP_Map_IconPlayer",
+    "MAP_ICON_PACKAGE",
+    "try_install_map_icon_hook",
+    "on_map_icon_updated",
+    "zsf_helicopter_map_icon_heading",
+    "FrontDash",
+    "function HelicopterService:update_non_aim_machinegun_input()",
+    "function HelicopterService:release_non_aim_machinegun(",
+    "self.non_aim_machinegun_",
+    '"PullTrigger"',
+    "function HelicopterService:on_active_skill_can_use(",
+    "function HelicopterService:install_active_skill_boundary()",
+    "PalActiveSkillSlot:CanUse",
+    "WBP_PalSkillEntry_1",
+    "WBP_PalSkillEntry_2",
+    "WBP_PalSkillEntry_3",
+    "terminate_native_weapon_use_child_before_ride",
+    "TerminateCurrentActionByClass",
+    "BP_NPCAction_WeaponUse",
+    "UNIQUE_RIDE_WEAPON_CLASS",
+    "BP_UniqueRideWeapon_Minigun",
+    "UniqueRidePalWeaponClass",
+    "configure_session_unique_ride_weapon",
+    "prepare_session_unique_ride_weapon",
+    '"SetupUniqueWeapon"',
+    "is_session_unique_ride_weapon_detached",
+    "OnCancellShooting",
+    "SetHijackEnable",
+    "ZOE_RIDE_MARKER_PACKAGE",
+    "BP_ZSFZoeRideMarker_C",
+    "ZOE_RIDE_SHOOTER_PACKAGE",
+    "BP_ZSFZoeRideShooter_C",
+    "BP_ZSFZoeRideShooterAnime_C",
+    "BP_ZSFZoeUniqueRideWeapon_C",
+    "create_session_ride_shooter",
+    "find_session_ride_shooter",
+    "normal_zoe_shooter",
+    "helicopter_ride_weapon_owner_conflict",
+    "marker.WeaponActor",
+    'owner = "zoe_actor_lifetime"',
+}) do
+    assert_equal(service_source:find(retired, 1, true), nil,
+        "retired helicopter path returned: " .. retired)
+end
+
+local restore_start = assert(service_source:find(
+    "function HelicopterService:restore_passengers(reason)",
+    1,
+    true
+))
+local restore_finish = assert(service_source:find(
+    "function HelicopterService:start_return_motion(reason)",
+    restore_start,
+    true
+))
+local restore_source = service_source:sub(restore_start, restore_finish - 1)
+local get_off = assert(restore_source:find("self:native_get_off", 1, true))
+local quiesce_shooter = assert(restore_source:find(
+    "self:quiesce_zoe_shooter()",
+    1,
+    true
+))
+local clear_context = assert(restore_source:find(
+    "self:clear_mounted_combat_context()",
+    1,
+    true
+))
+local marker_released = assert(restore_source:find(
+    "self:destroy_session_ride_marker()",
+    1,
+    true
+))
+assert_true(quiesce_shooter < get_off,
+    "mounted fire is quiesced before GetOff changes native ownership")
+assert_true(get_off < clear_context,
+    "mounted UObject identities survive until GetOff is confirmed")
+assert_true(clear_context < marker_released,
+    "combat references clear before the cached marker wrapper is released")
+
+assert_true(weapon_source:find(
+    "ShooterStateLease.capture",
+    1,
+    true
+) ~= nil, "missile action captures shooter state")
+assert_true(weapon_source:find(
+    "record.shooter_state_lease:restore",
+    1,
+    true
+) ~= nil, "missile action restores shooter state on every terminal path")
+for _, state_call in ipairs({
+    '"GetTargetDirection"',
+    '"IsRequestAiming"',
+    '"GetRequestAimingPriority"',
+    '"IsAiming"',
+    '"GetAimingPriority"',
+    '"ResetOverrideRotationFlags"',
+}) do
+    assert_true(lease_source:find(state_call, 1, true) ~= nil,
+        "state lease is incomplete: " .. state_call)
+end
+for _, rotation_call in ipairs({
+    '"SetControlRotation"',
+    '"K2_SetActorRotation"',
+}) do
+    assert_equal(lease_source:find(rotation_call, 1, true), nil,
+        "state lease cannot write actor/controller rotation: " .. rotation_call)
+    assert_equal(weapon_source:find(rotation_call, 1, true), nil,
+        "missile action cannot write actor/controller rotation: " .. rotation_call)
+end
+
+assert_true(runtime_source:find(
+    "runtime_start_services_rollback",
+    1,
+    true
+) ~= nil, "service startup has reverse-order rollback")
+assert_true(runtime_source:find(
+    "map_pre_cleanup_failed",
+    1,
+    true
+) ~= nil, "map-post cannot resume after failed pre cleanup")
+assert_true(runtime_source:find(
+    "ZoeSupportFireMapLifecycleBridgeV1",
+    1,
+    true
+) ~= nil, "map callbacks use one process-lifetime bridge")
+assert_true(hook_source:find(
+    "entry.uninstall_attempts",
+    1,
+    true
+) ~= nil, "failed hook uninstall remains tracked")
+
+local root = {
+    active = true,
+    actor_generation = 7,
+    runtime_generation = 3,
+}
+local service = HelicopterService.new(
+    root,
+    { is_valid = function() return { ok = true } end },
+    { emit = function() end, result = function() end },
+    {},
+    {},
+    { random = function() error("entropy unavailable") end }
+)
+service.state = HelicopterService.STATES.MOUNTED
+service.mounted_machinegun_shooter_address = "shooter-1"
+service.mounted_machinegun_weapon_address = "weapon-1"
+service.mounted_session = {
+    phase = HelicopterService.STATES.MOUNTED,
+    token = "session-1",
+    machinegun_shooter_address = "shooter-1",
+}
+assert_equal(service:random_sample(), nil,
+    "entropy failure cannot become a guaranteed bonus rocket")
+local rejected = service:on_mounted_machinegun_shot({}, "unrelated")
+assert_true(rejected.ok, "unrelated shot is a successful no-op")
+assert_equal(#service.pending_machinegun_shots, 0,
+    "unrelated global shots are rejected before queueing")
+local accepted_shot = service:on_mounted_machinegun_shot({}, "shooter-1")
+assert_true(accepted_shot.ok and accepted_shot.value == true,
+    "the exact mounted shooter is queued")
+assert_equal(#service.pending_machinegun_shots, 1,
+    "one exact shot creates one queue record")
+assert_equal(service.pending_machinegun_shots[1].weapon_address, "weapon-1",
+    "the queue record carries the exact mounted weapon identity")
+
+local getoff_attempts = 0
+service.native_get_off = function()
+    getoff_attempts = getoff_attempts + 1
+    return false
+end
+service.clock_now = function() return 10.0 end
+local contained_reason = nil
+service.contain_unconfirmed_dismount = function(_, reason)
+    contained_reason = reason
+    service.dismount_contained = true
+    return true
+end
+local retained_session = service.mounted_session
+assert_equal(service:restore_passengers("injected_getoff_failure"), false,
+    "unconfirmed GetOff fails closed")
+assert_equal(service.state, HelicopterService.STATES.DISMOUNTING,
+    "failed GetOff enters the retry state")
+assert_equal(service.mounted_session, retained_session,
+    "failed GetOff retains exact mounted UObject identities")
+assert_equal(service:update_dismount(12.1), false,
+    "the two-second retry deadline enters a terminal error state")
+assert_equal(service.dismount_blocked, true,
+    "the terminal dismount state blocks new boarding and mounted firing")
+assert_equal(service.dismount_contained, true,
+    "terminal GetOff failure releases mod-owned visible state")
+assert_equal(contained_reason, "injected_getoff_failure",
+    "terminal containment preserves the dismount failure reason")
+assert_equal(getoff_attempts, 1,
+    "no GetOff call is issued after the retry deadline")
+
+local mandatory_hook_calls = 0
+local startup_root = {
+    active = true,
+    actor_generation = 0,
+    runtime_generation = 1,
+}
+local startup_ue = {
+    is_valid = function(_, object)
+        if object ~= nil then
+            return Result.ok(true, "valid", "test")
+        end
+        return Result.err("invalid", "nil", "test")
+    end,
+}
+local startup_hooks = {
+    register_hook = function()
+        mandatory_hook_calls = mandatory_hook_calls + 1
+        return Result.ok(true, "hook_registered", "test")
+    end,
+}
+local startup_service = HelicopterService.new(
+    startup_root,
+    startup_ue,
+    { emit = function() end, result = function() end },
+    startup_hooks,
+    {},
+    {}
+)
+local startup = startup_service:install_hooks()
+assert_true(startup.ok,
+    "summon UI service starts without touching a map widget package")
+assert_equal(startup_service.hooks_installed, true,
+    "all mandatory summon hooks remain installed")
+assert_equal(mandatory_hook_calls, 6,
+    "five core hooks plus the scoped mounted reaction hook were registered")
+
+print("PASS p3_helicopter_finish_details_test")

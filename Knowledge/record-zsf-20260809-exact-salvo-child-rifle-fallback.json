@@ -1,0 +1,56 @@
+{
+  "id": "zsf-20260809-exact-salvo-child-rifle-fallback",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T19:42:40+09:00",
+  "game_build": "current local Palworld build",
+  "mod_version": "working tree",
+  "title": "Assault-rifle fallback loops because installed PalSchema still maps the parent launcher",
+  "symptom": "The Zoe launcher never appeared and Zoe repeatedly alternated between empty hands and newly generated assault rifles.",
+  "attempt": "Restored the exact proven Salvo child, then added an assault-rifle generation action whenever exact-class verification rejected the generated missile launcher.",
+  "result": "The 19:38 runtime log still generated BP_ZoeMultiGuidedMissileLauncher_NPC_C and repeatedly reported GENERATED_WEAPON_WRONG_CLASS. Each fallback then generated and equipped a new assault rifle, after which the still-eligible missile reservation immediately ran again. Action IDs advanced repeatedly through missile failure and rifle recovery, matching the visible empty-hand/rifle oscillation.",
+  "mechanism": "The active file E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/Mods/PalSchema/mods/ZoeSupportFire/items/zoe_multi_guided_missile_launcher.json still pointed actorClass at BP_ZoeMultiGuidedMissileLauncher_NPC even though the source schema, Lua expectation, PAK actor table, and packaged child named Salvo_NPC. PalSchema loaded that stale installed mapping and the fallback converted the deterministic class mismatch into an unbounded swap loop.",
+  "lesson": "Do not add rifle-generation fallback for a deterministic class-mapping failure. Fix the installed PalSchema actorClass and keep exact-class rejection fail-closed without retrying the missile cycle.",
+  "retry_condition": "Do not retry this fallback. A valid retest requires the installed PalSchema actorClass, active Lua expected class, PAK actor table, and packaged class pair all to name Salvo_NPC before game launch.",
+  "tags": [
+    "missile-launcher",
+    "salvo",
+    "exact-proven-asset",
+    "wrong-class",
+    "stale-installed-palschema",
+    "assault-rifle-restore"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/tests/p2_assault_restore_reload_retry_test.lua",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/BuildJson/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.json",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "custom_missile_blueprint_probe",
+    "weapon_actor_observed",
+    "generated_weapon_salvo_blueprint_ready",
+    "blueprint_salvo_started_after_equip",
+    "missile_preparation_failed_assault_restore_started",
+    "GENERATED_WEAPON_WRONG_CLASS"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2100-2109",
+    "Build/success-native-rifle-restore-20260809-1722/ZoeSupportFire.pak",
+    "Build/ProvenSalvoSingleMesh-Unpacked-20260809/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/Mods/PalSchema/mods/ZoeSupportFire/items/zoe_multi_guided_missile_launcher.json",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:3155-3229"
+  ],
+  "supersedes": [
+    "zsf-20260809-proven-salvo-single-mesh-recovery"
+  ]
+}

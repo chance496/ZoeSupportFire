@@ -1,0 +1,64 @@
+{
+  "id": "zsf-20260809-weapon-owned-four-shot-salvo",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T21:23:00+09:00",
+  "game_build": "v1.0.2.101103",
+  "mod_version": "0.2.33",
+  "title": "Empty native-AI launcher used a flat material and omitted its projectile asset",
+  "symptom": "The player saw the wrong launcher appearance, a missile firing animation, and no flying missile.",
+  "attempt": "Mapped the Salvo child correctly but removed the one post-equip OnPullTrigger start, handed the empty generated launcher to native combat AI, requested reload, applied flat M_ZoeMissilePink, and packaged a 30-entry allowlist without BP_ZoeMultiGuidedMissileProjectile or the established Zoe MI/texture.",
+  "result": "The runtime log recorded magazine_size=4 but before_bullets=0, after_bullets=0, shots_observed=0, and a native reload request. The player observed the matching no-projectile result. Cooked BP_ZoeMultiGuidedMissileLauncher_NPC still returned BP_ZoeMultiGuidedMissileProjectile_C, but that asset was absent from the deployed PAK.",
+  "mechanism": "The finite generated NPC launcher has no inventory-backed initial ammunition, so native AI cannot start the weapon sequence. Even a direct trigger would have resolved GetBulletClass to a custom projectile class missing from the PAK. The construction script also deliberately replaced the established Zoe texture chain with a flat material.",
+  "lesson": "Do not hand this empty custom launcher to native reload/AI as the salvo starter, do not omit the class returned by GetBulletClass, and do not replace MI_ZoeMultiGuidedMissileLauncher plus T_ZoeMultiGuidedMissileLauncher_B with M_ZoeMissilePink.",
+  "retry_condition": "Do not retry this 30-entry native-reload build. A distinct retry must package the referenced projectile, apply the established Zoe MI/texture to the one inherited mesh, and call the concrete weapon OnPullTrigger exactly once after equip so the weapon Blueprint owns all four delayed stock-parent shots.",
+  "tags": [
+    "zoe",
+    "missile",
+    "weapon-owned-salvo",
+    "four-shot",
+    "stock-parent-fire",
+    "single-mesh",
+    "no-projectile",
+    "missing-projectile-asset",
+    "wrong-material",
+    "do-not-retry"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Materials/M_ZoeMissilePink"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Scripts/zsf/combat/weapon_action.lua",
+    "Scripts/tests/p2_automatic_missile_interval_test.lua",
+    "Scripts/tests/p2_native_missile_window_test.lua",
+    "PalSchema/items/zoe_multi_guided_missile_launcher.json",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/EditorSource/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC.uasset",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/EditorSource/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "generated_npc_weapon_magazine_observed before_bullets=0 after_bullets=0 magazine_size=4",
+    "missile_launcher_native_reload_requested_after_action_start remaining_bullets=0",
+    "native_missile_window_completed shots_observed=0",
+    "deployed PAK entries=30 and BP_ZoeMultiGuidedMissileProjectile absent",
+    "player observation: firing animation but no missile"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2110-2189",
+    "Build/AuditWeaponOwnedSalvo-20260809/BP_ZoeMultiGuidedMissileLauncher_NPC.json",
+    "Build/ZoeSupportFire.weapon-owned-salvo-20260809-2116.pak",
+    "player observation 2026-08-09 21:29 KST"
+  ],
+  "supersedes": [
+    "zsf-20260809-native-npc-singlemesh-natural-shot",
+    "zsf-20260809-visible-four-base-npc-chain-restored"
+  ]
+}

@@ -43,7 +43,14 @@ function HookRegistry:register_resource(
         install_validator
     )
     if not install_result.ok then
+        local compensation = Result.call(
+            "rollback_" .. tostring(kind) .. ":" .. key,
+            uninstaller,
+            uninstall_validator
+        )
         self.logger:result("ERROR", "registration_failed", install_result, {
+            compensation_code = compensation.code,
+            compensation_ok = compensation.ok == true,
             key = key,
             kind = kind,
         })
@@ -158,13 +165,17 @@ function HookRegistry:unregister(key, reason)
     if entry == nil then
         return Result.ok(false, "not_registered", "unregister_resource")
     end
-    self.entries[key] = nil
-
     local result = Result.call(
         "unregister_" .. tostring(entry.kind) .. ":" .. key,
         entry.uninstaller,
         entry.uninstall_validator
     )
+    if result.ok then
+        self.entries[key] = nil
+    else
+        entry.uninstall_attempts = (entry.uninstall_attempts or 0) + 1
+        entry.last_uninstall_failure = result
+    end
     self.logger:result(
         result.ok and "INFO" or "ERROR",
         "registration_removed",

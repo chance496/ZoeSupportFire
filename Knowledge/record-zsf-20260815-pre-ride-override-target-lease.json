@@ -1,0 +1,50 @@
+{
+  "id": "zsf-20260815-pre-ride-override-target-lease",
+  "kind": "attempt",
+  "area": "helicopter.override_target",
+  "outcome": "pass",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-15T18:28:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.4.1",
+  "title": "Capture the ballistic override before Ride and unwind only the exact Ride-owned transition",
+  "symptom": "After dismount Zoe visually aimed at a current enemy, but BP_AssaultRifleBase projectiles continued toward the final helicopter aim point.",
+  "attempt": "Capture IsOverrideTarget, OverrideTargetLocation, and GetOverrideTargetLocation_ConsiderRide before native Ride. Observe the exact Ride session through confirmed mounting and GetOff. If the session began without an override, clear a remaining flag after GetOff even when GetOff changed the coordinate. If a combat override existed before Ride, restore it only when the current value still equals the last Ride-owned sample.",
+  "result": "The injected live-fault contract, helicopter service suite, Lua syntax checks, source release validation, build, local deployment, and installed-file validation passed. LogicMods PAK, Native PAK, PalSchema, partner UI data, and native DLL hashes remained unchanged in that candidate. The player then confirmed that post-dismount Zoe projectiles no longer inherit the helicopter's final aim point; UI, summon, dismount, resummon, combat boarding, and SP display were also normal.",
+  "mechanism": "BP_AssaultRifleBase.GetTargetPosition directly consumes PalCharacterParameterComponent.GetOverrideTargetLocation_ConsiderRide. The earlier code sampled only immediately before GetOff and treated any coordinate change made by GetOff itself as a new AI owner, releasing the lease while leaving the override flag active. The new pre-Ride lease separates original combat ownership from the synchronous Ride/GetOff transition.",
+  "lesson": "For post-dismount ballistic cleanup, ownership must begin before Ride and be checked against the getter the weapon actually consumes. Do not use Shooter.TargetDirection or Actor/Controller rotation as a substitute, and do not touch UI, summon, or unique-ride weapon ownership for this defect.",
+  "retry_condition": "Reopen only if post-dismount projectiles again follow the helicopter point. Inspect live IsOverrideTarget, OverrideTargetLocation, and GetOverrideTargetLocation_ConsiderRide before changing another ownership boundary; do not restore the retired unique-ride weapon path.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "override-target",
+    "projectile-direction",
+    "pre-ride-lease",
+    "conditional-restore",
+    "0.4.1"
+  ],
+  "assets": [
+    "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase",
+    "/Script/Pal.PalCharacterParameterComponent"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Workshop/.workshop.json"
+  ],
+  "log_events": [
+    "service.lua sha256 9B79D1EC950F17D7D85FEBB0D458DB074D536DD82989E13BF6F27E0B08D4B962",
+    "release zip sha256 E8A5FBC85D175990059A37687613A4F6371424975A59B187ED56384896FF3963",
+    "HELICOPTER_RELEASE PASS source_only=False",
+    "local deployment backup Archive/runtime-backups/20260815-180840-280167c0-local-full-check-deploy",
+    "player confirmed projectile direction fixed and prior helicopter regressions absent"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/InspectAssaultRifle2/Pal/Content/Pal/Blueprint/Weapon/BP_AssaultRifleBase.uasset.json",
+    "player live observations 2026-08-15 KST"
+  ],
+  "supersedes": []
+}

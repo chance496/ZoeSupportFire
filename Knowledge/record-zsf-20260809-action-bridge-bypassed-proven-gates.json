@@ -1,0 +1,47 @@
+{
+  "id": "zsf-20260809-action-bridge-bypassed-proven-gates",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T16:46:14+09:00",
+  "game_build": "current-2026-08-09",
+  "mod_version": "working-tree",
+  "title": "New automatic Action bridge starts but produces no weapon transition",
+  "symptom": "The live log records target_selected, a 15-second cooldown, and missile_action_started, while the player observes no launcher transition or missile cycle.",
+  "attempt": "Disabled the proven weapon director, weapon preparation, and native target observer, then pushed BP_ZoeMissileEquipAction from a new one-second Lua observer after a 15-second timer.",
+  "result": "The Lua boundary reached PushChildActionByClass at 16:40:03, but no launcher generation, equip, salvo, or restore result followed.",
+  "mechanism": "The new bridge bypassed the previously verified class preload and generator-map preparation, native target reservation, weapon-switch completion gate, SalvoRemaining completion gate, and assault restore bridge.",
+  "lesson": "Do not repair or retry the new Action bridge. Restore the verified native target observer, weapon director, weapon preparation, weapon action, Salvo_NPC asset chain, and their existing 15-second missile cooldown as one unit.",
+  "retry_condition": "Retry an Action-only replacement only if current cooked Blueprint events explicitly replace every verified preload, target, equip-completion, salvo-completion, and assault-restore boundary.",
+  "tags": [
+    "automatic-missile",
+    "action-bridge",
+    "push-child-action",
+    "no-weapon-transition",
+    "do-not-retry"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeMissileEquipAction",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/missile_action.lua",
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Scripts/zsf/combat/native_target_observer.lua"
+  ],
+  "log_events": [
+    "target_selected",
+    "missile_cooldown_started",
+    "missile_action_started"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2026-08-09 16:39:48-16:40:24",
+    "Knowledge:zsf-20260808-event-only-observer-regression",
+    "Knowledge:zsf-session-20260808-1222-five-salvos",
+    "Knowledge:zsf-current-six-blueprint-four-round-cycles"
+  ],
+  "supersedes": []
+}

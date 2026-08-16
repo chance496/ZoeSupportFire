@@ -1,5 +1,12 @@
 local MockUE4SS = {}
 
+local MISSILE_SHOOT_PATH =
+    "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase."
+    .. "BP_AssaultRifleBase_C:ShootBullet"
+local MISSILE_TARGET_PATH =
+    "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase."
+    .. "BP_AssaultRifleBase_C:GetTargetPosition"
+
 local function object(fields)
     local value = fields or {}
     value.valid = true
@@ -41,7 +48,20 @@ local function wrapped_parameter(value)
     function wrapper:get()
         return value
     end
+    function wrapper:set(next_value)
+        value = next_value
+        return true
+    end
     return wrapper
+end
+
+local function null_uobject()
+    local value = object()
+    value.valid = false
+    function value:get()
+        error("Tried calling a member function but the UObject instance is nullptr")
+    end
+    return value
 end
 
 function MockUE4SS.new(options)
@@ -54,6 +74,8 @@ function MockUE4SS.new(options)
         commands = {},
         delayed = {},
         hooks = {},
+        load_map_post_hooks = {},
+        load_map_pre_hooks = {},
         hook_registration_counts = {},
         next_handle = 100,
         active_flag = settings.active_flag,
@@ -96,6 +118,11 @@ function MockUE4SS.new(options)
         weapon_infinite_write_values = {},
         weapon_reload_completions = 0,
         weapon_reload_requests = 0,
+        missile_actual_shots = 0,
+        missile_pull_requests = 0,
+        missile_target_positions = {},
+        missile_visual_material_sets = 0,
+        missile_visual_visibility = {},
         generated_weapon_types = {},
         shooter_firing = trigger_settings.shooter_firing == true,
         shooter_hold = trigger_settings.shooter_hold == true,
@@ -148,13 +175,13 @@ function MockUE4SS.new(options)
                 .. "BP_ThrowWeapon_FragGrenade_NPC."
                 .. "BP_ThrowWeapon_FragGrenade_NPC_C"
         elseif weapon_type == 14 then
-            full_name = "BP_ZoeMultiGuidedMissileLauncher_NPC_C /Mock/Weapon_"
+            full_name = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C /Mock/Weapon_"
                 .. tostring(address)
             class_name = "BlueprintGeneratedClass "
                 .. "/Game/Mods/ZoeSupportFire/Weapons/"
                 .. "ZoeMultiGuidedMissileLauncher/"
-                .. "BP_ZoeMultiGuidedMissileLauncher_NPC."
-                .. "BP_ZoeMultiGuidedMissileLauncher_NPC_C"
+                .. "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC."
+                .. "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
         elseif weapon_type ~= 3 then
             full_name = "BP_Shotgun_NPC_C /Mock/Weapon_" .. tostring(address)
             class_name = "BlueprintGeneratedClass "
@@ -162,16 +189,50 @@ function MockUE4SS.new(options)
                 .. "BP_Shotgun_NPC_C"
         end
         local weapon = typed_object(full_name, class_name, { address = address })
+        local visual_mesh = typed_object(
+            "SkeletalMeshComponent /Mock/WeaponMesh_" .. tostring(address),
+            "Class /Script/Engine.SkeletalMeshComponent",
+            { address = address + 100000, materials = {} }
+        )
+        function visual_mesh:SetMaterial(index, material)
+            self.materials[index + 1] = material
+            state.missile_visual_material_sets =
+                (state.missile_visual_material_sets or 0) + 1
+        end
+        function visual_mesh:GetMaterial(index)
+            return self.materials[index + 1]
+        end
+        function weapon:GetComponentByClass(class_value)
+            if type(class_value) == "table"
+                and class_value.zsf_skeletal_mesh_component == true
+            then
+                return visual_mesh
+            end
+            return nil
+        end
+        weapon.bHidden = false
+        function weapon:SetActorHiddenInGame(hidden)
+            self.bHidden = hidden == true
+            state.missile_visual_visibility[#state.missile_visual_visibility + 1] =
+                self.bHidden
+        end
+        weapon.visual_mesh = visual_mesh
         weapon.IsOverrideTargetRayCastMaxDegree = false
         weapon.OverrideTargetRayCastMaxDegree = 3.0
         weapon.RecoilPitchTotalMax = 8.0
         weapon.RecoilPowerRate = 1.0
         weapon.RecoilYawRange = 4.0
-        local infinite_magazine_value =
-            weapon_settings.infinity_magazine == true
+        local infinite_magazine_value = weapon_type == 14
+            or weapon_settings.infinity_magazine == true
         if weapon_type == 14 then
             weapon.remaining_bullets = weapon_settings.rocket_initial_bullets
                 or 4
+            weapon.IsRequiredBullet = false
+            weapon.bSalvoActive_Zoe = false
+            weapon.SalvoRemaining_Zoe = 0
+            weapon.SalvoShotsFired_Zoe = 0
+            weapon.bSalvoAwaitingShot_Zoe = false
+            weapon.bSalvoFailed_Zoe = false
         elseif weapon_type == 3 then
             weapon.remaining_bullets = 30
         else
@@ -207,6 +268,58 @@ function MockUE4SS.new(options)
         end
         function weapon:GetRemainingCoolDownTime()
             return weapon_settings.cool_down_remaining or 0.0
+        end
+        if weapon_type == 14 then
+            function weapon:OnPullTrigger()
+                state.missile_pull_requests =
+                    state.missile_pull_requests + 1
+                local sequence = weapon_settings.missile_shot_sequence
+                local burst_shots = weapon_settings.missile_burst_shots or 4
+                for shot = 1, burst_shots do
+                    local should_shoot =
+                        weapon_settings.missile_auto_shot ~= false
+                    if type(sequence) == "table" then
+                        should_shoot = sequence[shot] == true
+                    end
+                    if should_shoot then
+                        local shoot_hook = state.hooks[MISSILE_SHOOT_PATH]
+                        if shoot_hook ~= nil and shoot_hook.before ~= nil then
+                            shoot_hook.before(wrapped_parameter(self))
+                        end
+                        local target_output = wrapped_parameter({
+                            X = -2100.0,
+                            Y = -1200.0,
+                            Z = -500.0,
+                        })
+                        local target_hook = state.hooks[MISSILE_TARGET_PATH]
+                        if target_hook ~= nil and target_hook.after ~= nil then
+                            target_hook.after(
+                                wrapped_parameter(self),
+                                target_output
+                            )
+                        end
+                        local target_position = target_output:get()
+                        state.missile_target_positions[
+                            #state.missile_target_positions + 1
+                        ] = {
+                            X = target_position.X,
+                            Y = target_position.Y,
+                            Z = target_position.Z,
+                        }
+                        state.missile_actual_shots =
+                            state.missile_actual_shots + 1
+                        state:invoke_hook(
+                            "/Script/Pal.PalShooterComponent:OnShootBullet",
+                            "after",
+                            state.objects.shooter
+                        )
+                        if shoot_hook ~= nil and shoot_hook.after ~= nil then
+                            shoot_hook.after(wrapped_parameter(self))
+                        end
+                    end
+                end
+                return true
+            end
         end
         local dynamic_data = object({ address = address + 50000 })
         function dynamic_data:SetBulletsNum(bullets)
@@ -774,7 +887,46 @@ function MockUE4SS.new(options)
         end
         return nil
     end
-
+    if settings.spawned_actor_route == true then
+        function holder:TryGetSpawnedOtomo()
+            local spawned_actor = nil
+            if state.spawned_actor_available == false then
+                if settings.spawned_actor_null_uobject == true then
+                    return null_uobject()
+                end
+                spawned_actor = nil
+            elseif state.spawned_actor == "secondary" then
+                spawned_actor = secondary_actor
+            elseif state.spawned_actor == "other" then
+                spawned_actor = state.objects.active_party_actor
+            else
+                spawned_actor = state.objects.actor
+            end
+            if settings.spawned_actor_wrapped == true then
+                local wrapper = object()
+                wrapper.valid = false
+                function wrapper:get()
+                    return spawned_actor
+                end
+                return wrapper
+            end
+            return spawned_actor
+        end
+    end
+    if settings.spawned_handle_route == true then
+        function holder:TryGetSpawnedOtomoHandle()
+            if state.spawned_handle_available == false then
+                return nil
+            end
+            if state.spawned_handle == "secondary" then
+                return secondary_handle
+            end
+            if state.spawned_handle == "other" then
+                return state.active_party_handle
+            end
+            return handle
+        end
+    end
     local controller = typed_object(
         "PalPlayerController /Mock/PlayerController",
         "Class /Script/Pal.PalPlayerController",
@@ -1347,8 +1499,21 @@ function MockUE4SS.new(options)
         state.delayed[action_handle] = {
             callback = callback,
             delay_ms = delay_ms,
+            looping = false,
         }
         return action_handle
+    end
+    if settings.looping_delay_unavailable ~= true then
+        function api.LoopInGameThreadWithDelay(delay_ms, callback)
+            state.next_handle = state.next_handle + 1
+            local action_handle = state.next_handle
+            state.delayed[action_handle] = {
+                callback = callback,
+                delay_ms = delay_ms,
+                looping = true,
+            }
+            return action_handle
+        end
     end
     function api.CancelDelayedAction(action_handle)
         state.delayed[action_handle] = nil
@@ -1426,6 +1591,14 @@ function MockUE4SS.new(options)
         state.hooks[path] = nil
         return true
     end
+    function api.RegisterLoadMapPreHook(callback)
+        state.load_map_pre_hooks[#state.load_map_pre_hooks + 1] = callback
+        return #state.load_map_pre_hooks
+    end
+    function api.RegisterLoadMapPostHook(callback)
+        state.load_map_post_hooks[#state.load_map_post_hooks + 1] = callback
+        return #state.load_map_post_hooks
+    end
     function api.RegisterConsoleCommandHandler(name, handler)
         if state.commands[name] ~= nil then
             return false
@@ -1464,11 +1637,38 @@ function MockUE4SS.new(options)
         return selected_handle, selected_action
     end
 
+    function state:invoke_load_map_pre()
+        local results = {}
+        for _, callback in ipairs(self.load_map_pre_hooks) do
+            results[#results + 1] = callback()
+        end
+        return results
+    end
+
+    function state:invoke_load_map_post()
+        local results = {}
+        for _, callback in ipairs(self.load_map_post_hooks) do
+            results[#results + 1] = callback()
+        end
+        return results
+    end
+
     function state:invoke(action_handle)
         local action = self.delayed[action_handle]
         assert(action ~= nil, "mock action is not registered")
-        self.delayed[action_handle] = nil
-        return action.callback()
+        if action.looping ~= true then
+            self.delayed[action_handle] = nil
+        end
+        local result = action.callback()
+        if result == nil then
+            return {
+                code = "mock_callback_completed",
+                ok = true,
+                value = true,
+                verified = true,
+            }
+        end
+        return result
     end
 
 
@@ -1486,6 +1686,16 @@ function MockUE4SS.new(options)
             wrapped_parameter(receiver),
             table.unpack(wrapped, 1, arguments.n)
         )
+    end
+
+    function state:invoke_hook_output(path, receiver, initial_value)
+        local hook = self.hooks[path]
+        assert(hook ~= nil, "mock hook is not registered: " .. tostring(path))
+        assert(hook.after ~= nil,
+            "mock hook output phase is unavailable: " .. tostring(path))
+        local output = wrapped_parameter(initial_value)
+        hook.after(wrapped_parameter(receiver), output)
+        return output:get()
     end
 
     function state:invoke_active_skill(action_value)

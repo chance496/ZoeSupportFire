@@ -250,6 +250,26 @@ function CombatObserver:accept_native_target(value, route, context)
             "accept_native_target"
         )
     end
+    local target_address = tostring(address)
+    local cached = self.native_candidate
+    if cached ~= nil
+        and cached.runtime_generation == self.root.runtime_generation
+        and cached.actor_generation == self.root.actor_generation
+        and tostring(cached.zoe_address) == tostring(zoe_address.value)
+        and tostring(cached.target_address) == target_address
+        and tostring(self.root.combat.selected_target_address)
+            == target_address
+    then
+        self.root.combat.native_target_events_merged =
+            self.root.combat.native_target_events_merged + 1
+        return Result.ok({
+            accepted = true,
+            action_id = self.root.combat.target_action_id,
+            changed = false,
+            target_address = target_address,
+            target_epoch = self.root.combat.target_epoch,
+        }, "native_target_event_merged", "accept_native_target")
+    end
     local description = self.candidates.ue:describe_object(target)
     local candidate = {
         actor_generation = self.root.actor_generation,
@@ -354,9 +374,12 @@ function CombatObserver:accept_native_target(value, route, context)
         target_class = candidate.target_class,
         verdict = evaluated.verdict,
     })
+    self.root.combat.native_target_events_validated =
+        self.root.combat.native_target_events_validated + 1
     return Result.ok({
         accepted = true,
         action_id = action_id,
+        changed = true,
         target_address = candidate.target_address,
         target_epoch = self.root.combat.target_epoch,
     }, "native_target_accepted", "accept_native_target")

@@ -38,6 +38,15 @@ local WEAPON_CHANGE_WEIGHT_EPSILON = 0.01
 local ASSAULT_COMBAT_RESTART_KEY =
     "weapon_director:assault_combat_restart"
 local ASSAULT_COMBAT_RESTART_DELAY_MS = 100
+local MISSILE_NEXT_TRIGGER_KEY =
+    "weapon_director:missile_next_trigger"
+local MISSILE_SALVO_TIMEOUT_KEY =
+    "weapon_director:missile_salvo_timeout"
+local MISSILE_SALVO_TIMEOUT_MS = 5000
+local MISSILE_DODGE_POLL_MS = 100
+local MISSILE_SHOTS_REQUIRED = 4
+local MISSILE_FAILURE_RETRY_SECONDS =
+    TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds
 local OWNER = "WEAPON_DIRECTOR"
 local POLICY_ASSAULT = "ASSAULT_RIFLE_POLICY"
 local POLICY_MISSILE = "MISSILE_LAUNCHER_POLICY"
@@ -236,14 +245,25 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         missile_retry_ready_at = 0,
         native_missile_initial_bullets = nil,
         native_missile_last_bullets = nil,
+        native_missile_shots_fired = nil,
+        native_missile_salvo_failed = false,
+        native_missile_failure_reason = nil,
+        native_missile_dodge_pauses = 0,
+        native_missile_dodge_resumes = 0,
+        native_missile_retry_count = 0,
+        native_missile_salvo_serial = 0,
+        native_missile_watchdog_reads = 0,
         native_missile_target_address = nil,
         native_missile_target_presence_epoch = nil,
+        native_missile_terminal_address = nil,
+        native_missile_terminal_status = nil,
         native_missile_weapon_address = nil,
         native_quiet_completions = 0,
         native_quiet_observed = false,
         native_quiet_release_requested = false,
         native_quiet_release_requests = 0,
         native_quiet_samples = 0,
+        native_missile_child_terminated = false,
         owner = nil,
         owner_count = 0,
         requested_policy = nil,
@@ -254,15 +274,35 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         token = nil,
         target_bound = false,
     }
-    return setmetatable({
+    local instance = setmetatable({
         active = false,
         clock = clock or os.time,
         logger = logger,
+        native_salvo = nil,
         preparation = preparation,
         root = root,
         ue = ue,
         weapon_action = weapon_action,
     }, WeaponDirector)
+    if weapon_action ~= nil
+        and type(weapon_action.add_shot_observer) == "function"
+    then
+        local bound = weapon_action:add_shot_observer(
+            "weapon_director",
+            function(shooter)
+            return instance:on_actual_missile_shot(shooter)
+            end
+        )
+        if not bound.ok then
+            logger:result(
+                "ERROR",
+                "weapon_director_shot_observer_bind_failed",
+                bound,
+                {}
+            )
+        end
+    end
+    return instance
 end
 
 function WeaponDirector:transition(next_state, reason, fields)
@@ -309,7 +349,8 @@ function WeaponDirector:start()
             TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds,
         missile_initial_cooldown_enabled = true,
         missile_discharge_enabled = true,
-        missile_completion_rule = "REMAINING_BULLETS_ZERO",
+        missile_completion_rule =
+            "WEAPON_OWNED_FOUR_SHOT_SALVO_THEN_RESTORE",
         missile_default_weapon = W.ASSAULT_RIFLE,
         missile_initial_target_gate = "VALIDATED_ENEMY_ONLY",
         native_fire_quiet_required_before_missile = true,
@@ -328,6 +369,714 @@ function WeaponDirector:current_time()
         self.clock,
         nonnegative_number
     )
+end
+
+function WeaponDirector:is_dodge_rolling()
+    local service = self.root.dodge_counter_service
+    if service == nil or type(service.is_rolling) ~= "function" then
+        return false
+    end
+    local ok, rolling = pcall(service.is_rolling, service)
+    return ok == true and rolling == true
+end
+
+function WeaponDirector:has_active_native_missile_salvo()
+    local record = self.native_salvo
+    return self:native_salvo_current(record)
+        and record.trigger_held == true
+        and record.awaiting_shot == true
+        and record.shots_fired < MISSILE_SHOTS_REQUIRED
+end
+
+function WeaponDirector:flush_deferred_missile_dodge(reason)
+    local service = self.root.dodge_counter_service
+    if service == nil or type(service.flush_deferred_dodge) ~= "function" then
+        return Result.ok(
+            false,
+            "dodge_counter_unavailable",
+            "native_salvo_dodge_flush"
+        )
+    end
+    local flushed = service:flush_deferred_dodge(reason)
+    if not flushed.ok then
+        self.logger:result(
+            "WARN",
+            "native_missile_deferred_dodge_flush_failed",
+            flushed,
+            { reason = reason or "MISSILE_SALVO_TERMINAL" }
+        )
+    end
+    return flushed
+end
+
+function WeaponDirector:has_deferred_missile_dodge()
+    local service = self.root.dodge_counter_service
+    if service == nil or type(service.has_deferred_dodge) ~= "function" then
+        return false
+    end
+    local observed = Result.call(
+        "native_salvo_deferred_dodge_pending",
+        function()
+            return service:has_deferred_dodge()
+        end,
+        exact_boolean
+    )
+    return observed.ok == true and observed.value == true
+end
+
+-- Releasing the launcher trigger and starting an NPC side-step in the same
+-- game-thread frame can leave the action component between owners. Wake the
+-- cached weapon transition immediately. DodgeCounter replays any selected
+-- dodge from the native reload-complete or next-damage event boundary.
+function WeaponDirector:wake_after_native_salvo_terminal(record, reason)
+    if type(self.root.schedule_service_observation) ~= "function" then
+        return Result.ok(
+            false,
+            "weapon_transition_wake_unavailable",
+            "native_salvo_terminal_wake"
+        )
+    end
+    return self.root:schedule_service_observation(0)
+end
+
+function WeaponDirector:cancel_native_salvo_timers(reason)
+    if self.root.actions == nil then
+        return Result.ok(false, "salvo_actions_unavailable", "native_salvo_cancel")
+    end
+    return Result.combine("native_salvo_cancel", {
+        self.root.actions:cancel(
+            MISSILE_NEXT_TRIGGER_KEY,
+            reason or "native_salvo_cancel"
+        ),
+        self.root.actions:cancel(
+            MISSILE_SALVO_TIMEOUT_KEY,
+            reason or "native_salvo_cancel"
+        ),
+    })
+end
+
+function WeaponDirector:native_salvo_timer_registered(key)
+    return self.root.actions ~= nil
+        and type(self.root.actions.entries) == "table"
+        and self.root.actions.entries[key] ~= nil
+end
+
+function WeaponDirector:native_salvo_current(record)
+    return type(record) == "table"
+        and self.native_salvo == record
+        and self.root.active == true
+        and self.active == true
+        and record.runtime_generation == self.root.runtime_generation
+        and record.actor_generation == self.root.actor_generation
+        and record.serial == self.root.weapon_director.native_missile_salvo_serial
+        and record.completed ~= true
+        and record.failed ~= true
+end
+
+-- The salvo Blueprint owns all four parent OnPullTrigger calls. Lua releases
+-- the one external trigger edge only after the fourth observed shot (or on a
+-- terminal failure); fall back through the owning Shooter component for
+-- parent classes that do not expose OnReleaseTrigger to Lua.
+function WeaponDirector:release_native_missile_trigger(record, reason)
+    if type(record) ~= "table" or record.trigger_held ~= true then
+        return Result.ok(
+            false,
+            "native_missile_trigger_already_released",
+            "native_salvo_release"
+        )
+    end
+    local released = self.ue:method(
+        record.weapon,
+        "OnReleaseTrigger",
+        nil
+    )
+    local route = "WEAPON_ON_RELEASE_TRIGGER"
+    if not released.ok then
+        released = self.ue:method(record.shooter, "ReleaseTrigger", nil)
+        route = "SHOOTER_RELEASE_TRIGGER"
+    end
+    if not released.ok then
+        released = self.ue:method(
+            record.shooter,
+            "ChangeIsShooting",
+            nil,
+            false,
+            false
+        )
+        route = "SHOOTER_CHANGE_IS_SHOOTING"
+    end
+    if released.ok then
+        record.trigger_held = false
+    end
+    self.logger:result(
+        released.ok and "INFO" or "ERROR",
+        "native_missile_trigger_released",
+        released,
+        {
+            reason = reason or "unspecified",
+            route = route,
+            shots_fired = record.shots_fired,
+            weapon_address = record.weapon_address,
+        }
+    )
+    return released
+end
+
+function WeaponDirector:set_native_salvo_blueprint_state(record, state)
+    if type(record) ~= "table" or record.weapon == nil then
+        return Result.err(
+            "native_salvo_weapon_missing",
+            "salvo weapon is unavailable",
+            "native_salvo_state"
+        )
+    end
+    local fields = {
+        { "bSalvoActive_Zoe", state.active == true },
+        { "SalvoRemaining_Zoe", state.remaining or 0 },
+        { "SalvoShotsFired_Zoe", state.shots_fired or 0 },
+        { "bSalvoAwaitingShot_Zoe", state.awaiting_shot == true },
+        { "bSalvoFailed_Zoe", state.failed == true },
+    }
+    local results = {}
+    for _, field in ipairs(fields) do
+        local expected = field[2]
+        results[#results + 1] = self.ue:set_member(
+            record.weapon,
+            field[1],
+            expected,
+            function(observed)
+                return observed == expected,
+                    field[1] .. " readback mismatch"
+            end
+        )
+    end
+    return Result.combine("native_salvo_state", results)
+end
+
+function WeaponDirector:fail_native_missile_salvo(record, reason)
+    if type(record) ~= "table" or self.native_salvo ~= record then
+        return Result.ok(false, "stale_salvo_failure_noop", "native_salvo_fail")
+    end
+    if record.completed == true or record.failed == true then
+        return Result.ok(false, "salvo_already_terminal", "native_salvo_fail")
+    end
+    record.failed = true
+    record.awaiting_shot = false
+    record.deadline_started_at = nil
+    record.paused_for_dodge = false
+    record.failure_reason = reason or "UNKNOWN"
+    local director = self.root.weapon_director
+    director.native_missile_salvo_failed = true
+    director.native_missile_failure_reason = record.failure_reason
+    director.native_missile_shots_fired = record.shots_fired
+    director.native_missile_last_bullets = math.max(
+        0,
+        MISSILE_SHOTS_REQUIRED - record.shots_fired
+    )
+    self:cancel_native_salvo_timers(record.failure_reason)
+    self:release_native_missile_trigger(record, record.failure_reason)
+    local reloading = self.ue:method(
+        record.shooter,
+        "IsReloading",
+        exact_boolean
+    )
+    if reloading.ok and reloading.value == true then
+        local stopped = self.ue:method(record.shooter, "StopReload", nil)
+        self.logger:result(
+            stopped.ok and "INFO" or "WARN",
+            "native_missile_reload_stopped_on_failure",
+            stopped,
+            {
+                reason = record.failure_reason,
+                weapon_address = record.weapon_address,
+            }
+        )
+    end
+    local written = self:set_native_salvo_blueprint_state(record, {
+        active = false,
+        remaining = director.native_missile_last_bullets,
+        shots_fired = record.shots_fired,
+        awaiting_shot = false,
+        failed = true,
+    })
+    self.logger:emit("ERROR", "native_missile_salvo_failed", {
+        actual_shots = record.shots_fired,
+        false_success_prevented = true,
+        reason = record.failure_reason,
+        retries_for_shot = record.retries_for_shot,
+        weapon_address = record.weapon_address,
+    })
+    if not written.ok then
+        return written
+    end
+    self:wake_after_native_salvo_terminal(record, record.failure_reason)
+    return Result.ok(false, "native_missile_salvo_failed", "native_salvo_fail")
+end
+
+function WeaponDirector:arm_native_salvo_deadline(record, delay_ms)
+    if not self:native_salvo_current(record) then
+        return Result.ok(false, "stale_salvo_deadline_noop", "native_salvo")
+    end
+    local remaining_ms = math.max(1, math.floor(
+        tonumber(delay_ms) or MISSILE_SALVO_TIMEOUT_MS
+    ))
+    local now = self:current_time()
+    if not now.ok then
+        return now
+    end
+    record.deadline_remaining_ms = remaining_ms
+    record.deadline_started_at = now.value
+    return self.root.actions:schedule(
+        MISSILE_SALVO_TIMEOUT_KEY,
+        remaining_ms,
+        record.token,
+        function()
+            if not self:native_salvo_current(record) then
+                return Result.ok(
+                    false,
+                    "stale_salvo_deadline_noop",
+                    "native_salvo"
+                )
+            end
+            record.deadline_remaining_ms = 0
+            record.deadline_started_at = nil
+            local director = self.root.weapon_director
+            director.native_missile_watchdog_reads =
+                director.native_missile_watchdog_reads + 1
+            local snapshot = self:observe_native_missile_magazine(
+                record.context
+            )
+            if snapshot.ok and snapshot.value == 0 then
+                record.shots_fired =
+                    director.native_missile_shots_fired
+                        or record.shots_fired
+                record.awaiting_shot = false
+                record.completed = true
+                if type(self.root.schedule_service_observation) == "function" then
+                    self.root:schedule_service_observation(0)
+                end
+                return Result.ok(
+                    true,
+                    "native_missile_watchdog_confirmed_completion",
+                    "native_salvo"
+                )
+            end
+            return self:fail_native_missile_salvo(
+                record,
+                "SALVO_TIMEOUT_5S"
+            )
+        end
+    )
+end
+
+function WeaponDirector:pause_native_missile_salvo(record, reason)
+    if not self:native_salvo_current(record) then
+        return Result.ok(false, "stale_salvo_pause_noop", "native_salvo_pause")
+    end
+    local first_pause = record.paused_for_dodge ~= true
+    if first_pause then
+        local now = self:current_time()
+        if not now.ok then
+            return self:fail_native_missile_salvo(
+                record,
+                "DODGE_PAUSE_CLOCK_UNAVAILABLE"
+            )
+        end
+        if type(record.deadline_started_at) == "number" then
+            local elapsed_ms = math.max(
+                0,
+                (now.value - record.deadline_started_at) * 1000
+            )
+            record.deadline_remaining_ms = math.max(
+                1,
+                (record.deadline_remaining_ms
+                    or MISSILE_SALVO_TIMEOUT_MS) - elapsed_ms
+            )
+        end
+        record.deadline_started_at = nil
+        record.pause_started_at = now.value
+        record.paused_for_dodge = true
+        local director = self.root.weapon_director
+        director.native_missile_dodge_pauses =
+            director.native_missile_dodge_pauses + 1
+        local cancelled = self:cancel_native_salvo_timers(
+            reason or "native_salvo_dodge_pause"
+        )
+        if not cancelled.ok then
+            return self:fail_native_missile_salvo(
+                record,
+                "DODGE_PAUSE_TIMER_CANCEL_FAILED"
+            )
+        end
+        self.logger:emit("INFO", "native_missile_salvo_paused_for_dodge", {
+            awaiting_shot = record.awaiting_shot,
+            deadline_remaining_ms = math.floor(
+                record.deadline_remaining_ms
+                    or MISSILE_SALVO_TIMEOUT_MS
+            ),
+            reason = reason or "unspecified",
+            shots_fired = record.shots_fired,
+            weapon_address = record.weapon_address,
+        })
+    end
+
+    if not self:native_salvo_timer_registered(MISSILE_NEXT_TRIGGER_KEY) then
+        local poll = self.root.actions:schedule(
+            MISSILE_NEXT_TRIGGER_KEY,
+            MISSILE_DODGE_POLL_MS,
+            record.token,
+            function()
+                if not self:native_salvo_current(record) then
+                    return Result.ok(
+                        false,
+                        "stale_salvo_dodge_poll_noop",
+                        "native_salvo_pause"
+                    )
+                end
+                if self:is_dodge_rolling() then
+                    return self:pause_native_missile_salvo(
+                        record,
+                        "DODGE_STILL_ROLLING"
+                    )
+                end
+                return self:resume_native_missile_salvo(
+                    record,
+                    "DODGE_POLL_COMPLETED"
+                )
+            end
+        )
+        if not poll.ok then
+            return self:fail_native_missile_salvo(
+                record,
+                "DODGE_POLL_TIMER_FAILED"
+            )
+        end
+    end
+    return Result.ok(true, "native_salvo_paused_for_dodge", "native_salvo_pause")
+end
+
+function WeaponDirector:leave_native_salvo_dodge_pause(record, reason)
+    if not self:native_salvo_current(record) then
+        return Result.ok(false, "stale_salvo_resume_noop", "native_salvo_resume")
+    end
+    if self:is_dodge_rolling() then
+        return self:pause_native_missile_salvo(
+            record,
+            reason or "DODGE_RESUME_REVALIDATION"
+        )
+    end
+    if record.paused_for_dodge ~= true then
+        return Result.ok(false, "native_salvo_not_paused", "native_salvo_resume")
+    end
+    local now = self:current_time()
+    if not now.ok then
+        return self:fail_native_missile_salvo(
+            record,
+            "DODGE_RESUME_CLOCK_UNAVAILABLE"
+        )
+    end
+    local paused_ms = type(record.pause_started_at) == "number"
+        and math.max(0, (now.value - record.pause_started_at) * 1000)
+        or 0
+    record.pause_started_at = nil
+    record.paused_for_dodge = false
+    local armed = self:arm_native_salvo_deadline(
+        record,
+        record.deadline_remaining_ms or MISSILE_SALVO_TIMEOUT_MS
+    )
+    if not armed.ok then
+        return self:fail_native_missile_salvo(
+            record,
+            "DODGE_RESUME_DEADLINE_FAILED"
+        )
+    end
+    local director = self.root.weapon_director
+    director.native_missile_dodge_resumes =
+        director.native_missile_dodge_resumes + 1
+    self.logger:emit("INFO", "native_missile_salvo_resumed_after_dodge", {
+        awaiting_shot = record.awaiting_shot,
+        deadline_remaining_ms = math.floor(
+            record.deadline_remaining_ms or 0
+        ),
+        paused_ms = math.floor(paused_ms),
+        reason = reason or "unspecified",
+        shots_fired = record.shots_fired,
+        weapon_address = record.weapon_address,
+    })
+    return Result.ok(true, "native_salvo_dodge_pause_left", "native_salvo_resume")
+end
+
+function WeaponDirector:resume_native_missile_salvo(record, reason)
+    local resumed = self:leave_native_salvo_dodge_pause(record, reason)
+    if not resumed.ok then
+        return resumed
+    end
+    if resumed.value ~= true then
+        return resumed
+    end
+    if record.paused_for_dodge == true then
+        return resumed
+    end
+    if record.awaiting_shot == true then
+        return Result.ok(
+            true,
+            "native_salvo_waiting_for_actual_shot",
+            "native_salvo_resume"
+        )
+    end
+    return self:request_native_missile_trigger(
+        record,
+        reason or "DODGE_RESUME"
+    )
+end
+
+function WeaponDirector:request_native_missile_trigger(record, reason)
+    if not self:native_salvo_current(record) then
+        return Result.ok(false, "stale_salvo_trigger_noop", "native_salvo_trigger")
+    end
+    if self:is_dodge_rolling() then
+        return self:pause_native_missile_salvo(
+            record,
+            reason or "MISSILE_TRIGGER_DODGE_PAUSE"
+        )
+    end
+    if record.paused_for_dodge == true then
+        return self:resume_native_missile_salvo(
+            record,
+            reason or "MISSILE_TRIGGER_DODGE_RESUME"
+        )
+    end
+    local shooter_valid = self.ue:is_valid(record.shooter)
+    local weapon_valid = self.ue:is_valid(record.weapon)
+    if not shooter_valid.ok or not weapon_valid.ok then
+        return self:fail_native_missile_salvo(record, "SALVO_OBJECT_INVALID")
+    end
+    local equipped = self.ue:method_object(record.shooter, "GetHasWeapon")
+    local equipped_address = equipped.ok
+        and self.ue:address(equipped.value) or equipped
+    if not equipped.ok or not equipped_address.ok
+        or tostring(equipped_address.value) ~= record.weapon_address
+    then
+        return self:fail_native_missile_salvo(
+            record,
+            "SALVO_WEAPON_REVALIDATION_FAILED"
+        )
+    end
+
+    record.attempts_for_shot = record.attempts_for_shot + 1
+    record.retries_for_shot = math.max(0, record.attempts_for_shot - 1)
+    record.awaiting_shot = true
+    local director = self.root.weapon_director
+    director.native_missile_retry_count = record.retries_for_shot
+    local remaining = MISSILE_SHOTS_REQUIRED - record.shots_fired
+    local written = self:set_native_salvo_blueprint_state(record, {
+        active = true,
+        remaining = remaining,
+        shots_fired = record.shots_fired,
+        awaiting_shot = true,
+        failed = false,
+    })
+    if not written.ok then
+        return self:fail_native_missile_salvo(record, written.code)
+    end
+
+    local expected_shots = record.shots_fired
+    local requested_shot = expected_shots + 1
+    local requested_attempt = record.attempts_for_shot
+    -- Set this before dispatch because test doubles and some native weapon
+    -- implementations can emit OnShootBullet synchronously from OnPullTrigger.
+    record.trigger_held = true
+    local triggered = self.ue:method(record.weapon, "OnPullTrigger", nil)
+    if not triggered.ok then
+        record.trigger_held = false
+        self.logger:result("WARN", "native_missile_trigger_dispatch_failed", triggered, {
+            attempt = requested_attempt,
+            reason = reason or "unspecified",
+            shot = requested_shot,
+            weapon_address = record.weapon_address,
+        })
+        return Result.ok(
+            false,
+            "native_missile_trigger_waiting_for_retry",
+            "native_salvo_trigger"
+        )
+    end
+    self.logger:emit("INFO", "native_missile_trigger_requested", {
+        attempt = requested_attempt,
+        reason = reason or "unspecified",
+        shot = requested_shot,
+        weapon_address = record.weapon_address,
+    })
+    return Result.ok(true, "native_missile_trigger_requested", "native_salvo_trigger")
+end
+
+function WeaponDirector:on_actual_missile_shot(shooter)
+    local record = self.native_salvo
+    if not self:native_salvo_current(record) then
+        return Result.ok(false, "no_active_native_salvo", "native_salvo_shot")
+    end
+    local shooter_address = self.ue:address(shooter)
+    if not shooter_address.ok
+        or tostring(shooter_address.value) ~= record.shooter_address
+    then
+        return Result.ok(false, "unrelated_shooter_noop", "native_salvo_shot")
+    end
+    local equipped = self.ue:method_object(shooter, "GetHasWeapon")
+    local weapon_address = equipped.ok and self.ue:address(equipped.value) or equipped
+    if not equipped.ok or not weapon_address.ok
+        or tostring(weapon_address.value) ~= record.weapon_address
+    then
+        return self:fail_native_missile_salvo(
+            record,
+            "ACTUAL_SHOT_WEAPON_CHANGED"
+        )
+    end
+    if record.awaiting_shot ~= true then
+        return Result.ok(false, "unrequested_shot_noop", "native_salvo_shot")
+    end
+
+    self.root.actions:cancel(MISSILE_NEXT_TRIGGER_KEY, "actual_shot_observed")
+    record.shots_fired = record.shots_fired + 1
+    record.attempts_for_shot = 0
+    record.retries_for_shot = 0
+    local director = self.root.weapon_director
+    director.native_missile_shots_fired = record.shots_fired
+    director.native_missile_retry_count = 0
+    director.native_missile_last_bullets = math.max(
+        0,
+        MISSILE_SHOTS_REQUIRED - record.shots_fired
+    )
+    -- The initial pull can be preempted by a dodge before the weapon emits its
+    -- first OnShootBullet event. Keep one watchdog active, but anchor its
+    -- five-second completion window to that first observable shot so a long
+    -- pre-shot animation interruption cannot expire between shots three and
+    -- four. A completely silent first pull still uses the original watchdog.
+    if record.shots_fired == 1 then
+        local rearmed = self:arm_native_salvo_deadline(
+            record,
+            MISSILE_SALVO_TIMEOUT_MS
+        )
+        if not rearmed.ok then
+            return self:fail_native_missile_salvo(
+                record,
+                "FIRST_SHOT_WATCHDOG_REARM_FAILED"
+            )
+        end
+    end
+
+    local complete = record.shots_fired == MISSILE_SHOTS_REQUIRED
+    record.awaiting_shot = not complete
+    local written = self:set_native_salvo_blueprint_state(record, {
+        active = not complete,
+        remaining = director.native_missile_last_bullets,
+        shots_fired = record.shots_fired,
+        awaiting_shot = not complete,
+        failed = false,
+    })
+    if not written.ok then
+        return self:fail_native_missile_salvo(record, written.code)
+    end
+    self.logger:emit("INFO", "native_missile_actual_shot_observed", {
+        remaining = director.native_missile_last_bullets,
+        shot = record.shots_fired,
+        weapon_address = record.weapon_address,
+    })
+
+    if complete then
+        local released = self:release_native_missile_trigger(
+            record,
+            "FOUR_ACTUAL_SHOTS_CONFIRMED"
+        )
+        if not released.ok then
+            return self:fail_native_missile_salvo(
+                record,
+                "MISSILE_TRIGGER_RELEASE_FAILED"
+            )
+        end
+        record.completed = true
+        director.native_missile_salvo_failed = false
+        director.native_missile_failure_reason = nil
+        self:cancel_native_salvo_timers("four_actual_shots_completed")
+        self:wake_after_native_salvo_terminal(
+            record,
+            "FOUR_ACTUAL_SHOTS_CONFIRMED"
+        )
+        return Result.ok(
+            true,
+            "four_actual_missile_shots_completed",
+            "native_salvo_shot"
+        )
+    end
+    return Result.ok(true, "actual_missile_shot_counted", "native_salvo_shot")
+end
+
+function WeaponDirector:start_native_missile_salvo(
+    shooter_ref,
+    shooter_component,
+    context
+)
+    local director = self.root.weapon_director
+    self:cancel_native_salvo_timers("replace_native_salvo")
+    director.native_missile_salvo_serial =
+        director.native_missile_salvo_serial + 1
+    local record = {
+        actor_generation = self.root.actor_generation,
+        attempts_for_shot = 0,
+        awaiting_shot = false,
+        completed = false,
+        context = context,
+        deadline_remaining_ms = MISSILE_SALVO_TIMEOUT_MS,
+        deadline_started_at = nil,
+        failed = false,
+        paused_for_dodge = false,
+        pause_started_at = nil,
+        retries_for_shot = 0,
+        runtime_generation = self.root.runtime_generation,
+        serial = director.native_missile_salvo_serial,
+        shooter = shooter_component,
+        shooter_address = "none",
+        shots_fired = 0,
+        token = self.root:make_actor_token(self.root:next_action_id()),
+        trigger_held = false,
+        weapon = shooter_ref.object,
+        weapon_address = tostring(shooter_ref.address or "none"),
+    }
+    local shooter_address = self.ue:address(shooter_component)
+    if not shooter_address.ok then
+        return shooter_address
+    end
+    record.shooter_address = tostring(shooter_address.value)
+    self.native_salvo = record
+    director.native_missile_initial_bullets = MISSILE_SHOTS_REQUIRED
+    director.native_missile_last_bullets = MISSILE_SHOTS_REQUIRED
+    director.native_missile_shots_fired = 0
+    director.native_missile_salvo_failed = false
+    director.native_missile_failure_reason = nil
+    director.native_missile_retry_count = 0
+
+    local initialized = self:set_native_salvo_blueprint_state(record, {
+        active = true,
+        remaining = MISSILE_SHOTS_REQUIRED,
+        shots_fired = 0,
+        awaiting_shot = false,
+        failed = false,
+    })
+    if not initialized.ok then
+        return self:fail_native_missile_salvo(record, initialized.code)
+    end
+    local deadline = self:arm_native_salvo_deadline(
+        record,
+        MISSILE_SALVO_TIMEOUT_MS
+    )
+    if not deadline.ok then
+        return self:fail_native_missile_salvo(record, "SALVO_TIMER_FAILED")
+    end
+    return self:request_native_missile_trigger(record, "SALVO_START")
+end
+
+function WeaponDirector:retire_native_missile_salvo(reason)
+    self:cancel_native_salvo_timers(reason or "native_salvo_retired")
+    self.native_salvo = nil
 end
 
 function WeaponDirector:update_cooldowns(now)
@@ -385,13 +1134,6 @@ function WeaponDirector:reserve_automatic_missile(context)
             "director_reserve_missile"
         )
     end
-    if director.blocked_target_signature ~= nil then
-        return Result.ok(
-            false,
-            "weapon_target_blocked",
-            "director_reserve_missile"
-        )
-    end
     if type(context) ~= "table" or context.zoe_actor == nil then
         return Result.err(
             "director_actor_missing",
@@ -400,6 +1142,49 @@ function WeaponDirector:reserve_automatic_missile(context)
         )
     end
     self.root.weapon_director_actor = context.zoe_actor
+
+    local target_result = self:target_context(context)
+    if not target_result.ok then
+        return target_result
+    end
+    local target = target_result.value
+    local clock = self:current_time()
+    if not clock.ok then
+        return clock
+    end
+    self:update_cooldowns(clock.value)
+
+    -- A preparation failure used to leave the director in BLOCKED forever.
+    -- Keep the fail-closed interval, but let a new target recover immediately
+    -- and let the same target recover after one normal missile cooldown. This
+    -- makes a transient animation/UObject boundary failure local to one
+    -- attempt instead of disabling missiles for the rest of the deployment.
+    if director.blocked_target_signature ~= nil then
+        local same_target = target.target_signature ==
+            director.blocked_target_signature
+        if same_target
+            and director.missile_retry_backoff_remaining_seconds > 0
+        then
+            return Result.ok(
+                false,
+                "weapon_target_blocked",
+                "director_reserve_missile"
+            )
+        end
+        self.logger:emit("WARN", "weapon_target_block_recovered", {
+            previous_reason = director.blocked_reason or "unknown",
+            previous_target_signature = director.blocked_target_signature,
+            reason = same_target
+                    and "MISSILE_FAILURE_BACKOFF_ELAPSED"
+                or "TARGET_PRESENCE_CHANGED",
+            target_signature = target.target_signature,
+        })
+        director.blocked_reason = nil
+        director.blocked_target_signature = nil
+        director.missile_retry_ready_at = 0
+        self:update_cooldowns(clock.value)
+    end
+
     if director.state == S.DORMANT then
         local evaluating = self:transition(S.EVALUATING, "native_attack_observed")
         if not evaluating.ok then
@@ -420,16 +1205,6 @@ function WeaponDirector:reserve_automatic_missile(context)
             "director_reserve_missile"
         )
     end
-
-    local target_result = self:target_context(context)
-    if not target_result.ok then
-        return target_result
-    end
-    local target = target_result.value
-    local clock = self:current_time()
-    if not clock.ok then
-        return clock
-    end
     if director.missile_ready_at == 0 then
         local initial_cooldown = self:start_cooldown(
             MISSILE,
@@ -445,7 +1220,6 @@ function WeaponDirector:reserve_automatic_missile(context)
             "director_reserve_missile"
         )
     end
-    self:update_cooldowns(clock.value)
     if director.missile_cooldown_remaining_seconds > 0 then
         return Result.ok(
             false,
@@ -474,17 +1248,14 @@ function WeaponDirector:reserve_automatic_missile(context)
         director.missile_completed_target_presence_epoch = nil
     end
     if director.missile_failed_target_address ~= nil then
-        if target.target_address == director.missile_failed_target_address
+        local same_failed_presence = target.target_address ==
+                director.missile_failed_target_address
             and target.target_presence_epoch ==
                 director.missile_failed_target_presence_epoch
-        then
-            return Result.ok(
-                false,
-                "missile_failed_target_latched",
-                "director_reserve_missile"
-            )
-        end
         self.logger:emit("INFO", "weapon_failed_target_latch_cleared", {
+            reason = same_failed_presence
+                    and "MISSILE_FAILURE_COOLDOWN_ELAPSED"
+                or "TARGET_PRESENCE_CHANGED",
             previous_target_address = director.missile_failed_target_address,
             previous_target_epoch = director.missile_failed_target_epoch,
             previous_target_presence_epoch =
@@ -517,6 +1288,8 @@ function WeaponDirector:reserve_automatic_missile(context)
     director.native_missile_last_bullets = nil
     director.native_missile_target_address = nil
     director.native_missile_target_presence_epoch = nil
+    director.native_missile_terminal_address = nil
+    director.native_missile_terminal_status = nil
     director.native_missile_weapon_address = nil
 
     local requesting = self:transition(
@@ -834,6 +1607,7 @@ function WeaponDirector:clear_action_fields()
     director.native_quiet_observed = false
     director.native_quiet_release_requested = false
     director.native_quiet_samples = 0
+    director.native_missile_child_terminated = false
     director.owner = nil
     director.owner_count = 0
     director.requested_policy = nil
@@ -867,6 +1641,7 @@ function WeaponDirector:begin_action(weapon, target, policy_family)
     director.native_quiet_observed = false
     director.native_quiet_release_requested = false
     director.native_quiet_samples = 0
+    director.native_missile_child_terminated = false
     director.owner = OWNER
     director.owner_count = 1
     director.requested_policy = policy_family
@@ -920,12 +1695,30 @@ function WeaponDirector:cancel_action(reason, block_target, terminal)
     if director.action_id == nil then
         return Result.ok(false, "director_action_not_active", "director_cancel")
     end
+    local requested_weapon = director.requested_weapon
     local preparation = self.preparation:cancel(reason)
     local recovering = self:transition(S.RECOVERING, reason)
     self:finish_action(terminal or "CANCELLED", reason)
     if block_target == true then
         director.blocked_reason = reason
         director.blocked_target_signature = target_signature(self.root)
+        local clock = self:current_time()
+        if clock.ok then
+            director.missile_retry_ready_at =
+                clock.value + MISSILE_FAILURE_RETRY_SECONDS
+            self:update_cooldowns(clock.value)
+        else
+            -- A broken clock must not create another permanent latch. The
+            -- next valid watchdog observation may recover immediately.
+            director.missile_retry_ready_at = 0
+            director.missile_retry_backoff_remaining_seconds = 0
+        end
+        self.logger:emit("WARN", "weapon_target_blocked_with_backoff", {
+            backoff_seconds = MISSILE_FAILURE_RETRY_SECONDS,
+            reason = reason,
+            requested_weapon = requested_weapon or "none",
+            target_signature = director.blocked_target_signature,
+        })
         self:transition(S.BLOCKED, reason)
     else
         self:transition(S.EVALUATING, reason)
@@ -1129,29 +1922,53 @@ function WeaponDirector:initialize_generated_weapon_magazine(
             "SalvoRemaining_Zoe",
             valid_bullet_count
         )
-        if not salvo_active.ok or not salvo_remaining.ok then
+        local shots_fired = self.ue:member(
+            shooter_ref.object,
+            "SalvoShotsFired_Zoe",
+            valid_bullet_count
+        )
+        local awaiting_shot = self.ue:member(
+            shooter_ref.object,
+            "bSalvoAwaitingShot_Zoe",
+            exact_boolean
+        )
+        local salvo_failed = self.ue:member(
+            shooter_ref.object,
+            "bSalvoFailed_Zoe",
+            exact_boolean
+        )
+        if not salvo_active.ok or not salvo_remaining.ok
+            or not shots_fired.ok or not awaiting_shot.ok
+            or not salvo_failed.ok
+        then
             return Result.err(
                 "generated_weapon_salvo_blueprint_unavailable",
                 tostring(salvo_active.message or salvo_active.code)
                     .. "|" .. tostring(salvo_remaining.message
-                        or salvo_remaining.code),
+                        or salvo_remaining.code)
+                    .. "|" .. tostring(shots_fired.message
+                        or shots_fired.code)
+                    .. "|" .. tostring(awaiting_shot.message
+                        or awaiting_shot.code)
+                    .. "|" .. tostring(salvo_failed.message
+                        or salvo_failed.code),
                 "generated_weapon_salvo"
             )
         end
         self.logger:emit("INFO", "generated_weapon_salvo_blueprint_ready", {
-            interval_seconds = 0.5,
+            interval_seconds = 0.65,
             requested_weapon = requested_weapon,
             salvo_rounds = 4,
             weapon_address = shooter_ref.address or "none",
         })
         return Result.ok({
             magazine_size = 4,
-            remaining_bullets = 4,
+            remaining_bullets = salvo_remaining.value,
+            shots_fired = shots_fired.value,
             weapon_address = tostring(shooter_ref.address or "none"),
         }, "generated_weapon_salvo_blueprint_ready",
             "generated_weapon_salvo")
     end
-
     local before = self.ue:method(
         shooter_ref.object,
         "GetRemainBulletCount",
@@ -1197,12 +2014,90 @@ function WeaponDirector:initialize_generated_weapon_magazine(
     }, "generated_weapon_magazine_ready", "generated_weapon_magazine")
 end
 
+function WeaponDirector:terminate_native_weapon_use_child(context, target)
+    local controller = self.ue:method_object(
+        context.zoe_actor,
+        "GetController"
+    )
+    if not controller.ok then
+        return controller
+    end
+    local action_component = self.ue:method_object(
+        controller.value,
+        "GetAIActionComponent"
+    )
+    if not action_component.ok then
+        return action_component
+    end
+    local top_action = self.ue:method_object(
+        action_component.value,
+        "GetCurrentTopParentAction_BP"
+    )
+    local current_action = self.ue:method_object(
+        action_component.value,
+        "GetCurrentAction_BP"
+    )
+    if not current_action.ok then
+        return Result.ok(false, "native_weapon_child_unavailable",
+            "terminate_native_weapon_child")
+    end
+    local current_description = self.ue:describe_object(current_action.value)
+    local top_description = top_action.ok
+        and self.ue:describe_object(top_action.value) or nil
+    if top_description ~= nil
+        and current_description.address == top_description.address
+    then
+        return Result.ok(false, "native_combat_parent_preserved",
+            "terminate_native_weapon_child")
+    end
+    local description_text = string.lower(
+        tostring(current_description.class) .. "|"
+            .. tostring(current_description.full_name)
+    )
+    if description_text:find("npcaction_weaponuse", 1, true) == nil
+        and description_text:find("npcaction_weapon_use", 1, true) == nil
+    then
+        return Result.ok(false, "non_weapon_child_preserved",
+            "terminate_native_weapon_child")
+    end
+    local current_class = self.ue:method_object(
+        current_action.value,
+        "GetClass"
+    )
+    if not current_class.ok then
+        return current_class
+    end
+    local terminated = self.ue:method(
+        action_component.value,
+        "TerminateCurrentActionByClass",
+        nil,
+        current_class.value
+    )
+    if not terminated.ok then
+        return terminated
+    end
+    self.logger:emit("INFO", "missile_native_weapon_child_terminated", {
+        action = current_description.full_name,
+        preserved_top_action = top_description
+            and top_description.full_name or "unavailable",
+        target_address = target.target_address or "none",
+    })
+    return Result.ok(true, "native_weapon_child_terminated",
+        "terminate_native_weapon_child")
+end
+
 function WeaponDirector:restart_native_assault_combat(
     context,
     target,
     shooter_ref,
-    shooter_component
+    shooter_component,
+    options
 )
+    local settings = options or {}
+    local event_prefix = settings.event_prefix or "assault_rifle"
+    local reload_empty_weapon = settings.reload_empty_weapon ~= false
+    local restart_key = settings.restart_key
+        or ASSAULT_COMBAT_RESTART_KEY
     local controller = self.ue:method_object(
         context.zoe_actor,
         "GetController"
@@ -1258,7 +2153,7 @@ function WeaponDirector:restart_native_assault_combat(
         end
         self.logger:emit(
             "INFO",
-            "assault_rifle_stale_child_action_terminated",
+            event_prefix .. "_stale_child_action_terminated",
             {
                 action = current_description.full_name,
                 top_action = top_description.full_name,
@@ -1270,81 +2165,29 @@ function WeaponDirector:restart_native_assault_combat(
 
     if shooter_component == nil then
         return Result.err(
-            "assault_rifle_shooter_component_missing",
+            event_prefix .. "_shooter_component_missing",
             "captured Shooter component is unavailable",
             "assault_combat_restart"
         )
     end
 
-    if top_action.ok then
-        local rebound = self.ue:method(
-            shooter_component,
-            "OnStartOwnerAction",
-            nil,
-            top_action.value
-        )
-        if not rebound.ok then
-            self.logger:result(
-                "WARN",
-                "assault_rifle_shooter_rebind_failed",
-                rebound,
-                { weapon_address = shooter_ref.address or "none" }
-            )
-        else
-            self.logger:emit("INFO", "assault_rifle_shooter_rebound", {
-                action = top_description.full_name,
-                target_address = target.target_address,
-                weapon_address = shooter_ref.address or "none",
-            })
-        end
-    else
+    if not top_action.ok then
         self.logger:result(
             "WARN",
-            "assault_rifle_top_combat_action_unavailable",
+            event_prefix .. "_top_combat_action_unavailable",
             top_action,
             { weapon_address = shooter_ref.address or "none" }
         )
     end
 
-    local reload_requested = false
-    local remaining = self.ue:method(
-        shooter_ref.object,
-        "GetRemainBulletCount",
-        valid_bullet_count
-    )
-    if remaining.ok and remaining.value == 0 then
-        local reload = self.ue:method(
-            shooter_component,
-            "ReloadWeapon",
-            nil
-        )
-        if not reload.ok then
-            self.logger:result(
-                "WARN",
-                "assault_rifle_native_reload_request_failed",
-                reload,
-                { weapon_address = shooter_ref.address or "none" }
-            )
-        else
-            reload_requested = true
-            self.logger:emit("INFO", "assault_rifle_native_reload_requested", {
-                magazine_size = 15,
-                remaining_bullets = remaining.value,
-                route = "PalShooterComponent.ReloadWeapon",
-                weapon_address = shooter_ref.address or "none",
-            })
-        end
-    end
-
     if target.target == nil then
-        self.logger:emit("INFO", "assault_rifle_restored_without_target", {
-            reload_requested = reload_requested,
-            shooter_rebound = top_action.ok,
+        self.logger:emit("INFO", event_prefix .. "_restored_without_target", {
+            native_weapon_action_requested = false,
             weapon_address = shooter_ref.address or "none",
         })
         return Result.ok(
             true,
-            "assault_rifle_restored_without_target",
+            event_prefix .. "_restored_without_target",
             "assault_combat_restart"
         )
     end
@@ -1353,7 +2196,7 @@ function WeaponDirector:restart_native_assault_combat(
         self.root:next_action_id()
     )
     local scheduled = self.root.actions:schedule(
-        ASSAULT_COMBAT_RESTART_KEY,
+        restart_key,
         ASSAULT_COMBAT_RESTART_DELAY_MS,
         restart_token,
         function()
@@ -1366,80 +2209,142 @@ function WeaponDirector:restart_native_assault_combat(
             if not resumed.ok then
                 self.logger:result(
                     "WARN",
-                    "assault_rifle_combat_resume_failed_native_fallback",
+                    event_prefix .. "_combat_resume_failed_native_fallback",
                     resumed,
                     { weapon_address = shooter_ref.address or "none" }
                 )
                 return resumed
             end
 
-            -- ReloadWeapon can dispatch successfully before AttackForEnemy
-            -- reconnects the native combat action yet still leave the new
-            -- rifle at 0 bullets.  Retry once, in this same restore cycle,
-            -- only when the first request did not start a reload.
-            local reload_retry_requested = false
-            if reload_requested then
-                local retry_remaining = self.ue:method(
+            -- PalShooterComponent.OnStartOwnerAction expects PalActionBase,
+            -- not the PalAIActionCombat_Standard parent.  Let that living
+            -- combat parent select and start its normal owner action instead;
+            -- BP_NPCAction_WeaponUse then owns aiming, reload and firing.
+            local native_weapon_action_requested = false
+            if top_action.ok then
+                local target_set = self.ue:method(
+                    top_action.value,
+                    "SetTargetAndNextAction",
+                    nil,
+                    target.target
+                )
+                local actor_action_component = self.ue:method_object(
+                    top_action.value,
+                    "GetActorActionComponentRef"
+                )
+                if target_set.ok and actor_action_component.ok then
+                    local action_started = self.ue:method(
+                        top_action.value,
+                        "StartNextAction_Event",
+                        nil,
+                        actor_action_component.value
+                    )
+                    if action_started.ok then
+                        native_weapon_action_requested = true
+                        self.logger:emit(
+                            "INFO",
+                            event_prefix .. "_native_weapon_action_requested",
+                            {
+                                action = top_description.full_name,
+                                route = "PalAIActionCombatBase."
+                                    .. "SetTargetAndNextAction+"
+                                    .. "StartNextAction_Event",
+                                target_address = target.target_address,
+                                weapon_address = shooter_ref.address or "none",
+                            }
+                        )
+                    else
+                        self.logger:result(
+                            "WARN",
+                            event_prefix .. "_native_weapon_action_start_failed",
+                            action_started,
+                            { weapon_address = shooter_ref.address or "none" }
+                        )
+                    end
+                else
+                    if not target_set.ok then
+                        self.logger:result(
+                            "WARN",
+                            event_prefix .. "_native_next_action_selection_failed",
+                            target_set,
+                            { weapon_address = shooter_ref.address or "none" }
+                        )
+                    end
+                    if not actor_action_component.ok then
+                        self.logger:result(
+                            "WARN",
+                            event_prefix .. "_actor_action_component_unavailable",
+                            actor_action_component,
+                            { weapon_address = shooter_ref.address or "none" }
+                        )
+                    end
+                end
+            end
+
+            -- A generated NPC rifle starts empty.  Ask for reload only after
+            -- the native owner action exists, and at most once per restore.
+            local reload_requested = false
+            if reload_empty_weapon then
+                local remaining = self.ue:method(
                     shooter_ref.object,
                     "GetRemainBulletCount",
                     valid_bullet_count
                 )
-                if retry_remaining.ok and retry_remaining.value == 0 then
+                if remaining.ok and remaining.value == 0 then
                     local reloading = self.ue:method(
                         shooter_component,
                         "IsReloading",
                         exact_boolean
                     )
                     if reloading.ok and reloading.value == false then
-                        local retry = self.ue:method(
+                        local reload = self.ue:method(
                             shooter_component,
                             "ReloadWeapon",
                             nil
                         )
-                        if retry.ok then
-                            reload_retry_requested = true
+                        if reload.ok then
+                            reload_requested = true
                             self.logger:emit(
                                 "INFO",
-                                "assault_rifle_native_reload_retried_after_combat_resume",
+                                event_prefix
+                                    .. "_native_reload_requested_after_action_start",
                                 {
-                                    remaining_bullets = retry_remaining.value,
+                                    remaining_bullets = remaining.value,
                                     route = "PalShooterComponent.ReloadWeapon",
-                                    weapon_address = shooter_ref.address
-                                        or "none",
+                                    weapon_address = shooter_ref.address or "none",
                                 }
                             )
                         else
                             self.logger:result(
                                 "WARN",
-                                "assault_rifle_native_reload_retry_failed_after_combat_resume",
-                                retry,
-                                {
-                                    weapon_address = shooter_ref.address
-                                        or "none",
-                                }
+                                event_prefix .. "_native_reload_request_failed",
+                                reload,
+                                { weapon_address = shooter_ref.address or "none" }
                             )
                         end
                     end
                 end
             end
-            self.logger:emit("INFO", "assault_rifle_combat_resumed", {
+            self.logger:emit("INFO", event_prefix .. "_combat_resumed", {
                 action = top_description ~= nil
                     and top_description.full_name or "unavailable",
-                reload_retry_requested = reload_retry_requested,
-                route = "BP_MonsterAIController_Otomo.AttackForEnemy",
-                shooter_rebound = top_action.ok,
+                native_weapon_action_requested =
+                    native_weapon_action_requested,
+                reload_requested = reload_requested,
+                route = "BP_MonsterAIController_Otomo.AttackForEnemy+"
+                    .. "PalAIActionCombatBase.StartNextAction_Event",
                 target_address = target.target_address,
                 weapon_address = shooter_ref.address or "none",
             })
             return Result.ok(
                 true,
-                "assault_rifle_combat_resumed",
+                event_prefix .. "_combat_resumed",
                 "assault_combat_restart"
             )
         end
     )
     if scheduled.ok then
-        self.logger:emit("INFO", "assault_rifle_combat_restart_scheduled", {
+        self.logger:emit("INFO", event_prefix .. "_combat_restart_scheduled", {
             delay_ms = ASSAULT_COMBAT_RESTART_DELAY_MS,
             target_address = target.target_address,
             weapon_address = shooter_ref.address or "none",
@@ -1454,6 +2359,16 @@ function WeaponDirector:process_action(context, target, weapon_context)
     if not current.ok then
         self:cancel_action(current.code, false)
         return Result.ok(false, "director_action_cancelled", "director_action")
+    end
+    if director.requested_weapon == MISSILE
+        and self.root.dodge_counter_service ~= nil
+        and self.root.dodge_counter_service:is_rolling()
+    then
+        return Result.ok(
+            false,
+            "missile_transition_paused_for_dodge",
+            "director_action"
+        )
     end
     if director.requested_weapon == MISSILE then
         local quiet = self:observe_native_quiet_before_missile(weapon_context)
@@ -1471,12 +2386,45 @@ function WeaponDirector:process_action(context, target, weapon_context)
         if quiet.value ~= true then
             return quiet
         end
-    elseif weapon_context.busy == true then
+        if director.native_missile_child_terminated ~= true then
+            local terminated = self:terminate_native_weapon_use_child(
+                context,
+                target
+            )
+            if not terminated.ok then
+                self:cancel_action(
+                    "NATIVE_WEAPON_CHILD_TERMINATION_FAILED",
+                    true,
+                    "FAILED"
+                )
+                return Result.ok(false,
+                    "native_weapon_child_termination_failed",
+                    "director_action")
+            end
+            director.native_missile_child_terminated = true
+        end
+    elseif weapon_context.busy == true
+        and not (
+            director.requested_weapon == W.ASSAULT_RIFLE
+            and weapon_context.current_identity == ID.MISSILE_LAUNCHER
+            and weapon_context.shooting ~= true
+            and weapon_context.reloading == true
+        )
+    then
         return Result.ok(
             false,
             "director_action_waiting_for_quiet",
             "director_action"
         )
+    elseif director.requested_weapon == W.ASSAULT_RIFLE
+        and weapon_context.current_identity == ID.MISSILE_LAUNCHER
+        and weapon_context.shooting ~= true
+        and weapon_context.reloading == true
+    then
+        self.logger:emit("INFO", "missile_reload_interrupted_for_restore", {
+            requested_weapon = director.requested_weapon,
+            target_address = target.target_address,
+        })
     end
 
     director.action_samples = director.action_samples + 1
@@ -1565,20 +2513,23 @@ function WeaponDirector:process_action(context, target, weapon_context)
     self:finish_action("COMPLETED", "OBSERVABLE_WEAPON_READY")
     local ready = nil
     if requested == MISSILE then
-        director.native_missile_initial_bullets = initial_missile_bullets
+        director.native_missile_initial_bullets = MISSILE_SHOTS_REQUIRED
         director.native_missile_last_bullets = nil
+        director.native_missile_shots_fired = 0
+        director.native_missile_salvo_failed = false
         director.native_missile_target_address = target.target_address
         director.native_missile_target_presence_epoch =
             target.target_presence_epoch
         director.native_missile_weapon_address = missile_weapon_address
         ready = self:transition(
             S.MISSILE_LAUNCHER_READY,
-            "native_missile_salvo_ready",
+            "weapon_blueprint_salvo_ready",
             {
                 current_weapon = requested,
                 initial_bullets = initial_missile_bullets,
                 expected_bullets = 4,
                 firing_owner = "WEAPON_BLUEPRINT",
+                magazine_size = loaded.value.magazine_size,
             }
         )
     else
@@ -1590,21 +2541,26 @@ function WeaponDirector:process_action(context, target, weapon_context)
         return ready
     end
     if requested == MISSILE then
-        local triggered = self.ue:method(
-            shooter_ref.object,
-            "OnPullTrigger",
-            nil
+        local started = self:start_native_missile_salvo(
+            shooter_ref,
+            equipped_shooter_component,
+            context
         )
-        if not triggered.ok then
+        if not started.ok then
+            director.native_missile_last_bullets =
+                MISSILE_SHOTS_REQUIRED
+            director.native_missile_salvo_failed = true
+            director.native_missile_failure_reason = started.code
             self.logger:result(
-                "WARN",
-                "blueprint_salvo_start_failed_native_fallback",
-                triggered,
+                "ERROR",
+                "native_missile_salvo_start_failed",
+                started,
                 { weapon_address = missile_weapon_address }
             )
             return ready
         end
-        self.logger:emit("INFO", "blueprint_salvo_started_after_equip", {
+        self.logger:emit("INFO", "native_missile_salvo_started_after_equip", {
+            completion_boundary = "PalShooterComponent.OnShootBullet",
             requested_weapon = requested,
             weapon_address = missile_weapon_address,
         })
@@ -1660,6 +2616,16 @@ function WeaponDirector:observe_native_missile_magazine(context)
             "native_missile_magazine"
         )
     end
+    if director.native_missile_salvo_failed == true then
+        return Result.err(
+            "weapon_blueprint_salvo_failed",
+            "native actual-shot controller failed after "
+                .. tostring(director.native_missile_shots_fired or 0)
+                .. " actual shot(s): "
+                .. tostring(director.native_missile_failure_reason or "UNKNOWN"),
+            "weapon_blueprint_salvo"
+        )
+    end
     local active = self.ue:member(
         shooter_ref.value.object,
         "bSalvoActive_Zoe",
@@ -1670,41 +2636,98 @@ function WeaponDirector:observe_native_missile_magazine(context)
         "SalvoRemaining_Zoe",
         valid_bullet_count
     )
-    if not active.ok or not remaining.ok then
+    local shots_fired = self.ue:member(
+        shooter_ref.value.object,
+        "SalvoShotsFired_Zoe",
+        valid_bullet_count
+    )
+    local awaiting_shot = self.ue:member(
+        shooter_ref.value.object,
+        "bSalvoAwaitingShot_Zoe",
+        exact_boolean
+    )
+    local failed = self.ue:member(
+        shooter_ref.value.object,
+        "bSalvoFailed_Zoe",
+        exact_boolean
+    )
+    if not active.ok or not remaining.ok or not shots_fired.ok
+        or not awaiting_shot.ok or not failed.ok
+    then
         return Result.err(
-            "native_missile_salvo_state_unavailable",
+            "weapon_blueprint_salvo_state_unavailable",
             tostring(active.message or active.code)
-                .. "|" .. tostring(remaining.message or remaining.code),
-            "native_missile_salvo"
+                .. "|" .. tostring(remaining.message or remaining.code)
+                .. "|" .. tostring(shots_fired.message
+                    or shots_fired.code)
+                .. "|" .. tostring(awaiting_shot.message
+                    or awaiting_shot.code)
+                .. "|" .. tostring(failed.message or failed.code),
+            "weapon_blueprint_salvo"
         )
     end
-    if active.value == true or remaining.value > 0 then
-        if director.native_missile_last_bullets ~= remaining.value then
-            self.logger:emit("INFO", "native_missile_salvo_changed", {
+    local previous_shots_fired = director.native_missile_shots_fired
+    director.native_missile_shots_fired = shots_fired.value
+    director.native_missile_salvo_failed = failed.value
+    if failed.value == true then
+        return Result.err(
+            "weapon_blueprint_salvo_failed",
+            "Blueprint reported a bounded salvo failure after "
+                .. tostring(shots_fired.value) .. " actual shot(s)",
+            "weapon_blueprint_salvo",
+            {
                 active = active.value,
+                awaiting_shot = awaiting_shot.value,
+                remaining = remaining.value,
+                shots_fired = shots_fired.value,
+                weapon_address = address,
+            }
+        )
+    end
+    local complete = shots_fired.value == 4
+        and remaining.value == 0
+        and active.value == false
+        and awaiting_shot.value == false
+    if complete then
+        director.native_missile_last_bullets = 0
+        return Result.ok(
+            0,
+            "weapon_blueprint_salvo_completed",
+            "weapon_blueprint_salvo",
+            { shots_fired = shots_fired.value }
+        )
+    end
+    if active.value == true or remaining.value > 0
+        or awaiting_shot.value == true
+        or director.native_missile_last_bullets ~= nil
+    then
+        if director.native_missile_last_bullets ~= remaining.value
+            or previous_shots_fired ~= shots_fired.value
+        then
+            self.logger:emit("INFO", "weapon_blueprint_salvo_changed", {
+                active = active.value,
+                awaiting_shot = awaiting_shot.value,
                 remaining_bullets = remaining.value,
+                shots_fired = shots_fired.value,
                 weapon_address = address,
             })
         end
         director.native_missile_last_bullets = remaining.value
         return Result.ok(
             math.max(1, remaining.value),
-            "native_missile_salvo_active",
-            "native_missile_salvo"
+            "weapon_blueprint_salvo_active",
+            "weapon_blueprint_salvo"
         )
     end
     if director.native_missile_last_bullets == nil then
         return Result.ok(
             1,
-            "native_missile_salvo_waiting_for_trigger",
-            "native_missile_salvo"
+            "weapon_blueprint_salvo_waiting_for_trigger",
+            "weapon_blueprint_salvo"
         )
     end
-    return Result.ok(
-        0,
-        "native_missile_salvo_completed",
-        "native_missile_salvo"
-    )
+    return Result.ok(1, "weapon_blueprint_salvo_not_started",
+        "weapon_blueprint_salvo")
 end
 
 function WeaponDirector:observe(context)
@@ -1718,6 +2741,9 @@ function WeaponDirector:observe(context)
         or type(context) ~= "table"
         or context.zoe_actor == nil
     then
+        if self.native_salvo ~= nil then
+            self:retire_native_missile_salvo("zoe_not_deployed")
+        end
         if director.action_id ~= nil then
             self:cancel_action("zoe_not_deployed", false)
         end
@@ -1797,47 +2823,172 @@ function WeaponDirector:observe(context)
         return self:cancel_action("TARGET_CANCELLED_OR_CHANGED", false)
     end
 
+    local weapon_context = self.preparation:inspect_context(context.zoe_actor)
+    if not weapon_context.ok then
+        local record = self.native_salvo
+        if director.action_id == nil
+            and director.state == S.MISSILE_LAUNCHER_READY
+            and self:native_salvo_current(record)
+        then
+            return self:fail_native_missile_salvo(
+                record,
+                "NATIVE_MISSILE_WEAPON_REFERENCE_CHANGED"
+            )
+        end
+        if director.action_id ~= nil then
+            self:cancel_action(weapon_context.code, true)
+        end
+        return self:transition(S.BLOCKED, weapon_context.code)
+    end
+
     if director.action_id == nil
         and director.state == S.MISSILE_LAUNCHER_READY
     then
-        local magazine = self:observe_native_missile_magazine(context)
-        if not magazine.ok then
+        local record = self.native_salvo
+        local forced_failure_reason = nil
+        if self:native_salvo_current(record)
+            and weapon_context.value.current_identity
+                ~= ID.MISSILE_LAUNCHER
+        then
+            forced_failure_reason =
+                "NATIVE_MISSILE_WEAPON_REFERENCE_CHANGED"
+            self:fail_native_missile_salvo(record, forced_failure_reason)
+        elseif self:native_salvo_current(record)
+            and weapon_context.value.reloading == true
+        then
+            forced_failure_reason = "UNEXPECTED_NATIVE_RELOAD_DURING_SALVO"
+            self:fail_native_missile_salvo(record, forced_failure_reason)
+        end
+        local magazine = nil
+        if forced_failure_reason ~= nil then
+            magazine = Result.err(
+                "weapon_blueprint_salvo_failed",
+                forced_failure_reason,
+                "weapon_blueprint_salvo"
+            )
+        elseif type(record) == "table" and record.failed == true then
+            magazine = Result.err(
+                "weapon_blueprint_salvo_failed",
+                record.failure_reason or "NATIVE_SALVO_FAILED",
+                "weapon_blueprint_salvo"
+            )
+        elseif director.native_missile_salvo_failed == true then
+            magazine = Result.err(
+                "weapon_blueprint_salvo_failed",
+                director.native_missile_failure_reason
+                    or "NATIVE_SALVO_FAILED",
+                "weapon_blueprint_salvo"
+            )
+        elseif type(record) == "table" and record.completed == true then
+            magazine = Result.ok(
+                0,
+                "four_actual_missile_shots_completed",
+                "weapon_blueprint_salvo"
+            )
+        elseif type(record) ~= "table"
+            and director.native_missile_terminal_status == "COMPLETED"
+            and director.native_missile_terminal_address ~= nil
+            and director.native_missile_terminal_address ==
+                director.native_missile_weapon_address
+        then
+            -- A completed record is retired on its first terminal observe.
+            -- If assault restoration was held by a dodge, later event wakes
+            -- must continue from that recorded edge instead of treating the
+            -- absent record as an active burst forever.
+            magazine = Result.ok(
+                0,
+                "four_actual_missile_shots_already_reported",
+                "weapon_blueprint_salvo"
+            )
+        else
+            return Result.ok(
+                false,
+                "weapon_event_driven_missile_salvo_active",
+                "director_observe"
+            )
+        end
+        local weapon_salvo_failed = not magazine.ok
+            and magazine.code == "weapon_blueprint_salvo_failed"
+        if not magazine.ok and not weapon_salvo_failed then
             return magazine
         end
-        if magazine.value > 0 then
+        local weapon_salvo_complete = magazine.ok and magazine.value == 0
+        -- The launcher owns one atomic four-shot sequence.  Once its trigger
+        -- has been accepted, transient target/action loss must not destroy the
+        -- launcher actor and cancel the remaining delayed shots.
+        if not weapon_salvo_complete and not weapon_salvo_failed then
             return Result.ok(
                 false,
                 "weapon_blueprint_running_missile_salvo",
                 "director_observe"
             )
         end
-        director.missile_completed_target_address =
-            director.native_missile_target_address
-        director.missile_completed_target_presence_epoch =
-            director.native_missile_target_presence_epoch
-        local cooldown = self:start_cooldown(
-            MISSILE,
-            now,
-            "BLUEPRINT_FULL_SALVO_COMPLETED"
+        local terminal_address = director.native_missile_weapon_address
+        local terminal_status = weapon_salvo_failed and "FAILED" or "COMPLETED"
+        local terminal_already_reported = terminal_address ~= nil
+            and director.native_missile_terminal_address == terminal_address
+            and director.native_missile_terminal_status == terminal_status
+        if not terminal_already_reported then
+            -- Record the terminal edge before cooldown/logging.  Completion can
+            -- be observed again while assault restore is deferred by a roll;
+            -- this makes that re-entrant window idempotent without touching the
+            -- live launcher or cancelling the roll.
+            director.native_missile_terminal_address = terminal_address
+            director.native_missile_terminal_status = terminal_status
+        end
+        if weapon_salvo_failed and not terminal_already_reported then
+            director.missile_failed_target_address =
+                director.native_missile_target_address
+            director.missile_failed_target_presence_epoch =
+                director.native_missile_target_presence_epoch
+            director.missile_failed_target_epoch =
+                self.root.combat and self.root.combat.target_epoch or nil
+            local cooldown = self:start_cooldown(
+                MISSILE,
+                now,
+                "WEAPON_SALVO_FAILED_RECOVERY"
+            )
+            if not cooldown.ok then
+                return cooldown
+            end
+            self.logger:result("ERROR", "weapon_blueprint_salvo_failed", {
+                ok = false,
+                code = magazine.code,
+                message = magazine.message,
+                operation = magazine.operation,
+            }, {
+                actual_shots = director.native_missile_shots_fired or 0,
+                false_success_prevented = true,
+                restore_weapon = W.ASSAULT_RIFLE,
+                weapon_address = director.native_missile_weapon_address,
+            })
+        elseif not weapon_salvo_failed and not terminal_already_reported then
+            director.missile_completed_target_address =
+                director.native_missile_target_address
+            director.missile_completed_target_presence_epoch =
+                director.native_missile_target_presence_epoch
+            local cooldown = self:start_cooldown(
+                MISSILE,
+                now,
+                "WEAPON_SALVO_COMPLETED"
+            )
+            if not cooldown.ok then
+                return cooldown
+            end
+            self.logger:emit("INFO", "weapon_blueprint_salvo_completed", {
+                completion_reason = "FOUR_ACTUAL_SHOTS_COMPLETED",
+                cooldown_seconds = cooldown.value,
+                initial_bullets = director.native_missile_initial_bullets,
+                remaining_bullets = magazine.value,
+                shots_fired = director.native_missile_shots_fired,
+                restore_weapon = W.ASSAULT_RIFLE,
+                weapon_address = director.native_missile_weapon_address,
+            })
+        end
+        self:retire_native_missile_salvo(
+            weapon_salvo_failed and "salvo_failed_observed"
+                or "salvo_completed_observed"
         )
-        if not cooldown.ok then
-            return cooldown
-        end
-        self.logger:emit("INFO", "native_missile_salvo_completed", {
-            cooldown_seconds = cooldown.value,
-            initial_bullets = director.native_missile_initial_bullets,
-            remaining_bullets = magazine.value,
-            restore_weapon = W.ASSAULT_RIFLE,
-            weapon_address = director.native_missile_weapon_address,
-        })
-    end
-
-    local weapon_context = self.preparation:inspect_context(context.zoe_actor)
-    if not weapon_context.ok then
-        if director.action_id ~= nil then
-            self:cancel_action(weapon_context.code, true)
-        end
-        return self:transition(S.BLOCKED, weapon_context.code)
     end
     if director.action_id ~= nil then
         return self:process_action(context, target, weapon_context.value)
@@ -1848,13 +2999,40 @@ function WeaponDirector:observe(context)
     )
     local restore_assault = director.state == S.MISSILE_LAUNCHER_READY
     if not restore_assault then
-        return Result.ok(false, "director_waiting_for_native_target_event",
-            "director_observe")
+        local automatic_target_ready =
+            (director.state == S.EVALUATING
+                or director.state == S.WAITING_FOR_STABLE_CONTEXT
+                or director.state == S.BLOCKED)
+            and target.target_present == true
+            and target.target_verdict == "ALLOW"
+            and target.hostile == true
+            and target.friendly == false
+            and target.neutral == false
+            and target.unknown == false
+            and target.alive == true
+            and target.stable == true
+        if automatic_target_ready then
+            return self:reserve_automatic_missile(context)
+        end
+        return Result.ok(
+            false,
+            "director_waiting_for_valid_automatic_missile_target",
+            "director_observe"
+        )
     end
     if current_weapon == W.ASSAULT_RIFLE then
         return self:transition(
             S.EVALUATING,
             "native_assault_rifle_already_restored"
+        )
+    end
+    if self.root.dodge_counter_service ~= nil
+        and self.root.dodge_counter_service:is_rolling()
+    then
+        return Result.ok(
+            false,
+            "assault_restore_deferred_until_dodge_end",
+            "director_observe"
         )
     end
     local active = self:transition(
@@ -1877,6 +3055,7 @@ end
 
 function WeaponDirector:clear(reason)
     local director = self.root.weapon_director
+    self:retire_native_missile_salvo(reason or "director_clear")
     if director.action_id ~= nil then
         self.preparation:cancel(reason or "director_clear")
         self:finish_action("CANCELLED", reason or "director_clear")
@@ -1901,8 +3080,16 @@ function WeaponDirector:clear(reason)
     director.missile_retry_ready_at = 0
     director.native_missile_initial_bullets = nil
     director.native_missile_last_bullets = nil
+    director.native_missile_shots_fired = nil
+    director.native_missile_salvo_failed = false
+    director.native_missile_failure_reason = nil
+    director.native_missile_dodge_pauses = 0
+    director.native_missile_dodge_resumes = 0
+    director.native_missile_retry_count = 0
     director.native_missile_target_address = nil
     director.native_missile_target_presence_epoch = nil
+    director.native_missile_terminal_address = nil
+    director.native_missile_terminal_status = nil
     director.native_missile_weapon_address = nil
     if director.state ~= S.DORMANT then
         local dormant = self:transition(

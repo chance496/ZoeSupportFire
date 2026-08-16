@@ -6,9 +6,13 @@ ZoeObserver.__index = ZoeObserver
 local HOLDER_CLASS = "/Game/Pal/Blueprint/Component/OtomoHolder/"
     .. "BP_OtomoPalHolderComponent.BP_OtomoPalHolderComponent_C"
 local ZOE_CHARACTER_ID = "GrassBoss"
-local DEPLOYMENT_ROUTE = "active_actor_flag"
+local ACTOR_FLAG_DEPLOYMENT_ROUTE = "active_actor_flag"
+local SPAWNED_ACTOR_DEPLOYMENT_ROUTE =
+    "PalOtomoHolderComponentBase.TryGetSpawnedOtomo"
+local SPAWNED_HANDLE_DEPLOYMENT_ROUTE =
+    "PalOtomoHolderComponentBase.TryGetSpawnedOtomoHandle"
 local LIFECYCLE_ROUTE = "PalOtomoHolderComponentBase.OnChangeOtomoActive"
-local INITIAL_BASELINE_REQUIRED_SAMPLES = 1
+local INITIAL_BASELINE_REQUIRED_SAMPLES = 2
 local INITIAL_BASELINE_WARNING_SCANS = 10
 
 local function non_nil(value)
@@ -17,6 +21,14 @@ end
 
 local function boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
+end
+
+local function is_null_uobject_failure(result)
+    if type(result) ~= "table" or result.ok == true then
+        return false
+    end
+    local message = string.lower(tostring(result.message or ""))
+    return message:find("uobject instance is nullptr", 1, true) ~= nil
 end
 
 function ZoeObserver.new(root, ue, logger)
@@ -62,6 +74,8 @@ end
 
 function ZoeObserver:track_initial_baseline(primary, actor_address)
     local active_flag = primary.active_flag
+    local deployment_route = primary.deployment_route
+        or ACTOR_FLAG_DEPLOYMENT_ROUTE
     local identity = table.concat({
         primary.handle_address,
         actor_address,
@@ -86,7 +100,7 @@ function ZoeObserver:track_initial_baseline(primary, actor_address)
         consecutive_samples = self.initial_candidate_count,
         handle_address = primary.handle_address,
         required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
-        route = DEPLOYMENT_ROUTE,
+        route = deployment_route,
     })
 
     if self.initial_candidate_count >= INITIAL_BASELINE_REQUIRED_SAMPLES then
@@ -106,7 +120,7 @@ function ZoeObserver:track_initial_baseline(primary, actor_address)
                 consecutive_samples = self.initial_candidate_count,
                 handle_address = primary.handle_address,
                 required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
-                route = DEPLOYMENT_ROUTE,
+                route = deployment_route,
                 state = state,
             }
         )
@@ -127,7 +141,7 @@ function ZoeObserver:track_initial_baseline(primary, actor_address)
             diagnostic_interval_scans = INITIAL_BASELINE_WARNING_SCANS,
             observed_scans = self.initial_baseline_wait_scans,
             required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
-            route = DEPLOYMENT_ROUTE,
+            route = deployment_route,
         })
     end
 
@@ -158,7 +172,7 @@ function ZoeObserver:observe_deployment_result(stage, result)
             "zoe_deployment_evidence_unavailable",
             result,
             {
-                route = DEPLOYMENT_ROUTE,
+                route = ACTOR_FLAG_DEPLOYMENT_ROUTE,
                 stage = stage,
             }
         )
@@ -384,11 +398,143 @@ function ZoeObserver:read_zoe_handle(handle, slot_index)
         active_flag = active_flag,
         actor = actor_reference,
         actor_address = actor_address,
+        deployment_route = active_flag ~= nil
+            and ACTOR_FLAG_DEPLOYMENT_ROUTE or nil,
         handle = handle,
         handle_address = key,
         parameter = parameter.value,
         slot = slot_index,
     }
+end
+
+function ZoeObserver:unwrap_optional_object(value, operation)
+    if value == nil then
+        return Result.ok(nil, "optional_object_nil", operation)
+    end
+    local direct_valid = self.ue:is_valid(value)
+    if direct_valid.ok then
+        return Result.ok(value, "optional_object_direct", operation)
+    end
+
+    -- UE4SS represents a native null UObject return as a non-nil Lua proxy on
+    -- this Palworld build. Depending on the proxy, IsValid() either raises the
+    -- nullptr error here or returns false before get() raises it below.
+    if is_null_uobject_failure(direct_valid) then
+        return Result.ok(nil, "optional_object_null_uobject", operation)
+    end
+
+    -- Native UObject return values can arrive as RemoteUnrealParam wrappers
+    -- in UE4SS. A recalled Pal unwraps to nil; a deployed Pal unwraps to the
+    -- actual actor/handle. Neither case is a dispatch failure.
+    local unwrapped = self.ue:method(value, "get", nil)
+    if not unwrapped.ok then
+        if is_null_uobject_failure(unwrapped) then
+            return Result.ok(nil, "optional_object_null_uobject", operation)
+        end
+        return Result.err(
+            "optional_object_unwrap_failed",
+            unwrapped.message or unwrapped.code,
+            operation,
+            { direct = direct_valid, unwrap = unwrapped }
+        )
+    end
+    if unwrapped.value == nil then
+        return Result.ok(nil, "optional_object_unwrapped_nil", operation)
+    end
+    local unwrapped_valid = self.ue:is_valid(unwrapped.value)
+    if not unwrapped_valid.ok then
+        return Result.err(
+            "optional_object_invalid",
+            unwrapped_valid.message or unwrapped_valid.code,
+            operation,
+            { direct = direct_valid, validation = unwrapped_valid }
+        )
+    end
+    return Result.ok(
+        unwrapped.value,
+        "optional_object_unwrapped",
+        operation
+    )
+end
+
+function ZoeObserver:apply_spawned_actor_evidence(holder, seen)
+    local spawned = self.ue:method(holder, "TryGetSpawnedOtomo", nil)
+    if not spawned.ok then
+        return false
+    end
+
+    local spawned_actor = self:unwrap_optional_object(
+        spawned.value,
+        "spawned_actor_value"
+    )
+    if not self:observe_deployment_result(
+        "spawned_actor_value",
+        spawned_actor
+    ) then
+        return false
+    end
+    local spawned_actor_address = nil
+    if spawned_actor.value ~= nil then
+        local address = self.ue:address(spawned_actor.value)
+        if not self:observe_deployment_result(
+            "spawned_actor_address",
+            address
+        ) then
+            return false
+        end
+        spawned_actor_address = tostring(address.value)
+    end
+
+    for _, observation in pairs(seen) do
+        observation.active_flag = spawned_actor_address ~= nil
+            and observation.actor_address == spawned_actor_address
+        observation.deployment_route = SPAWNED_ACTOR_DEPLOYMENT_ROUTE
+    end
+    self.last_failures.spawned_actor_valid = nil
+    self.last_failures.spawned_actor_address = nil
+    return true
+end
+
+function ZoeObserver:apply_spawned_handle_evidence(holder, seen)
+    local spawned = self.ue:method(
+        holder,
+        "TryGetSpawnedOtomoHandle",
+        nil
+    )
+    if not spawned.ok then
+        return false
+    end
+
+    local spawned_handle = self:unwrap_optional_object(
+        spawned.value,
+        "spawned_handle_value"
+    )
+    if not self:observe_deployment_result(
+        "spawned_handle_value",
+        spawned_handle
+    ) then
+        return false
+    end
+    local spawned_handle_address = nil
+    if spawned_handle.value ~= nil then
+        local address = self.ue:address(spawned_handle.value)
+        if not self:observe_deployment_result(
+            "spawned_handle_address",
+            address
+        ) then
+            return false
+        end
+        spawned_handle_address = tostring(address.value)
+    end
+
+    for handle_address, observation in pairs(seen) do
+        observation.active_flag = spawned_handle_address ~= nil
+            and handle_address == spawned_handle_address
+        observation.deployment_route = SPAWNED_HANDLE_DEPLOYMENT_ROUTE
+    end
+    self.last_failures.spawned_handle_valid = nil
+    self.last_failures.spawned_handle_address = nil
+    return true
 end
 
 function ZoeObserver:commit_observation(seen)
@@ -476,19 +622,21 @@ function ZoeObserver:commit_observation(seen)
     self.root.zoe.primary_handle = primary_handle
     self.root.zoe.actor_address = actor_address
     self.root.zoe.deployment_route = actor_address ~= nil
-        and DEPLOYMENT_ROUTE or nil
+        and primary ~= nil and primary.deployment_route or nil
 
     if primary ~= nil
         and actor_address ~= nil
         and primary.active_flag ~= nil
     then
+        local deployment_route = primary.deployment_route
+            or ACTOR_FLAG_DEPLOYMENT_ROUTE
         local evidence_signature = table.concat({
             tostring(self.root.runtime_generation),
             primary_handle,
             actor_address,
             tostring(self.root.actor_generation),
             tostring(primary.active_flag),
-            DEPLOYMENT_ROUTE,
+            deployment_route,
         }, ":")
         if self.last_deployment_evidence_signature ~= evidence_signature then
             self.last_deployment_evidence_signature = evidence_signature
@@ -497,7 +645,7 @@ function ZoeObserver:commit_observation(seen)
                 actor_address = actor_address,
                 actor_generation = self.root.actor_generation,
                 handle_address = primary_handle,
-                route = DEPLOYMENT_ROUTE,
+                route = deployment_route,
             })
         end
     else
@@ -524,14 +672,20 @@ function ZoeObserver:commit_observation(seen)
         self:transition(
             "PARTY_ZOE_DEPLOYED",
             "active_actor_flag_true",
-            { evidence = "active_actor_flag_true" }
+            {
+                evidence = primary.deployment_route
+                    or ACTOR_FLAG_DEPLOYMENT_ROUTE,
+            }
         )
     elseif primary.active_flag == false then
         self.root.zoe.deployment_active = false
         self:transition(
             "PARTY_ZOE_RECALLED",
             "active_actor_flag_false",
-            { evidence = "active_actor_flag_false" }
+            {
+                evidence = primary.deployment_route
+                    or ACTOR_FLAG_DEPLOYMENT_ROUTE,
+            }
         )
     end
     return primary
@@ -606,6 +760,9 @@ function ZoeObserver:scan()
                 seen[observation.handle_address] = observation
             end
         end
+    end
+    if not self:apply_spawned_actor_evidence(holder.value, seen) then
+        self:apply_spawned_handle_evidence(holder.value, seen)
     end
     local primary = self:commit_observation(seen)
     local candidates = {}

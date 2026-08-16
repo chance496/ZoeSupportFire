@@ -33,6 +33,9 @@ for cycle = 1, reloads do
     })
     assert_true(started.ok, "reload startup " .. tostring(cycle))
     root = started.value
+    local native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
+    assert_true(type(native_ready) == "function" and native_ready() == true,
+        "native bridge readiness " .. tostring(cycle))
     assert_equal(root.hooks:count("hook"), 5, "integrated hook count")
     assert_equal(mock:count(mock.delayed), 1, "observer timer count")
     if previous_callback ~= nil then
@@ -43,7 +46,11 @@ for cycle = 1, reloads do
 end
 
 assert_true(root:teardown("integrated_reload_final").ok, "final teardown")
-assert_equal(mock:count(mock.hooks), 0, "final hooks")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the inert process-lifetime shot bridge remains")
+assert_true(mock.hooks[Mock.SHOT_PATH] ~= nil, "final shot bridge")
+assert_equal(environment.ZoeSupportFireWeaponShotBridgeV1.handler, nil,
+    "final shot handler released")
 assert_equal(mock:count(mock.delayed), 0, "final timers")
 assert_equal(root:status().discharge_action_owner_count, 0, "final action owner")
 assert_equal(root:status().weapon_director_owner_count, 0, "final director owner")
@@ -51,6 +58,8 @@ assert_equal(root:status().weapon_director_owner_count, 0, "final director owner
 io.write(
     "P2_INTEGRATED_TEARDOWN_RELOAD_TEST PASS reloads=", reloads,
     " stale_callback_noops=", stale_noops,
-    " add_hp_hook=1 final_hooks=0 final_timers=0 ",
+    " native_bridge_ready=true applicability_hook=0 ",
+    "reload_end_hook=true lazy_grenade_observer_hooks=true ",
+    "add_hp_hook=0 final_hooks=1_inert_shot_bridge final_timers=0 ",
     "final_action_owner=0 final_director_owner=0\n"
 )

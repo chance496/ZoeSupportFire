@@ -1,0 +1,139 @@
+package.path = "./?.lua;./?/init.lua;" .. package.path
+
+local Bootstrap = require("zsf.bootstrap")
+local Mock = require("tests.mocks.native_target_runtime_mock")
+
+local function assert_equal(actual, expected, message)
+    if actual ~= expected then
+        error((message or "values differ") .. ": expected="
+            .. tostring(expected) .. " actual=" .. tostring(actual))
+    end
+end
+
+local function assert_true(value, message)
+    if value ~= true then
+        error(message or "expected true")
+    end
+end
+
+local function start_runtime(api, environment)
+    local started = Bootstrap.start({
+        api = api,
+        diagnostics_enabled = false,
+        environment = environment,
+        sink = function() end,
+    })
+    assert_true(started.ok, "runtime starts")
+    return started.value
+end
+
+local function invoke_observer(root, mock)
+    local entry = root.actions.entries[root.observation_key]
+    assert_true(entry ~= nil, "observer action is scheduled")
+    assert_true(mock:invoke(entry.handle).ok, "observer action succeeds")
+end
+
+local environment = {}
+local api, mock = Mock.new({
+    combat = {
+        candidate_sources = { zoe_native_action = true },
+        target_present = false,
+    },
+})
+
+local first = start_runtime(api, environment)
+local shot_path = Mock.SHOT_PATH
+assert_equal(#mock.load_map_pre_hooks, 1, "one pre-load hook")
+assert_equal(#mock.load_map_post_hooks, 1, "one post-load hook")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "actual-shot boundary is installed once")
+assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
+    "helicopter startup never hooks or blocks native active skills")
+invoke_observer(first, mock)
+assert_true(first.observation_context ~= nil,
+    "the live world context is cached before travel")
+local first_generation = first.actor_generation
+
+mock:invoke_load_map_pre()
+assert_true(first.map_loading, "runtime enters map-loading state")
+assert_equal(first.actions:count(), 0,
+    "pre-load clears every delayed callback")
+assert_equal(first.observation_context, nil,
+    "pre-load releases the cached player and Zoe context")
+assert_equal(first.zoe.actor_address, nil,
+    "pre-load releases the cached Zoe address")
+assert_equal(first.actor_generation, first_generation + 1,
+    "pre-load invalidates the actor generation")
+assert_equal(first.dodge_counter.active, false,
+    "native damage callback is inactive while loading")
+assert_equal(first.weapon_director_service.active, false,
+    "weapon director is inactive while loading")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "map-pre does not unregister/reinstall the actual-shot boundary")
+assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
+    "map travel leaves native active skills entirely game-owned")
+local refused = first:schedule_observation(0)
+assert_equal(refused.ok, false,
+    "no observer can be registered during LoadMap")
+assert_equal(refused.code, "map_loading",
+    "the map-loading scheduling gate is explicit")
+
+mock:invoke_load_map_post()
+assert_equal(first.map_loading, false, "runtime leaves map-loading state")
+assert_equal(first.map_pre_events, 1, "one pre-load event is counted")
+assert_equal(first.map_post_events, 1, "one post-load event is counted")
+assert_true(first.actions.entries[first.observation_key] ~= nil,
+    "bounded recovery restarts only after LoadMap returns")
+assert_true(first.dodge_counter.active,
+    "native damage callback is restored after the map loads")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "map-post reuses the process-lifetime actual-shot boundary")
+
+-- Load-map callbacks are process-lifetime bridges. Hot reload retargets the
+-- same pair instead of accumulating one stale closure per generation.
+local second = start_runtime(api, environment)
+assert_equal(first.active, false, "hot reload tears down the old runtime")
+assert_equal(#mock.load_map_pre_hooks, 1,
+    "hot reload reuses the process-lifetime pre-load bridge")
+assert_equal(#mock.load_map_post_hooks, 1,
+    "hot reload reuses the process-lifetime post-load bridge")
+assert_equal(environment.ZoeSupportFireMapLifecycleBridgeV1.root, second,
+    "the map bridge targets only the replacement runtime")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "hot reload retargets rather than duplicating the actual-shot hook")
+assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
+    "hot reload does not introduce an active-skill hook")
+
+local retired_pre_events = first.map_pre_events
+mock:invoke_load_map_pre()
+assert_equal(first.map_pre_events, retired_pre_events,
+    "the retired runtime pre-hook is inert")
+assert_equal(second.map_pre_events, 1,
+    "the current runtime clears at the pre-load boundary")
+assert_equal(second.actions:count(), 0,
+    "hot-reloaded runtime leaves no pending timer during travel")
+
+local retired_post_events = first.map_post_events
+mock:invoke_load_map_post()
+assert_equal(first.map_post_events, retired_post_events,
+    "the retired runtime post-hook is inert")
+assert_equal(second.map_post_events, 1,
+    "the current runtime resumes at the post-load boundary")
+assert_true(second.actions.entries[second.observation_key] ~= nil,
+    "hot-reloaded recovery resumes once")
+assert_true(second:teardown("map_lifecycle_test").ok,
+    "current runtime teardown succeeds")
+assert_true(mock.hooks[shot_path] ~= nil,
+    "the process-lifetime bridge remains installed but inert")
+assert_equal(environment.ZoeSupportFireWeaponShotBridgeV1.handler, nil,
+    "teardown releases the current runtime shot handler")
+assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
+    "teardown still leaves native active skills unhooked")
+assert_equal(environment.ZoeSupportFireActiveSkillCanUseBridgeV1, nil,
+    "no retired active-skill bridge state is published")
+assert_equal(environment.ZoeSupportFireMapLifecycleBridgeV1.root, nil,
+    "teardown releases the current runtime map handler")
+assert_equal(second.actions:count(), 0,
+    "teardown leaves no delayed work")
+
+print("PASS p2_map_lifecycle_test")

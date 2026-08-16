@@ -3,8 +3,8 @@
     "ZoeSupportFire": {
       "RestrictionItems": [],
       "ActiveSkill": {
-        "SkillName": "ZoeSupportFire",
-        "WazaID": "EPalWazaID::Weapon_Use",
+        "SkillName": "Unknown",
+        "WazaID": "EPalWazaID::None",
         "bIdlelCostDecreaseEveryFrame": false,
         "bIsExecSkillContinuation": false,
         "bIsOneShotRideAction": false,

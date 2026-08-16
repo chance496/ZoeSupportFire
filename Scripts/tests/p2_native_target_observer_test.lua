@@ -51,6 +51,12 @@ local function tick()
     assert_true(mock:invoke(handle).ok, "pending action callback")
 end
 
+local function observer_tick()
+    local entry = root.actions.entries[root.observation_key]
+    assert_true(entry ~= nil, "pending observer action")
+    assert_true(mock:invoke(entry.handle).ok, "observer action callback")
+end
+
 for _ = 1, 6 do
     tick()
     if root.zoe.state == "PARTY_ZOE_DEPLOYED" then
@@ -91,6 +97,7 @@ assert_equal(root.combat.selected_target_address, nil, "friendly target rejected
 
 mock.target_friend = false
 mock.target_enemy = true
+now = now + 15
 mock:set_weapon_busy(true, false)
 mock:set_fire_state(true, true, true, true)
 local native_attack_body_calls_before = mock.native_attack_body_calls
@@ -121,11 +128,38 @@ assert_equal(
     native_attack_body_calls_before + 1,
     "native attack body remains reachable"
 )
-local immediate_handle, immediate_action = mock:current_action()
+local first_target_status = root:status()
+assert_equal(first_target_status.native_target_events_validated, 1,
+    "the first target event performs one full validation")
+local initial_wake = root.actions.entries[root.transition_key]
+assert_true(initial_wake ~= nil, "the first target event schedules one wake")
+local initial_wake_handle = initial_wake.handle
+for _ = 1, 99 do
+    mock:invoke_native_target("otomo_controller.AttackForEnemy")
+end
+local merged_target_status = root:status()
+assert_equal(merged_target_status.native_target_events_validated, 1,
+    "one hundred identical target events validate only once")
+assert_equal(merged_target_status.native_target_events_merged, 99,
+    "the remaining ninety-nine target events are merged")
+assert_equal(
+    root.actions.entries[root.transition_key].handle,
+    initial_wake_handle,
+    "merged target events do not cancel and re-register the wake"
+)
+local immediate_handle = root.actions.entries[root.transition_key].handle
+local immediate_action = mock.delayed[immediate_handle]
 assert_true(immediate_handle ~= nil, "immediate post-hook observation")
 assert_equal(immediate_action.delay_ms, 0, "post-hook observation delay")
 
-tick()
+local scans_before_transition = root:status().party_scan_count
+local transitions_before = root:status().transition_tick_count
+assert_true(mock:invoke(immediate_handle).ok,
+    "immediate transition service callback")
+assert_equal(root:status().party_scan_count, scans_before_transition,
+    "weapon transition service performs no full party scan")
+assert_equal(root:status().transition_tick_count, transitions_before + 1,
+    "the cached transition service runs once")
 assert_equal(mock.release_requests, 1,
     "immediate post-hook tick releases native assault fire once")
 assert_equal(#mock.generated_weapon_types, 0,
@@ -144,7 +178,13 @@ assert_equal(
     "active weapon preparation cadence"
 )
 for _ = 1, 45 do
-    tick()
+    local salvo_handle = mock:find_delayed_by_delay(500)
+    if salvo_handle ~= nil then
+        assert_true(mock:invoke(salvo_handle).ok,
+            "next actual missile trigger callback")
+    else
+        tick()
+    end
     if #mock.generated_weapon_types == 2
         and mock.generated_weapon_types[2] == 3
         and root:status().weapon_director_state == "EVALUATING"
@@ -152,8 +192,8 @@ for _ = 1, 45 do
         break
     end
 end
-assert_equal(mock.release_requests, 4,
-    "one native assault release precedes three rocket releases")
+assert_equal(mock.release_requests, 2,
+    "native assault and the one Blueprint burst edge are released")
 assert_equal(root:status().weapon_director_native_quiet_completions, 1,
     "native quiet is observed before the opening launcher transition")
 assert_true(
@@ -166,39 +206,43 @@ assert_true(
 )
 assert_equal(mock.generated_weapon_types[1], 14, "missile launcher is first weapon")
 assert_equal(mock.generated_weapon_types[2], 3, "assault rifle restored")
-assert_equal(mock.pull_requests, 3,
-    "the same launcher fires exactly three times")
-assert_equal(mock.weapon_reload_requests, 2,
-    "the same launcher reloads naturally between shots")
-assert_equal(root:status().discharge_can_shoot_ready_observations, 3,
-    "native CanShoot authorizes exactly three trigger pulls")
+assert_equal(mock.missile_pull_requests, 1,
+    "the same launcher receives exactly one four-shot burst trigger")
+assert_equal(mock.missile_actual_shots, 4,
+    "four actual shooter-boundary shots are observed")
+assert_equal(mock.pull_requests, 0,
+    "the generic shooter trigger owner is not used for the salvo")
+assert_equal(mock.weapon_reload_requests, 0,
+    "the infinite launcher never requests a reload")
+assert_equal(root:status().discharge_can_shoot_ready_observations, 0,
+    "the generic weapon-action pipeline does not count the salvo")
 assert_equal(mock.weapon_infinite_write_requests, 0,
     "the launcher magazine mode is never mutated")
-assert_equal(mock.aim_requests, 1,
-    "target aim is applied once after switching")
+assert_equal(mock.aim_requests, 0,
+    "the launcher does not start a competing generic aim action")
 assert_equal(
     root:status().weapon_director_assault_restore_animation_completions,
-    1,
-    "assault-rifle restore animation completes before native resume"
+    2,
+    "launcher equip and assault restore animations both complete"
 )
 assert_equal(
-    root:status().discharge_last_terminal_shots_observed,
-    3,
-    "native rocket triple observed"
+    root:status().weapon_director_native_missile_shots_fired,
+    4,
+    "four actual missile shots are recorded"
 )
 assert_equal(
     root:status().weapon_director_missile_cooldown_seconds,
-    10,
-    "ten second missile cooldown"
+    15,
+    "fifteen second missile cooldown"
 )
 assert_equal(mock.last_generated_weapon_type, 3, "assault rifle restored")
 assert_equal(
     mock.native_attack_body_calls,
-    native_attack_body_calls_before + 1,
+    native_attack_body_calls_before + 100,
     "native attack command preserved"
 )
 mock:set_target_dead(true)
-tick()
+observer_tick()
 assert_equal(
     root.combat.selected_target_address,
     nil,
@@ -215,14 +259,14 @@ assert_equal(
     "native hook candidate does not survive the failed verdict"
 )
 mock.objects.target.valid = false
-tick()
+observer_tick()
 assert_equal(
     root.combat_observer.native_candidate,
     nil,
     "later ticks do not retain the stale target UObject"
 )
 now = now + 10
-tick()
+observer_tick()
 assert_equal(
     root.combat.selected_target_address,
     nil,
@@ -230,7 +274,9 @@ assert_equal(
 )
 
 assert_true(root:teardown("native_target_test").ok, "teardown")
-assert_equal(mock:count(mock.hooks), 0, "all hooks removed")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the inert process-lifetime shot bridge remains")
+assert_true(mock.hooks[Mock.SHOT_PATH] ~= nil, "inert shot bridge")
 assert_equal(mock:count(mock.delayed), 0, "all delayed actions removed")
 
 local lazy_api, lazy_mock = Mock.new({
@@ -261,7 +307,10 @@ for _, boundary in ipairs(Mock.BOUNDARIES) do
 end
 assert_true(lazy_started.value:teardown("lazy_boundary_test").ok,
     "lazy teardown")
-assert_equal(lazy_mock:count(lazy_mock.hooks), 0, "lazy hooks removed")
+assert_equal(lazy_mock:count(lazy_mock.hooks), 1,
+    "lazy runtime leaves only its inert shot bridge")
+assert_true(lazy_mock.hooks[Mock.SHOT_PATH] ~= nil,
+    "lazy runtime inert shot bridge")
 assert_equal(lazy_mock:count(lazy_mock.delayed), 0, "lazy timers removed")
 
 local transient_api, transient_mock = Mock.new({
@@ -297,8 +346,10 @@ for _, boundary in ipairs(Mock.BOUNDARIES) do
 end
 assert_true(transient_started.value:teardown("transient_boundary_test").ok,
     "transient teardown")
-assert_equal(transient_mock:count(transient_mock.hooks), 0,
-    "transient hooks removed")
+assert_equal(transient_mock:count(transient_mock.hooks), 1,
+    "transient runtime leaves only its inert shot bridge")
+assert_true(transient_mock.hooks[Mock.SHOT_PATH] ~= nil,
+    "transient runtime inert shot bridge")
 assert_equal(transient_mock:count(transient_mock.delayed), 0,
     "transient timers removed")
 
@@ -309,5 +360,5 @@ io.write(
     "direct_first_shot=true aimed_direct_triggers=3 launcher_generations=1 missile_cooldown=10 ",
     "assault_and_missile_only=true first_shot_target_retained=true ",
     "lazy_registration=true transient_func_zero_retry=true ",
-    "final_hooks=0 final_timers=0\n"
+    "final_hooks=1_inert_shot_bridge_per_runtime final_timers=0\n"
 )

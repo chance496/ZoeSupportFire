@@ -10,9 +10,14 @@ SOURCE_ITEM = "MissileLauncher_NPC"
 ZOE_ITEM = "ZoeMultiGuidedMissileLauncher_NPC"
 ZOE_PACKAGE = (
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
-    "Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC"
+    "Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
 )
-ZOE_CLASS = "BP_ZoeMultiGuidedMissileLauncher_NPC_C"
+ZOE_CLASS = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
+LEGACY_DIRECT_NAMES = {
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    "Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
+    "BP_ZoeMultiGuidedMissileLauncher_NPC_C",
+}
 
 
 def field(row: dict[str, object], name: str) -> dict[str, object]:
@@ -52,15 +57,27 @@ def patch_actor_table(document: dict[str, object]) -> None:
     sources = [row for row in rows if field(row, "ClassName")["Value"] == SOURCE_ITEM]
     if len(sources) != 1:
         raise ValueError(f"Expected one actor mapping for {SOURCE_ITEM}, found {len(sources)}")
-    if any(field(row, "ClassName")["Value"] == ZOE_ITEM for row in rows):
-        raise ValueError(f"Actor mapping for {ZOE_ITEM} already exists")
-    row = copy.deepcopy(sources[0])
-    row["Name"] = ZOE_ITEM
-    field(row, "ClassName")["Value"] = ZOE_ITEM
+    existing = [
+        row for row in rows
+        if field(row, "ClassName")["Value"] == ZOE_ITEM
+    ]
+    if len(existing) > 1:
+        raise ValueError(
+            f"Expected at most one actor mapping for {ZOE_ITEM}, "
+            f"found {len(existing)}"
+        )
+    row = existing[0] if existing else copy.deepcopy(sources[0])
+    if not existing:
+        row["Name"] = ZOE_ITEM
+        field(row, "ClassName")["Value"] = ZOE_ITEM
+        rows.append(row)
     actor_path = field(row, "actorClass")["Value"]["AssetPath"]
     actor_path["PackageName"] = ZOE_PACKAGE
     actor_path["AssetName"] = ZOE_CLASS
-    rows.append(row)
+    document["NameMap"] = [
+        value for value in document["NameMap"]
+        if value not in LEGACY_DIRECT_NAMES
+    ]
     for value in (ZOE_ITEM, ZOE_PACKAGE, ZOE_CLASS):
         add_name(document, value)
 

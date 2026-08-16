@@ -3,12 +3,28 @@ local Result = require("zsf.result")
 local AsyncRegistry = {}
 AsyncRegistry.__index = AsyncRegistry
 
+-- UE4SS removes delayed callbacks from its native EngineTick list after a
+-- separate garbage-collection pass. Keep recently completed callbacks alive
+-- briefly and cancelled callbacks through their original due time, otherwise
+-- the native list can retain a registry id whose Lua function was reclaimed.
+local COMPLETED_CALLBACK_GRACE_SECONDS = 10
+local CANCELLED_CALLBACK_GRACE_SECONDS = 60
+
+local function callback_clock()
+    if type(os) ~= "table" or type(os.time) ~= "function" then
+        return 0
+    end
+    local ok, value = pcall(os.time)
+    return ok and tonumber(value) or 0
+end
+
 function AsyncRegistry.new(root, api, logger)
     return setmetatable({
         root = root,
         api = api,
         logger = logger,
         entries = {},
+        retired_callbacks = {},
     }, AsyncRegistry)
 end
 
@@ -20,7 +36,176 @@ function AsyncRegistry:count()
     return total
 end
 
+function AsyncRegistry:retired_count()
+    local total = 0
+    for _ in pairs(self.retired_callbacks) do
+        total = total + 1
+    end
+    return total
+end
+
+function AsyncRegistry:prune_retired_callbacks()
+    local now = callback_clock()
+    for id, retired in pairs(self.retired_callbacks) do
+        if type(retired) ~= "table"
+            or tonumber(retired.expires_at) == nil
+            or retired.expires_at <= now
+        then
+            self.retired_callbacks[id] = nil
+        end
+    end
+end
+
+function AsyncRegistry:retire_callback(key, entry, grace_seconds)
+    if type(entry) ~= "table" or type(entry.callback) ~= "function" then
+        return
+    end
+    local id = tostring(key) .. ":" .. tostring(entry.action_id)
+    self.retired_callbacks[id] = {
+        callback = entry.callback,
+        expires_at = callback_clock() + math.max(1, grace_seconds or 1),
+    }
+end
+
+-- Coalesce repeated wake-ups for the same service generation. Native hooks can
+-- fire several times in one frame; replacing the same delayed action each time
+-- turns that burst into needless CancelDelayedAction/registration work on the
+-- game thread. A generation change is intentionally allowed to replace the
+-- old entry so recall, world travel, and hot reload cannot strand fresh work
+-- behind a stale callback.
+function AsyncRegistry:schedule_unique(key, delay_ms, token, callback)
+    local entry = self.entries[key]
+    if entry ~= nil and type(entry.token) == "table"
+        and type(token) == "table"
+        and entry.token.runtime_generation == token.runtime_generation
+        and entry.token.actor_generation == token.actor_generation
+        and (tonumber(delay_ms) or 0) >= (tonumber(entry.delay_ms) or 0)
+    then
+        return Result.ok(
+            false,
+            "action_already_scheduled",
+            "schedule_unique_action"
+        )
+    end
+    return self:schedule(key, delay_ms, token, callback)
+end
+
+local function token_is_current(root, token)
+    if root.active ~= true or type(token) ~= "table" then
+        return false
+    end
+    if token.runtime_generation ~= root.runtime_generation
+        or type(token.action_id) ~= "number"
+    then
+        return false
+    end
+    if token.actor_generation ~= nil
+        and token.actor_generation ~= root.actor_generation
+    then
+        return false
+    end
+    if token.target_epoch ~= nil then
+        local combat = root.combat
+        local current_address = type(combat) == "table"
+            and (combat.selected_target_address or "none") or "none"
+        if type(combat) ~= "table"
+            or token.target_epoch ~= combat.target_epoch
+            or token.target_address ~= current_address
+        then
+            return false
+        end
+    end
+    return true
+end
+
+-- A native looping action keeps one Lua callback registered for its whole
+-- lifetime. High-frequency services use this path so they do not create and
+-- retire a fresh EngineTick callback on every iteration.
+function AsyncRegistry:schedule_loop(key, delay_ms, token, callback)
+    self:prune_retired_callbacks()
+    if type(self.api.LoopInGameThreadWithDelay) ~= "function" then
+        return Result.err("loop_api_unavailable", key, "schedule_loop_action")
+    end
+    if type(self.api.CancelDelayedAction) ~= "function" then
+        return Result.err("cancel_api_unavailable", key, "schedule_loop_action")
+    end
+    if type(callback) ~= "function" then
+        return Result.err("invalid_callback", key, "schedule_loop_action")
+    end
+    if self.entries[key] ~= nil then
+        return Result.ok(
+            false,
+            "loop_already_scheduled",
+            "schedule_loop_action"
+        )
+    end
+
+    local handle = nil
+    local function guarded_loop_callback()
+        local entry = self.entries[key]
+        if entry == nil or entry.action_id ~= token.action_id then
+            return nil
+        end
+        if not token_is_current(self.root, token) then
+            self:cancel(key, "loop_token_stale")
+            return nil
+        end
+
+        local dispatched, callback_result = pcall(callback)
+        if not dispatched
+            or (type(callback_result) == "table"
+                and callback_result.ok == false)
+        then
+            self.logger:emit("ERROR", "async_loop_callback_failed", {
+                action_id = token.action_id,
+                error = dispatched and callback_result.code
+                    or tostring(callback_result),
+                key = key,
+            })
+            self:cancel(key, "loop_callback_failed")
+        end
+        return nil
+    end
+
+    local schedule_result = Result.call(
+        "schedule_loop_action:" .. key,
+        function()
+            handle = self.api.LoopInGameThreadWithDelay(
+                delay_ms,
+                guarded_loop_callback
+            )
+            return handle
+        end,
+        function(value)
+            return value ~= nil, "loop API returned no action handle"
+        end
+    )
+    if not schedule_result.ok then
+        self.logger:result("ERROR", "loop_action_schedule_failed", schedule_result, {
+            action_id = token.action_id,
+            key = key,
+        })
+        return schedule_result
+    end
+
+    self.entries[key] = {
+        action_id = token.action_id,
+        callback = guarded_loop_callback,
+        delay_ms = delay_ms,
+        handle = handle,
+        looping = true,
+        token = token,
+    }
+    self.logger:emit("INFO", "loop_action_scheduled", {
+        action_id = token.action_id,
+        delay_ms = delay_ms,
+        key = key,
+    })
+    return schedule_result
+end
+
 function AsyncRegistry:schedule(key, delay_ms, token, callback)
+    self:prune_retired_callbacks()
     if type(self.api.ExecuteInGameThreadWithDelay) ~= "function" then
         return Result.err("delay_api_unavailable", key, "schedule_action")
     end
@@ -41,14 +226,30 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
     local function guarded_callback()
         local entry = self.entries[key]
         if entry == nil or entry.action_id ~= token.action_id then
+            local retired_id = tostring(key) .. ":" .. tostring(token.action_id)
+            local retired = self.retired_callbacks[retired_id]
+            if type(retired) == "table" then
+                retired.expires_at = callback_clock()
+                    + COMPLETED_CALLBACK_GRACE_SECONDS
+            end
             self.logger:emit("DEBUG", "async_callback_noop", {
                 action_id = token.action_id,
                 key = key,
                 reason = "action_not_current",
             })
-            return Result.ok(false, "stale_action_noop", "async_callback")
+            -- UE4SS delayed callbacks are notification callbacks.  Returning
+            -- our Result table crosses the Lua/C++ boundary as an unsupported
+            -- callback result and, on the Palworld UE4SS build, can leave the
+            -- delayed-action dispatcher in an invalid state.  Keep the
+            -- Result internal and always return nil to UE4SS.
+            return nil
         end
         self.entries[key] = nil
+        self:retire_callback(
+            key,
+            entry,
+            COMPLETED_CALLBACK_GRACE_SECONDS
+        )
 
         local token_result = self.root:validate_token(token)
         if not token_result.ok then
@@ -56,7 +257,7 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
                 action_id = token.action_id,
                 key = key,
             })
-            return Result.ok(false, "stale_generation_noop", "async_callback")
+            return nil
         end
 
         local callback_result = Result.call(
@@ -75,7 +276,7 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
                 key = key,
             })
         end
-        return callback_result
+        return nil
     end
 
     local schedule_result = Result.call(
@@ -101,6 +302,11 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
 
     self.entries[key] = {
         action_id = token.action_id,
+        -- Keep the Lua closure strongly reachable until it fires or is
+        -- cancelled.  The native delayed-action handle alone is not a strong
+        -- Lua reference on the installed UE4SS build; without this field its
+        -- callback can be reclaimed by FCallbackGarbageCollector.
+        callback = guarded_callback,
         delay_ms = delay_ms,
         handle = handle,
         token = token,
@@ -117,11 +323,20 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
 end
 
 function AsyncRegistry:cancel(key, reason)
+    self:prune_retired_callbacks()
     local entry = self.entries[key]
     if entry == nil then
         return Result.ok(false, "action_not_registered", "cancel_action")
     end
     self.entries[key] = nil
+    local remaining_delay_seconds = math.ceil(
+        math.max(0, tonumber(entry.delay_ms) or 0) / 1000
+    )
+    self:retire_callback(
+        key,
+        entry,
+        remaining_delay_seconds + CANCELLED_CALLBACK_GRACE_SECONDS
+    )
 
     local result = Result.call(
         "cancel_action:" .. key,

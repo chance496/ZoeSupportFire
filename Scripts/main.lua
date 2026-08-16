@@ -1,3 +1,16 @@
 local Bootstrap = require("zsf.bootstrap")
 
-Bootstrap.start()
+Bootstrap.start({
+    asset_warmup_enabled = true,
+    diagnostics_enabled = false,
+    -- The native bridge is pinned to the current shipping binary. Keep the
+    -- historical Lua IsApplicableDamage fallback disabled because it is a
+    -- second, unsafe interception route and is no longer needed.
+    dodge_applicability_fallback_enabled = false,
+    dodge_counter_enabled = true,
+    helicopter_enabled = true,
+    log_level = "OFF",
+    voice_enabled = true,
+    weapon_director_enabled = true,
+    weapon_preparation_enabled = true,
+})

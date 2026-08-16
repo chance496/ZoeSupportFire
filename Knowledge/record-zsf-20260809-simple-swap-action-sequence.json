@@ -1,0 +1,57 @@
+{
+  "id": "zsf-20260809-simple-swap-action-sequence",
+  "kind": "attempt",
+  "area": "missile.weapon_swap",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-09T13:32:25+09:00",
+  "game_build": "v1.0.2.101103",
+  "mod_version": "",
+  "title": "One child Action owns launcher draw, four-shot salvo, and rifle return",
+  "symptom": "Need the player-visible sequence rifle to launcher, four missiles, and launcher to rifle on the existing cooldown without rebuilding combat AI or maintaining a Lua weapon state machine.",
+  "attempt": "Duplicated the previously visible and firing native launcher Action as BP_ZoeMissileAction_SimpleSwap. It captures the original rifle, maps MissileLauncher to ZoeMultiGuidedMissileLauncher_NPC, temporarily clears the live generator pointer so the original rifle Actor is preserved, calls GenerateWeapn(MissileLauncher, false), then uses the existing ChangeWeapon and EquipWeapon path. After a 1.5-second draw transition it starts the unchanged four-shot Salvo_NPC. The Salvo is not allowed to Finish the Action itself; the Action waits 2.2 seconds for its four 0.5-second stages, restores the original rifle through one guarded function, waits 1.6 seconds for the return transition, and only then Finishes. ActionFinished calls the same guarded restore function for abort cleanup.",
+  "result": "Blueprint compilation and Windows cook completed without errors. The final 53-entry PAK contains BP_ZoeMissileAction_SimpleSwap and excludes the editor-only stock missile dummy. The existing Salvo_NPC bytes remain unchanged. The PAK and updated missile_action.lua were deployed with matching hashes to all active locations. The user chose to perform the gameplay test, so visible launcher, four explosions, return animation, and resumed rifle fire remain unverified for this build.",
+  "mechanism": "The normal Pal weapon generator initializes the existing Salvo_NPC, and native ChangeWeapon plus EquipWeapon provide the visible swap behavior. Keeping the child Action alive through the return delay prevents the parent rifle action from resuming before the rifle has been restored. RestoreOriginalWeapon_Zoe uses the original rifle reference itself as an idempotency guard and clears it after restoration.",
+  "lesson": "Keep the feature as one bounded draw-fire-holster Action. Do not split visuals from projectile initialization, let the Salvo finish the Action before rifle restoration, or add AI reconstruction, reload loops, synthetic rifle fire, or dynamic ammo injection.",
+  "retry_condition": "Use the player's next report. Change only the first visibly failing stage: launcher draw, four initialized missiles and explosions, rifle return, or native rifle fire after Action Finish.",
+  "tags": [
+    "zoe",
+    "missile",
+    "simple-sequence",
+    "native-change-weapon",
+    "four-round-salvo",
+    "rifle-return",
+    "player-test-pending"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_SimpleSwap",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/missile_action.lua",
+    "NativeAssets/ZoeMissileSimpleSwap/EditorSource/Pal/Content/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_SimpleSwap.uasset",
+    "NativeAssets/ZoeMissileSimpleSwap/PakRoot/Pal/Content/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_SimpleSwap.uasset",
+    "NativeAssets/ZoeMissileSimpleSwap/PakRoot/Pal/Content/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_SimpleSwap.uexp",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "Blueprint compiled=true saved=true",
+    "cook_exit=0 cook_errors=0",
+    "pak_entries=53 simple_swap_entries=2 editor_dummy_entries=0",
+    "salvo_preserved=true sha256=5F96B42093526B40E5A550B35189E5DDD13E4C35E8D678CCC76B407447AB22B0",
+    "deployed_pak_sha256=E8AFE10631C5D512458F7CCEC91E7BE789FE62F7ED66244115FA545E55476CE3",
+    "deployed_lua_sha256=404B382D3645914891626B692476DBB30D3DE7588369C9EDF89DC6446B91C812",
+    "gameplay_test_pending_by_user_request"
+  ],
+  "source_refs": [
+    "Intermediate/Cook-SimpleSwap-20260809.log",
+    "Intermediate/SimpleSwapFull-20260809-133000.response.txt",
+    "Intermediate/ZoeSupportFire-SimpleSwap-20260809.pak",
+    "Unreal MCP BP_ZoeMissileAction_SimpleSwap compile and graph inspection 2026-08-09",
+    "Knowledge/record-zsf-20260808-native-weapon-swap-route.json"
+  ],
+  "supersedes": [
+    "zsf-20260809-same-rifle-visual-overlay"
+  ]
+}

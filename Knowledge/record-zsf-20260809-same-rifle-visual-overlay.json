@@ -1,0 +1,69 @@
+{
+  "id": "zsf-20260809-same-rifle-visual-overlay",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T13:32:25+09:00",
+  "game_build": "v1.0.2.101103",
+  "mod_version": "",
+  "title": "Same-rifle visual overlay failed visible launcher and stock missile behavior",
+  "symptom": "The player observed Zoe enter a firing pose without holding the launcher, missiles spawning in midair, missiles wandering without exploding, and no visible weapon-change animation.",
+  "attempt": "Used an ordinary Actor visual overlay and a second ordinary Actor emitter while preserving Shooter.Weapon. The emitter called PalBulletCreator.SpawnBullet with the stock NPC homing class and then SetAttackTarget, while the visual actor was intended to carry the pink launcher mesh.",
+  "result": "This path is a gameplay failure. The player's direct screen observation contradicts the earlier PASS. Unreal MCP CDO inspection then confirmed BP_ZoeMissileRigVisual.LauncherMesh had SkeletalMesh=None, so no launcher could render. The direct stock projectile spawn also bypassed the complete initialized weapon firing path; SetAttackTarget alone did not supply the collision, damage, and explosion state needed for normal missiles. The earlier pink target effect was not valid evidence of a missile impact, and stable Shooter/rifle addresses did not prove the requested presentation or projectile behavior.",
+  "mechanism": "The overlay separated presentation and projectile spawning from the initialized Pal weapon. Its visual component contained no mesh asset, and its direct bullet creation reproduced only an Actor spawn plus target assignment rather than the stock launcher's full initialization and firing chain.",
+  "lesson": "Never mark a weapon feature PASS from action lifecycle, object-address equality, or an ambiguous target effect. Require the weapon visibly in hand, four visible launches, target impact/explosion, the return presentation, and resumed rifle fire. Do not continue patching this direct-overlay/direct-bullet route.",
+  "retry_condition": "Do not retry this overlay path. Use the initialized BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC through a short draw-fire-holster Action instead. Reconsider only if the visual actor has a verified mesh and a complete stock projectile initialization contract is discovered.",
+  "tags": [
+    "zoe",
+    "missile",
+    "same-rifle",
+    "visual-overlay",
+    "ordinary-actor",
+    "stock-projectile",
+    "four-round-salvo",
+    "natural-return"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_HelperGenerator",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMissileRigVisual",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMissileRig",
+    "/Game/Pal/Blueprint/Weapon/Bullet/Unique/BP_HomingMissile_MissileLauncher_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/missile_action.lua",
+    "NativeAssets/ZoeSameRifleOverlay/EditorSource/Pal/Content/Mods/ZoeSupportFire/AI/BP_ZoeMissileAction_HelperGenerator.uasset",
+    "NativeAssets/ZoeSameRifleOverlay/EditorSource/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMissileRigVisual.uasset",
+    "NativeAssets/ZoeSameRifleOverlay/EditorSource/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMissileRig.uasset",
+    "NativeAssets/ZoeSameRifleOverlay/PakRoot/Pal/Content/Mods/ZoeSupportFire",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "helper GenerateWeapn-only: same_shooter=true same_rifle=false shooter.weapon=null",
+    "overlay stage: shooter_before=2398302516224 shooter_during=2398302516224 shooter_after=2398302516224",
+    "overlay stage: rifle_before=2401656293488 shooter_weapon_during=2401656293488 shooter_weapon_after=2401656293488",
+    "four-shot stage: shooter=2273073469952 rifle=2272624509440 same_shooter=true same_rifle=true",
+    "final: shooter_before_address=2036811238848 rifle_before_address=2038944995536",
+    "final: shooter_during_address=2036811238848 shooter_weapon_during_address=2038944995536",
+    "final: shooter_after_address=2036811238848 shooter_weapon_after_address=2038944995536",
+    "final: same_shooter=true same_rifle=true native_rifle_fire_observed_after_finish=true",
+    "final: target_actor=BP_LilyQueen_GYM_C ambiguous pink effect was incorrectly treated as missile impact",
+    "Runtime Inspector hooks installed=3 expected=3 enable_action_finish_hook=false sampler-only",
+    "player report: launcher not held; missile spawned in air; missile wandered without explosion; no weapon-change animation",
+    "Unreal MCP inspect_cdo: BP_ZoeMissileRigVisual LauncherMesh SkeletalMesh=None"
+  ],
+  "source_refs": [
+    "Intermediate/Cook-SameRifleTargetRecoil-20260809.log",
+    "Intermediate/SameRifleTargetRecoilFull-20260809-1224.response.txt",
+    "Intermediate/ZoeSupportFire-SameRifleTargetRecoilFull-20260809.pak sha256=341373680214B030CD8B7CA024831F02363AB3B69369E0FAF588FA584D2D7A16",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/Mods/PalworldRuntimeInspector/Scripts/pri/config.lua",
+    "Palworld Runtime MCP session 1786246109-329918",
+    "Unreal MCP CDO inspection 2026-08-09 12:43 KST",
+    "Player direct gameplay report 2026-08-09 13:32 KST"
+  ],
+  "supersedes": [
+    "zsf-20260808-missile-ai-action-natural-return"
+  ]
+}

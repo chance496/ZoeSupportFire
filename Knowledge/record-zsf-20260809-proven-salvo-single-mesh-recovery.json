@@ -1,0 +1,55 @@
+{
+  "id": "zsf-20260809-proven-salvo-single-mesh-recovery",
+  "kind": "attempt",
+  "area": "missile.salvo",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T19:28:59+09:00",
+  "game_build": "current local Palworld build",
+  "mod_version": "working tree",
+  "title": "Rebuilding the proven Salvo child causes parent launcher generation and leaves Zoe unarmed",
+  "symptom": "At the scheduled missile transition Zoe became unarmed, paused, and then charged the enemy with no launcher equipped.",
+  "attempt": "Kept the proven Lua route but rebuilt BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC from a newer BuildJson after deleting visual-component imports, then packaged that rebuilt child with the single-mesh parent assets.",
+  "result": "The current runtime log lines 2100-2109 show GenerateWeapn dispatched once, then BP_ZoeMultiGuidedMissileLauncher_NPC_C was observed instead of Salvo_NPC_C. Weapon preparation failed GENERATED_WEAPON_WRONG_CLASS with change_requests=0 and equip_requests=0, and the director entered BLOCKED after the rifle had already left the Shooter. The rebuilt child hash AFBADD7A936A19F38F62CC7A48E595C50DA2A7126756D8414CCB26528D5EE51C differs from the proven child hash 96CA2237E0B0E2400029DF2F988FF37CFCD23E0E90842468ACEABA4EE9A4C23E.",
+  "mechanism": "The rebuilt child was not a visual-only edit of the proven package: its imports and bytecode dependencies included additional KismetMathLibrary and PalWeaponBase routes absent from the proven child. The exact actor table still named Salvo_NPC, but generation fell back to its NPC parent, so exact-class verification correctly rejected it before ChangeWeapon and EquipWeapon.",
+  "lesson": "Do not rebuild or strip imports from the proven Salvo child. Keep its exact uasset and uexp pair byte-for-byte and apply appearance changes only to the parent launcher mesh asset.",
+  "retry_condition": "Only change the Salvo child after a current runtime cycle proves the replacement itself spawns as BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C before any visual judgment.",
+  "tags": [
+    "missile-launcher",
+    "salvo",
+    "four-round-magazine",
+    "single-mesh",
+    "assault-rifle-restore"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/zsf/combat/weapon_action.lua",
+    "Scripts/zsf/combat/missile_action.lua",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/BuildJson/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.json",
+    "PalSchema/items/zoe_multi_guided_missile_launcher.json",
+    "Build/ZoeWeaponSwapV2-PakResponse.txt",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "weapon_generation_request",
+    "weapon_actor_observed class=BP_ZoeMultiGuidedMissileLauncher_NPC_C",
+    "GENERATED_WEAPON_WRONG_CLASS",
+    "change_requests=0",
+    "equip_requests=0"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2100-2109",
+    "Build/diag-proven-salvo.json",
+    "Build/diag-current-salvo.json"
+  ],
+  "supersedes": [
+    "zsf-20260809-native-ai-missile-window"
+  ]
+}

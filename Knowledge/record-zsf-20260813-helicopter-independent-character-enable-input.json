@@ -1,0 +1,42 @@
+{
+  "id": "zsf-20260813-helicopter-independent-character-enable-input",
+  "kind": "attempt",
+  "area": "helicopter.flight_control",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-13T00:30:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.3.1",
+  "title": "Independent Character EnableInput helicopter did not receive usable Pal mount movement",
+  "symptom": "After automatic boarding the helicopter did not move, and Zoe died while the mounted session remained in a volcanic environment.",
+  "attempt": "Kept the helicopter as an independent Character Blueprint, enabled local legacy and Enhanced Input paths on it, and tried to own horizontal and vertical movement outside Palworld's Pal ride controller.",
+  "result": "The latest player test produced no movement. The separate Character never acquired the stock Pal mounted movement/controller state, and mounted Zoe remained exposed to lethal environmental damage.",
+  "mechanism": "EnableInput on a spawned Character does not make it a Palworld ride target. Stock mount axes and camera are selected through PalRiderComponent, PalRideMarkerComponent, a flying Pal MovementType, and BP_ActionRideBase; the independent controller bypassed that state machine.",
+  "lesson": "Remove the independent controller input mappings and manual camera/seat graphs completely. Keep the helicopter Blueprint as a collisionless summon and visual proxy only, and put the player on Zoe through the stock RideMarker/RiderComponent route. Protect Zoe's real HP during the mounted state.",
+  "retry_condition": "Do not retry independent EnableInput for mounted movement. Reconsider only if the goal changes to a non-Pal vehicle and a current native vehicle controller class is independently identified.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "enable-input",
+    "enhanced-input",
+    "character-movement",
+    "native-ride",
+    "environment-damage",
+    "do-not-retry"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterFlightController",
+    "/Game/Pal/Blueprint/Action/Common/BP_ActionRideBase",
+    "/Game/Pal/Blueprint/Component/RideMarker/BP_PalRideMarkerBiggerHorse"
+  ],
+  "files": [],
+  "log_events": [
+    "player observed helicopter did not move after boarding",
+    "player observed Zoe dead and closed the game"
+  ],
+  "source_refs": [
+    "player live observation 2026-08-13 KST"
+  ],
+  "supersedes": []
+}

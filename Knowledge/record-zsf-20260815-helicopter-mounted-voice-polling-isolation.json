@@ -1,0 +1,54 @@
+{
+  "id": "zsf-20260815-helicopter-mounted-voice-polling-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T23:23:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Make mounted voice observation event-driven instead of polling every second",
+  "symptom": "The user perceives a mounted-only hitch at approximately one-second intervals, unchanged by animation, actor tick, skeletal tick, partner component tick, callback ownership, or helicopter service cadence isolation.",
+  "attempt": "Restore HelicopterService to 100 ms. While the helicopter state is MOUNTED, stop the general 1000 ms voice loop and the five-second watchdog voice sample. Keep boarding, region, fishing, and capture voices available through exact event wakes that execute once without registering a mounted successor.",
+  "result": "The candidate passed Lua syntax, runtime transaction, voice, helicopter, all 38 mock tests, source packaging, exact deployment, and installed validation, but the player reported that the mounted hitch was unchanged. The event-driven voice changes were then reverted precisely and the original voice behavior was restored.",
+  "mechanism": "VOICE_INTERVAL_MS exactly matched the reported cadence, but removing both the mounted one-second voice successor and the five-second watchdog sample produced no perceived improvement. Voice UObject observation is therefore not sufficient to cause the mounted hitch.",
+  "lesson": "A matching scheduler period is correlation only. Do not suppress the normal mounted voice observer again unless a CPU stack or frametime trace attributes a stall to VoiceDirector observation.",
+  "retry_condition": "Retry only if an administrator-level CPU stack or present trace directly attributes the periodic mounted stall to VoiceDirector or observe_voice_service.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "voice", "one-second", "event-driven", "native-ride", "a-b-isolation", "rejected", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/zsf/runtime.lua",
+    "Scripts/zsf/voice/director.lua",
+    "Scripts/tests/p2_runtime_transaction_test.lua",
+    "Scripts/tests/p2_voice_director_test.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/MountedVoiceEventDrivenRelease-20260815-230656/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "player perceived no improvement from 4 Hz helicopter service candidate",
+    "CONFIG.tick_ms restored to 100",
+    "VOICE_INTERVAL_MS exact 1000 ms scheduler identified",
+    "mounted periodic voice reschedule disabled",
+    "mounted watchdog voice sample disabled",
+    "boarding and hook voice wakes remain event driven",
+    "all 38 Lua mock tests passed",
+    "service.lua sha256 FDDFFFAF4190ACCCD80F6946BE638FC8745649460772E8BD6F0A9FA0A6EB2197",
+    "runtime.lua sha256 E60E72F32ED79EEC3FBA703C7E4A6C7AE18A5C9FE149D0123EE2A88658C70730",
+    "voice director sha256 436F0E637F34D9E2B985D69121F31AE4CB70B52EEF5DF01E319E975350AC13FD",
+    "release zip sha256 3BACECFA7C15EE6D08EA21876FA80FB6A6A7C51226B9C9C429E09F0756CE5E30",
+    "source and installed hashes match",
+    "player perceived no improvement",
+    "voice polling isolation reverted exactly",
+    "zero Palworld processes after replacement deployment"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": ["zsf-20260815-helicopter-mounted-watchdog-cadence-reduction"]
+}

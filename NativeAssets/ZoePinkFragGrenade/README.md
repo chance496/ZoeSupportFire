@@ -15,8 +15,10 @@ Runtime resolution is:
 
 The three Blueprints are clones of the current-game frag-grenade weapon and
 projectile classes. The NPC projectile keeps the stock fuse, movement,
-collision, damage initialization, and NPC explosion class. Only the projectile
-mesh chain is redirected to the Zoe copy.
+collision, and damage initialization. Its `GetExplosionClass` result is
+redirected to the isolated `BP_ZoeWazaExplosion`, so the configured power is
+unchanged while damage calculation uses `Waza` instead of `Weapon`. The
+projectile mesh chain remains redirected to the Zoe copy.
 
 The static mesh is a cooked clone of `SM_Modern_Weapons_Grenade_01`. Its base
 color texture changes the olive-drab painted body to hot pink while retaining

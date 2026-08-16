@@ -1,0 +1,51 @@
+{
+  "id": "zsf-20260815-unique-ride-weapon-regression",
+  "kind": "attempt",
+  "area": "helicopter.unique_ride_weapon",
+  "outcome": "crash",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T16:30:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.4.1",
+  "title": "Whole-path Zoe PalUniqueRideWeaponBase substitution regressed UI, repeat ride, fire, and dismount safety",
+  "symptom": "The mounted gun fired once and stopped, a shaded zero-second UI returned, resummon or second boarding failed or immediately dismounted, Zoe's normal weapon state became invalid, and dismount repeatedly crashed with EXCEPTION_ACCESS_VIOLATION at 0x178.",
+  "attempt": "Introduce a Zoe-specific PalUniqueRideWeaponBase, dedicated ride marker and shooter, and stock-ElecPanda-like weapon ownership as one combined replacement for the shared Zoe shooter path.",
+  "result": "The combined path was removed from the active candidate and the prior UI/summon/ride lineage was restored. The current release tests explicitly forbid the retired unique-ride weapon, ride shooter, manual SetupUniqueWeapon, and related Lua ownership path.",
+  "mechanism": "The experiment changed marker lifetime, shooter ownership, weapon replication, trigger lifetime, GetOff ordering, and character integration together. At least one released or ownerless UObject crossed the dismount boundary, producing the stable 0x178 crash signature, while the exact source of each UI and one-shot regression could not be isolated in that combined candidate.",
+  "lesson": "Do not restore this experiment as a folder, PAK, child character BP, or complete code path merely because stock ElecPanda uses PalUniqueRideWeaponBase. Stock ownership must be reproduced one boundary at a time without changing the current partner UI or summon path.",
+  "retry_condition": "Retry only in a separate non-installed candidate after current-build evidence proves the exact stock marker, shooter, weapon, replication, trigger release, and GetOff lifetimes. Each boundary must have an isolated test and unchanged UI/PalSchema/DLL hashes before any live installation.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "unique-ride-weapon",
+    "pal-unique-ride-weapon-base",
+    "0x178",
+    "crash",
+    "do-not-retry-wholesale"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapon/BP_ZSFZoeUniqueRideWeapon",
+    "/Game/Mods/ZoeSupportFire/Ride/BP_ZSFZoeRideMarker",
+    "/Game/Mods/ZoeSupportFire/Ride/BP_ZSFZoeRideShooter",
+    "/Game/Pal/Blueprint/Weapon/UniqueRidePalWeapon/BP_UniqueRideWeapon_RapidBase"
+  ],
+  "files": [
+    "NativeAssets/ZoeUniqueRideWeapon/README.md",
+    "NativeAssets/ZoeRideMarker/README.md",
+    "NativeAssets/ZoeRideShooter/README.md",
+    "Scripts/zsf/helicopter/service.lua",
+    "Tools/Test-HelicopterRelease.ps1"
+  ],
+  "log_events": [
+    "Unhandled Exception EXCEPTION_ACCESS_VIOLATION reading address 0x0000000000000178",
+    "user observed one mounted shot followed by no further fire",
+    "user observed automatic dismount and repeat summon failure",
+    "user observed shaded zero-second partner UI"
+  ],
+  "source_refs": [
+    "Codex thread 01a00014-d8f0-72a1-9e84-ced6e052d8e9",
+    "player live observations 2026-08-15 KST"
+  ],
+  "supersedes": []
+}

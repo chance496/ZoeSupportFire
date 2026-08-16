@@ -1,0 +1,46 @@
+{
+  "id": "zsf-20260809-native-npc-singlemesh-natural-shot",
+  "kind": "attempt",
+  "area": "missile.native_ai",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T20:39:14+09:00",
+  "game_build": "v1.0.2.101103",
+  "mod_version": "0.2.33",
+  "title": "Direct NPC launcher equips empty and never starts the missile action",
+  "symptom": "The player saw an ordinary launcher body rather than Zoe's four-loaded multi launcher, and Zoe never fired or changed into the intended four-shot sequence.",
+  "attempt": "Mapped ZoeMultiGuidedMissileLauncher_NPC directly to BP_ZoeMultiGuidedMissileLauncher_NPC_C and delegated firing to the stock NPC combat action without a weapon-owned salvo override.",
+  "result": "Runtime proved that the exact direct custom class was generated and equipped, but GetRemainBulletCount was zero. The director cancelled at generated_missile_magazine_empty before native firing resumed, so no missile left the weapon.",
+  "mechanism": "A generated NPC launcher may begin with an empty finite magazine. Treating zero as a terminal generation failure prevented the native reload/action path, while the empty launcher also lacked the four visible loaded-ammo presentation the player expected.",
+  "lesson": "Do not return to the direct random-shot NPC mapping for the requested one-trigger four-shot behavior. Permit the generated finite launcher to reload, and put the four-call sequence in the concrete Zoe weapon Blueprint while keeping each real shot on the stock MultiGuided parent path.",
+  "retry_condition": "Retry the direct NPC-only mapping only if the goal changes back to random single-shot behavior and a current runtime trace first proves a complete 0-to-4 reload followed by native firing.",
+  "tags": [
+    "zoe",
+    "missile",
+    "empty-magazine",
+    "direct-npc",
+    "no-shot"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "custom_missile_blueprint_probe class_found=true",
+    "weapon_actor_observed exact_identity=true weapon_type=14",
+    "generated_missile_magazine_empty",
+    "weapon_director_action_terminal terminal=FAILED"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2079-2097",
+    "player live observation 2026-08-09 20:39 KST"
+  ],
+  "supersedes": [
+    "zsf-20260809-visible-four-base-npc-chain-restored"
+  ]
+}

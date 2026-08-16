@@ -1,22 +1,34 @@
 {
   "DT_SkillNameText_Common": {
     "PARTNERSKILL_ZoeSupportFire": {
-      "TextData": "Helicopter Boarding Request"
+      "TextData": "Helicopter Ride"
+    },
+    "ACTION_SKILL_ZoeHelicopterMachineGun": {
+      "TextData": "Machine Gun Fire"
     }
   },
   "DT_SkillNameText": {
     "PARTNERSKILL_ZoeSupportFire": {
-      "TextData": "헬기 탑승 요청"
+      "TextData": "헬기 탑승"
+    },
+    "ACTION_SKILL_ZoeHelicopterMachineGun": {
+      "TextData": "기관총 사격"
     }
   },
-  "DT_SkillDescText_Common": {
+  "DT_PalFirstActivatedInfoText_Common": {
+    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": {
+      "TextData": "Summons and boards an armed helicopter."
+    },
     "PARTNERSKILL_ZoeSupportFire": {
-      "TextData": "While Zoe is deployed, combat automatically calls an armed helicopter from outside view. Hold F to call it for boarding or to dismount. Zoe and the player are absorbed into it as light and hidden while an external camera shows the helicopter. Use WASD to fly, Space/Ctrl to climb or descend, Shift to boost, left-click for the minigun, right-click to aim, and E for non-homing rockets. Its level follows Zoe."
+      "TextData": "Summons and boards an armed helicopter."
     }
   },
-  "DT_SkillDescText": {
+  "DT_PalFirstActivatedInfoText": {
+    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": {
+      "TextData": "무장 헬리콥터를 소환하여 탑승한다."
+    },
     "PARTNERSKILL_ZoeSupportFire": {
-      "TextData": "조이가 소환된 동안 전투가 시작되면 무장헬기가 시야 밖에서 진입해 자동 지원한다. F를 길게 누르면 헬기를 불러 탑승하고 다시 길게 누르면 하차한다. 조이와 플레이어는 빛으로 변해 헬기 안으로 흡수된 뒤 숨겨지고 외부 카메라로 헬기 전체를 본다. 탑승 중 WASD 이동, Space 상승, Ctrl 하강, Shift 가속, 좌클릭 기관총, 우클릭 조준, E 비유도 미사일. 헬기 레벨은 조이를 따른다."
+      "TextData": "무장 헬리콥터를 소환하여 탑승한다."
     }
   }
 }

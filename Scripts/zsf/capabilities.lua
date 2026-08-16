@@ -4,6 +4,9 @@ local DEFINITIONS = {
     { key = "delayed_actions", required = true, names = {
         "ExecuteInGameThreadWithDelay", "CancelDelayedAction",
     } },
+    { key = "looping_delayed_actions", required = false, names = {
+        "LoopInGameThreadWithDelay",
+    } },
     { key = "object_lookup", required = true, names = { "FindFirstOf" } },
     { key = "static_object_lookup", required = true, names = { "StaticFindObject" } },
     { key = "hooks", required = false, names = {

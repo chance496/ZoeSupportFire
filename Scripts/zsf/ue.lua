@@ -8,9 +8,6 @@ local function non_nil(value)
     return value ~= nil, "UE call returned nil"
 end
 
-local ASSET_REGISTRY_HELPERS =
-    "/Script/AssetRegistry.Default__AssetRegistryHelpers"
-
 function UE.new(api)
     return setmetatable({ api = api }, UE)
 end
@@ -86,20 +83,31 @@ function UE:load_asset(path)
     return Result.call(
         "load_asset:" .. path,
         function()
-            local loaded = self.api.LoadAsset(path)
-            if loaded == nil then
-                return true
-            end
-            return loaded
+            return self.api.LoadAsset(path)
         end,
-        function(value)
-            return value ~= nil and value ~= false,
-                "asset load dispatch failed"
+        function(loaded, was_found, did_load)
+            -- UE4SS 3.x returns (UObject, was_found, did_load). Older builds
+            -- returned void. Preserve that compatibility, but when the
+            -- shipping runtime supplies status flags require both to be true.
+            if was_found ~= nil or did_load ~= nil then
+                return loaded ~= nil and was_found == true and did_load == true,
+                    "asset was not found and loaded"
+            end
+            return loaded ~= false, "asset load dispatch failed"
         end
     )
 end
 
 function UE:fname(value)
+    if type(self.api.FindOrAddFName) == "function" then
+        return Result.call(
+            "fname:" .. tostring(value),
+            function()
+                return self.api.FindOrAddFName(value)
+            end,
+            non_nil
+        )
+    end
     if not ue_helpers_loaded
         or type(UEHelpers) ~= "table"
         or type(UEHelpers.FindOrAddFName) ~= "function"
@@ -116,32 +124,67 @@ function UE:fname(value)
 end
 
 function UE:load_blueprint_class(package_name, generated_class_name)
-    local helpers = self:static_find(ASSET_REGISTRY_HELPERS)
-    if not helpers.ok then
+    if package_name:match("([^/]+)$") == nil then
         return Result.err(
-            "asset_registry_helpers_unavailable",
-            helpers.message or helpers.code,
+            "invalid_blueprint_package",
+            package_name,
             "load_blueprint_class"
         )
+    end
+
+    local helpers = self:static_find(
+        "/Script/AssetRegistry.Default__AssetRegistryHelpers"
+    )
+    if not helpers.ok then
+        return helpers
     end
     local package_fname = self:fname(package_name)
-    local class_fname = self:fname(generated_class_name)
-    if not package_fname.ok or not class_fname.ok then
+    if not package_fname.ok then
+        return package_fname
+    end
+    local asset_fname = self:fname(generated_class_name)
+    if not asset_fname.ok then
+        return asset_fname
+    end
+
+    -- This mirrors the shipping BPModLoaderMod UE5.1 path that is already
+    -- proven to load this mod's ModActor. GetAsset receives temporary
+    -- read-only FAssetData (PackageName + generated AssetName); it does not
+    -- mutate AssetRegistry and never touches a Blueprint CDO.
+    return self:method_object(helpers.value, "GetAsset", {
+        PackageName = package_fname.value,
+        AssetName = asset_fname.value,
+    })
+end
+
+function UE:load_packaged_object(package_name, asset_name)
+    if type(package_name) ~= "string" or package_name:match("([^/]+)$") == nil
+        or type(asset_name) ~= "string" or asset_name == ""
+    then
         return Result.err(
-            "blueprint_asset_name_invalid",
-            (package_fname.message or package_fname.code)
-                .. "|" .. (class_fname.message or class_fname.code),
-            "load_blueprint_class"
+            "invalid_packaged_object",
+            tostring(package_name),
+            "load_packaged_object"
         )
     end
-    return self:method_object(
-        helpers.value,
-        "GetAsset",
-        {
-            PackageName = package_fname.value,
-            AssetName = class_fname.value,
-        }
+    local helpers = self:static_find(
+        "/Script/AssetRegistry.Default__AssetRegistryHelpers"
     )
+    if not helpers.ok then
+        return helpers
+    end
+    local package_fname = self:fname(package_name)
+    if not package_fname.ok then
+        return package_fname
+    end
+    local asset_fname = self:fname(asset_name)
+    if not asset_fname.ok then
+        return asset_fname
+    end
+    return self:method_object(helpers.value, "GetAsset", {
+        PackageName = package_fname.value,
+        AssetName = asset_fname.value,
+    })
 end
 
 function UE:method(object, method_name, validator, ...)
@@ -172,6 +215,23 @@ function UE:member(object, member_name, validator)
             return object[member_name]
         end,
         validator
+    )
+end
+
+function UE:set_member(object, member_name, value, validator)
+    if object == nil then
+        return Result.err("object_missing", member_name, "ue_set_member")
+    end
+    return Result.call(
+        "ue_set_member:" .. member_name,
+        function()
+            object[member_name] = value
+            return object[member_name]
+        end,
+        validator or function(observed)
+            return observed == value,
+                "member readback differs from the requested value"
+        end
     )
 end
 

@@ -1,0 +1,47 @@
+{
+  "id": "zsf-20260815-helicopter-partner-component-tick-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "partial",
+  "state": "superseded",
+  "confidence": "medium",
+  "observed_at": "2026-08-15T23:40:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "PartnerSkill Tick isolation may have produced a small perceived improvement",
+  "symptom": "The hitch remained after visual actor and skeletal ticks were restored, leaving mounted partner and Ride work as the next boundary to isolate.",
+  "attempt": "Load service.lua SHA-256 921B1C6D5DBB077E447AD1233B14C4E7C31F19F20101F7A11CCF88EA145116EF and suspend only the transient PartnerSkill parameter component Tick during the mounted phase.",
+  "result": "The earlier candidate left the main hitch but the player later recalled that it may have reduced the severity. Asset inspection now proves the custom Blueprint has no Tick graph and starts with component Tick disabled; any enabled mounted Tick is inherited native partner-skill bookkeeping. The earlier unsafe/weakly-observed implementation is superseded by an identity-checked MOUNTED-only lease that restores before toggle-off and GetOff.",
+  "mechanism": "The helicopter deliberately bypasses Pal's timed-effect and cooldown lifecycle and manually owns permanent-toggle HUD publication plus guarded F input. Native PartnerSkill Tick can therefore be redundant during confirmed MOUNTED state, while still being important before mount and during toggle-off, cooldown, reuse, or other partner skills.",
+  "lesson": "Do not disable PartnerSkill Tick globally. A confirmed-MOUNTED-only lease is a reasonable optimization when it preserves the authored disabled default, restores before toggle-off/GetOff, and is identity-checked across teardown.",
+  "retry_condition": "Retest the guarded replacement for hitch severity and verify F dismount, immediate reuse, second summon, UI state, and map return. Remove it if cooldown/UI becomes stuck or repeated summon fails.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "partner-skill", "component-tick", "a-b-isolation", "guarded-retry", "superseded", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Tools/Measure-PalworldFrameCadence.ps1",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/RuntimeDiagnostics/20260815-222717-partner-tick-stationary/frames.csv",
+    "Build/RuntimeDiagnostics/20260815-222823-partner-tick-moving/frames.csv"
+  ],
+  "log_events": [
+    "dedicated world Zoe versus Lily mod test loaded",
+    "service.lua sha256 921B1C6D5DBB077E447AD1233B14C4E7C31F19F20101F7A11CCF88EA145116EF",
+    "stationary maximum identical-screen run 50 ms",
+    "moving maximum identical-screen run 50 ms",
+    "player perceived hitch unchanged",
+    "player later recalled a possible small hitch reduction",
+    "custom Blueprint has no Tick graph and bStartWithTickEnabled=false",
+    "earlier candidate superseded by identity-checked mounted-only lease",
+    "zero Palworld processes after test"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": ["zsf-20260815-helicopter-skeletal-mesh-tick-isolation"]
+}

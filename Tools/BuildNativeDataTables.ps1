@@ -54,7 +54,7 @@ foreach ($table in $tables) {
 
     $fields = @{
         OverridePartnerSkillNameTextID = "PARTNERSKILL_ZoeSupportFire"
-        OverridePartnerSkillDescTextID = "PARTNERSKILL_ZoeSupportFire"
+        OverridePartnerSkillDescTextID = "PAL_FIRST_SPAWN_DESC_ZoeSupportFire"
     }
     foreach ($field in $fields.GetEnumerator()) {
         $property = @(
@@ -68,13 +68,13 @@ foreach ($table in $tables) {
         $property[0].IsZero = $false
     }
 
-    if (
-        $document.NameMap -notcontains
-            "PARTNERSKILL_ZoeSupportFire"
-    ) {
-        $document.NameMap = @(
-            $document.NameMap
-        ) + "PARTNERSKILL_ZoeSupportFire"
+    foreach ($name in @(
+        "PARTNERSKILL_ZoeSupportFire",
+        "PAL_FIRST_SPAWN_DESC_ZoeSupportFire"
+    )) {
+        if ($document.NameMap -notcontains $name) {
+            $document.NameMap = @($document.NameMap) + $name
+        }
     }
 
     $patchedJson = Join-Path (

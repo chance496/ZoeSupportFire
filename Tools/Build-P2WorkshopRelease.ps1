@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$OutputRoot
+    [string]$OutputRoot,
+    [string]$LuaCompiler,
+    [string]$LuaInterpreter
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,7 +10,7 @@ Set-StrictMode -Version Latest
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
-    $OutputRoot = Join-Path $repoRoot 'dist'
+    $OutputRoot = Join-Path $repoRoot 'Release'
 }
 $outputFull = [System.IO.Path]::GetFullPath($OutputRoot)
 $infoPath = Join-Path $repoRoot 'Info.json'
@@ -17,24 +19,76 @@ $info = Get-Content -Raw -Encoding UTF8 $infoPath | ConvertFrom-Json
 if ($info.PackageName -ne 'ZoeSupportFire') {
     throw "Unexpected PackageName: $($info.PackageName)"
 }
-if ($info.Version -ne '0.2.32') {
-    throw "This P2 workshop builder only accepts version 0.2.32; found $($info.Version)"
+if ($info.ModName -ne '조이 강화 모드') {
+    throw "Unexpected ModName: $($info.ModName)"
+}
+if ($info.Version -ne '0.5.2') {
+    throw "This Workshop release builder only accepts version 0.5.2; found $($info.Version)"
 }
 
-$installRules = @($info.InstallRule | ForEach-Object {
-    $rule = $_
-    @($rule.Targets | ForEach-Object { "$($rule.Type):$_" })
-})
-$expectedRules = @('Lua:./Scripts')
-if (($installRules.Count -ne $expectedRules.Count) -or
-    (@($installRules | Where-Object { $_ -notin $expectedRules }).Count -ne 0)) {
+$helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
+if (-not (Test-Path -LiteralPath $helicopterReleaseCheck -PathType Leaf)) {
+    throw "Helicopter release checker is missing: $helicopterReleaseCheck"
+}
+if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -and
+    -not [string]::IsNullOrWhiteSpace($LuaCompiler)) {
+    $compilerDirectory = Split-Path -Parent $LuaCompiler
+    $siblingInterpreter = Join-Path $compilerDirectory 'lua.exe'
+    if (Test-Path -LiteralPath $siblingInterpreter -PathType Leaf) {
+        $LuaInterpreter = $siblingInterpreter
+    }
+}
+& $helicopterReleaseCheck -SourceOnly -LuaInterpreter $LuaInterpreter
+
+$expectedDependencies = @('PalSchema', 'UE4SSExperimentalPW')
+$dependencyDifference = @(
+    Compare-Object `
+        -ReferenceObject @($expectedDependencies | Sort-Object) `
+        -DifferenceObject @(@($info.Dependencies) | Sort-Object)
+)
+if ($dependencyDifference.Count -ne 0) {
+    throw "Unexpected dependencies: $(@($info.Dependencies) -join ', ')"
+}
+
+$installRules = @(
+    $info.InstallRule | ForEach-Object {
+        $rule = $_
+        @($rule.Targets | ForEach-Object { "$($rule.Type):$_" })
+    }
+)
+$expectedRules = @(
+    'Lua:./Scripts',
+    'Lua:./dlls',
+    'Lua:./enabled.txt',
+    'LogicMods:./LogicMods/',
+    'Paks:./Paks/',
+    'PalSchema:./PalSchema/'
+)
+$ruleDifference = @(
+    Compare-Object `
+        -ReferenceObject @($expectedRules | Sort-Object) `
+        -DifferenceObject @($installRules | Sort-Object)
+)
+if ($ruleDifference.Count -ne 0) {
     throw "Unexpected install rules: $($installRules -join ', ')"
 }
 
-$releaseName = "ZoeSupportFire-P2-$($info.Version)-Workshop"
+$trackerPath = Join-Path $repoRoot 'Workshop\.workshop.json'
+$tracker = Get-Content -Raw -Encoding UTF8 $trackerPath | ConvertFrom-Json
+if ([string]$tracker.publishedfileid -ne '3774098973') {
+    throw "Unexpected Workshop item id: $($tracker.publishedfileid)"
+}
+if ([string]$tracker.last_published_version -ne '0.5.0') {
+    throw "The local Workshop tracker must identify 0.5.0 as the currently published version"
+}
+
+$releaseName = "ZoeSupportFire-$($info.Version)-Workshop"
 $stageRoot = [System.IO.Path]::GetFullPath((Join-Path $outputFull $releaseName))
 $outputPrefix = $outputFull.TrimEnd('\') + '\'
-if (-not $stageRoot.StartsWith($outputPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+if (-not $stageRoot.StartsWith(
+        $outputPrefix,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )) {
     throw "Unsafe staging path: $stageRoot"
 }
 
@@ -44,27 +98,182 @@ if (Test-Path -LiteralPath $stageRoot) {
 }
 New-Item -ItemType Directory -Path $stageRoot | Out-Null
 
-foreach ($file in @('Info.json', 'README_KO.txt', 'thumbnail.png')) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination (Join-Path $stageRoot $file)
+foreach ($file in @('Info.json', 'enabled.txt', 'thumbnail.png')) {
+    Copy-Item `
+        -LiteralPath (Join-Path $repoRoot $file) `
+        -Destination (Join-Path $stageRoot $file)
 }
-Copy-Item -LiteralPath (Join-Path $repoRoot 'Workshop\.workshop.json') -Destination (Join-Path $stageRoot '.workshop.json')
+Copy-Item `
+    -LiteralPath $trackerPath `
+    -Destination (Join-Path $stageRoot '.workshop.json')
 
+$sourceDll = Join-Path $repoRoot 'dlls\main.dll'
+if (-not (Test-Path -LiteralPath $sourceDll -PathType Leaf)) {
+    throw "Native dodge bridge is missing: $sourceDll"
+}
+$dllBytes = [System.IO.File]::ReadAllBytes($sourceDll)
+if ($dllBytes.Length -lt 256) {
+    throw "Native dodge bridge is unexpectedly small: $($dllBytes.Length) bytes"
+}
+if ($dllBytes[0] -ne 0x4D -or $dllBytes[1] -ne 0x5A) {
+    throw 'Native dodge bridge does not have an MZ executable header'
+}
+$peOffset = [System.BitConverter]::ToInt32($dllBytes, 0x3C)
+if ($peOffset -lt 0x40 -or $peOffset -gt ($dllBytes.Length - 6)) {
+    throw "Native dodge bridge has an invalid PE offset: $peOffset"
+}
+if (
+    $dllBytes[$peOffset] -ne 0x50 -or
+    $dllBytes[$peOffset + 1] -ne 0x45 -or
+    $dllBytes[$peOffset + 2] -ne 0x00 -or
+    $dllBytes[$peOffset + 3] -ne 0x00
+) {
+    throw 'Native dodge bridge does not have a valid PE signature'
+}
+$peMachine = [System.BitConverter]::ToUInt16($dllBytes, $peOffset + 4)
+if ($peMachine -ne 0x8664) {
+    throw ('Native dodge bridge is not x64: machine=0x{0:X4}' -f $peMachine)
+}
+$dllAscii = [System.Text.Encoding]::ASCII.GetString($dllBytes)
+$dllUnicode = [System.Text.Encoding]::Unicode.GetString($dllBytes)
+foreach ($requiredExport in @('start_mod', 'uninstall_mod')) {
+    if ($dllAscii.IndexOf($requiredExport, [System.StringComparison]::Ordinal) -lt 0) {
+        throw "Native dodge bridge export is missing: $requiredExport"
+    }
+}
+if ($dllAscii.IndexOf('zoe-native-dodge.log', [System.StringComparison]::Ordinal) -ge 0 -or
+    $dllUnicode.IndexOf('zoe-native-dodge.log', [System.StringComparison]::Ordinal) -ge 0) {
+    throw 'Release native bridge still contains the diagnostic log path'
+}
+$sourceDllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceDll).Hash
+$stageDlls = Join-Path $stageRoot 'dlls'
+New-Item -ItemType Directory -Path $stageDlls | Out-Null
+Copy-Item `
+    -LiteralPath $sourceDll `
+    -Destination (Join-Path $stageDlls 'main.dll')
+
+$sourceScripts = Join-Path $repoRoot 'Scripts'
 $stageScripts = Join-Path $stageRoot 'Scripts'
-New-Item -ItemType Directory -Path $stageScripts | Out-Null
-Copy-Item -LiteralPath (Join-Path $repoRoot 'Scripts\main.lua') -Destination (Join-Path $stageScripts 'main.lua')
-Copy-Item -LiteralPath (Join-Path $repoRoot 'Scripts\zsf') -Destination $stageScripts -Recurse
+$sourceMainText = Get-Content -LiteralPath (Join-Path $sourceScripts 'main.lua') -Raw -Encoding UTF8
+if ($sourceMainText -notmatch 'diagnostics_enabled\s*=\s*false' -or
+    $sourceMainText -notmatch 'log_level\s*=\s*["'']OFF["'']') {
+    throw 'Release main.lua must disable diagnostics and set log_level to OFF'
+}
+$pending = [System.Collections.Generic.Queue[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+$releaseExcludedModules = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
+@('zsf\commands.lua', 'zsf\diagnostics.lua') | ForEach-Object {
+    [void]$releaseExcludedModules.Add($_)
+}
+$pending.Enqueue('main.lua')
+$requirePattern = '\brequire\s*(?:\(\s*)?["''](?<module>zsf(?:\.[A-Za-z0-9_]+)+)["'']\s*\)?'
+
+while ($pending.Count -gt 0) {
+    $relativePath = $pending.Dequeue().Replace('/', '\')
+    if (-not $seen.Add($relativePath)) {
+        continue
+    }
+
+    $sourcePath = [System.IO.Path]::GetFullPath(
+        (Join-Path $sourceScripts $relativePath)
+    )
+    $scriptsPrefix = [System.IO.Path]::GetFullPath($sourceScripts).TrimEnd('\') + '\'
+    if (-not $sourcePath.StartsWith(
+            $scriptsPrefix,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "Lua dependency escaped Scripts: $relativePath"
+    }
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Required Lua module is missing: $relativePath"
+    }
+
+    $sourceText = Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8
+    foreach ($match in [regex]::Matches($sourceText, $requirePattern)) {
+        $moduleName = $match.Groups['module'].Value
+        $modulePath = $moduleName.Replace('.', '\') + '.lua'
+        if (-not $releaseExcludedModules.Contains($modulePath) -and
+            -not $seen.Contains($modulePath)) {
+            $pending.Enqueue($modulePath)
+        }
+    }
+}
+
+foreach ($relativePath in @($seen | Sort-Object)) {
+    $sourcePath = Join-Path $sourceScripts $relativePath
+    $destinationPath = Join-Path $stageScripts $relativePath
+    $destinationDirectory = Split-Path -Parent $destinationPath
+    New-Item -ItemType Directory -Force -Path $destinationDirectory | Out-Null
+    Copy-Item -LiteralPath $sourcePath -Destination $destinationPath
+}
+
+$stageLogicMods = Join-Path $stageRoot 'LogicMods'
+New-Item -ItemType Directory -Path $stageLogicMods | Out-Null
+$pakName = 'ZoeSupportFire.pak'
+$sourcePak = Join-Path $repoRoot (Join-Path 'LogicMods' $pakName)
+if (-not (Test-Path -LiteralPath $sourcePak -PathType Leaf)) {
+    throw "Logic Mod package is missing: $sourcePak"
+}
+Copy-Item `
+    -LiteralPath $sourcePak `
+    -Destination (Join-Path $stageLogicMods $pakName)
+
+$nativePakName = 'ZoeSupportFire_Native_P.pak'
+$sourceNativePak = Join-Path $repoRoot (Join-Path 'Paks' $nativePakName)
+if (-not (Test-Path -LiteralPath $sourceNativePak -PathType Leaf)) {
+    throw "Native partner-icon PAK is missing: $sourceNativePak"
+}
+$stagePaks = Join-Path $stageRoot 'Paks'
+New-Item -ItemType Directory -Path $stagePaks | Out-Null
+Copy-Item `
+    -LiteralPath $sourceNativePak `
+    -Destination (Join-Path $stagePaks $nativePakName)
+
+$sourcePalSchema = Join-Path $repoRoot 'PalSchema'
+$stagePalSchema = Join-Path $stageRoot 'PalSchema'
+$palSchemaFiles = @(Get-ChildItem -LiteralPath $sourcePalSchema -Recurse -File)
+if ($palSchemaFiles.Count -ne 8) {
+    throw "Expected exactly 8 ZoeSupportFire PalSchema files; found $($palSchemaFiles.Count)"
+}
+foreach ($file in $palSchemaFiles) {
+    $relativePath = $file.FullName.Substring($sourcePalSchema.Length + 1)
+    $destination = Join-Path $stagePalSchema $relativePath
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force |
+        Out-Null
+    Copy-Item -LiteralPath $file.FullName -Destination $destination
+}
 
 $requiredFiles = @(
     '.workshop.json',
+    'enabled.txt',
     'Info.json',
-    'README_KO.txt',
     'thumbnail.png',
+    'dlls\main.dll',
+    'LogicMods\ZoeSupportFire.pak',
+    'Paks\ZoeSupportFire_Native_P.pak',
+    'PalSchema\items\zoe_multi_guided_missile_launcher.json',
+    'PalSchema\raw\human_parameter.json',
+    'PalSchema\raw\partner_skill.json',
+    'PalSchema\raw\partner_skill_icon.json',
+    'PalSchema\raw\partner_skill_parameter.json',
+    'PalSchema\raw\partner_skill_text.json',
+    'PalSchema\translations\global\zoe_support_fire.json',
+    'PalSchema\translations\ko\zoe_support_fire.json',
     'Scripts\main.lua',
-    'Scripts\zsf\combat\weapon_director.lua',
-    'Scripts\zsf\combat\native_target_observer.lua',
+    'Scripts\zsf\bootstrap.lua',
+    'Scripts\zsf\async_registry.lua',
     'Scripts\zsf\combat\dodge_counter.lua',
-    'Scripts\zsf\combat\dodge_policy.lua',
-    'Scripts\zsf\combat\weapon_action.lua'
+    'Scripts\zsf\combat\weapon_director.lua',
+    'Scripts\zsf\combat\weapon_state.lua',
+    'Scripts\zsf\hook_registry.lua',
+    'Scripts\zsf\logger.lua',
+    'Scripts\zsf\result.lua',
+    'Scripts\zsf\voice\catalog.lua',
+    'Scripts\zsf\voice\director.lua'
 )
 foreach ($relativePath in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageRoot $relativePath) -PathType Leaf)) {
@@ -72,22 +281,81 @@ foreach ($relativePath in $requiredFiles) {
     }
 }
 
-foreach ($forbiddenPath in @('Paks', 'PalSchema', 'P2PalSchema', 'Scripts\tests', 'Tools', 'Archive')) {
+foreach ($forbiddenPath in @(
+        'P2PalSchema',
+        'Scripts\tests',
+        'Scripts\zsf\commands.lua',
+        'Scripts\zsf\diagnostics.lua',
+        'Scripts\zsf\combat\missile_action.lua',
+        'Scripts\zsf\combat\missile_action_proof.lua',
+        'Tools',
+        'NativeBridge',
+        'Build',
+        'Archive'
+    )) {
     if (Test-Path -LiteralPath (Join-Path $stageRoot $forbiddenPath)) {
-        throw "Forbidden P3/development content in release: $forbiddenPath"
+        throw "Development or incorrectly deployed content in release: $forbiddenPath"
     }
 }
 
-Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.json' | ForEach-Object {
-    Get-Content -Raw -Encoding UTF8 $_.FullName | ConvertFrom-Json | Out-Null
+$forbiddenNativeArtifacts = @(
+    Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
+        Where-Object {
+            $_.Extension -in @('.cpp', '.h', '.hpp', '.obj', '.lib', '.pdb', '.exp')
+        }
+)
+if ($forbiddenNativeArtifacts.Count -ne 0) {
+    throw "Native development artifacts in release: $($forbiddenNativeArtifacts.FullName -join ', ')"
+}
+$stageDllFiles = @(Get-ChildItem -LiteralPath $stageDlls -File)
+if ($stageDllFiles.Count -ne 1 -or $stageDllFiles[0].Name -ne 'main.dll') {
+    throw "Unexpected DLL payload: $($stageDllFiles.Name -join ', ')"
+}
+$stageDllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $stageDllFiles[0].FullName).Hash
+if ($stageDllHash -ne $sourceDllHash) {
+    throw 'Staged native dodge bridge hash does not match the source DLL'
 }
 
-$manifestPath = Join-Path $outputFull "$releaseName-files.sha256"
-$manifestLines = Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
-    $relativePath = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash
-    "$hash  $relativePath"
+Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.json' |
+    ForEach-Object {
+        Get-Content -Raw -Encoding UTF8 $_.FullName | ConvertFrom-Json | Out-Null
+    }
+
+if ([string]::IsNullOrWhiteSpace($LuaCompiler)) {
+    $compilerCommand = Get-Command 'luac' -ErrorAction SilentlyContinue
+    if ($null -eq $compilerCommand) {
+        throw 'luac is required to validate the Workshop Lua package'
+    }
+    $LuaCompiler = $compilerCommand.Source
 }
+if (-not (Test-Path -LiteralPath $LuaCompiler -PathType Leaf)) {
+    throw "Lua compiler is missing: $LuaCompiler"
+}
+foreach ($luaFile in Get-ChildItem -LiteralPath $stageScripts -Recurse -File -Filter '*.lua') {
+    & $LuaCompiler -p $luaFile.FullName
+    if ($LASTEXITCODE -ne 0) {
+        throw "Lua syntax validation failed: $($luaFile.FullName)"
+    }
+}
+
+$allSourceModules = @(
+    Get-ChildItem -LiteralPath (Join-Path $sourceScripts 'zsf') -Recurse -File -Filter '*.lua' |
+        ForEach-Object { $_.FullName.Substring($sourceScripts.Length + 1) }
+)
+$excludedModules = @(
+    $allSourceModules |
+        Where-Object { -not $seen.Contains($_) } |
+        Sort-Object
+)
+
+$manifestPath = Join-Path $outputFull "$releaseName-files.sha256"
+$manifestLines = Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
+    Sort-Object FullName |
+    ForEach-Object {
+        $relativePath = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash
+        "$hash  $relativePath"
+    }
 $manifestLines | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 
 $zipPath = Join-Path $outputFull "$releaseName.zip"
@@ -105,7 +373,12 @@ $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash
 $zipHash | Set-Content -LiteralPath "$zipPath.sha256" -Encoding ASCII
 
 $fileCount = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File).Count
-Write-Output "WORKSHOP_RELEASE PASS version=$($info.Version) files=$fileCount"
+$luaCount = @(Get-ChildItem -LiteralPath $stageScripts -Recurse -File -Filter '*.lua').Count
+Write-Output "WORKSHOP_RELEASE PASS version=$($info.Version) files=$fileCount lua=$luaCount"
+Write-Output "WORKSHOP_RELEASE install_types=Lua,LogicMods,Paks,PalSchema"
+Write-Output "WORKSHOP_RELEASE paks=LogicMods/ZoeSupportFire.pak,Paks/ZoeSupportFire_Native_P.pak"
+Write-Output "WORKSHOP_RELEASE native_bridge=dlls/main.dll sha256=$stageDllHash"
+Write-Output "WORKSHOP_RELEASE excluded_modules=$($excludedModules -join ',')"
 Write-Output "STAGING $stageRoot"
 Write-Output "ZIP $zipPath"
 Write-Output "ZIP_SHA256 $zipHash"

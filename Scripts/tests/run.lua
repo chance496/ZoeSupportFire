@@ -256,6 +256,9 @@ function tests.mock_startup_and_runtime_root()
     local root, environment, _, mock, logs = new_runtime()
     assert_equal(root.active, true, "runtime should be active")
     assert_equal(root.actions:count(), 1, "observer action count")
+    local _, observer_entry = next(root.actions.entries)
+    assert_true(type(observer_entry.callback) == "function",
+        "delayed callback must remain strongly referenced")
     assert_equal(root.hooks:count(), 6, "diagnostic registration count")
     assert_equal(mock:count(mock.commands), 6, "mock console command count")
     assert_true(contains_event(logs, "capability_report"), "capability report missing")
@@ -275,8 +278,11 @@ function tests.mock_startup_and_runtime_root()
     for key in pairs(environment) do
         keys[#keys + 1] = key
     end
-    assert_equal(#keys, 1, "unexpected project global count")
-    assert_equal(keys[1], Runtime.ROOT_NAME, "unexpected runtime root name")
+    assert_equal(#keys, 2, "unexpected project global count")
+    assert_true(environment[Runtime.ROOT_NAME] == root,
+        "runtime root global is missing")
+    assert_true(type(environment[Runtime.MAP_BRIDGE_NAME]) == "table",
+        "process-lifetime map bridge global is missing")
     root:teardown("test")
 end
 
@@ -448,6 +454,165 @@ function tests.observer_initial_baseline_true_true_commits_deployed()
         "deployed baseline commit count"
     )
     assert_equal(root.actor_generation, 1, "baseline changed actor generation")
+    root:teardown("test")
+end
+
+function tests.logger_off_skips_all_runtime_work()
+    local sink_calls = 0
+    local context_calls = 0
+    local logger = Logger.new(function()
+        sink_calls = sink_calls + 1
+    end, "OFF")
+    logger:set_context_provider(function()
+        context_calls = context_calls + 1
+        return { runtime_generation = 1 }
+    end)
+    local details = { retained = true }
+    local filtered = logger:result(
+        "ERROR",
+        "must_not_emit",
+        Result.err("expected", "test", "logger_off"),
+        details
+    )
+    assert_true(filtered.ok, "OFF logger must return a successful no-op result")
+    assert_equal(filtered.code, "log_filtered", "OFF logger result code")
+    assert_equal(sink_calls, 0, "OFF logger called its sink")
+    assert_equal(context_calls, 0, "OFF logger built runtime context")
+    assert_equal(details.result_code, nil, "OFF logger mutated caller fields")
+end
+
+function tests.observer_prefers_spawned_handle_when_actor_flag_is_stale()
+    local root, _, _, mock, logs = new_runtime({
+        active_flag = false,
+        spawned_handle_route = true,
+    })
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_DEPLOYED",
+        "spawned Zoe handle did not override stale actor flag"
+    )
+    assert_equal(root.zoe.deployment_active, true, "spawned handle evidence")
+    assert_true(
+        contains_text(
+            logs,
+            "|route=PalOtomoHolderComponentBase.TryGetSpawnedOtomoHandle|"
+        ),
+        "spawned handle route was not logged"
+    )
+    root:teardown("test")
+end
+
+function tests.observer_prefers_spawned_actor_when_actor_flag_is_stale()
+    local root, _, _, mock, logs = new_runtime({
+        active_flag = false,
+        spawned_actor_route = true,
+        spawned_actor_wrapped = true,
+    })
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_DEPLOYED",
+        "spawned Zoe actor did not override stale actor flag"
+    )
+    assert_equal(root.zoe.deployment_active, true, "spawned actor evidence")
+    assert_true(
+        contains_text(
+            logs,
+            "|route=PalOtomoHolderComponentBase.TryGetSpawnedOtomo|"
+        ),
+        "spawned actor route was not logged"
+    )
+    root:teardown("test")
+end
+
+function tests.observer_non_zoe_spawned_actor_proves_zoe_recalled()
+    local root, _, _, mock = new_runtime({
+        active_flag = true,
+        spawned_actor_route = true,
+    })
+    mock.spawned_actor = "other"
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_RECALLED",
+        "different spawned actor did not prove Zoe recall"
+    )
+    assert_equal(root.zoe.deployment_active, false, "non-Zoe actor evidence")
+    root:teardown("test")
+end
+
+function tests.observer_spawned_actor_nil_overrides_stale_true_flag()
+    local root, _, _, mock = new_runtime({
+        active_flag = true,
+        spawned_actor_route = true,
+        spawned_actor_wrapped = true,
+    })
+    mock.spawned_actor_available = false
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_RECALLED",
+        "missing spawned actor did not prove recall"
+    )
+    assert_equal(root.zoe.deployment_active, false, "recalled actor evidence")
+    root:teardown("test")
+end
+
+function tests.observer_spawned_actor_null_uobject_proves_recalled()
+    local root, _, _, mock, logs = new_runtime({
+        active_flag = true,
+        spawned_actor_route = true,
+        spawned_actor_null_uobject = true,
+    })
+    mock.spawned_actor_available = false
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_RECALLED",
+        "native null UObject did not prove recall"
+    )
+    assert_equal(root.zoe.deployment_active, false, "null UObject evidence")
+    assert_true(
+        contains_text(
+            logs,
+            "|route=PalOtomoHolderComponentBase.TryGetSpawnedOtomo|"
+        ),
+        "null UObject did not preserve the spawned actor route"
+    )
+    assert_equal(
+        count_event(logs, "zoe_deployment_evidence_unavailable"),
+        0,
+        "native null UObject was logged as a deployment failure"
+    )
+    root:teardown("test")
+end
+
+function tests.observer_spawned_handle_nil_overrides_stale_true_flag()
+    local root, _, _, mock = new_runtime({
+        active_flag = true,
+        spawned_handle_route = true,
+    })
+    mock.spawned_handle_available = false
+    invoke_observer(mock)
+    invoke_observer(mock)
+
+    assert_equal(
+        root.zoe.state,
+        "PARTY_ZOE_RECALLED",
+        "missing spawned handle did not prove recall"
+    )
+    assert_equal(root.zoe.deployment_active, false, "recalled handle evidence")
     root:teardown("test")
 end
 
@@ -860,6 +1025,11 @@ function tests.stale_callbacks_are_noops()
     local stale_after_cancel = action.callback
     local cancel_result = root.actions:cancel("zoe_party_observer", "test")
     assert_true(cancel_result.ok, "action cancellation failed")
+    assert_equal(root.actions:retired_count(), 1,
+        "cancelled callback lost its native-cleanup retention")
+    local _, retired = next(root.actions.retired_callbacks)
+    assert_equal(retired.callback, stale_after_cancel,
+        "cancelled Lua callback is not strongly referenced")
     stale_after_cancel()
     assert_equal(root.observer.scan_count, 0, "cancelled action performed work")
 
@@ -887,6 +1057,65 @@ function tests.stale_callbacks_are_noops()
     stale_runtime_generation()
     assert_equal(old_observer.scan_count, 0, "stale runtime callback performed work")
     started.value:teardown("test_complete")
+end
+
+function tests.looping_callbacks_reuse_one_native_action()
+    local root, _, _, mock = new_runtime()
+    local iterations = 0
+    local retired_before = root.actions:retired_count()
+    local token = root:make_runtime_token(root:next_action_id())
+    local scheduled = root.actions:schedule_loop(
+        "test_native_loop",
+        25,
+        token,
+        function()
+            iterations = iterations + 1
+            return Result.ok(true, "loop_iteration", "test_native_loop")
+        end
+    )
+    assert_true(scheduled.ok, "native loop did not schedule")
+    local entry = root.actions.entries.test_native_loop
+    assert_true(entry ~= nil and entry.looping == true,
+        "loop entry is not tracked as a native loop")
+    local handle = entry.handle
+    local native_action = mock.delayed[handle]
+    assert_true(native_action ~= nil and native_action.looping == true,
+        "mock native loop is missing")
+
+    assert_true(mock:invoke(handle).ok, "first loop iteration failed")
+    assert_true(mock:invoke(handle).ok, "second loop iteration failed")
+    assert_equal(iterations, 2, "native loop did not execute twice")
+    assert_equal(root.actions.entries.test_native_loop, entry,
+        "loop iteration replaced its registry entry")
+    assert_equal(mock.delayed[handle], native_action,
+        "loop iteration replaced its native action")
+    assert_equal(root.actions:retired_count(), retired_before,
+        "loop iterations accumulated retired callbacks")
+
+    local cancelled = root.actions:cancel("test_native_loop", "test_complete")
+    assert_true(cancelled.ok, "native loop cancellation failed")
+    assert_equal(mock.delayed[handle], nil,
+        "cancelled native loop remained registered")
+    root:teardown("test_complete")
+end
+
+function tests.completed_callbacks_remain_rooted_through_native_cleanup()
+    local root, _, _, mock = new_runtime()
+    local action_handle, action = mock:current_action()
+    mock:invoke(action_handle)
+
+    local retained = false
+    for _, entry in pairs(root.actions.retired_callbacks) do
+        if entry.callback == action.callback then
+            retained = true
+            break
+        end
+    end
+    assert_true(retained,
+        "completed callback was released before EngineTick cleanup")
+    assert_equal(root.actions:count(), 1,
+        "completed observer did not schedule its single successor")
+    root:teardown("test_complete")
 end
 
 local names = {}

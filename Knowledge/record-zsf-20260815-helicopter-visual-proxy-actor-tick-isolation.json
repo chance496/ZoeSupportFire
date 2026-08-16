@@ -1,0 +1,60 @@
+{
+  "id": "zsf-20260815-helicopter-visual-proxy-actor-tick-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T21:44:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Isolate the VisualProxy Blueprint Actor Tick from the mounted frame hitch",
+  "symptom": "The whole frame retains an approximately 1.116 second mounted-only CPU rhythm after the 0.9667 second stock helicopter animation loop is frozen.",
+  "attempt": "Restore the stock looping helicopter animation and disable only BP_ZSFHelicopterVisualProxy Actor Tick while the native Ride is mounted. Keep the proxy attached to Zoe so native attachment still owns position. Re-enable Actor Tick for approach, dismount, and return.",
+  "result": "The player reported that the hitch remained. Palworld Runtime MCP captured the mounted helicopter and inspected the exact BP_ZSFHelicopterVisualProxy_C instance with Actor Tick enabled=false, ruling out candidate-load failure. Disabling the Blueprint graph therefore did not remove the symptom. Exact Palworld PID 19644 was force-terminated and zero matching processes remained.",
+  "mechanism": "The proxy Blueprint graph was not executing while the mounted hitch remained, so its MotionSourceActor follow, heading, and tilt operations are excluded as the primary cause. SkeletalMeshComponent Tick continued independently and is the next one-variable boundary.",
+  "lesson": "Verify a diagnostic mutation on the live UObject before rejecting it. Here the mounted actor's false Tick state proves the negative gameplay result applies to the intended candidate, not a stale install.",
+  "retry_condition": "Do not retry VisualProxy Actor Tick suppression unless a profiler directly attributes the periodic stall to that graph. Restore Actor Tick and isolate only SkeletalMeshComponent Tick next.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "frame-pacing",
+    "blueprint-tick",
+    "visual-proxy",
+    "a-b-isolation",
+    "live-performance",
+    "0.5.0"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy",
+    "/Game/Pal/Model/Other/AttackHelicopter/AS_AttackHelicopter",
+    "/Game/Pal/Model/Other/AttackHelicopter/SK_AttackHelicopter"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/BlueprintTickIsolationRelease-20260815-214351/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "animation-loop isolation rejected by live mounted and dismounted samples",
+    "stock looping animation restored",
+    "mounted VisualProxy Actor Tick disabled",
+    "service.lua sha256 3B2B803B7B578A599354307C4942DD643232CB05F618ECCBED8CFDC942ABB973",
+    "release zip sha256 AF80B38FEDD874FC34185B6132782D812F3F9CC295BE4E499DF0FEAFA68EF096",
+    "LogicMods, Native PAK, and native DLL hashes unchanged",
+    "game and UE4SS runtime offline before build and deployment",
+    "player confirmed the Actor Tick candidate still hitches",
+    "runtime inspected mounted BP_ZSFHelicopterVisualProxy_C Actor Tick enabled=false",
+    "forced exact Palworld PID 19644 termination verified with zero matching process"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "player live observations 2026-08-15 KST",
+    "Palworld Runtime MCP window capture and actor inspection 2026-08-15 KST",
+    "process CPU captures under Build/LivePerf-AnimationStopped*"
+  ],
+  "supersedes": [
+    "zsf-20260815-helicopter-animation-loop-frame-pacing-isolation"
+  ]
+}

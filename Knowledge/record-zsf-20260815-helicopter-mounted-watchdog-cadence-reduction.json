@@ -1,0 +1,47 @@
+{
+  "id": "zsf-20260815-helicopter-mounted-watchdog-cadence-reduction",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-15T22:59:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Reduce mounted Lua watchdog cadence after visual boundaries are excluded",
+  "symptom": "The mounted-only hitch remains after callback accumulation, stock animation, VisualProxy Actor Tick, and SkeletalMesh component Tick are independently excluded or weakened.",
+  "attempt": "Restore all Actor, SkeletalMesh, and PartnerSkill component ticks, then change only CONFIG.tick_ms from 100 to 250. Native Ride and VisualProxy continue per-frame movement and visuals while Lua performs liveness, input, and teardown checks at 4 Hz.",
+  "result": "The player reported that the same hitch remained with service.lua SHA-256 8A072B2B099528FA2D19D04FE1E9C28597A85EBA057CA47E72F70848AF6A845D. The 4 Hz diagnostic therefore produced no perceptible improvement and was reverted to the established 100 ms input and liveness cadence.",
+  "mechanism": "Changing 10 Hz to 4 Hz removed sixty percent of this loop's calls without changing the symptom, so the helicopter service tick frequency is not the recurring hitch trigger.",
+  "lesson": "Do not trade input response for a cadence reduction that has no gameplay benefit. Search for an independent approximately one-second scheduler; the voice observer has an exact 1000 ms mounted exception.",
+  "retry_condition": "Do not retry service-wide cadence reduction unless a profiler directly attributes the stall to HelicopterService:tick.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "lua", "watchdog", "reflection", "memory-pressure", "a-b-isolation", "rejected", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Tools/Measure-PalworldFrameCadence.ps1",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/MountedWatchdogCadenceRelease-20260815-223828/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "all diagnostic component Tick mutations reverted",
+    "CONFIG.tick_ms changed from 100 to 250",
+    "all 38 Lua mock tests passed",
+    "service.lua sha256 8A072B2B099528FA2D19D04FE1E9C28597A85EBA057CA47E72F70848AF6A845D",
+    "release zip sha256 D81740C7222EC9B38CE717E763F64830DCB83253D5028BA9B691D0BBB87DE528",
+    "source and installed hashes match",
+    "zero Palworld processes after deployment",
+    "player perceived hitch unchanged",
+    "CONFIG.tick_ms restored to 100",
+    "candidate superseded by mounted voice polling isolation"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": ["zsf-20260815-helicopter-partner-component-tick-isolation"]
+}

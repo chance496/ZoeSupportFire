@@ -8,7 +8,7 @@
       "IdleCost": 0.0,
       "CanThrowPal": true,
       "CanChangeWeapon": true,
-      "IsToggleKey": false,
+      "IsToggleKey": true,
       "TriggerType": "EPalPartnerSkillTriggerType::PlayerTrigger"
     }
   }

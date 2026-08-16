@@ -1,0 +1,51 @@
+{
+  "id": "zsf-20260809-native-ai-missile-window",
+  "kind": "attempt",
+  "area": "missile.native_ai",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "high",
+  "observed_at": "2026-08-09T19:10:22+09:00",
+  "game_build": "current local Palworld build",
+  "mod_version": "working tree",
+  "title": "Runtime NPC weapon-handle replacement blocks launcher generation",
+  "symptom": "At the scheduled missile cycle Zoe neither changed weapons nor fired the missile launcher.",
+  "attempt": "Construct and install BP_ZoeNPCAIWeaponHandle at runtime before GenerateWeapn, then abort the cycle if the installed handle cannot be verified.",
+  "result": "UE4SS.log lines 2093-2101 show zoe_weapon_handle_installed class=unavailable verified=false followed by ZOE_WEAPON_HANDLE_VERIFICATION_FAILED. The same cycle ended with generation_requests=0, change_requests=0, and equip_requests=0. No launcher generation or weapon transition was attempted.",
+  "mechanism": "The runtime-created weapon handle was not a valid verified controller handle in this build. The fail-closed verification returned before GenerateWeapn, so the entire launcher path was bypassed.",
+  "lesson": "Do not retry runtime StaticConstructObject weapon-handle replacement for this path. Preserve the proven Salvo_NPC registration and Blueprint-owned four-round trigger chain instead.",
+  "retry_condition": "Only reconsider runtime handle replacement if the current game build exposes a verified construction/setup path and a standalone probe proves the controller accepts it before any live missile cycle.",
+  "tags": [
+    "missile-launcher",
+    "native-ai",
+    "four-round-magazine",
+    "assault-rifle-restore"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
+    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle",
+    "/Game/Pal/Blueprint/Action/NPC/BP_NPCAction_WeaponUse",
+    "/Script/Pal.PalAIActionCombat_Standard"
+  ],
+  "files": [
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/zsf/combat/weapon_preparation.lua",
+    "Scripts/zsf/ue.lua",
+    "NativeAssets/ZoeMultiGuidedMissileLauncher/BuildJson/BP_ZoeMultiGuidedMissileLauncher.json",
+    "PalSchema/items/zoe_multi_guided_missile_launcher.json",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "zoe_weapon_handle_installed",
+    "ZOE_WEAPON_HANDLE_VERIFICATION_FAILED",
+    "generation_requests=0",
+    "change_requests=0",
+    "equip_requests=0"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:2093-2101"
+  ],
+  "supersedes": [
+    "zsf-current-salvo-readme-is-stale"
+  ]
+}

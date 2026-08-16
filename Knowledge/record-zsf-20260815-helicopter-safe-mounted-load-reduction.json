@@ -1,0 +1,54 @@
+{
+  "id": "zsf-20260815-helicopter-safe-mounted-load-reduction",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "medium",
+  "observed_at": "2026-08-15T23:40:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Retain bounded invisible-mesh reduction and guard PartnerSkill native Tick",
+  "symptom": "The primary approximately one-second mounted hitch remains, but the player recalls a possible severity reduction when the PartnerSkill component Tick was disabled and requested that safe failed optimizations be retained cumulatively.",
+  "attempt": "Keep the confirmed-MOUNTED hidden Zoe mesh Tick lease and add a stronger PartnerSkill component Tick lease. Read the exact current Tick state, mutate only an enabled verified component, bind the lease to runtime generation, actor generation, Zoe address, and component address, then restore before toggle-off, GetOffFromPal, containment, finish, clear, or component destruction. Preserve the 100 ms input/liveness cadence and all visible helicopter ticks.",
+  "result": "The asset dump proves BP_ZoePartnerSkillParameterComponent has no Blueprint functions or Tick graph and its CDO sets PrimaryComponentTick.bStartWithTickEnabled=false. Unit tests prove an already-disabled component is never enabled, an enabled component is disabled only while mounted, toggle-off observes restored Tick, and GetOffFromPal runs after both PartnerSkill and Zoe mesh Tick restoration. Lua syntax, runtime, voice, helicopter, all 38 mock tests, source packaging, deployment, installed validation, and exact service source/stage/installed hash checks passed. Player live comparison is pending.",
+  "mechanism": "The mod does not execute Pal's timed partner-skill lifecycle while mounted: it keeps bIsExecuting=false, manually publishes the permanent toggle HUD delegate, and handles F through the stable service loop. This makes inherited native PartnerSkill Tick avoidable only during confirmed MOUNTED state. Restoring it before every native exit keeps cooldown, UI, replication, reuse, and ordinary partner bookkeeping authoritative.",
+  "lesson": "Retain only optimizations whose visible or gameplay ownership is redundant during MOUNTED and whose exact prior state can be restored before native exit. Do not combine the rejected visual proxy, rotor animation, helicopter mesh, global service-cadence, or voice-poll changes because each has a visible, responsiveness, or presentation tradeoff.",
+  "retry_condition": "Test stationary and moving hitch severity, then F dismount, immediate partner-skill reuse, second summon/dismount, RMB fire, ordinary inputs, and UI. If the hitch is unchanged but all regressions remain absent, keep the leases as general load reduction. Remove PartnerSkill isolation if UI/cooldown/reuse sticks; remove hidden Zoe mesh isolation if camera, marker, or post-dismount animation regresses.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "partner-skill", "hidden-character", "component-tick", "native-ride", "guarded-lease", "cumulative-optimization", "active", "0.5.0"],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent",
+    "/Game/Pal/Blueprint/Character/Enemy/Boss/GrassBoss/BP_NPC_GrassBoss",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Build/RuntimeDiagnostics/PartnerComponentAssetInspect-20260815/BP_ZoePartnerSkillParameterComponent.json",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/MountedSafeLoadReductionRelease-20260815-233933/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "hidden Zoe mesh isolation did not remove hitch",
+    "player recalled possible reduction from earlier PartnerSkill Tick isolation",
+    "partner component Blueprint FuncMap empty",
+    "partner component CDO bStartWithTickEnabled false",
+    "enabled PartnerSkill Tick leased off only after confirmed MOUNTED",
+    "PartnerSkill Tick restored before toggle-off and GetOffFromPal",
+    "authored-disabled PartnerSkill Tick remains disabled after cleanup",
+    "all 38 Lua mock tests passed",
+    "service.lua sha256 49534990F41A65340043E5B255449E6935646AD58BD240BA270EBBAA369A4AFC",
+    "release zip sha256 92CDF346780449AC37BED7220DA7A3FB3471DEF981E910AFF49B21206AFFD34C",
+    "source stage and installed service hashes match",
+    "game and UE4SS activation entries each exactly one",
+    "zero Palworld processes after deployment"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": [
+    "zsf-20260815-helicopter-hidden-zoe-mesh-tick-isolation",
+    "zsf-20260815-helicopter-partner-component-tick-isolation"
+  ]
+}

@@ -39,7 +39,8 @@ local function run_restore(options)
         attack_requests = 0,
         calls = {},
         events = {},
-        reload_active = false,
+        native_action_requests = 0,
+        reload_active = settings.reload_active == true,
         reload_requests = 0,
         scheduled = 0,
     }
@@ -52,6 +53,22 @@ local function run_restore(options)
         "PalAIActionComponent /Mock/ActionComponent",
         4102
     )
+    local actor_action_component = new_valid_object(
+        "PalActionComponent /Mock/ActorActionComponent",
+        4103
+    )
+    function top_action:SetTargetAndNextAction(value)
+        state.calls[#state.calls + 1] = "select_native_action"
+        state.native_action_target = value
+    end
+    function top_action:GetActorActionComponentRef()
+        return actor_action_component
+    end
+    function top_action:StartNextAction_Event(value)
+        state.calls[#state.calls + 1] = "start_native_action"
+        state.native_action_requests = state.native_action_requests + 1
+        state.native_action_component = value
+    end
     function action_component:GetCurrentTopParentAction_BP()
         return top_action
     end
@@ -80,13 +97,13 @@ local function run_restore(options)
 
     local rifle = new_valid_object("BP_AssaultRifle /Mock/Rifle", 4401)
     function rifle:GetRemainBulletCount()
-        return 0
+        return settings.remaining_bullets or 0
+    end
+    function rifle:GetMagazineSize()
+        return settings.magazine_size or 15
     end
 
     local shooter = new_valid_object("PalShooterComponent /Mock/Shooter", 4402)
-    function shooter:OnStartOwnerAction(action)
-        state.rebound_action = action
-    end
     function shooter:IsReloading()
         state.calls[#state.calls + 1] = "is_reloading"
         return state.reload_active
@@ -152,9 +169,10 @@ local function run_restore(options)
             address = "4401",
             object = rifle,
         },
-        shooter
+        shooter,
+        settings.combat_options
     )
-    return result, state, target, top_action
+    return result, state, target, top_action, director, rifle
 end
 
 local function find_event(state, name)
@@ -167,53 +185,54 @@ local function find_event(state, name)
 end
 
 do
-    local result, state, target, top_action = run_restore({})
+    local result, state, target = run_restore({ reload_active = true })
     assert_true(result.ok, "normal assault restore")
-    assert_equal(state.reload_requests, 1,
-        "an active first reload is not requested twice")
+    assert_equal(state.reload_requests, 0,
+        "an active native reload is not requested twice")
     assert_equal(state.attack_requests, 1, "native combat resumes once")
     assert_equal(state.attack_target, target, "native target is preserved")
-    assert_equal(state.rebound_action, top_action,
-        "the existing combat parent remains rebound")
-    assert_equal(find_event(
-        state,
-        "assault_rifle_native_reload_retried_after_combat_resume"
-    ), nil, "active reload has no retry event")
+    assert_equal(state.native_action_requests, 1,
+        "the combat parent starts one native owner action")
+    assert_equal(state.native_action_target, target,
+        "the native owner action keeps the combat target")
     local resumed = find_event(state, "assault_rifle_combat_resumed")
     assert_true(resumed ~= nil, "normal resume event")
-    assert_equal(resumed.fields.reload_retry_requested, false,
-        "normal resume reports no retry")
+    assert_equal(resumed.fields.native_weapon_action_requested, true,
+        "normal resume reports the native weapon action")
+    assert_equal(resumed.fields.reload_requested, false,
+        "an already reloading native action needs no duplicate request")
+end
+
+do
+    local result, state = run_restore({})
+    assert_true(result.ok, "no-op reload assault restore")
+    assert_equal(state.reload_requests, 1,
+        "a no-op reload is still bounded to one request")
+    assert_equal(state.attack_requests, 1,
+        "combat reconnect still happens exactly once")
+    assert_equal(state.calls[1], "attack", "target refresh happens first")
+    assert_equal(state.calls[2], "select_native_action",
+        "the combat parent selects its weapon action")
+    assert_equal(state.calls[3], "start_native_action",
+        "the selected native action starts")
+    assert_equal(state.calls[4], "is_reloading",
+        "reload is sampled after native action start")
+    assert_equal(state.calls[5], "reload_1",
+        "the bounded reload follows native action start")
+    local resumed = find_event(state, "assault_rifle_combat_resumed")
+    assert_true(resumed ~= nil, "reload resume event")
+    assert_equal(resumed.fields.native_weapon_action_requested, true,
+        "reload resume reports the native weapon action")
+    assert_equal(resumed.fields.reload_requested, true,
+        "reload resume reports the bounded request")
 end
 
 do
     local result, state = run_restore({
         reload_noop_request_numbers = { [1] = true },
     })
-    assert_true(result.ok, "no-op reload assault restore")
-    assert_equal(state.reload_requests, 2,
-        "a no-op first reload receives one retry")
-    assert_equal(state.attack_requests, 1,
-        "combat reconnect still happens exactly once")
-    assert_equal(state.calls[1], "reload_1", "first reload precedes reconnect")
-    assert_equal(state.calls[2], "attack", "combat reconnect precedes retry check")
-    assert_equal(state.calls[3], "is_reloading", "reload state is sampled once")
-    assert_equal(state.calls[4], "reload_2", "retry follows combat reconnect")
-    assert_true(find_event(
-        state,
-        "assault_rifle_native_reload_retried_after_combat_resume"
-    ) ~= nil, "no-op reload retry event")
-    local resumed = find_event(state, "assault_rifle_combat_resumed")
-    assert_true(resumed ~= nil, "retry resume event")
-    assert_equal(resumed.fields.reload_retry_requested, true,
-        "retry resume reports the bounded second request")
-end
-
-do
-    local result, state = run_restore({
-        reload_noop_request_numbers = { [1] = true, [2] = true },
-    })
     assert_true(result.ok, "persistent no-op reload assault restore")
-    assert_equal(state.reload_requests, 2,
+    assert_equal(state.reload_requests, 1,
         "a persistent no-op never creates a reload loop")
     assert_equal(state.scheduled, 1, "only one combat restart is scheduled")
 end

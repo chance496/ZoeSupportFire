@@ -1,6 +1,6 @@
 local DodgePolicy = {}
 
-DodgePolicy.CHANCE = 0.5
+DodgePolicy.CHANCE = 0.2
 
 function DodgePolicy.evaluate(sample)
     if type(sample) ~= "number" or sample < 0 or sample >= 1 then

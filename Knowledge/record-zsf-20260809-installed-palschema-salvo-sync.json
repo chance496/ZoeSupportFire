@@ -1,0 +1,49 @@
+{
+  "id": "zsf-20260809-installed-palschema-salvo-sync",
+  "kind": "attempt",
+  "area": "missile.registration",
+  "outcome": "partial",
+  "state": "investigate",
+  "confidence": "high",
+  "observed_at": "2026-08-09T19:42:40+09:00",
+  "game_build": "current local Palworld build",
+  "mod_version": "working tree",
+  "title": "Synchronize the installed PalSchema actor class with the proven Salvo launcher",
+  "symptom": "PAK validation and Lua probes named Salvo_NPC, but GenerateWeapn consistently created BP_ZoeMultiGuidedMissileLauncher_NPC_C.",
+  "attempt": "Compared every active registration layer rather than changing gameplay assets. Found and replaced the stale installed PalSchema item actorClass from BP_ZoeMultiGuidedMissileLauncher_NPC to BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC. Removed the newly added missile-failure assault-rifle fallback and its test so a class mismatch cannot create a swap loop.",
+  "result": "The installed PalSchema file now hashes identically to the source at 5D9E5555EDE263ACC788E47A722B69EBB63CEF037AF223561707F0905F719D77 and names Salvo_NPC. Installed Lua also expects Salvo_NPC, the active PAK contains the Salvo_NPC uasset and uexp pair, and the PAK hash remains D5D2924EDA10A9589D14727C66871DFB70A0CBF1EF9483C13C543328A1785AB8. All 53 Lua files parse and the focused Salvo, swap, and normal assault-restore tests pass. Runtime retest remains pending.",
+  "mechanism": "PalSchema loads its installed per-mod item JSON at startup and can supply the actorClass used by the item manager. The stale installed JSON explained why the runtime class contradicted both the packaged data table and source schema. Synchronizing that active file makes all registration layers point to the same child class without a gameplay workaround.",
+  "lesson": "For a runtime generated-class mismatch, compare the installed PalSchema mod file as well as source schema, Lua probes, PAK actor table, and packaged assets. Deployment is incomplete until the installed PalSchema copy is synchronized.",
+  "retry_condition": "Player restarts the game and runs one 15-second cycle. The first weapon_actor_observed after generation must be BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C; only then judge launcher appearance, four-shot behavior, and normal rifle restoration.",
+  "tags": [
+    "missile-launcher",
+    "salvo",
+    "palschema",
+    "actor-class",
+    "deployment-sync"
+  ],
+  "assets": [
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+  ],
+  "files": [
+    "PalSchema/items/zoe_multi_guided_missile_launcher.json",
+    "Scripts/zsf/combat/weapon_director.lua",
+    "Scripts/tests/p2_assault_restore_reload_retry_test.lua",
+    "Paks/ZoeSupportFire.pak"
+  ],
+  "log_events": [
+    "custom_missile_blueprint_probe",
+    "custom_static_item_probe",
+    "generator_weapon_maps_patch",
+    "weapon_actor_observed"
+  ],
+  "source_refs": [
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log:3203-3209",
+    "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/Mods/PalSchema/mods/ZoeSupportFire/items/zoe_multi_guided_missile_launcher.json",
+    "PalSchema/items/zoe_multi_guided_missile_launcher.json",
+    "Build/ValidateSalvoParentMeshFix-Json-20260809-1925/actor_table.json"
+  ],
+  "supersedes": [
+    "zsf-20260809-exact-salvo-child-rifle-fallback"
+  ]
+}

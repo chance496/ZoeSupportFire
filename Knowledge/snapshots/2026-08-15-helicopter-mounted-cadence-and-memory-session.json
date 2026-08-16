@@ -1,0 +1,123 @@
+{
+  "captured_at": "2026-08-15T22:40:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "scope": "Live mounted frame-cadence, memory-pressure, and one-variable component isolation session",
+  "limitations": {
+    "screen_probe": "20 Hz desktop pixel sampling detects full-screen duplicate runs but is not a swap-chain present frametime trace.",
+    "presentmon": "Access denied in the current non-administrator session.",
+    "wpr": "GPU profile access denied in the current non-administrator session."
+  },
+  "skeletal_mesh_tick_candidate": {
+    "pid": 67260,
+    "service_sha256": "3FE160197B85A0C27A5A503CE3F4A94DBCAA7A8CB4694FA6F512A430F6B4FF62",
+    "stationary": {
+      "duration_seconds": 30,
+      "samples": 600,
+      "duplicate_ratio_percent": 2.003,
+      "maximum_identical_run_ms": 50,
+      "maximum_probe_interval_ms": 68.66,
+      "working_set_mb": [3150.9, 3232.5],
+      "private_mb": [6807.7, 6957.6],
+      "frames_csv": "Build/RuntimeDiagnostics/20260815-220943-mesh-tick-stationary/frames.csv"
+    },
+    "moving": {
+      "duration_seconds": 25,
+      "samples": 500,
+      "duplicate_ratio_percent": 1.603,
+      "maximum_identical_run_ms": 50,
+      "working_set_mb": [2811.7, 2895.0],
+      "private_mb": [6806.6, 6913.4],
+      "frames_csv": "Build/RuntimeDiagnostics/20260815-221045-mesh-tick-moving/frames.csv"
+    },
+    "player_result": "Hitch still perceived",
+    "termination": "Exact PID 67260 force-terminated; zero matching processes remained"
+  },
+  "memory_pressure": {
+    "system_visible_memory_mb": 14029.5,
+    "free_physical_memory_mb": 1056.7,
+    "sample_duration_seconds": 16,
+    "available_memory_mb": [1038.0, 1055.0],
+    "pages_input_per_second": {"maximum": 574.172, "average": 71.769},
+    "page_reads_per_second": {"maximum": 53.457, "average": 8.056},
+    "game_page_faults_per_second": {"maximum": 2032.548, "average": 323.465},
+    "game_private_mb": [6881.2, 6954.5],
+    "game_private_working_set_mb": [2274.0, 2286.0],
+    "game_io_read_mb_per_second": 0,
+    "interpretation": "Severe paging pressure is a confirmed hitch amplifier, but prior cadence comparisons do not support it as the sole mounted trigger."
+  },
+  "partner_component_tick_candidate": {
+    "pid": 44968,
+    "world": "조이 vs 릴린 모드 테스트",
+    "service_sha256": "921B1C6D5DBB077E447AD1233B14C4E7C31F19F20101F7A11CCF88EA145116EF",
+    "stationary": {
+      "duration_seconds": 30,
+      "samples": 600,
+      "duplicate_ratio_percent": 1.169,
+      "maximum_identical_run_ms": 50,
+      "maximum_probe_interval_ms": 70.52,
+      "working_set_mb": [3561.5, 3606.0],
+      "private_mb": [6066.5, 6121.6],
+      "frames_csv": "Build/RuntimeDiagnostics/20260815-222717-partner-tick-stationary/frames.csv"
+    },
+    "moving": {
+      "duration_seconds": 30,
+      "samples": 600,
+      "duplicate_ratio_percent": 1.669,
+      "maximum_identical_run_ms": 50,
+      "maximum_probe_interval_ms": 70.001,
+      "working_set_mb": [3540.1, 3597.0],
+      "private_mb": [6057.3, 6107.4],
+      "frames_csv": "Build/RuntimeDiagnostics/20260815-222823-partner-tick-moving/frames.csv"
+    },
+    "player_result": "Hitch still perceived",
+    "termination": "Game had already exited; zero matching Palworld processes confirmed"
+  },
+  "mounted_watchdog_cadence_candidate": {
+    "change": "Restore all component ticks and reduce Lua mounted watchdog cadence from 100 ms to 250 ms",
+    "service_sha256": "8A072B2B099528FA2D19D04FE1E9C28597A85EBA057CA47E72F70848AF6A845D",
+    "release": "Build/MountedWatchdogCadenceRelease-20260815-223828/ZoeSupportFire-0.5.0-Workshop",
+    "zip_sha256": "D81740C7222EC9B38CE717E763F64830DCB83253D5028BA9B691D0BBB87DE528",
+    "tests": "38 Lua mock tests, helicopter unit test, source release validation, deployment, and installed validation passed",
+    "game_processes_after_install": 0,
+    "player_live_result": "Hitch still perceived; candidate reverted"
+  },
+  "mounted_voice_polling_candidate": {
+    "change": "Restore the 100 ms helicopter service and suspend general one-second voice polling while MOUNTED; exact voice events wake once",
+    "service_sha256": "FDDFFFAF4190ACCCD80F6946BE638FC8745649460772E8BD6F0A9FA0A6EB2197",
+    "runtime_sha256": "E60E72F32ED79EEC3FBA703C7E4A6C7AE18A5C9FE149D0123EE2A88658C70730",
+    "voice_director_sha256": "436F0E637F34D9E2B985D69121F31AE4CB70B52EEF5DF01E319E975350AC13FD",
+    "release": "Build/MountedVoiceEventDrivenRelease-20260815-230656/ZoeSupportFire-0.5.0-Workshop",
+    "zip_sha256": "3BACECFA7C15EE6D08EA21876FA80FB6A6A7C51226B9C9C429E09F0756CE5E30",
+    "tests": "Lua syntax, runtime transaction, voice, helicopter, 38 Lua mock tests, source packaging, deployment, installed validation, and exact installed hashes passed",
+    "game_processes_after_install": 0,
+    "player_live_result": "Hitch still perceived; candidate reverted"
+  },
+  "hidden_zoe_mesh_tick_candidate": {
+    "change": "Restore original mounted voice polling and suspend only Zoe's invisible GetMesh component Tick after confirmed native Ride; restore the exact prior state before GetOffFromPal",
+    "service_sha256": "C95C28D749FEE062CCE8D52C30C0A9883B7FFCBC20B2C64AA8FA5EC25F5C060F",
+    "runtime_sha256": "05540579EC99D4763F6B7C66C783E8A0C44A2605A4572C311B32DDF4067CDE0E",
+    "voice_director_sha256": "401725E0639AF70DFE3F070B23BBDEBA3518C88FECE54376AA99A05C0D81E504",
+    "release": "Build/HiddenZoeMeshTickIsolationRelease-20260815-232610/ZoeSupportFire-0.5.0-Workshop",
+    "zip_sha256": "C3FCA107173A9C8E1B9475BA95CEB7F42034F3E2FDC8246FE14F0BC7D6E0CED3",
+    "tests": "Lua syntax, runtime transaction, voice, helicopter, 38 Lua mock tests, source packaging, deployment, installed validation, exact source-stage-installed hashes, and pre-GetOff restoration ordering passed",
+    "game_activation_entries": 1,
+    "ue4ss_activation_entries": 1,
+    "game_processes_after_install": 0,
+    "player_live_result": "Hitch still perceived; bounded lease retained only as general load reduction"
+  },
+  "installed_next_candidate": {
+    "change": "Retain the hidden Zoe mesh mounted-only lease and add an identity-checked PartnerSkill component Tick lease only when native Tick is actually enabled; restore before toggle-off and GetOffFromPal",
+    "service_sha256": "49534990F41A65340043E5B255449E6935646AD58BD240BA270EBBAA369A4AFC",
+    "runtime_sha256": "05540579EC99D4763F6B7C66C783E8A0C44A2605A4572C311B32DDF4067CDE0E",
+    "voice_director_sha256": "401725E0639AF70DFE3F070B23BBDEBA3518C88FECE54376AA99A05C0D81E504",
+    "release": "Build/MountedSafeLoadReductionRelease-20260815-233933/ZoeSupportFire-0.5.0-Workshop",
+    "zip_sha256": "92CDF346780449AC37BED7220DA7A3FB3471DEF981E910AFF49B21206AFFD34C",
+    "asset_evidence": "Custom PartnerSkill Blueprint has empty FuncMap and PrimaryComponentTick.bStartWithTickEnabled=false; enabled mounted work is inherited native bookkeeping",
+    "tests": "Lua syntax, runtime transaction, voice, helicopter, 38 Lua mock tests, authored-disabled no-op, toggle-off pre-restore, pre-GetOff restoration, source packaging, deployment, installed validation, and exact source-stage-installed service hashes passed",
+    "game_activation_entries": 1,
+    "ue4ss_activation_entries": 1,
+    "game_processes_after_install": 0,
+    "player_live_result": "pending"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "id": "zsf-20260815-helicopter-regression-baseline",
+  "kind": "status",
+  "area": "helicopter.regression",
+  "outcome": "partial",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-15T17:50:40+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.4.1",
+  "title": "Preserve the current helicopter baseline while fixing post-dismount target override contamination",
+  "symptom": "Repeated attempts to fix Zoe's post-dismount projectile direction reintroduced missing partner UI, failed summon or resummon, one-shot-only mounted fire, automatic dismount, invisible actors, and a recurring 0x178 dismount crash.",
+  "attempt": "Consolidate the two accepted 0.4-to-0.4.1 plans, subsequent user decisions, exact current hashes, protected behavior, unresolved defects, and failed paths into one mandatory regression ledger before another code change.",
+  "result": "The current baseline is retained. UI, summon, ride lifecycle, resummon, input ownership, mounted fire, missile, dodge, packaging, and deployment are explicit regression gates. Post-dismount projectile direction remains unresolved and combat boarding/SP have transient observations.",
+  "mechanism": "The current helicopter path shares Zoe's normal PalShooterComponent and relies on PalCharacterParameterComponent IsOverrideTarget/OverrideTargetLocation cleanup after GetOff. The cleanup drops its lease without clearing the flag whenever the location differs from the pre-GetOff sample, which can mistake a GetOff transition for a newer combat owner. Earlier broad unique-ride weapon substitutions also crossed UI, marker, shooter, replication, and dismount lifetimes at once.",
+  "lesson": "Do not restart from 0.4 or restore an entire experimental path. Keep the exact current 0.4.1 source and installed package as the baseline, change one ownership boundary at a time, and reject any direction fix that regresses UI, summon, dismount, resummon, continuous RMB fire, or Zoe's missile and dodge behavior.",
+  "retry_condition": "A new candidate is allowed only after the stock ElecPanda GetOff/override-target ownership contract or equivalent current-build evidence identifies a narrow cleanup rule. Build and install only after Palworld is closed, and preserve unrelated data, PAK, and DLL hashes.",
+  "tags": [
+    "zoe",
+    "helicopter",
+    "regression-baseline",
+    "override-target",
+    "projectile-direction",
+    "dismount",
+    "resummon",
+    "0.4.1"
+  ],
+  "assets": [
+    "/Game/Pal/Blueprint/Weapon/BP_AssaultRifleBase",
+    "/Game/Pal/Blueprint/Character/Monster/PalElecPanda",
+    "/Script/Pal.PalCharacterParameterComponent",
+    "/Script/Pal.PalRideMarkerComponent"
+  ],
+  "files": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/zsf/combat/shooter_state_lease.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Scripts/tests/p3_helicopter_finish_details_test.lua",
+    "Tools/Test-HelicopterRelease.ps1"
+  ],
+  "log_events": [
+    "user confirmed post-dismount projectiles still use the final helicopter aim point",
+    "live inspection observed PalAIActionCombat_Standard transition to PalAIActionOtomoStandby after Ride",
+    "user observed transient movement control and zero-SP display during combat boarding",
+    "current service.lua sha256 7F86EA775C8A80371930F9D6551657CD9C7764B2E3CD9FBD8B4C1C638F6B1431"
+  ],
+  "source_refs": [
+    "Codex thread 01a00014-d8f0-72a1-9e84-ced6e052d8e9",
+    "player live observations 2026-08-15 KST",
+    "pasted static review attachment 69a9f6f8-ca52-4add-b322-bfbd1a8592a3"
+  ],
+  "supersedes": []
+}

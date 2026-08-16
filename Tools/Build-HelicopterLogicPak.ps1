@@ -1,0 +1,282 @@
+[CmdletBinding()]
+param(
+    [string]$UnrealPak = 'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe',
+    [string]$BaseLogicPak,
+    [string]$CookedProxyDirectory,
+    [string]$CookedVoiceDirectory,
+    [string]$CookedSystemDirectory,
+    [string]$OutputPak,
+    [switch]$Force
+)
+
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($BaseLogicPak)) {
+    $BaseLogicPak = Join-Path $projectRoot 'LogicMods\ZoeSupportFire.pak'
+}
+if ([string]::IsNullOrWhiteSpace($OutputPak)) {
+    $OutputPak = Join-Path $projectRoot 'LogicMods\ZoeSupportFire.pak'
+}
+if ([string]::IsNullOrWhiteSpace($CookedProxyDirectory)) {
+    $CookedProxyDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoeHelicopterVisualProxy\Pal\Content\Mods\ZoeSupportFire\Helicopter'
+}
+if ([string]::IsNullOrWhiteSpace($CookedVoiceDirectory)) {
+    $CookedVoiceDirectory =
+        'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\Voice'
+}
+if ([string]::IsNullOrWhiteSpace($CookedSystemDirectory)) {
+    $CookedSystemDirectory =
+        'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\System'
+}
+
+$logicAssetFiles = @(
+    (Join-Path $CookedProxyDirectory 'BP_ZSFHelicopterVisualProxy.uasset')
+    (Join-Path $CookedProxyDirectory 'BP_ZSFHelicopterVisualProxy.uexp')
+    (Join-Path $CookedProxyDirectory 'BP_ZoePartnerSkillParameterComponent.uasset')
+    (Join-Path $CookedProxyDirectory 'BP_ZoePartnerSkillParameterComponent.uexp')
+    (Join-Path $CookedProxyDirectory 'Textures\T_ZoeAttackHelicopter_B_pink.uasset')
+    (Join-Path $CookedProxyDirectory 'Textures\T_ZoeAttackHelicopter_B_pink.ubulk')
+    (Join-Path $CookedProxyDirectory 'Textures\T_ZoeAttackHelicopter_B_pink.uexp')
+)
+$voiceLineIds = @(
+    'summon_01', 'summon_02', 'summon_03', 'summon_04',
+    'combat_start_01', 'combat_start_02', 'combat_start_03',
+    'combat_taunt_01', 'combat_taunt_02',
+    'missile_salvo_01', 'missile_salvo_02', 'missile_salvo_03',
+    'missile_salvo_04',
+    'dodge_counter_01', 'dodge_counter_02', 'dodge_counter_03',
+    'dodge_counter_04',
+    'hurt_01', 'hurt_02',
+    'low_hp_01', 'low_hp_02',
+    'combat_end_01', 'combat_end_02',
+    'helicopter_boarding_01', 'helicopter_boarding_02',
+    'helicopter_boarding_03', 'helicopter_boarding_04',
+    'region_rayne_tower_03', 'region_1st_01',
+    'region_pallover_01', 'region_oil_01',
+    'idle_01', 'idle_02', 'idle_03', 'idle_04',
+    'fishing_start_01', 'fishing_start_02', 'fishing_start_03',
+    'fishing_start_04',
+    'capture_success_01', 'capture_success_02', 'capture_success_03',
+    'capture_fail_01', 'capture_fail_02', 'capture_fail_03'
+)
+$voiceAssetFiles = [System.Collections.Generic.List[string]]::new()
+foreach ($lineId in $voiceLineIds) {
+    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
+        $voiceAssetFiles.Add((Join-Path $CookedVoiceDirectory `
+            "Lines\SW_Zoe_$lineId.$extension"))
+    }
+}
+foreach ($attenuationFile in @('SA_ZoeVoice.uasset', 'SA_ZoeVoice.uexp')) {
+    $voiceAssetFiles.Add((Join-Path $CookedVoiceDirectory $attenuationFile))
+}
+$systemAssetFiles = @(
+    (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uasset')
+    (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uexp')
+)
+foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
+    @($voiceAssetFiles) + $systemAssetFiles) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Required LogicMods build input is missing: $required"
+    }
+}
+
+# Reject a successfully cooked but stale generated class before it can be
+# packaged. The source Blueprint may already show the new graph while its
+# cooked bytecode still contains the previous hard-reference chain.
+$warmupAscii = -join @($systemAssetFiles | ForEach-Object {
+    [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_))
+})
+$warmupVoiceIds = @(
+    [regex]::Matches($warmupAscii, 'SW_Zoe_([A-Za-z0-9_]+)') |
+        ForEach-Object { $_.Groups[1].Value } |
+        Sort-Object -Unique
+)
+if ($warmupVoiceIds.Count -ne $voiceLineIds.Count) {
+    throw ('Cooked warmup voice catalog is stale: expected {0}, found {1}' -f
+        $voiceLineIds.Count, $warmupVoiceIds.Count)
+}
+foreach ($lineId in $voiceLineIds) {
+    if ($warmupVoiceIds -notcontains $lineId) {
+        throw "Cooked warmup is missing voice reference: SW_Zoe_$lineId"
+    }
+}
+if ((Test-Path -LiteralPath $OutputPak -PathType Leaf) -and -not $Force) {
+    throw "Output already exists; pass -Force to replace the exact target: $OutputPak"
+}
+
+$buildRoot = Join-Path $projectRoot 'Build'
+New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
+$suffix = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'),
+    ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+$workRoot = Join-Path $buildRoot "HelicopterLogicPak-$suffix"
+$stageRoot = Join-Path $workRoot 'Stage'
+$sourceCopy = Join-Path $workRoot 'ZoeSupportFire.source.pak'
+$responseFile = Join-Path $workRoot 'PakResponse.txt'
+$temporaryPak = Join-Path $workRoot 'ZoeSupportFire.pak'
+New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+
+Copy-Item -LiteralPath $BaseLogicPak -Destination $sourceCopy
+(Get-Item -LiteralPath $sourceCopy).IsReadOnly = $true
+& $UnrealPak $sourceCopy -Extract $stageRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "LogicMods PAK extraction failed with exit code $LASTEXITCODE"
+}
+
+# The live service creates a stock transient PalRideMarkerComponent. Remove the
+# failed custom marker/shooter/unique-weapon experiment as well as every retired
+# Character controller and Enhanced Input payload from the temporary stage.
+$deprecated = @(
+    Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
+        Where-Object {
+            $_.Name -match 'BP_ZSFHelicopterFlightController' -or
+            $_.Name -match '^BP_ZSFZoeRideCharacter\.(uasset|uexp)$' -or
+            $_.Name -match '^BP_ZSFZoeRideMarker\.(uasset|uexp)$' -or
+            $_.Name -match '^BP_ZSFZoeRideShooter\.(uasset|uexp)$' -or
+            $_.Name -match '^BP_ZSFZoeRideShooterAnime\.(uasset|uexp)$' -or
+            $_.Name -match '^BP_ZSFZoeUniqueRideWeapon\.(uasset|uexp)$' -or
+            $_.Name -match '^IA_ZSF' -or
+            $_.Name -match '^IMC_ZSF' -or
+            $_.Name -match 'Helicopter.*(Input|Controller)'
+        }
+)
+foreach ($file in $deprecated) {
+    Remove-Item -LiteralPath $file.FullName -Force
+}
+
+$proxyStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Helicopter'
+New-Item -ItemType Directory -Path $proxyStage -Force | Out-Null
+foreach ($logicAssetFile in $logicAssetFiles) {
+    $relativeAssetPath = $logicAssetFile.Substring(
+        $CookedProxyDirectory.Length
+    ).TrimStart('\', '/')
+    $stageAssetPath = Join-Path $proxyStage $relativeAssetPath
+    New-Item -ItemType Directory -Path (Split-Path -Parent $stageAssetPath) `
+        -Force | Out-Null
+    Copy-Item -LiteralPath $logicAssetFile -Destination $stageAssetPath -Force
+}
+
+# Voice is an explicit allowlist. Overlay every catalog SoundWave so rebuilding
+# from an older base PAK cannot silently retain stale audio or omit new lines.
+$voiceStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Voice'
+New-Item -ItemType Directory -Path $voiceStage -Force | Out-Null
+foreach ($voiceAssetFile in $voiceAssetFiles) {
+    $relativeAssetPath = $voiceAssetFile.Substring(
+        $CookedVoiceDirectory.Length
+    ).TrimStart('\', '/')
+    $stageAssetPath = Join-Path $voiceStage $relativeAssetPath
+    New-Item -ItemType Directory -Path (Split-Path -Parent $stageAssetPath) `
+        -Force | Out-Null
+    Copy-Item -LiteralPath $voiceAssetFile -Destination $stageAssetPath -Force
+}
+
+# The helper Blueprint owns the hard references that make every catalog voice
+# discoverable by StaticFindObject at runtime. Always overlay it with the voice
+# allowlist so a rebuild from an older PAK cannot retain a stale warmup chain.
+$systemStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\System'
+New-Item -ItemType Directory -Path $systemStage -Force | Out-Null
+foreach ($systemAssetFile in $systemAssetFiles) {
+    $relativeAssetPath = $systemAssetFile.Substring(
+        $CookedSystemDirectory.Length
+    ).TrimStart('\', '/')
+    $stageAssetPath = Join-Path $systemStage $relativeAssetPath
+    Copy-Item -LiteralPath $systemAssetFile -Destination $stageAssetPath -Force
+}
+
+$stageRoot = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\', '/')
+$files = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName)
+if ($files.Count -lt 4) {
+    throw "LogicMods stage is unexpectedly small: $($files.Count) files"
+}
+$responseLines = foreach ($file in $files) {
+    $relative = $file.FullName.Substring($stageRoot.Length).TrimStart('\', '/')
+    $source = $file.FullName.Replace('\', '/')
+    $destination = '../../../Pal/Content/' + $relative.Replace('\', '/')
+    '"{0}" "{1}" -compress' -f $source, $destination
+}
+[IO.File]::WriteAllLines(
+    $responseFile,
+    $responseLines,
+    [Text.UTF8Encoding]::new($false)
+)
+
+& $UnrealPak $temporaryPak "-Create=$responseFile"
+if ($LASTEXITCODE -ne 0) {
+    throw "LogicMods PAK creation failed with exit code $LASTEXITCODE"
+}
+$listOutput = @(& $UnrealPak $temporaryPak -List 2>&1)
+if ($LASTEXITCODE -ne 0) {
+    throw "LogicMods list verification failed with exit code $LASTEXITCODE"
+}
+$listText = $listOutput -join "`n"
+foreach ($requiredEntry in @(
+    'Mods/ZoeSupportFire/ModActor.uasset',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.uasset',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.uexp',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uasset',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uexp',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uasset',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.ubulk',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp',
+    'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
+    'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uexp'
+)) {
+    if ($listText -notmatch [regex]::Escape($requiredEntry)) {
+        throw "Built LogicMods PAK is missing required entry: $requiredEntry"
+    }
+}
+foreach ($lineId in $voiceLineIds) {
+    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
+        $requiredEntry =
+            "Mods/ZoeSupportFire/Voice/Lines/SW_Zoe_$lineId.$extension"
+        if ($listText -notmatch [regex]::Escape($requiredEntry)) {
+            throw "Built LogicMods PAK is missing voice entry: $requiredEntry"
+        }
+    }
+}
+foreach ($requiredEntry in @(
+    'Mods/ZoeSupportFire/Voice/SA_ZoeVoice.uasset',
+    'Mods/ZoeSupportFire/Voice/SA_ZoeVoice.uexp'
+)) {
+    if ($listText -notmatch [regex]::Escape($requiredEntry)) {
+        throw "Built LogicMods PAK is missing voice entry: $requiredEntry"
+    }
+}
+foreach ($forbidden in @(
+    'BP_ZSFHelicopterFlightController',
+    'BP_ZSFZoeRideCharacter',
+    'BP_ZSFZoeRideMarker',
+    'BP_ZSFZoeRideShooter',
+    'BP_ZSFZoeRideShooterAnime',
+    'BP_ZSFZoeUniqueRideWeapon',
+    'IA_ZSF',
+    'IMC_ZSF',
+    'RuntimeHelicopter',
+    'InputSubsystemRef'
+)) {
+    if ($listText -match [regex]::Escape($forbidden)) {
+        throw "Retired helicopter asset leaked into LogicMods PAK: $forbidden"
+    }
+}
+
+New-Item -ItemType Directory -Path (Split-Path -Parent $OutputPak) -Force |
+    Out-Null
+Move-Item -LiteralPath $temporaryPak -Destination $OutputPak -Force
+$outputFile = Get-Item -LiteralPath $OutputPak
+[pscustomobject]@{
+    Output = $outputFile.FullName
+    Bytes = $outputFile.Length
+    SHA256 = (Get-FileHash -LiteralPath $outputFile.FullName -Algorithm SHA256).Hash
+    Files = $files.Count
+    RemovedDeprecatedFiles = $deprecated.Count
+    LogicAssetSourceSHA256 = @($logicAssetFiles | ForEach-Object {
+        (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+    })
+    VoiceAssetSourceSHA256 = @($voiceAssetFiles | ForEach-Object {
+        (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+    })
+    SystemAssetSourceSHA256 = @($systemAssetFiles | ForEach-Object {
+        (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+    })
+    WorkRoot = $workRoot
+}

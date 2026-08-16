@@ -7,7 +7,13 @@ from pathlib import Path
 from PIL import Image
 
 
-def recolor_pixel(red: int, green: int, blue: int, alpha: int) -> tuple[int, int, int, int]:
+def recolor_pixel(
+    red: int,
+    green: int,
+    blue: int,
+    alpha: int,
+    variant: str,
+) -> tuple[int, int, int, int]:
     r = red / 255.0
     g = green / 255.0
     b = blue / 255.0
@@ -54,18 +60,20 @@ def recolor_pixel(red: int, green: int, blue: int, alpha: int) -> tuple[int, int
     if not (was_pink_accent or is_black_body):
         return red, green, blue, alpha
 
-    if was_pink_accent:
-        # The old pink panels become blue-black accents. Preserve their baked
-        # wear and lighting instead of flattening them to a single color.
-        target_hue = 225.0 / 360.0
-        target_saturation = 0.20
-        target_value = min(0.19, max(0.025, 0.025 + value * 0.15))
-    else:
-        # The former black body becomes the dominant hot-pink base. Lift dark
-        # midtones enough to read as pink in game while retaining deep seams.
+    pink_panels = variant == "pink-panels"
+    make_pink = was_pink_accent if pink_panels else is_black_body
+    if make_pink:
+        # Make the selected launcher body region hot pink while preserving its
+        # baked wear and lighting.
         target_hue = 328.0 / 360.0
         target_saturation = min(1.0, max(0.88, 0.94 - value * 0.12))
         target_value = min(0.82, max(0.30, 0.25 + value * 2.40))
+    else:
+        # Keep the remaining body as blue-black accents while preserving baked
+        # wear and lighting instead of flattening it to a single color.
+        target_hue = 225.0 / 360.0
+        target_saturation = 0.20
+        target_value = min(0.19, max(0.025, 0.025 + value * 0.15))
 
     nr, ng, nb = colorsys.hsv_to_rgb(target_hue, target_saturation, target_value)
     return round(nr * 255), round(ng * 255), round(nb * 255), alpha
@@ -75,6 +83,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("input_png", type=Path)
     parser.add_argument("output_png", type=Path)
+    parser.add_argument(
+        "--variant",
+        choices=("pink-panels", "pink-body"),
+        default="pink-panels",
+        help=(
+            "pink-panels makes the launcher exterior panels pink; "
+            "pink-body keeps the inverted comparison recolor"
+        ),
+    )
     args = parser.parse_args()
 
     with Image.open(args.input_png) as source:
@@ -84,7 +101,7 @@ def main() -> None:
     for y in range(image.height):
         for x in range(image.width):
             original = pixels[x, y]
-            updated = recolor_pixel(*original)
+            updated = recolor_pixel(*original, args.variant)
             if updated != original:
                 changed += 1
                 pixels[x, y] = updated
@@ -94,7 +111,7 @@ def main() -> None:
     total = image.width * image.height
     print(
         f"Recolored {changed}/{total} pixels "
-        f"({changed / total:.2%}) to {args.output_png}"
+        f"({changed / total:.2%}) as {args.variant} to {args.output_png}"
     )
 
 

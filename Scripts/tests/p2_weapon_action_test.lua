@@ -25,6 +25,7 @@ local function start(options)
     local api, mock = Mock.new(settings)
     local started = Bootstrap.start({
         api = api,
+        clock = settings.clock,
         environment = {},
         sink = function() end,
     })
@@ -33,7 +34,8 @@ local function start(options)
 end
 
 local function tick(root, mock)
-    local handle = mock:current_action()
+    local handle = mock:find_delayed_by_delay(500)
+        or mock:current_action()
     assert_true(handle ~= nil, "observer action")
     assert_true(mock:invoke(handle).ok, "observer tick")
     assert_true(root:status().discharge_action_owner_count <= 1,
@@ -58,83 +60,43 @@ local function activate_target(root, mock)
 end
 
 do
+    local now = 1000
     local root, mock = start({
-        auto_shots_per_pull = 4,
+        clock = function()
+            return now
+        end,
         distance_m = 500,
+        weapon = {
+            missile_auto_shot = true,
+        },
     })
     activate_target(root, mock)
+    now = now + 15
     until_condition(root, mock, 40, function()
-        return root:status().discharge_action_last_terminal == "COMPLETED"
-    end, "four-round full-trigger discharge")
+        return #mock.generated_weapon_types == 2
+            and mock.generated_weapon_types[2] == 3
+            and root:status().weapon_director_state == "EVALUATING"
+    end, "four-actual-shot launcher discharge")
     local status = root:status()
-    assert_equal(status.discharge_last_terminal_shots_observed, 4,
-        "all four loaded rounds are observed")
-    assert_equal(mock.pull_requests, 1,
-        "the trigger is pulled exactly once")
+    assert_equal(status.weapon_director_native_missile_shots_fired, 4,
+        "all four actual shooter-boundary shots are observed")
+    assert_equal(mock.missile_pull_requests, 1,
+        "the launcher receives one bounded Blueprint burst trigger")
+    assert_equal(mock.missile_actual_shots, 4,
+        "each pulse reaches the native actual-shot boundary")
+    assert_equal(mock.pull_requests, 0,
+        "the generic held-trigger action no longer owns the salvo")
     assert_equal(mock.release_requests, 1,
-        "the trigger is released only after the magazine is empty")
+        "the completed Blueprint burst releases one trigger edge")
     assert_equal(mock.weapon_reload_requests, 0,
-        "no reload occurs during the full-trigger discharge")
-    assert_equal(status.discharge_can_shoot_ready_observations, 1,
-        "CanShoot is required only before the initial trigger pull")
-    assert_equal(status.discharge_fire_animation_completions, 1,
-        "the final firing animation is observed before release")
-    assert_true(root:teardown("full_trigger_complete").ok,
-        "full-trigger teardown")
-end
-
-do
-    local root, mock = start({ auto_shot = false, distance_m = 500 })
-    activate_target(root, mock)
-    until_condition(root, mock, 30, function()
-        return mock.pull_requests == 1
-    end, "initial full-trigger pull")
-    local launcher = mock.shooter_weapon
-    assert_equal(launcher:GetRemainBulletCount(), 4,
-        "the custom launcher begins with four rounds")
-    for expected_remaining = 3, 1, -1 do
-        mock:invoke_shot()
-        assert_equal(launcher:GetRemainBulletCount(), expected_remaining,
-            "each observed shot consumes one round")
-        assert_equal(mock.pull_requests, 1,
-            "the held trigger is not pulled again")
-        assert_equal(mock.release_requests, 0,
-            "the trigger stays held while rounds remain")
-    end
-    mock:invoke_shot()
-    assert_equal(launcher:GetRemainBulletCount(), 0,
-        "the fourth shot empties the magazine")
-    until_condition(root, mock, 20, function()
-        return root:status().discharge_action_last_terminal == "COMPLETED"
-    end, "empty-magazine completion")
-    assert_equal(mock.pull_requests, 1, "one full-trigger pull")
-    assert_equal(mock.release_requests, 1,
-        "one release after the empty-magazine observation")
-    assert_equal(mock.weapon_reload_requests, 0,
-        "manual shot observation never requests a reload")
-    assert_true(root:teardown("manual_full_trigger").ok,
-        "manual full-trigger teardown")
-end
-
-do
-    local root, mock = start({ auto_shot = false, distance_m = 500 })
-    activate_target(root, mock)
-    until_condition(root, mock, 30, function()
-        return mock.pull_requests == 1
-    end, "held trigger timeout setup")
-    mock:invoke_shot()
-    until_condition(root, mock, 30, function()
-        return root:status().discharge_action_last_terminal == "TIMED_OUT"
-    end, "missing continuation shot timeout")
-    assert_equal(mock.weapon_reload_requests, 0,
-        "a stalled full trigger never starts a reload")
-    assert_true(mock.release_requests >= 1,
-        "a stalled full trigger is released on timeout")
-    assert_true(root:teardown("full_trigger_timeout").ok,
-        "timeout teardown")
+        "no reload occurs during the four-shot salvo")
+    assert_equal(status.discharge_action_owner_count, 0,
+        "the legacy weapon action remains a hook observer only")
+    assert_true(root:teardown("actual_shot_boundary_complete").ok,
+        "actual-shot boundary teardown")
 end
 
 io.write(
-    "P2_WEAPON_ACTION_TEST PASS magazine_rounds=4 full_trigger_pulls=1 ",
-    "release_after_empty=1 reload_requests=0 completion_rule=remaining_zero\n"
+    "P2_WEAPON_ACTION_TEST PASS actual_shot_boundary=4 ",
+    "launcher_triggers=1 generic_owner=0 reload_requests=0\n"
 )

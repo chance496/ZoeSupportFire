@@ -81,6 +81,12 @@ local function invoke_ticks(mock, count)
     end
 end
 
+local function invoke_registered_action(root, mock, key)
+    local entry = root.actions.entries[key]
+    assert_true(entry ~= nil and entry.handle ~= nil, key .. " action missing")
+    return mock:invoke(entry.handle)
+end
+
 local function assert_zero_mutations(root, mock, label)
     assert_equal(mock.weapon_generation_requests, 0, label .. " generation")
     assert_equal(mock.weapon_change_requests, 0, label .. " change")
@@ -354,7 +360,7 @@ function tests.recall_after_generation_cancels_before_equip()
     local action_id = root.weapon.weapon_action_id
     mock:set_active_flag(false)
     mock:set_generator_weapon(3, 9302)
-    invoke_tick(mock)
+    invoke_registered_action(root, mock, root.observation_key)
     assert_equal(root.weapon.state, WeaponState.STATES.DORMANT, "recall state")
     assert_equal(mock.weapon_change_requests, 0, "stale change")
     assert_equal(mock.weapon_equip_requests, 0, "stale equip")
@@ -373,7 +379,7 @@ function tests.target_after_generation_defers_equip_then_recall_cancels()
     invoke_ticks(mock, 2)
     mock:set_generator_weapon(3, 9302)
     mock:set_target_present(true)
-    invoke_tick(mock)
+    invoke_registered_action(root, mock, root.observation_key)
     assert_equal(
         root.weapon.state,
         WeaponState.STATES.WAITING_FOR_QUIET_WINDOW,
@@ -382,7 +388,7 @@ function tests.target_after_generation_defers_equip_then_recall_cancels()
     assert_equal(mock.weapon_change_requests, 0, "target-window change")
     assert_equal(mock.weapon_equip_requests, 0, "target-window equip")
     mock:set_active_flag(false)
-    invoke_tick(mock)
+    invoke_registered_action(root, mock, root.observation_key)
     assert_equal(root.weapon.state, WeaponState.STATES.DORMANT, "target recall state")
     assert_equal(mock.weapon_change_requests, 0, "recall deferred change")
     root:teardown("test")
@@ -394,7 +400,11 @@ function tests.actor_replacement_invalidates_old_action()
     local old_action = root.weapon.weapon_action_id
     local old_generation = root.actor_generation
     mock:replace_actor(9002)
-    invoke_tick(mock)
+    -- The 100 ms transition loop intentionally uses the already observed
+    -- actor. Actor replacement is discovered by the independent watchdog, so
+    -- invoke that registered service explicitly instead of whichever timer
+    -- currently has the shortest delay.
+    invoke_registered_action(root, mock, root.observation_key)
     assert_true(root.actor_generation > old_generation, "actor generation unchanged")
     assert_equal(root.weapon.state, WeaponState.STATES.DORMANT, "replacement stale state")
     assert_equal(mock.weapon_change_requests, 0, "replacement stale change")
@@ -449,7 +459,7 @@ function tests.fast_travel_and_teardown_leave_no_pending_work()
     local root, mock, logs = new_runtime(base_options({}))
     invoke_ticks(mock, 2)
     mock.world_ready = false
-    invoke_tick(mock)
+    invoke_registered_action(root, mock, root.observation_key)
     assert_equal(root.weapon.state, WeaponState.STATES.DORMANT, "world boundary state")
     local world_cancelled = false
     for _, line in ipairs(logs) do
@@ -507,11 +517,13 @@ end
 function tests.stale_weapon_token_performs_no_work()
     local root, mock = new_runtime(base_options({}))
     invoke_ticks(mock, 2)
-    local _, scheduled = mock:current_action()
-    assert_true(scheduled ~= nil, "scheduled callback")
+    local token = root:make_actor_token(root:next_action_id())
+    root.weapon_preparation:decorate_callback_token(token)
     root.weapon.weapon_action_id = root.weapon.weapon_action_id + 1
     local generation = mock.weapon_generation_requests
-    scheduled.callback()
+    local current = root.weapon_preparation:validate_callback_token(token)
+    assert_equal(current.code, "stale_weapon_action", "weapon action token")
+    root.weapon_preparation:callback_noop(current)
     assert_equal(mock.weapon_generation_requests, generation, "stale token work")
     assert_true(root.weapon.stale_callback_noops >= 1, "stale noop count")
     root:teardown("test")
@@ -522,16 +534,28 @@ function tests.stale_expected_component_and_weapon_tokens_perform_no_work()
         shooter_weapon = false,
     }))
     invoke_ticks(mock, 2)
-    local _, componentToken = mock:current_action()
+
+    -- The shared transition timer intentionally acquires its weapon-owner
+    -- token when it executes. Exercise the WeaponPreparation lease token
+    -- itself here; a queued service wake is not an old weapon token anymore.
+    local componentToken = root:make_actor_token(root:next_action_id())
+    root.weapon_preparation:decorate_callback_token(componentToken)
     local beforeChange = mock.weapon_change_requests
     root.weapon.expected_generator_address = "different-generator"
-    componentToken.callback()
+    local componentCurrent =
+        root.weapon_preparation:validate_callback_token(componentToken)
+    assert_equal(componentCurrent.code, "stale_generator_address", "generator token")
+    root.weapon_preparation:callback_noop(componentCurrent)
     assert_equal(mock.weapon_change_requests, beforeChange, "stale generator work")
 
-    local _, weaponToken = mock:current_action()
+    local weaponToken = root:make_actor_token(root:next_action_id())
+    root.weapon_preparation:decorate_callback_token(weaponToken)
     root.weapon.expected_weapon_address = "different-weapon"
     local beforeEquip = mock.weapon_equip_requests
-    weaponToken.callback()
+    local weaponCurrent =
+        root.weapon_preparation:validate_callback_token(weaponToken)
+    assert_equal(weaponCurrent.code, "stale_weapon_address", "weapon token")
+    root.weapon_preparation:callback_noop(weaponCurrent)
     assert_equal(mock.weapon_equip_requests, beforeEquip, "stale weapon work")
     assert_true(root.weapon.stale_callback_noops >= 2, "expected-address stale noops")
     root:teardown("test")

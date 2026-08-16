@@ -8,7 +8,10 @@ local LEVELS = {
     INFO = 20,
     WARN = 30,
     ERROR = 40,
+    OFF = 50,
 }
+
+local FILTERED_RESULT = Result.ok(false, "log_filtered", "structured_log")
 
 local function encode(value)
     local encoded = tostring(value)
@@ -39,12 +42,23 @@ function Logger:set_context_provider(provider)
     self.context_provider = provider
 end
 
-function Logger:emit(level, event, fields)
+function Logger:is_enabled(level)
+    if self.minimum_level == "OFF" then
+        return false
+    end
     local normalized_level = tostring(level or "INFO"):upper()
     local event_level = LEVELS[normalized_level] or LEVELS.INFO
     local minimum_level = LEVELS[self.minimum_level] or LEVELS.INFO
-    if event_level < minimum_level then
-        return Result.ok(false, "log_filtered", "structured_log")
+    return event_level >= minimum_level
+end
+
+function Logger:emit(level, event, fields)
+    if self.minimum_level == "OFF" then
+        return FILTERED_RESULT
+    end
+    local normalized_level = tostring(level or "INFO"):upper()
+    if not self:is_enabled(normalized_level) then
+        return FILTERED_RESULT
     end
 
     local merged = {}
@@ -105,6 +119,9 @@ function Logger:emit(level, event, fields)
 end
 
 function Logger:result(level, event, result, fields)
+    if not self:is_enabled(level) then
+        return FILTERED_RESULT
+    end
     local details = fields or {}
     details.result_code = result and result.code or "missing_result"
     details.result_ok = result and result.ok == true or false

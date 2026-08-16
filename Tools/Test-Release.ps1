@@ -56,18 +56,20 @@ $expectedPalSchemaFiles = @(
     'translations/ko/zoe_support_fire.json'
 )
 $expectedPakEntries = @(
-    'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillDescText_Common.uasset',
-    'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillDescText_Common.uexp',
+    'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
+    'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
     'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
     'Pal/Content/L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
+    'Pal/Content/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterFlightController.uasset',
+    'Pal/Content/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterFlightController.uexp',
     'Pal/Content/Pal/Blueprint/Character/NPC/Normal/BP_NPC_GrassBoss.uasset',
     'Pal/Content/Pal/Blueprint/Character/NPC/Normal/BP_NPC_GrassBoss.uexp',
     'Pal/Content/Pal/DataTable/Character/DT_PalHumanParameter.uasset',
     'Pal/Content/Pal/DataTable/Character/DT_PalHumanParameter.uexp',
     'Pal/Content/Pal/DataTable/Character/DT_PalHumanParameter_Common.uasset',
     'Pal/Content/Pal/DataTable/Character/DT_PalHumanParameter_Common.uexp',
-    'Pal/Content/Pal/DataTable/Text/DT_SkillDescText_Common.uasset',
-    'Pal/Content/Pal/DataTable/Text/DT_SkillDescText_Common.uexp',
+    'Pal/Content/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
+    'Pal/Content/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
     'Pal/Content/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
     'Pal/Content/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
     'Pal/Content/Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uasset',
@@ -333,6 +335,16 @@ if ($null -ne $partnerSkill) {
     if ($partnerRow.EffectTime -ne 0 -or $partnerRow.CoolDownTime -ne 0) {
         Add-Failure 'partner-skill duration and cooldown must both be zero'
     }
+    if ($partnerRow.ActiveCost -ne 0 -or $partnerRow.IdleCost -ne 0) {
+        Add-Failure 'partner-skill active and idle costs must both be zero'
+    }
+    if ($partnerRow.IsToggleKey -ne $true) {
+        Add-Failure 'partner skill must use the native toggle-key behavior'
+    }
+    if ($partnerRow.TriggerType -ne
+        'EPalPartnerSkillTriggerType::PlayerTrigger') {
+        Add-Failure 'partner skill must remain a native player-trigger skill'
+    }
 }
 
 $humanParameter = Read-Json `
@@ -342,7 +354,7 @@ if ($null -ne $humanParameter) {
     foreach ($tableName in @('DT_PalHumanParameter_Common', 'DT_PalHumanParameter')) {
         $row = $humanParameter.$tableName.GrassBoss
         if ($row.OverridePartnerSkillNameTextID -ne 'PARTNERSKILL_ZoeSupportFire' -or
-            $row.OverridePartnerSkillDescTextID -ne 'PARTNERSKILL_ZoeSupportFire') {
+            $row.OverridePartnerSkillDescTextID -ne 'PAL_FIRST_SPAWN_DESC_ZoeSupportFire') {
             Add-Failure "$tableName does not use ZoeSupportFire text IDs"
         }
     }
@@ -353,7 +365,7 @@ $partnerText = Read-Json `
     -Label 'partner_skill_text.json'
 if ($null -ne $partnerText -and
     $partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        'Helicopter Boarding Request') {
+        'Helicopter Ride') {
     Add-Failure 'raw English partner-skill name is stale'
 }
 $expectedKoreanName = -join @(
@@ -361,10 +373,7 @@ $expectedKoreanName = -join @(
     [char]0xAE30,
     ' ',
     [char]0xD0D1,
-    [char]0xC2B9,
-    ' ',
-    [char]0xC694,
-    [char]0xCCAD
+    [char]0xC2B9
 )
 if ($null -ne $partnerText -and
     $partnerText.DT_SkillNameText.PARTNERSKILL_ZoeSupportFire.TextData -ne
@@ -376,7 +385,7 @@ $globalText = Read-Json `
     -Label 'global translation'
 if ($null -ne $globalText -and
     $globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
-        'Helicopter Boarding Request') {
+        'Helicopter Ride') {
     Add-Failure 'global partner-skill name is stale'
 }
 $koreanText = Read-Json `
@@ -386,6 +395,40 @@ if ($null -ne $koreanText -and
     $koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
         $expectedKoreanName) {
     Add-Failure 'Korean translated partner-skill name is stale'
+}
+$expectedKoreanAim = -join @(
+    [char]0xAE30, [char]0xAD00, [char]0xCD1D, ' ', [char]0xC0AC, [char]0xACA9
+)
+$expectedKoreanDesc = -join @(
+    [char]0xBB34, [char]0xC7A5, ' ', [char]0xD5EC, [char]0xB9AC,
+    [char]0xCF65, [char]0xD130, [char]0xB97C, ' ', [char]0xC18C,
+    [char]0xD658, [char]0xD558, [char]0xC5EC, ' ', [char]0xD0D1,
+    [char]0xC2B9, [char]0xD55C, [char]0xB2E4, '.'
+)
+if ($null -ne $partnerText -and
+    ($partnerText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun.TextData -ne
+        'Machine Gun Fire' -or
+     $partnerText.DT_SkillNameText.ACTION_SKILL_ZoeHelicopterMachineGun.TextData -ne
+        $expectedKoreanAim -or
+     $partnerText.DT_PalFirstActivatedInfoText_Common.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
+        'Summons and boards an armed helicopter.' -or
+     $partnerText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
+        $expectedKoreanDesc)) {
+    Add-Failure 'raw helicopter detail text is stale'
+}
+if ($null -ne $globalText -and
+    ($globalText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
+        'Machine Gun Fire' -or
+     $globalText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire -ne
+        'Summons and boards an armed helicopter.')) {
+    Add-Failure 'global helicopter detail text is stale'
+}
+if ($null -ne $koreanText -and
+    ($koreanText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
+        $expectedKoreanAim -or
+     $koreanText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire -ne
+        $expectedKoreanDesc)) {
+    Add-Failure 'Korean helicopter detail text is stale'
 }
 
 $modsRoot = Split-Path -Parent (Split-Path -Parent $sourceRoot)

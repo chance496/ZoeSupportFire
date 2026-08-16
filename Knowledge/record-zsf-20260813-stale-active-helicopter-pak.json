@@ -1,0 +1,17 @@
+{
+  "id": "zsf-20260813-stale-active-helicopter-pak",
+  "recorded_at": "2026-08-13T06:00:00+09:00",
+  "area": "helicopter_deployment",
+  "state": "removed_from_active_do_not_retry",
+  "summary": "A stale independent-input helicopter PAK was mounted beside the native Pal-ride build under the same package and asset names, making class resolution nondeterministic.",
+  "evidence": {
+    "stale_active_path": "E:/SteamLibrary/steamapps/common/Palworld/Pal/Content/Paks/~WorkshopMods/ZoeSupportFire_Native_P.pak",
+    "stale_sha256": "FE4FB7EFC7BA599A318A494E8686ADDF9B89976B79F88B295D3534032BB40AB8",
+    "stale_bytes": 188890,
+    "canonical_active_path": "E:/SteamLibrary/steamapps/common/Palworld/Pal/Content/Paks/~WorkshopMods/ZoeSupportFire/ZoeSupportFire_Native_P.pak",
+    "canonical_sha256_before_rebuild": "1CB4154C56E933CAEFA2B74090974A10B3260B9E188B0316D52AE71A6F931783",
+    "first_runtime_failure": "controller_spawn_failed",
+    "subsequent_runtime_failure": "helicopter_blueprint_unavailable"
+  },
+  "decision": "Keep exactly one active ZoeSupportFire_Native_P.pak. Never deploy the independent Character EnableInput controller again. Preserve this binary only outside every mounted Paks directory."
+}

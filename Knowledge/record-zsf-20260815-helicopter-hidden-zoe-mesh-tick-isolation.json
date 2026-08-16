@@ -1,0 +1,53 @@
+{
+  "id": "zsf-20260815-helicopter-hidden-zoe-mesh-tick-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "fail",
+  "state": "do_not_retry",
+  "confidence": "medium",
+  "observed_at": "2026-08-15T23:33:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Suspend only the invisible Zoe character mesh while native Ride is mounted",
+  "symptom": "The player still perceives a mounted-only hitch after callback, animation, helicopter visual Actor Tick, helicopter visual SkeletalMesh Tick, PartnerSkill component Tick, service cadence, and mounted voice polling isolation.",
+  "attempt": "Restore the original voice polling behavior and keep the 100 ms helicopter service. After native Ride is confirmed, snapshot Zoe GetMesh component Tick and disable only that invisible character mesh. Restore its exact prior Tick state immediately before the stock GetOffFromPal call and on every containment, finish, and clear path.",
+  "result": "Lua syntax, runtime transaction, voice, helicopter service, all 38 mock tests, source packaging, exact deployment, installed release validation, and three-file source/stage/installed hash comparison passed. The player then reported that the mounted hitch was unchanged. The bounded hidden-mesh suspension is retained only as a low-risk load reduction, not as evidence that the hitch was solved.",
+  "mechanism": "SetActorHiddenInGame and SetVisibleCharacterMesh remove rendering but do not stop the hidden GrassBoss SkeletalMeshComponent from evaluating pose and animation. Earlier skeletal isolation targeted only the visible helicopter mesh, not Zoe's own hidden character mesh. This candidate isolates that distinct native Ride passenger boundary while preserving the helicopter visual, rider, camera, movement, marker, and combat ownership.",
+  "lesson": "Treat the visible helicopter skeletal mesh and the hidden Zoe character skeletal mesh as separate evaluation boundaries, but neither boundary was sufficient to remove the perceived hitch. A hidden Pal can still retain avoidable animation work, so a strictly bounded lease may remain as an optimization when no functional regression is observed.",
+  "retry_condition": "Do not retry this boundary as a primary hitch fix. Retain it only while UI, camera, movement, F dismount, combat, and repeated summon/dismount remain normal; remove it immediately if any Ride marker, camera, or post-dismount animation regression appears.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "hidden-character", "skeletal-mesh", "component-tick", "native-ride", "a-b-isolation", "rejected-cause", "retained-optimization", "0.5.0"],
+  "assets": [
+    "/Game/Pal/Blueprint/Character/Enemy/Boss/GrassBoss/BP_NPC_GrassBoss",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy"
+  ],
+  "files": [
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/zsf/runtime.lua",
+    "Scripts/zsf/voice/director.lua",
+    "Scripts/tests/p2_runtime_transaction_test.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/HiddenZoeMeshTickIsolationRelease-20260815-232610/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "player perceived no improvement from mounted voice polling isolation",
+    "voice polling isolation reverted exactly",
+    "hidden Zoe GetMesh component Tick isolated after confirmed native Ride",
+    "hidden Zoe mesh Tick restored before GetOffFromPal",
+    "all 38 Lua mock tests passed",
+    "service.lua sha256 C95C28D749FEE062CCE8D52C30C0A9883B7FFCBC20B2C64AA8FA5EC25F5C060F",
+    "runtime.lua sha256 05540579EC99D4763F6B7C66C783E8A0C44A2605A4572C311B32DDF4067CDE0E",
+    "voice director sha256 401725E0639AF70DFE3F070B23BBDEBA3518C88FECE54376AA99A05C0D81E504",
+    "release zip sha256 C3FCA107173A9C8E1B9475BA95CEB7F42034F3E2FDC8246FE14F0BC7D6E0CED3",
+    "source stage and installed hashes match",
+    "player perceived no improvement",
+    "bounded hidden mesh lease retained only as load reduction",
+    "game and UE4SS activation entries each exactly one",
+    "zero Palworld processes after deployment"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": ["zsf-20260815-helicopter-mounted-voice-polling-isolation"]
+}

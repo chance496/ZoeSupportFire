@@ -788,15 +788,19 @@ function tests.observer_runtime_reset_keeps_presence_epoch_monotonic()
     root:teardown("test")
 end
 
-function tests.observer_stale_target_token_is_noop()
+function tests.observer_stale_actor_token_is_noop()
     local root, mock = new_runtime()
     deploy_and_select(root, mock)
     local handle, action = mock:current_action()
     local scans = root.observer.scan_count
-    root.combat.target_epoch = root.combat.target_epoch + 1
+    -- The watchdog owns an actor-generation token, deliberately not a target
+    -- token: it must survive ordinary target changes so it can observe the
+    -- next target. Replacing the actor generation is what makes this callback
+    -- stale under the current runtime contract.
+    root.actor_generation = root.actor_generation + 1
     mock.delayed[handle] = nil
     action.callback()
-    assert_equal(root.observer.scan_count, scans, "stale target callback worked")
+    assert_equal(root.observer.scan_count, scans, "stale actor callback worked")
     assert_equal(root.combat.observer_scan_count, scans, "combat stale callback worked")
     root:teardown("test")
 end

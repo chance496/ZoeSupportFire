@@ -1,0 +1,44 @@
+{
+  "snapshot_id": "zsf-session-20260815-helicopter-animation-loop",
+  "captured_date": "2026-08-15",
+  "timezone": "Asia/Seoul",
+  "relationship": {
+    "reason_for_new_snapshot": "Preserve the completed live animation-loop A/B before a later Palworld launch replaces the mutable UE4SS.log"
+  },
+  "current_runtime_log": {
+    "path": "E:/SteamLibrary/steamapps/common/Palworld/Mods/NativeMods/UE4SS/UE4SS.log",
+    "sha256": "76DD7C1D506D8AFE101B73C78E36E06A0D2A3032B13BCDE8013B412EA47649DB",
+    "bytes": 149421,
+    "last_write_local": "2026-08-15T21:29:22.6674033+09:00",
+    "runtime_session_id": "1786796931-528094",
+    "palworld_process_id": 65720,
+    "palworld_process_running_at_capture": false
+  },
+  "runtime_observations": {
+    "mod_load": {
+      "lua_started": true,
+      "palschema_loaded": true,
+      "blueprint_mod_loaded": true,
+      "runtime_hooks_installed": 3,
+      "runtime_hooks_expected": 3
+    },
+    "helicopter": {
+      "visual_proxy_present_while_mounted": true,
+      "visual_proxy_actor_tick_enabled": true,
+      "mounted_confirmed_by_game_window_capture": true,
+      "dismounted_confirmed_by_game_window_capture": true,
+      "player_reported_hitch_with_animation_frozen": true
+    },
+    "frame_pacing": {
+      "stationary_mounted_period_seconds": 1.116,
+      "stationary_mounted_autocorrelation_first": 0.344,
+      "stationary_mounted_autocorrelation_second": 0.253,
+      "dismounted_same_period_autocorrelation": 0.076,
+      "classification": "ANIMATION_LOOP_REJECTED_MOUNTED_ONLY_PERIODIC_WORK_REMAINS"
+    }
+  },
+  "interpretation_limits": [
+    "process CPU autocorrelation is indirect frame-pacing evidence because administrator-level WPR and PresentMon capture was unavailable",
+    "the next Actor Tick candidate still requires player-visible A/B confirmation"
+  ]
+}

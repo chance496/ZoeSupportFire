@@ -9,9 +9,9 @@ SOURCE_ITEM = "MissileLauncher_NPC"
 ZOE_ITEM = "ZoeMultiGuidedMissileLauncher_NPC"
 ZOE_PACKAGE = (
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
-    "Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC"
+    "Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
 )
-ZOE_CLASS = "BP_ZoeMultiGuidedMissileLauncher_NPC_C"
+ZOE_CLASS = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
 
 
 def load(path: Path) -> dict[str, object]:

@@ -1,0 +1,68 @@
+{
+  "id": "zsf-20260816-helicopter-ai-action-tick-isolation",
+  "kind": "attempt",
+  "area": "helicopter.frame-pacing",
+  "outcome": "unknown",
+  "state": "investigate",
+  "confidence": "medium",
+  "observed_at": "2026-08-16T00:14:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.5.0",
+  "title": "Exclude RAM capacity and isolate mounted PalAIActionComponent Tick",
+  "symptom": "The helicopter still hitches at roughly one-second intervals while mounted. The same symptom occurs on a separate PC with 32 GB of memory, and the guarded hidden-Zoe-mesh plus PartnerSkill Tick reductions did not remove it.",
+  "attempt": "Retain the two low-risk mounted-only component leases, make voice strictly event-only for region discovery and helicopter boarding, and isolate the exact mounted Zoe controller's PalAIActionComponent Tick. Disable only an enabled component after confirmed MOUNTED, bind the lease to runtime generation, actor generation, Zoe, controller, and component identity, and restore before toggle-off, GetOffFromPal, containment, finish, or clear. Do not call SetActiveAI and do not disable the controller.",
+  "result": "The cross-machine report excludes RAM capacity and swapping as the primary mounted trigger, although low available memory can amplify the symptom on the local PC. Static stock asset inspection shows BP_MonsterAIControllerBase owns the AI action component and BP_AIAction_OtomoDefault performs repeated companion target and default-action work. Lua syntax, voice, runtime, helicopter unit tests, all 38 mock tests, source and installed release checks, deployment, and exact source-stage-installed hashes passed. Player live frame-pacing and input validation is pending.",
+  "mechanism": "Native Ride hides and repurposes Zoe but does not prove that the companion AI action tree stops. Suspending only PalAIActionComponent Tick separates default companion action evaluation while leaving the controller, native Ride, movement, visible helicopter, camera, 100 ms input/liveness service, and controller ReceiveTick active. Exact pre-GetOff restoration protects normal AI ownership after dismount.",
+  "lesson": "Treat memory pressure as an environment-specific amplifier, not the root mounted trigger. Prefer one exact identity-checked component boundary over global AI deactivation; SetActiveAI or controller Tick suppression would have a much wider movement, targeting, skill, replication, and teardown risk. Event-only voice is a user-selected feature reduction and not evidence that voice caused the hitch.",
+  "retry_condition": "In one live run, compare stationary mounted pacing for 20 to 30 seconds, fly and land, hold RMB, exercise LMB/E/C, dismount with F, immediately resummon, and complete a second mount/dismount. Keep the candidate only if inputs and teardown remain normal. If hitching is unchanged, restore only the AI action component lease while retaining the low-risk hidden mesh, guarded PartnerSkill, and event-only voice reductions.",
+  "tags": ["zoe", "helicopter", "frame-pacing", "pal-ai-action-component", "native-ai", "component-tick", "cross-machine", "32gb", "memory-excluded", "event-only-voice", "guarded-lease", "investigate", "0.5.0"],
+  "assets": [
+    "/Game/Pal/Blueprint/Controller/Monster/BP_MonsterAIControllerBase",
+    "/Game/Pal/Blueprint/AIAction/Otomo/BP_AIAction_OtomoDefault",
+    "/Game/Pal/Blueprint/Character/Enemy/Boss/GrassBoss/BP_NPC_GrassBoss",
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent"
+  ],
+  "files": [
+    "Scripts/main.lua",
+    "Scripts/zsf/helicopter/service.lua",
+    "Scripts/zsf/runtime.lua",
+    "Scripts/zsf/voice/director.lua",
+    "Scripts/tests/p2_runtime_transaction_test.lua",
+    "Scripts/tests/p2_voice_director_test.lua",
+    "Scripts/tests/p3_helicopter_service_test.lua",
+    "Build/RuntimeDiagnostics/StockMountedAIInspect-20260815/BP_MonsterAIControllerBase.json",
+    "Build/RuntimeDiagnostics/StockMountedAIInspect-20260815/BP_AIAction_OtomoDefault.json",
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Build/MountedAIActionIsolationRelease-20260816-001018/ZoeSupportFire-0.5.0-Workshop.zip"
+  ],
+  "log_events": [
+    "player reports same mounted hitch on separate 32 GB PC",
+    "memory capacity and swapping excluded as primary trigger",
+    "guarded PartnerSkill Tick reduction did not remove main hitch",
+    "voice restricted to region discovery and helicopter boarding exact events",
+    "general one-second voice observation is not rescheduled",
+    "five-second watchdog does not sample voice",
+    "stock controller CDO links AIActionComponent and ActionsComp to PalAIActionComponent",
+    "BP_AIAction_OtomoDefault contains companion target search and default action work",
+    "enabled AI action component Tick leased off only after confirmed MOUNTED",
+    "AI action component restored before toggle-off and GetOffFromPal",
+    "authored-disabled AI action component remains disabled after cleanup",
+    "SetActiveAI is forbidden and unused",
+    "all 38 Lua mock tests passed",
+    "service.lua sha256 FC1FB7EABC1B1E33D9ADCED88C6FF1B58441E83ADDA8FE61B8D44D45E8DC5D8A",
+    "runtime.lua sha256 D889E52F18E7DFF4F9D63D34B74DC61F57DCB397C0BA9A6AA1C0278C9F8470A5",
+    "voice director sha256 C5B9B694A8E22616E103C258707E6236F7BC921F292075609155FAE2F446B808",
+    "release zip sha256 3122523F6768AD0A09CCA5C2C8ED4E5B17D16D317CE461BC749377A7C527BDE9",
+    "source stage and installed script hashes match",
+    "stage and installed PAK and DLL hashes match",
+    "player live comparison pending"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "Knowledge/record-zsf-20260815-helicopter-safe-mounted-load-reduction.json",
+    "Knowledge/snapshots/2026-08-15-helicopter-mounted-cadence-and-memory-session.json"
+  ],
+  "supersedes": [
+    "zsf-20260815-helicopter-safe-mounted-load-reduction"
+  ]
+}

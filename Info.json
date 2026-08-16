@@ -1,29 +1,45 @@
 {
-  "ModName": "Zoe Tactical Support - P2 Native Rocket Salvo",
+  "ModName": "조이 강화 모드",
   "PackageName": "ZoeSupportFire",
   "Thumbnail": "thumbnail.png",
-  "Version": "0.2.33",
+  "Version": "0.5.2",
   "DebugMode": false,
   "MinRevision": 82182,
   "Author": "chance",
   "Dependencies": [
-    "UE4SSExperimentalPW"
+    "UE4SSExperimentalPW",
+    "PalSchema"
   ],
   "Tags": [
     "UE4SS",
+    "PalSchema",
     "Gameplay"
   ],
   "InstallRule": [
     {
       "Type": "Lua",
       "Targets": [
-        "./Scripts"
+        "./Scripts",
+        "./dlls",
+        "./enabled.txt"
+      ]
+    },
+    {
+      "Type": "LogicMods",
+      "Targets": [
+        "./LogicMods/"
       ]
     },
     {
       "Type": "Paks",
       "Targets": [
-        "./Paks"
+        "./Paks/"
+      ]
+    },
+    {
+      "Type": "PalSchema",
+      "Targets": [
+        "./PalSchema/"
       ]
     }
   ]
