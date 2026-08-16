@@ -1,0 +1,25 @@
+{
+  "thread_id": "01a00966-37eb-74b3-9fc0-a3e3c4a29bda",
+  "task_title": "상시 스캔 렉 원인 점검",
+  "world_name": "ZSF 상시 스캔 렉 테스트",
+  "world_id": "23F28B874FC25B71A0340A811A8B9D91",
+  "created_local_date": "2026-08-16",
+  "finalized_local_timestamp": "2026-08-16T17:10:04+09:00",
+  "created_with_profile": "A-control",
+  "save_files_directly_edited": false,
+  "normal_exit_autosave": true,
+  "validation": {
+    "world_ready": true,
+    "runtime_hooks_installed": 3,
+    "runtime_hooks_expected": 3,
+    "party_character_GrassBoss": "absent",
+    "party_character_probe_code": "party_character_not_found",
+    "game_running_after_validation": false
+  },
+  "baseline_sha256": {
+    "Level.sav": "8C08E85487CEDF154C9161FA7FFD02CD2F40443365BC1B3EF17D6664730CB0D3",
+    "LevelMeta.sav": "A8560BD921639CEABA06EC2EAAC1F079D70CD75EC0279A5A97E592C32B68084B",
+    "LocalData.sav": "97DA28C38C76207A0CCDD2869011835FF7215B3DDDA457AE40A87B3A0791C9FD",
+    "WorldOption.sav": "8B42DF5DDD97D63AA6ED8BFBA337F7744CFF1DBBAF92500A725D3B76219CAC67"
+  }
+}

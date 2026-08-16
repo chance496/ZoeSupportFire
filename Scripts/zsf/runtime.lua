@@ -5,6 +5,12 @@ local Runtime = {}
 Runtime.ROOT_NAME = "ZoeSupportFireRuntimeV1"
 Runtime.ABI_VERSION = 1
 Runtime.MAP_BRIDGE_NAME = "ZoeSupportFireMapLifecycleBridgeV1"
+-- Local performance A/B profiles share one runtime implementation. CONTROL is
+-- the production default; the bounded profile is selected only by a test main.
+Runtime.PARTY_WATCHDOG_PROFILES = {
+    CONTROL = "CONTROL",
+    IDLE_AFTER_INITIAL_RECOVERY = "IDLE_AFTER_INITIAL_RECOVERY",
+}
 
 local function registry_count(registry)
     if type(registry) == "table" and type(registry.count) == "function" then
@@ -32,6 +38,9 @@ local function new_root(generation, logger)
         observation_context = nil,
         party_recovery_attempts = 0,
         party_scan_count = 0,
+        party_watchdog_halt_count = 0,
+        party_watchdog_halted = false,
+        party_watchdog_profile = Runtime.PARTY_WATCHDOG_PROFILES.CONTROL,
         transition_tick_count = 0,
         voice_tick_count = 0,
         capabilities = {},
@@ -159,6 +168,19 @@ local function new_root(generation, logger)
 
     function root:configure_features(settings, preparation_policy)
         local options = settings or {}
+        local watchdog_profile = options.party_watchdog_profile
+            or Runtime.PARTY_WATCHDOG_PROFILES.CONTROL
+        if watchdog_profile ~= Runtime.PARTY_WATCHDOG_PROFILES.CONTROL
+            and watchdog_profile ~=
+                Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
+        then
+            return Result.err(
+                "invalid_party_watchdog_profile",
+                "unsupported party watchdog profile: "
+                    .. tostring(watchdog_profile),
+                "runtime_features"
+            )
+        end
         local helicopter_enabled = options.helicopter_enabled == true
         local voice_enabled = options.voice_enabled == true
         local voice_event_only = voice_enabled
@@ -220,11 +242,13 @@ local function new_root(generation, logger)
         end
         self.features.weapon_preparation_policy = preparation_enabled
             and preparation_policy or "DISABLED"
+        self.party_watchdog_profile = watchdog_profile
         return Result.ok({
             director_enabled = director_enabled,
             dodge_enabled = dodge_enabled == true,
             helicopter_enabled = helicopter_enabled,
             preparation_enabled = preparation_enabled,
+            party_watchdog_profile = watchdog_profile,
             voice_enabled = voice_enabled,
             voice_event_only = voice_event_only,
         }, "features_configured", "runtime_features")
@@ -799,7 +823,23 @@ local function new_root(generation, logger)
             "watchdog_idle",
             "watchdog_reschedule"
         )
-        if self.active == true then
+        local halt_after_initial_recovery = false
+        if self.party_watchdog_profile ==
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
+        then
+            halt_after_initial_recovery = context == nil
+                and self.party_recovery_attempts >= self.party_recovery_limit
+        end
+        if halt_after_initial_recovery then
+            if self.party_watchdog_halted ~= true then
+                self.party_watchdog_halt_count =
+                    self.party_watchdog_halt_count + 1
+            end
+            self.party_watchdog_halted = true
+        elseif self.active == true then
+            if self.party_watchdog_halted == true then
+                self.party_watchdog_halted = false
+            end
             watchdog_schedule = self:schedule_observation(next_delay)
         end
         return Result.combine("observer_tick", {
@@ -824,6 +864,9 @@ local function new_root(generation, logger)
                 "cannot schedule during an inactive or loading world",
                 "schedule_observation"
             )
+        end
+        if self.party_watchdog_halted == true then
+            self.party_watchdog_halted = false
         end
         local token = self:make_actor_token(self:next_action_id())
         return self.actions:schedule_unique(
@@ -884,6 +927,12 @@ local function new_root(generation, logger)
             reason or "world_clear"
         )
         self.observation_context = nil
+        if self.party_watchdog_profile ==
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
+        then
+            self.party_recovery_attempts = 0
+        end
+        self.party_watchdog_halted = false
         self:advance_actor_generation()
         self.observer.state = "WAITING_FOR_WORLD"
         self.zoe.state = "WAITING_FOR_WORLD"
@@ -1123,6 +1172,9 @@ local function new_root(generation, logger)
             combat_state = self.combat and self.combat.state or "UNAVAILABLE",
             party_recovery_attempts = self.party_recovery_attempts or 0,
             party_scan_count = self.party_scan_count or 0,
+            party_watchdog_halt_count = self.party_watchdog_halt_count or 0,
+            party_watchdog_halted = self.party_watchdog_halted == true,
+            party_watchdog_profile = self.party_watchdog_profile,
             asset_warmup_active = self.asset_warmup
                 and self.asset_warmup.active == true,
             asset_warmup_core_ready = self.asset_warmup

@@ -261,6 +261,108 @@ do
         "the resumed full party scan is counted once")
 end
 
+-- The scan-performance A/B profile changes only the no-Zoe recovery tail.
+-- Control preserves the current 500 ms reschedule behavior, while the bounded
+-- profile performs ten initial observations and then leaves the watchdog idle
+-- until an exact lifecycle wake schedules it again.
+do
+    local default_profile = assert((Runtime.acquire({}, logger)))
+    assert_true(default_profile:configure_features({
+        weapon_preparation_enabled = false,
+    }, "unused").ok, "default party watchdog profile configures")
+    assert_equal(default_profile.party_watchdog_profile,
+        Runtime.PARTY_WATCHDOG_PROFILES.CONTROL,
+        "production defaults to the control watchdog profile")
+
+    local invalid = assert((Runtime.acquire({}, logger)))
+    local invalid_result = invalid:configure_features({
+        party_watchdog_profile = "NOT_A_PROFILE",
+        weapon_preparation_enabled = false,
+    }, "unused")
+    assert_equal(invalid_result.ok, false,
+        "unknown party watchdog profiles fail closed")
+    assert_equal(invalid_result.code, "invalid_party_watchdog_profile",
+        "unknown profile reports the exact validation boundary")
+
+    local function make_no_zoe_root(profile)
+        local root = assert((Runtime.acquire({}, logger)))
+        assert_true(root:configure_features({
+            party_watchdog_profile = profile,
+            weapon_preparation_enabled = false,
+        }, "unused").ok, "party watchdog profile configures")
+
+        local scheduled = {}
+        local actions = {}
+        function actions:schedule_unique(key, delay_ms)
+            scheduled[#scheduled + 1] = {
+                key = key,
+                delay_ms = delay_ms,
+            }
+            return Result.ok(true, "scheduled", key)
+        end
+        local observer = {}
+        function observer:scan()
+            return Result.ok(nil, "zoe_absent", "test")
+        end
+        local combat = {}
+        function combat:observe()
+            return Result.ok(false, "combat_idle", "test")
+        end
+        root:bind({
+            actions = actions,
+            combat_observer = combat,
+            observer = observer,
+            party_recovery_interval_ms = 500,
+            party_recovery_limit = 10,
+            target_probe_interval_ms = 5000,
+        })
+        return root, scheduled
+    end
+
+    local control, control_scheduled = make_no_zoe_root(
+        Runtime.PARTY_WATCHDOG_PROFILES.CONTROL
+    )
+    for _ = 1, 10 do
+        assert_true(control:observe_tick({}).ok,
+            "control watchdog observation succeeds")
+    end
+    assert_equal(#control_scheduled, 10,
+        "control keeps scheduling after the initial recovery budget")
+    assert_equal(control_scheduled[10].delay_ms, 500,
+        "control preserves the current endless 500 ms cadence")
+    assert_equal(control.party_watchdog_halted, false,
+        "control watchdog never enters the A/B idle state")
+
+    local bounded, bounded_scheduled = make_no_zoe_root(
+        Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
+    )
+    for _ = 1, 10 do
+        assert_true(bounded:observe_tick({}).ok,
+            "bounded watchdog observation succeeds")
+    end
+    assert_equal(bounded.party_scan_count, 10,
+        "bounded profile performs the complete initial sample budget")
+    assert_equal(#bounded_scheduled, 9,
+        "bounded profile leaves no eleventh watchdog callback")
+    assert_equal(bounded.party_watchdog_halted, true,
+        "bounded profile publishes its idle state")
+    assert_equal(bounded.party_watchdog_halt_count, 1,
+        "bounded profile records one transition into idle")
+    local bounded_status = bounded:status()
+    assert_equal(bounded_status.party_watchdog_profile,
+        Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+        "status identifies the active A/B profile")
+    assert_equal(bounded_status.party_watchdog_halted, true,
+        "status exposes the A/B idle state")
+
+    assert_true(bounded:schedule_observation(0).ok,
+        "an exact lifecycle wake can restart the bounded watchdog")
+    assert_equal(bounded.party_watchdog_halted, false,
+        "an exact wake clears the bounded idle marker")
+    assert_equal(#bounded_scheduled, 10,
+        "the exact wake owns one new callback")
+end
+
 -- Helicopter approach may advance only an already-owned missile/rifle
 -- handoff. An idle director stays suspended so arrival cannot reserve a new
 -- missile, while the 100 ms transition owner can finish an in-flight action.

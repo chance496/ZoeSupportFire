@@ -1,0 +1,33 @@
+{
+  "thread_id": "01a00966-37eb-74b3-9fc0-a3e3c4a29bda",
+  "test_id": "WarmupOwnershipAB",
+  "verified_at": "2026-08-16T17:57:35.6486577+09:00",
+  "world_name": "ZSF 상시 스캔 렉 테스트",
+  "world_id": "23F28B874FC25B71A0340A811A8B9D91",
+  "runtime_log_evidence": {
+    "loaded_at": "2026-08-16T17:55:58.5037738+09:00",
+    "autosave_disabled_at": "2026-08-16T17:57:20.7946407+09:00",
+    "marker": "AUTOSAVE_DISABLED save=23F28B874FC25B71A0340A811A8B9D91"
+  },
+  "exit": {
+    "strategy": "immediate_force_close_without_title_return",
+    "process_id": 12392,
+    "success": true
+  },
+  "save_files_directly_edited": false,
+  "save_slot_copied": false,
+  "save_hashes_unchanged": true,
+  "changed_files": [],
+  "before_sha256": {
+    "Level.sav": "48915C06E92181B39DC3F36638DD7ACEA287ADF6378E9A928229173A6822C83C",
+    "LevelMeta.sav": "9610FD2A4712931147A6ECC9BC1700FC217B89690154B8EC0B377A02AB02E3E4",
+    "LocalData.sav": "C559E857D983F6D5EE597AFA694CE935E038ADD41DE84EF1325DF60D772DFD90",
+    "WorldOption.sav": "8B42DF5DDD97D63AA6ED8BFBA337F7744CFF1DBBAF92500A725D3B76219CAC67"
+  },
+  "after_sha256": {
+    "Level.sav": "48915C06E92181B39DC3F36638DD7ACEA287ADF6378E9A928229173A6822C83C",
+    "LevelMeta.sav": "9610FD2A4712931147A6ECC9BC1700FC217B89690154B8EC0B377A02AB02E3E4",
+    "LocalData.sav": "C559E857D983F6D5EE597AFA694CE935E038ADD41DE84EF1325DF60D772DFD90",
+    "WorldOption.sav": "8B42DF5DDD97D63AA6ED8BFBA337F7744CFF1DBBAF92500A725D3B76219CAC67"
+  }
+}

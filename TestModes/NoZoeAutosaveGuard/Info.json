@@ -1,0 +1,23 @@
+{
+  "ModName": "ZSF No-Zoe Test Save Guard",
+  "PackageName": "ZSFNoZoeAutosaveGuard",
+  "Version": "0.1.0",
+  "DebugMode": false,
+  "MinRevision": 82182,
+  "Author": "chance",
+  "Dependencies": [
+    "UE4SSExperimentalPW"
+  ],
+  "Tags": [
+    "UE4SS",
+    "Testing"
+  ],
+  "InstallRule": [
+    {
+      "Type": "Lua",
+      "Targets": [
+        "./Scripts"
+      ]
+    }
+  ]
+}

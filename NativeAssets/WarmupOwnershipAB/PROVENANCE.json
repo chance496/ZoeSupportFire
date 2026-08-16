@@ -1,0 +1,23 @@
+{
+  "thread_id": "01a00966-37eb-74b3-9fc0-a3e3c4a29bda",
+  "test_id": "WarmupOwnershipAB",
+  "created_local_date": "2026-08-16",
+  "source_blueprint": "/Game/Mods/ZoeSupportFire/ModActor",
+  "source_editor_asset_sha256_before": "9D91AC9A189238ABAE1EAF1852732EC45E296496F5EEF793E1748F53FE0B7C4B",
+  "source_editor_asset_sha256_after_restore": "9D91AC9A189238ABAE1EAF1852732EC45E296496F5EEF793E1748F53FE0B7C4B",
+  "operation": "unreal_mcp remove_scs_component ZSFAssetWarmup; compile and save",
+  "lua_owned_cooked_sha256": {
+    "uasset": "369CBC06A5265A180A797F7BFC129B057BE9DD83ED52D81DB2BD670979E0A1B5",
+    "uexp": "F2ED498E0CAAC3C8126412DAD7D55410142D5D4724AF7011E7DC1C85B8954E2E"
+  },
+  "lua_owned_static_evidence": {
+    "scs_component_count": 1,
+    "warmup_component_export_count": 0,
+    "child_actor_class_property_count": 0,
+    "warmup_dependency_import_count": 0
+  },
+  "source_restored": true,
+  "saved_cooked_baseline_restored": true,
+  "active_game_install_modified": false,
+  "cook_note": "The target ModActor package was emitted and parsed successfully. The commandlet returned 1 because two unrelated raw helicopter assets in the kit are unversioned editor inputs; neither is a WarmupOwnershipAB input."
+}

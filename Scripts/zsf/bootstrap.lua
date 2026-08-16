@@ -209,6 +209,7 @@ function Bootstrap.start(options)
         weapon_fire_enabled = root.features.weapon_fire_enabled,
         weapon_preparation_enabled =
             root.features.weapon_preparation_enabled,
+        party_watchdog_profile = root.party_watchdog_profile,
         weapon_preparation_policy =
             root.features.weapon_preparation_policy,
     })
