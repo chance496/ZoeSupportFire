@@ -89,6 +89,40 @@ function Get-PakListText {
     return $output -join "`n"
 }
 
+function Get-PakEntries {
+    param([string]$ListText)
+    return @(
+        [regex]::Matches(
+            $ListText,
+            '(?m)^LogPakFile: Display: "(?<path>[^"]+)" offset:'
+        ) | ForEach-Object { $_.Groups['path'].Value }
+    )
+}
+
+function Assert-ExactPakEntries {
+    param(
+        [string]$Label,
+        [string[]]$Expected,
+        [string[]]$Actual
+    )
+    $duplicates = @(
+        $Actual | Group-Object | Where-Object { $_.Count -ne 1 }
+    )
+    foreach ($duplicate in $duplicates) {
+        Add-Failure "$Label duplicate_entry path=$($duplicate.Name) count=$($duplicate.Count)"
+    }
+    $difference = @(
+        Compare-Object `
+            -ReferenceObject @($Expected | Sort-Object -Unique) `
+            -DifferenceObject @($Actual | Sort-Object -Unique)
+    )
+    foreach ($entry in $difference) {
+        $kind = $entry.SideIndicator -eq '=>' `
+            ? 'unexpected_entry' : 'missing_allowlisted_entry'
+        Add-Failure "$Label $kind path=$($entry.InputObject)"
+    }
+}
+
 foreach ($required in @(
     $UnrealPak,
     $sourceLogicPak,
@@ -157,6 +191,69 @@ $voiceLineIds = @(
     'capture_success_01', 'capture_success_02', 'capture_success_03',
     'capture_fail_01', 'capture_fail_02', 'capture_fail_03'
 )
+$expectedLogicEntries = [System.Collections.Generic.List[string]]::new()
+foreach ($entry in @(
+    'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uasset',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uexp',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.uasset',
+    'Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.uexp',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uasset',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.ubulk',
+    'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp',
+    'Mods/ZoeSupportFire/ModActor.uasset',
+    'Mods/ZoeSupportFire/ModActor.uexp',
+    'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
+    'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uexp',
+    'Mods/ZoeSupportFire/Voice/SA_ZoeVoice.uasset',
+    'Mods/ZoeSupportFire/Voice/SA_ZoeVoice.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/BP_ZoeWazaExplosion.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/BP_ZoeWazaExplosion.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Materials/MI_ZoeMultiGuidedMissileLauncher.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Materials/MI_ZoeMultiGuidedMissileLauncher.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Textures/T_ZoeMultiGuidedMissileLauncher_B.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Textures/T_ZoeMultiGuidedMissileLauncher_B.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade_NPC.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade_NPC.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenadeWeapon_NPC.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenadeWeapon_NPC.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Materials/MI_ZoePinkFragGrenade.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Materials/MI_ZoePinkFragGrenade.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Meshes/SM_ZoePinkFragGrenade.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Meshes/SM_ZoePinkFragGrenade.ubulk',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Meshes/SM_ZoePinkFragGrenade.uexp',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.ubulk',
+    'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.uexp',
+    'Pal/Blueprint/Character/NPC/BP_NPCWeaponGenerator_GrassBoss.uasset',
+    'Pal/Blueprint/Character/NPC/BP_NPCWeaponGenerator_GrassBoss.uexp',
+    'Pal/DataTable/Item/DT_ItemDataTable.uasset',
+    'Pal/DataTable/Item/DT_ItemDataTable.uexp',
+    'Pal/DataTable/Item/DT_ItemDataTable_Common.uasset',
+    'Pal/DataTable/Item/DT_ItemDataTable_Common.uexp',
+    'PalEditor/DataTable/DT_ItemActorClassDataTable.uasset',
+    'PalEditor/DataTable/DT_ItemActorClassDataTable.uexp'
+)) {
+    $expectedLogicEntries.Add($entry)
+}
+foreach ($lineId in $voiceLineIds) {
+    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
+        $expectedLogicEntries.Add(
+            "Mods/ZoeSupportFire/Voice/Lines/SW_Zoe_$lineId.$extension"
+        )
+    }
+}
+Assert-ExactPakEntries `
+    -Label 'logic_pak_allowlist' `
+    -Expected @($expectedLogicEntries) `
+    -Actual @(Get-PakEntries $logicList)
 $warmupBytes = [System.IO.File]::ReadAllBytes($assetWarmupSourcePath)
 $warmupAscii = [System.Text.Encoding]::ASCII.GetString($warmupBytes)
 $warmupVoiceIds = @(
@@ -256,6 +353,26 @@ foreach ($requiredEntry in @(
         Add-Failure "native_required_entry_missing entry=$requiredEntry"
     }
 }
+$expectedNativeEntries = @(
+    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
+    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
+    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
+    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
+    'Pal/DataTable/Character/DT_PalHumanParameter.uasset',
+    'Pal/DataTable/Character/DT_PalHumanParameter.uexp',
+    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uasset',
+    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uexp',
+    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
+    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
+    'Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
+    'Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
+    'Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uasset',
+    'Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uexp'
+)
+Assert-ExactPakEntries `
+    -Label 'native_pak_allowlist' `
+    -Expected $expectedNativeEntries `
+    -Actual @(Get-PakEntries $nativeList)
 foreach ($forbidden in @(
     'BP_NPC_GrassBoss',
     'RideMarker',

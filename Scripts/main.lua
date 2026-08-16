@@ -1,6 +1,6 @@
-local Bootstrap = require("zsf.bootstrap")
+local DeferredBootstrap = require("zsf.deferred_bootstrap")
 
-Bootstrap.start({
+DeferredBootstrap.start({
     asset_warmup_enabled = true,
     diagnostics_enabled = false,
     -- The native bridge is pinned to the current shipping binary. Keep the

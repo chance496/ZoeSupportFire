@@ -141,9 +141,23 @@ foreach ($requiredExport in @('start_mod', 'uninstall_mod')) {
         throw "Native dodge bridge export is missing: $requiredExport"
     }
 }
-if ($dllAscii.IndexOf('zoe-native-dodge.log', [System.StringComparison]::Ordinal) -ge 0 -or
-    $dllUnicode.IndexOf('zoe-native-dodge.log', [System.StringComparison]::Ordinal) -ge 0) {
-    throw 'Release native bridge still contains the diagnostic log path'
+foreach ($forbiddenNativeMarker in @(
+    'zoe-native-dodge.log',
+    'ZSF_NativeDamagePopupEvent',
+    'ZSF_NativePerformanceOnUpdateWorkV1',
+    'ZSF_PERF_SNAPSHOT_V1',
+    'zsf_perf_snapshot'
+)) {
+    if ($dllAscii.IndexOf(
+            $forbiddenNativeMarker,
+            [System.StringComparison]::Ordinal
+        ) -ge 0 -or
+        $dllUnicode.IndexOf(
+            $forbiddenNativeMarker,
+            [System.StringComparison]::Ordinal
+        ) -ge 0) {
+        throw "Release native bridge contains test/diagnostic marker: $forbiddenNativeMarker"
+    }
 }
 $sourceDllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceDll).Hash
 $stageDlls = Join-Path $stageRoot 'dlls'
@@ -245,6 +259,52 @@ foreach ($file in $palSchemaFiles) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force |
         Out-Null
     Copy-Item -LiteralPath $file.FullName -Destination $destination
+}
+
+# The stage is an exact allowlist, not a broad directory copy. This catches
+# forgotten tests, diagnostic DLLs, obsolete Lua modules and duplicate payload
+# files even when each individual required-file check below still succeeds.
+$expectedStageFiles = [System.Collections.Generic.List[string]]::new()
+foreach ($path in @(
+    '.workshop.json',
+    'enabled.txt',
+    'Info.json',
+    'thumbnail.png',
+    'dlls/main.dll',
+    'LogicMods/ZoeSupportFire.pak',
+    'Paks/ZoeSupportFire_Native_P.pak'
+)) {
+    $expectedStageFiles.Add($path)
+}
+foreach ($relativePath in @($seen)) {
+    $expectedStageFiles.Add(
+        ('Scripts/' + $relativePath.Replace('\', '/'))
+    )
+}
+foreach ($file in $palSchemaFiles) {
+    $relativePath = $file.FullName.Substring(
+        $sourcePalSchema.Length + 1
+    ).Replace('\', '/')
+    $expectedStageFiles.Add('PalSchema/' + $relativePath)
+}
+$actualStageFiles = @(
+    Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
+        ForEach-Object {
+            $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+        }
+)
+$stageDifference = @(
+    Compare-Object `
+        -ReferenceObject @($expectedStageFiles | Sort-Object -Unique) `
+        -DifferenceObject @($actualStageFiles | Sort-Object -Unique)
+)
+if ($stageDifference.Count -ne 0) {
+    $details = @(
+        $stageDifference | ForEach-Object {
+            "$($_.SideIndicator)$($_.InputObject)"
+        }
+    )
+    throw "Release payload differs from exact allowlist: $($details -join ', ')"
 }
 
 $requiredFiles = @(
