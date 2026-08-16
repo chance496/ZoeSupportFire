@@ -23,8 +23,16 @@ $weaponDirectorPath = Join-Path $projectRoot `
     'Scripts\zsf\combat\weapon_director.lua'
 $voiceCatalogPath = Join-Path $projectRoot 'Scripts\zsf\voice\catalog.lua'
 $voiceDirectorPath = Join-Path $projectRoot 'Scripts\zsf\voice\director.lua'
-$assetWarmupSourcePath =
-    'C:\Users\wjdck\Downloads\PalworldModdingKit\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
+$assetWarmupSourcePath = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\Staggered\EditorSource\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
+$assetWarmupCookedUasset = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
+$assetWarmupCookedUexp = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uexp'
+$voiceWarmupProvenancePath = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\PROVENANCE.json'
+$voiceWarmupIntrospectionPath = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\INTROSPECTION.json'
 $luaSource = Join-Path $projectRoot 'Scripts\zsf\helicopter\service.lua'
 $asyncRegistryPath = Join-Path $projectRoot 'Scripts\zsf\async_registry.lua'
 $apiPath = Join-Path $projectRoot 'Scripts\zsf\api.lua'
@@ -92,6 +100,10 @@ foreach ($required in @(
     $voiceCatalogPath,
     $voiceDirectorPath,
     $assetWarmupSourcePath,
+    $assetWarmupCookedUasset,
+    $assetWarmupCookedUexp,
+    $voiceWarmupProvenancePath,
+    $voiceWarmupIntrospectionPath,
     $luaSource,
     $asyncRegistryPath,
     $apiPath,
@@ -161,6 +173,30 @@ foreach ($lineId in $voiceLineIds) {
     if ($warmupVoiceIds -notcontains $warmupId) {
         Add-Failure "asset_warmup_voice_reference_missing id=$warmupId"
     }
+}
+$voiceWarmupProvenance = Get-Content -LiteralPath $voiceWarmupProvenancePath `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$voiceWarmupIntrospection = Get-Content `
+    -LiteralPath $voiceWarmupIntrospectionPath -Raw -Encoding UTF8 |
+    ConvertFrom-Json
+$staggeredVariant =
+    $voiceWarmupProvenance.variants.'V-B-priority-2-per-100ms'
+$warmupSourceHash = (Get-FileHash -LiteralPath $assetWarmupSourcePath `
+    -Algorithm SHA256).Hash
+$warmupCookedUassetHash = (Get-FileHash -LiteralPath $assetWarmupCookedUasset `
+    -Algorithm SHA256).Hash
+$warmupCookedUexpHash = (Get-FileHash -LiteralPath $assetWarmupCookedUexp `
+    -Algorithm SHA256).Hash
+if ($warmupSourceHash -ne $staggeredVariant.editor_source_sha256 `
+    -or $warmupCookedUassetHash -ne $staggeredVariant.cooked_sha256.uasset `
+    -or $warmupCookedUexpHash -ne $staggeredVariant.cooked_sha256.uexp) {
+    Add-Failure 'asset_warmup_not_pinned_staggered_vb'
+}
+if ($voiceWarmupIntrospection.catalog.total_assets -ne 55 `
+    -or $voiceWarmupIntrospection.staggered.delay_nodes -ne 23 `
+    -or $voiceWarmupIntrospection.staggered.tick_nodes -ne 0 `
+    -or @($voiceWarmupIntrospection.staggered.batch_sizes).Count -ne 23) {
+    Add-Failure 'asset_warmup_staggered_contract_mismatch'
 }
 foreach ($lineId in $voiceLineIds) {
     foreach ($extension in @('uasset', 'uexp', 'ubulk')) {

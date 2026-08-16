@@ -1,0 +1,48 @@
+{
+  "thread_id": "01a00966-37eb-74b3-9fc0-a3e3c4a29bda",
+  "test_id": "VoiceWarmupAB",
+  "created_local_date": "2026-08-16",
+  "local_only": true,
+  "base_profile": "Build/WarmupOwnershipAB-01a00966/W-B-lua-single-owner",
+  "source_blueprint": "/Game/Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup",
+  "engine": "Unreal Engine 5.1.1",
+  "authoring_tool": "unreal_mcp",
+  "variants": {
+    "V-A-current-55": {
+      "editor_source_sha256": "F82587B971CBE8486A6F1FAB7CC6DEAA3BF80000A0B733FA1B6788DEA95FE340",
+      "cooked_sha256": {
+        "uasset": "FF0BD998E91676EFF096378EC5440F096388D562078B90DA137B2DC34EB6AFDE",
+        "uexp": "F0DFAC096D4104ACCDF3188921D8E79B92B1FFFC118DA089720AEFB9FA5FC6BA"
+      }
+    },
+    "V-B-priority-2-per-100ms": {
+      "editor_source_sha256": "958C2C4673AD35C6A53917D39BB6391571BD9BD5F9F0E5C7C29F1F2DA098F146",
+      "cooked_sha256": {
+        "uasset": "F9C12A3AE7AA5804ED794F9AEF0298478C2D6A53AB1CCC22D120A61ADEA9AE51",
+        "uexp": "061A65D4AC30950F11DCF790B09396CC6F111C47F66107E6BD63062AA0BD88D5"
+      }
+    }
+  },
+  "cook": {
+    "target_emitted_at_local": "2026-08-16T18:49:14+09:00",
+    "target_package_freshly_emitted": true,
+    "target_uasset_parsed_with_uassetapi": true,
+    "target_folder_name": "/Game/Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup",
+    "commandlet_exit_code": 1,
+    "target_package_errors": 0,
+    "unrelated_existing_errors": [
+      "Content/Pal/Model/Other/AttackHelicopter/AS_AttackHelicopter.uasset is an unversioned editor input",
+      "Content/Pal/Model/Other/AttackHelicopter/SK_AttackHelicopter.uasset is an unversioned editor input"
+    ]
+  },
+  "restoration": {
+    "source_editor_asset_sha256_after_restore": "F82587B971CBE8486A6F1FAB7CC6DEAA3BF80000A0B733FA1B6788DEA95FE340",
+    "saved_cooked_uasset_sha256_after_restore": "FF0BD998E91676EFF096378EC5440F096388D562078B90DA137B2DC34EB6AFDE",
+    "saved_cooked_uexp_sha256_after_restore": "F0DFAC096D4104ACCDF3188921D8E79B92B1FFFC118DA089720AEFB9FA5FC6BA",
+    "project_files_compared": 79,
+    "project_file_differences": 0
+  },
+  "active_game_install_modified": false,
+  "save_files_modified": false,
+  "production_candidate": "NativeAssets/VoiceWarmupAB/Staggered/Pal/Content/Mods/ZoeSupportFire/System"
+}

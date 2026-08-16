@@ -27,8 +27,8 @@ if ([string]::IsNullOrWhiteSpace($CookedVoiceDirectory)) {
         'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\Voice'
 }
 if ([string]::IsNullOrWhiteSpace($CookedSystemDirectory)) {
-    $CookedSystemDirectory =
-        'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\System'
+    $CookedSystemDirectory = Join-Path $projectRoot `
+        'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System'
 }
 if ([string]::IsNullOrWhiteSpace($CookedModActorDirectory)) {
     $CookedModActorDirectory = Join-Path $projectRoot `
@@ -104,6 +104,38 @@ $modActorUexpHash = (Get-FileHash -LiteralPath $modActorFiles[1] `
 if ($modActorUassetHash -ne $warmupOwnership.lua_owned_cooked_sha256.uasset `
     -or $modActorUexpHash -ne $warmupOwnership.lua_owned_cooked_sha256.uexp) {
     throw 'Production ModActor is not the pinned Lua-single-owner W-B asset'
+}
+
+$voiceWarmupProvenance = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\PROVENANCE.json'
+$voiceWarmupIntrospection = Join-Path $projectRoot `
+    'NativeAssets\VoiceWarmupAB\INTROSPECTION.json'
+foreach ($metadataPath in @($voiceWarmupProvenance, $voiceWarmupIntrospection)) {
+    if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) {
+        throw "Missing staggered warmup metadata: $metadataPath"
+    }
+}
+$voiceWarmup = Get-Content -LiteralPath $voiceWarmupProvenance `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$voiceEvidence = Get-Content -LiteralPath $voiceWarmupIntrospection `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$staggeredHashes =
+    $voiceWarmup.variants.'V-B-priority-2-per-100ms'.cooked_sha256
+$systemUassetHash = (Get-FileHash -LiteralPath $systemAssetFiles[0] `
+    -Algorithm SHA256).Hash
+$systemUexpHash = (Get-FileHash -LiteralPath $systemAssetFiles[1] `
+    -Algorithm SHA256).Hash
+if ($systemUassetHash -ne $staggeredHashes.uasset `
+    -or $systemUexpHash -ne $staggeredHashes.uexp) {
+    throw 'Production warmup is not the pinned priority 2-per-100ms V-B asset'
+}
+if ($voiceEvidence.catalog.core_assets -ne 10 `
+    -or $voiceEvidence.catalog.voice_assets -ne 45 `
+    -or $voiceEvidence.catalog.total_assets -ne 55 `
+    -or $voiceEvidence.staggered.delay_nodes -ne 23 `
+    -or $voiceEvidence.staggered.tick_nodes -ne 0 `
+    -or @($voiceEvidence.staggered.batch_sizes).Count -ne 23) {
+    throw 'Staggered warmup evidence does not match the production contract'
 }
 
 # Reject a successfully cooked but stale generated class before it can be
@@ -195,9 +227,9 @@ foreach ($voiceAssetFile in $voiceAssetFiles) {
     Copy-Item -LiteralPath $voiceAssetFile -Destination $stageAssetPath -Force
 }
 
-# The helper Blueprint owns the hard references that make every catalog voice
-# discoverable by StaticFindObject at runtime. Always overlay it with the voice
-# allowlist so a rebuild from an older PAK cannot retain a stale warmup chain.
+# The pinned helper requests core assets immediately and 45 voice assets in
+# priority order, two per 100 ms. Always overlay the exact proven pair so a
+# rebuild from an older PAK cannot restore the startup burst.
 $systemStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\System'
 New-Item -ItemType Directory -Path $systemStage -Force | Out-Null
 foreach ($systemAssetFile in $systemAssetFiles) {
