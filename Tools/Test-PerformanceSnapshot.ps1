@@ -11,6 +11,14 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$productionInfo = Get-Content -LiteralPath (Join-Path $repoRoot 'Info.json') `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$productionReleaseName =
+    "ZoeSupportFire-$([string]$productionInfo.Version)-Workshop"
+$protectedReleaseNames = @(
+    'ZoeSupportFire-0.5.2-Workshop',
+    $productionReleaseName
+) | Sort-Object -Unique
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repoRoot 'Build\PerformanceSnapshot-01a00966'
 }
@@ -151,12 +159,14 @@ $productionPaths = @(
     (Join-Path $repoRoot 'Scripts\zsf\deferred_bootstrap.lua'),
     (Join-Path $repoRoot 'dlls\main.dll'),
     (Join-Path $repoRoot 'NativeBridge\zoe_damage_bridge.cpp'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop.zip'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop.zip.sha256'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop-files.sha256'),
     (Join-Path $repoRoot 'Workshop\.workshop.json')
 )
+foreach ($releaseName in $protectedReleaseNames) {
+    $productionPaths += Join-Path $repoRoot "Release\$releaseName"
+    $productionPaths += Join-Path $repoRoot "Release\$releaseName.zip"
+    $productionPaths += Join-Path $repoRoot "Release\$releaseName.zip.sha256"
+    $productionPaths += Join-Path $repoRoot "Release\$releaseName-files.sha256"
+}
 $activePaths = @(
     (Join-Path $GameRoot 'Pal\Binaries\Win64\Mods\ZoeSupportFire'),
     (Join-Path $GameRoot 'Mods\NativeMods\UE4SS\Mods\ZoeSupportFire'),
@@ -225,12 +235,12 @@ Assert-NoMarkersInTree -Root (Join-Path $repoRoot 'Scripts\main.lua') `
 Assert-NoMarkersInTree -Root (Join-Path $repoRoot `
     'Scripts\zsf\deferred_bootstrap.lua') `
     -Markers $localMarkers -Label 'production deferred_bootstrap.lua'
-Assert-NoMarkersInTree -Root (Join-Path $repoRoot `
-    'Release\ZoeSupportFire-0.5.2-Workshop') `
-    -Markers $localMarkers -Label 'production Workshop stage'
-Assert-NoMarkersInZip -Path (Join-Path $repoRoot `
-    'Release\ZoeSupportFire-0.5.2-Workshop.zip') `
-    -Markers $localMarkers -Label 'production Workshop zip'
+foreach ($releaseName in $protectedReleaseNames) {
+    Assert-NoMarkersInTree -Root (Join-Path $repoRoot "Release\$releaseName") `
+        -Markers $localMarkers -Label "production Workshop stage/$releaseName"
+    Assert-NoMarkersInZip -Path (Join-Path $repoRoot "Release\$releaseName.zip") `
+        -Markers $localMarkers -Label "production Workshop zip/$releaseName"
+}
 
 $builder = Join-Path $PSScriptRoot 'Build-PerformanceSnapshot.ps1'
 $buildArguments = @{
@@ -377,12 +387,14 @@ Assert-NoMarkersInTree -Root (Join-Path $repoRoot 'Scripts\main.lua') `
 Assert-NoMarkersInTree -Root (Join-Path $repoRoot `
     'Scripts\zsf\deferred_bootstrap.lua') `
     -Markers $localMarkers -Label 'post-build production deferred_bootstrap.lua'
-Assert-NoMarkersInTree -Root (Join-Path $repoRoot `
-    'Release\ZoeSupportFire-0.5.2-Workshop') `
-    -Markers $localMarkers -Label 'post-build production Workshop stage'
-Assert-NoMarkersInZip -Path (Join-Path $repoRoot `
-    'Release\ZoeSupportFire-0.5.2-Workshop.zip') `
-    -Markers $localMarkers -Label 'post-build production Workshop zip'
+foreach ($releaseName in $protectedReleaseNames) {
+    Assert-NoMarkersInTree -Root (Join-Path $repoRoot "Release\$releaseName") `
+        -Markers $localMarkers `
+        -Label "post-build production Workshop stage/$releaseName"
+    Assert-NoMarkersInZip -Path (Join-Path $repoRoot "Release\$releaseName.zip") `
+        -Markers $localMarkers `
+        -Label "post-build production Workshop zip/$releaseName"
+}
 
 Write-Output "PERFORMANCE_SNAPSHOT_TEST PASS output=$outputFull"
 Write-Output 'PERFORMANCE_SNAPSHOT_TEST output_policy=one-line-per-explicit-command periodic=none'

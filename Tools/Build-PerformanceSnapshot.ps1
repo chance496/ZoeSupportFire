@@ -10,6 +10,14 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$productionInfo = Get-Content -LiteralPath (Join-Path $repoRoot 'Info.json') `
+    -Raw -Encoding UTF8 | ConvertFrom-Json
+$productionReleaseName =
+    "ZoeSupportFire-$([string]$productionInfo.Version)-Workshop"
+$protectedReleaseNames = @(
+    'ZoeSupportFire-0.5.2-Workshop',
+    $productionReleaseName
+) | Sort-Object -Unique
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'Build')).TrimEnd('\') + '\'
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repoRoot 'Build\PerformanceSnapshot-01a00966'
@@ -343,12 +351,14 @@ $protectedRoots = @(
     (Join-Path $repoRoot 'Scripts\zsf\deferred_bootstrap.lua'),
     (Join-Path $repoRoot 'dlls\main.dll'),
     (Join-Path $repoRoot 'NativeBridge\zoe_damage_bridge.cpp'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop.zip'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop.zip.sha256'),
-    (Join-Path $repoRoot 'Release\ZoeSupportFire-0.5.2-Workshop-files.sha256'),
     (Join-Path $repoRoot 'Workshop\.workshop.json')
 )
+foreach ($releaseName in $protectedReleaseNames) {
+    $protectedRoots += Join-Path $repoRoot "Release\$releaseName"
+    $protectedRoots += Join-Path $repoRoot "Release\$releaseName.zip"
+    $protectedRoots += Join-Path $repoRoot "Release\$releaseName.zip.sha256"
+    $protectedRoots += Join-Path $repoRoot "Release\$releaseName-files.sha256"
+}
 $protectedBefore = Get-FileState $protectedRoots
 
 $productionOptions = Get-MainOptions (Join-Path $repoRoot 'Scripts\main.lua')
@@ -403,7 +413,7 @@ try {
     $releaseBuilder = Join-Path $PSScriptRoot 'Build-P2WorkshopRelease.ps1'
     & $releaseBuilder -OutputRoot (Join-Path $scratchFull 'base') `
         -LuaCompiler $LuaCompiler -LuaInterpreter $LuaInterpreter
-    $baseStage = Join-Path $scratchFull 'base\ZoeSupportFire-0.5.2-Workshop'
+    $baseStage = Join-Path $scratchFull "base\$productionReleaseName"
     if (-not (Test-Path -LiteralPath $baseStage -PathType Container)) {
         throw "Validated base stage is missing: $baseStage"
     }

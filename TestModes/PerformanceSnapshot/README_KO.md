@@ -1,6 +1,6 @@
 # 로컬 read-only 성능 snapshot 프로필
 
-이 프로필은 최적화 전후의 자동 부하 검사를 위해 현재 저장소를 로컬 패키지로 복제한 산출물이다. 활성 설치본, 세이브, `Scripts/main.lua`, `Release/ZoeSupportFire-0.5.2-Workshop`은 변경하지 않는다.
+이 프로필은 최적화 전후의 자동 부하 검사를 위해 현재 저장소를 로컬 패키지로 복제한 산출물이다. 활성 설치본, 세이브, `Scripts/main.lua`, 현재 버전과 역사적 0.5.2의 `Release/ZoeSupportFire-*-Workshop` 산출물은 변경하지 않는다.
 
 ## 사용 계약
 
