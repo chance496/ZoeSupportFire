@@ -87,6 +87,20 @@ local function invoke_registered_action(root, mock, key)
     return mock:invoke(entry.handle)
 end
 
+local function observe_target_and_weapon(root, reason)
+    local observed = root.combat_observer:observe(
+        root.observation_context,
+        root:make_token(root:next_action_id())
+    )
+    assert_true(observed.ok, (reason or "target") .. " combat observation")
+    local weapon = root:observe_weapon_service(
+        root.observation_context,
+        reason or "test_target_event"
+    )
+    assert_true(weapon.ok, (reason or "target") .. " weapon wake")
+    return weapon
+end
+
 local function assert_zero_mutations(root, mock, label)
     assert_equal(mock.weapon_generation_requests, 0, label .. " generation")
     assert_equal(mock.weapon_change_requests, 0, label .. " change")
@@ -331,18 +345,23 @@ function tests.one_complete_stable_sample_is_ready()
     root:teardown("test")
 end
 
-function tests.address_change_after_ready_fails_closed()
+function tests.ready_state_does_not_poll_reference_changes()
     local root, mock = new_runtime(existing_ready_options())
     invoke_ticks(mock, 2)
+    assert_equal(root.actions.entries["zoe_combat_transition"], nil,
+        "ready weapon transition loop did not stop")
     local replacement = mock:set_generator_weapon(3, 9305)
     mock:set_shooter_weapon(replacement)
     invoke_tick(mock)
     assert_equal(
         root.weapon.state,
-        WeaponState.STATES.FAILED,
-        "changed ready address did not fail closed"
+        WeaponState.STATES.READY,
+        "unrelated fallback work polled a terminal weapon state"
     )
-    assert_equal(root.weapon.failure_reason, "READY_EVIDENCE_CHANGED", "change reason")
+    assert_equal(root.weapon.failure_reason, nil,
+        "terminal weapon state was spuriously invalidated")
+    assert_equal(root.actions.entries["zoe_combat_transition"], nil,
+        "terminal weapon transition loop restarted without a lifecycle event")
     root:teardown("test")
 end
 
@@ -379,7 +398,7 @@ function tests.target_after_generation_defers_equip_then_recall_cancels()
     invoke_ticks(mock, 2)
     mock:set_generator_weapon(3, 9302)
     mock:set_target_present(true)
-    invoke_registered_action(root, mock, root.observation_key)
+    observe_target_and_weapon(root, "post_generation_target")
     assert_equal(
         root.weapon.state,
         WeaponState.STATES.WAITING_FOR_QUIET_WINDOW,
@@ -424,7 +443,7 @@ function tests.target_change_while_ready_causes_no_mutation()
         "current_action.TargetActor",
         "target"
     )
-    invoke_tick(mock)
+    observe_target_and_weapon(root, "ready_target_change")
     assert_equal(root.weapon.state, WeaponState.STATES.READY, "ready target state")
     assert_equal(mock.weapon_generation_requests, generation, "target generation")
     assert_equal(mock.weapon_change_requests, change, "target change")
@@ -439,14 +458,14 @@ function tests.native_evidence_loss_does_not_drive_weapon_mutation()
         "current_action.TargetActor",
         "target"
     )
-    invoke_tick(mock)
+    observe_target_and_weapon(root, "native_target_appeared")
     local approved = root.weapon.approved_weapon_mutation_count
     mock:set_route_value(
         "zoe_native_action",
         "current_action.TargetActor",
         false
     )
-    invoke_tick(mock)
+    observe_target_and_weapon(root, "native_target_lost")
     assert_equal(
         root.weapon.approved_weapon_mutation_count,
         approved,

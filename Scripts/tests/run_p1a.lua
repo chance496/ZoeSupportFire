@@ -141,9 +141,17 @@ local function invoke_observer(mock)
     return mock:invoke(handle)
 end
 
+local function observe_combat(root)
+    return root.combat_observer:observe(
+        root.observation_context,
+        root:make_token(root:next_action_id())
+    )
+end
+
 local function deploy_and_select(root, mock)
     invoke_observer(mock)
     invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "stable combat observation")
     assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deploy baseline")
     assert_equal(root.combat.state, CombatState.STATES.MOVE_OR_AIM, "combat state")
     assert_equal(root.combat.selected_target_address, "9101", "selected target")
@@ -515,7 +523,8 @@ function tests.observer_allow_target_disappears_and_clears()
     local root, mock = new_runtime()
     deploy_and_select(root, mock)
     mock:set_target_present(false)
-    invoke_observer(mock)
+    local observed = observe_combat(root)
+    assert_true(observed.ok, "direct combat observation")
     assert_equal(root.combat.state, CombatState.STATES.ACQUIRE_TARGET, "clear state")
     assert_equal(root.combat.selected_target_address, nil, "stale selected target")
     root:teardown("test")
@@ -560,8 +569,8 @@ end
 function tests.observer_repeated_verdict_is_change_only()
     local root, mock, logs = new_runtime()
     deploy_and_select(root, mock)
-    invoke_observer(mock)
-    invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "repeat observation 1")
+    assert_true(observe_combat(root).ok, "repeat observation 2")
     assert_equal(count_event(logs, "target_verdict"), 1, "verdict log flood")
     assert_equal(count_event(logs, "target_selected"), 1, "selection log flood")
     root:teardown("test")
@@ -579,8 +588,9 @@ function tests.observer_addressless_routes_do_not_flood_info_for_1000_ticks()
     })
     invoke_observer(mock)
     invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "addressless baseline observation")
     for _ = 1, 1000 do
-        invoke_observer(mock)
+        assert_true(observe_combat(root).ok, "addressless observation")
     end
     assert_equal(count_event(logs, "target_candidate_observed"), 0, "addressless candidate log")
     assert_equal(count_event(logs, "target_verdict"), 0, "addressless verdict log")
@@ -601,7 +611,7 @@ function tests.observer_dead_reason_beats_earlier_unstable_routes()
     })
     deploy_and_select(root, mock)
     mock:set_target_dead(true)
-    invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "dead-target observation")
     local reasons = event_field_values(logs, "target_cleared", "reason")
     assert_equal(reasons[#reasons], "DEAD", "dead clear precedence")
     assert_equal(root.combat.selected_target_address, nil, "dead target retained")
@@ -629,7 +639,7 @@ function tests.observer_continuous_address_survives_route_change()
         "controller.R1AttackTarget",
         false
     )
-    invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "route-change observation")
     assert_equal(root.combat.selected_target_presence_epoch, presence, "presence changed")
     assert_equal(root.combat.target_epoch, target_epoch, "target episode changed")
     assert_equal(count_event(logs, "target_selected"), 1, "target reselected")
@@ -652,14 +662,14 @@ function tests.observer_disappearance_and_return_create_new_presence_epoch()
         "current_action.TargetActor",
         false
     )
-    invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "target-disappearance observation")
     assert_equal(root.combat.selected_target_address, nil, "disappeared target retained")
     mock:set_route_value(
         "zoe_native_action",
         "current_action.TargetActor",
         "target"
     )
-    invoke_observer(mock)
+    assert_true(observe_combat(root).ok, "target-return observation")
     assert_true(
         root.combat.selected_target_presence_epoch > first_presence,
         "new presence epoch was not allocated"
@@ -793,6 +803,7 @@ function tests.observer_stale_actor_token_is_noop()
     deploy_and_select(root, mock)
     local handle, action = mock:current_action()
     local scans = root.observer.scan_count
+    local combat_scans = root.combat.observer_scan_count
     -- The watchdog owns an actor-generation token, deliberately not a target
     -- token: it must survive ordinary target changes so it can observe the
     -- next target. Replacing the actor generation is what makes this callback
@@ -801,7 +812,8 @@ function tests.observer_stale_actor_token_is_noop()
     mock.delayed[handle] = nil
     action.callback()
     assert_equal(root.observer.scan_count, scans, "stale actor callback worked")
-    assert_equal(root.combat.observer_scan_count, scans, "combat stale callback worked")
+    assert_equal(root.combat.observer_scan_count, combat_scans,
+        "combat stale callback worked")
     root:teardown("test")
 end
 
