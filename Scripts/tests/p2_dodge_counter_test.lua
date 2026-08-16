@@ -3,6 +3,7 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 local Bootstrap = require("zsf.bootstrap")
 local Mock = require("tests.mocks.integrated_weapon_runtime_mock")
 local Result = require("zsf.result")
+local GrenadeDiagnostics = require("zsf.test.grenade_diagnostics")
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -113,6 +114,7 @@ local started = Bootstrap.start({
         return samples[sample_index]
     end,
     environment = {},
+    grenade_diagnostics = GrenadeDiagnostics,
     log_level = "DEBUG",
     sink = function(line)
         logs[#logs + 1] = line
@@ -933,6 +935,10 @@ assert_equal(native_root:status().dodge_counter_grenades_scheduled, 0,
     "an active missile burst defers its one grenade")
 assert_equal(native_root:status().dodge_counter_deferred_dodge_pending, true,
     "selected missile-burst dodge is pending")
+assert_equal(native_root.dodge_counter_service.reload_end_hook_active, true,
+    "deferred missile dodge activates the reload-end observer")
+assert_equal(native_root:status().dodge_counter_reload_end_hook_activations, 1,
+    "reload-end observer activates exactly once for the pending dodge")
 native_director.native_salvo.completed = true
 local post_dodge_transition_wakes = 0
 local original_is_transition_active = native_root.is_transition_active
@@ -956,6 +962,10 @@ assert_equal(native_root:status().dodge_counter_grenades_scheduled, 1,
     "deferred native rejection schedules exactly one grenade")
 assert_equal(native_root:status().dodge_counter_deferred_dodge_pending, false,
     "deferred dodge is cleared after its one flush")
+assert_equal(native_root.dodge_counter_service.reload_end_hook_active, false,
+    "deferred dodge completion removes the reload-end observer")
+assert_equal(native_root:status().dodge_counter_reload_end_hook_deactivations, 1,
+    "reload-end observer deactivates exactly once after the flush")
 assert_equal(native_callback(
     native_mock.objects.actor,
     native_mock.objects.target,

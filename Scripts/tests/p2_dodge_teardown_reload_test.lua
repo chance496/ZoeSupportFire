@@ -148,7 +148,7 @@ assert_equal(mock.hp_delta_set_calls, 0, "no HP-delta writes")
 io.write(
     "P2_DODGE_TEARDOWN_RELOAD_TEST PASS cycles=", tostring(cycles),
     " stale_callback_noops=", tostring(stale_callback_noops),
-    " applicability_hook=1 lazy_grenade_observer_hooks=true ",
+    " applicability_hook=1 grenade_diagnostics=off ",
     "add_hp_hook=0 final_hooks=1_inert_shot_bridge final_timers=0 ",
     "final_owner=0\n"
 )

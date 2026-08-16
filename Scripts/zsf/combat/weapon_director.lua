@@ -294,7 +294,10 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         local bound = weapon_action:add_shot_observer(
             "weapon_director",
             function(shooter)
-            return instance:on_actual_missile_shot(shooter)
+                return instance:on_actual_missile_shot(shooter)
+            end,
+            function()
+                return instance.native_salvo ~= nil
             end
         )
         if not bound.ok then

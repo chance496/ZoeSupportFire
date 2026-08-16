@@ -18,6 +18,45 @@ local function callback_clock()
     return ok and tonumber(value) or 0
 end
 
+local function heap_push(heap, value)
+    local index = #heap + 1
+    heap[index] = value
+    while index > 1 do
+        local parent = math.floor(index / 2)
+        if heap[parent] <= value then
+            break
+        end
+        heap[index] = heap[parent]
+        index = parent
+    end
+    heap[index] = value
+end
+
+local function heap_pop(heap)
+    local first = heap[1]
+    local last = table.remove(heap)
+    if #heap == 0 then
+        return first
+    end
+    local index = 1
+    while true do
+        local left = index * 2
+        if left > #heap then
+            break
+        end
+        local right = left + 1
+        local child = right <= #heap and heap[right] < heap[left]
+            and right or left
+        if heap[child] >= last then
+            break
+        end
+        heap[index] = heap[child]
+        index = child
+    end
+    heap[index] = last
+    return first
+end
+
 function AsyncRegistry.new(root, api, logger)
     return setmetatable({
         root = root,
@@ -25,6 +64,13 @@ function AsyncRegistry.new(root, api, logger)
         logger = logger,
         entries = {},
         retired_callbacks = {},
+        retired_callback_count = 0,
+        retired_buckets = {},
+        retired_bucket_heap = {},
+        retired_prune_entries = 0,
+        retired_prune_runs = 0,
+        retired_prune_skips = 0,
+        next_retired_prune_at = 0,
     }, AsyncRegistry)
 end
 
@@ -37,23 +83,94 @@ function AsyncRegistry:count()
 end
 
 function AsyncRegistry:retired_count()
-    local total = 0
-    for _ in pairs(self.retired_callbacks) do
-        total = total + 1
-    end
-    return total
+    return self.retired_callback_count
 end
 
-function AsyncRegistry:prune_retired_callbacks()
-    local now = callback_clock()
-    for id, retired in pairs(self.retired_callbacks) do
-        if type(retired) ~= "table"
-            or tonumber(retired.expires_at) == nil
-            or retired.expires_at <= now
-        then
-            self.retired_callbacks[id] = nil
+function AsyncRegistry:remove_retired_callback(id)
+    local retired = self.retired_callbacks[id]
+    if type(retired) ~= "table" then
+        return false
+    end
+    self.retired_callbacks[id] = nil
+    self.retired_callback_count = math.max(
+        0,
+        self.retired_callback_count - 1
+    )
+    local bucket_id = retired.bucket_id
+    local bucket = self.retired_buckets[bucket_id]
+    if type(bucket) == "table" then
+        bucket[id] = nil
+        if next(bucket) == nil then
+            self.retired_buckets[bucket_id] = nil
         end
     end
+    return true
+end
+
+function AsyncRegistry:set_retired_expiry(id, retired, expires_at)
+    local bucket_id = math.ceil(tonumber(expires_at) or callback_clock())
+    local previous_bucket_id = retired.bucket_id
+    local previous_bucket = self.retired_buckets[previous_bucket_id]
+    if previous_bucket_id == bucket_id
+        and type(previous_bucket) == "table"
+    then
+        retired.expires_at = expires_at
+        previous_bucket[id] = true
+        return
+    end
+    if type(previous_bucket) == "table" then
+        previous_bucket[id] = nil
+        if next(previous_bucket) == nil then
+            self.retired_buckets[previous_bucket_id] = nil
+        end
+    end
+
+    local bucket = self.retired_buckets[bucket_id]
+    if type(bucket) ~= "table" then
+        bucket = {}
+        self.retired_buckets[bucket_id] = bucket
+        heap_push(self.retired_bucket_heap, bucket_id)
+    end
+    retired.expires_at = expires_at
+    retired.bucket_id = bucket_id
+    bucket[id] = true
+end
+
+function AsyncRegistry:prune_retired_callbacks(force)
+    local now = callback_clock()
+    if force ~= true and now < self.next_retired_prune_at then
+        self.retired_prune_skips = self.retired_prune_skips + 1
+        return 0
+    end
+    self.next_retired_prune_at = now + 1
+    self.retired_prune_runs = self.retired_prune_runs + 1
+    local removed = 0
+    while #self.retired_bucket_heap > 0
+        and self.retired_bucket_heap[1] <= now
+    do
+        local bucket_id = heap_pop(self.retired_bucket_heap)
+        local bucket = self.retired_buckets[bucket_id]
+        self.retired_buckets[bucket_id] = nil
+        if type(bucket) == "table" then
+            for id in pairs(bucket) do
+                local retired = self.retired_callbacks[id]
+                self.retired_prune_entries = self.retired_prune_entries + 1
+                if type(retired) == "table"
+                    and retired.bucket_id == bucket_id
+                    and tonumber(retired.expires_at) ~= nil
+                    and retired.expires_at <= now
+                then
+                    self.retired_callbacks[id] = nil
+                    self.retired_callback_count = math.max(
+                        0,
+                        self.retired_callback_count - 1
+                    )
+                    removed = removed + 1
+                end
+            end
+        end
+    end
+    return removed
 end
 
 function AsyncRegistry:retire_callback(key, entry, grace_seconds)
@@ -61,10 +178,18 @@ function AsyncRegistry:retire_callback(key, entry, grace_seconds)
         return
     end
     local id = tostring(key) .. ":" .. tostring(entry.action_id)
-    self.retired_callbacks[id] = {
-        callback = entry.callback,
-        expires_at = callback_clock() + math.max(1, grace_seconds or 1),
-    }
+    local retired = self.retired_callbacks[id]
+    if type(retired) ~= "table" then
+        retired = {}
+        self.retired_callbacks[id] = retired
+        self.retired_callback_count = self.retired_callback_count + 1
+    end
+    retired.callback = entry.callback
+    self:set_retired_expiry(
+        id,
+        retired,
+        callback_clock() + math.max(1, grace_seconds or 1)
+    )
 end
 
 -- Coalesce repeated wake-ups for the same service generation. Native hooks can
@@ -229,8 +354,14 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
             local retired_id = tostring(key) .. ":" .. tostring(token.action_id)
             local retired = self.retired_callbacks[retired_id]
             if type(retired) == "table" then
-                retired.expires_at = callback_clock()
-                    + COMPLETED_CALLBACK_GRACE_SECONDS
+                self:set_retired_expiry(
+                    retired_id,
+                    retired,
+                    math.max(
+                        tonumber(retired.expires_at) or 0,
+                        callback_clock() + COMPLETED_CALLBACK_GRACE_SECONDS
+                    )
+                )
             end
             self.logger:emit("DEBUG", "async_callback_noop", {
                 action_id = token.action_id,

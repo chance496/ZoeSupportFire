@@ -158,7 +158,10 @@ function WeaponAction.new(root, ue, logger, hooks, actions, options)
         same_weapon_reload_requests = 0,
         same_weapon_reload_retry_requests = 0,
         shot_events = 0,
+        shot_hook_entries = 0,
+        shot_hot_path_skips = 0,
         shot_observer_count = 0,
+        shot_observer_dispatches = 0,
         shot_observer_failures = 0,
         shots_observed = 0,
         shots_required = 0,
@@ -179,12 +182,32 @@ function WeaponAction.new(root, ue, logger, hooks, actions, options)
         logger = logger,
         record = nil,
         root = root,
+        shot_observer_order = {},
         shot_observers = {},
         ue = ue,
     }, WeaponAction)
 end
 
-function WeaponAction:add_shot_observer(key, observer)
+function WeaponAction:rebuild_shot_observer_order()
+    local keys = {}
+    for key in pairs(self.shot_observers) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    self.shot_observer_order = {}
+    for _, key in ipairs(keys) do
+        self.shot_observer_order[#self.shot_observer_order + 1] =
+            self.shot_observers[key]
+    end
+    self.root.weapon_action.shot_observer_count = #self.shot_observer_order
+end
+
+function WeaponAction:add_shot_observer(
+    key,
+    observer,
+    active_when,
+    needs_shooter_address
+)
     if type(key) ~= "string" or key == "" then
         return Result.err(
             "invalid_shot_observer_key",
@@ -199,13 +222,22 @@ function WeaponAction:add_shot_observer(key, observer)
             "weapon_action_shot_observer"
         )
     end
-    local replaced = self.shot_observers[key] ~= nil
-    self.shot_observers[key] = observer
-    local count = 0
-    for _ in pairs(self.shot_observers) do
-        count = count + 1
+    if active_when ~= nil and type(active_when) ~= "function" then
+        return Result.err(
+            "invalid_shot_observer_predicate",
+            type(active_when),
+            "weapon_action_shot_observer"
+        )
     end
-    self.root.weapon_action.shot_observer_count = count
+    local replaced = self.shot_observers[key] ~= nil
+    self.shot_observers[key] = {
+        active_when = active_when,
+        key = key,
+        needs_shooter_address = needs_shooter_address == true,
+        observer = observer,
+    }
+    self:rebuild_shot_observer_order()
+    local count = self.root.weapon_action.shot_observer_count
     return Result.ok(
         true,
         replaced and "shot_observer_replaced" or "shot_observer_bound",
@@ -224,11 +256,8 @@ function WeaponAction:remove_shot_observer(key)
     end
     local removed = self.shot_observers[key] ~= nil
     self.shot_observers[key] = nil
-    local count = 0
-    for _ in pairs(self.shot_observers) do
-        count = count + 1
-    end
-    self.root.weapon_action.shot_observer_count = count
+    self:rebuild_shot_observer_order()
+    local count = self.root.weapon_action.shot_observer_count
     return Result.ok(
         removed,
         removed and "shot_observer_removed" or "shot_observer_absent",
@@ -243,40 +272,78 @@ function WeaponAction:set_shot_observer(observer)
     if observer == nil then
         return self:remove_shot_observer(LEGACY_SHOT_OBSERVER_KEY)
     end
-    return self:add_shot_observer(LEGACY_SHOT_OBSERVER_KEY, observer)
+    return self:add_shot_observer(
+        LEGACY_SHOT_OBSERVER_KEY,
+        observer,
+        nil,
+        true
+    )
+end
+
+function WeaponAction:shot_observer_active(entry)
+    if type(entry) ~= "table" or type(entry.observer) ~= "function" then
+        return false
+    end
+    if type(entry.active_when) ~= "function" then
+        return true
+    end
+    local ok, active = pcall(entry.active_when)
+    if not ok then
+        self.root.weapon_action.shot_observer_failures =
+            self.root.weapon_action.shot_observer_failures + 1
+        self.logger:emit("WARN", "weapon_action_shot_predicate_failed", {
+            error = tostring(active),
+            key = entry.key,
+        })
+        return false
+    end
+    return active == true
+end
+
+function WeaponAction:has_active_shot_route()
+    if self.record ~= nil then
+        return true
+    end
+    for _, entry in ipairs(self.shot_observer_order) do
+        if self:shot_observer_active(entry) then
+            return true
+        end
+    end
+    return false
 end
 
 function WeaponAction:notify_shot_observers(shooter)
-    local shooter_address = self.ue:address(shooter)
-    shooter_address = shooter_address.ok
-        and tostring(shooter_address.value) or nil
-    local keys = {}
-    for key in pairs(self.shot_observers) do
-        keys[#keys + 1] = key
-    end
-    table.sort(keys)
-    for _, key in ipairs(keys) do
-        local observer = self.shot_observers[key]
-        if type(observer) == "function" then
-            local observed = Result.call(
-                "weapon_action_shot_observer:" .. key,
-                function()
-                    return observer(shooter, shooter_address)
-                end,
-                function(value)
-                    return type(value) ~= "table" or value.ok ~= false,
-                        type(value) == "table" and value.code
-                            or "shot observer rejected the callback"
-                end
+    local shooter_address = nil
+    local shooter_address_resolved = false
+    for _, entry in ipairs(self.shot_observer_order) do
+        if self:shot_observer_active(entry) then
+            if entry.needs_shooter_address and not shooter_address_resolved then
+                local address = self.ue:address(shooter)
+                shooter_address = address.ok and tostring(address.value) or nil
+                shooter_address_resolved = true
+            end
+            local dispatched, observed = pcall(
+                entry.observer,
+                shooter,
+                shooter_address
             )
-            if not observed.ok then
+            self.root.weapon_action.shot_observer_dispatches =
+                self.root.weapon_action.shot_observer_dispatches + 1
+            if not dispatched
+                or (type(observed) == "table" and observed.ok == false)
+            then
                 self.root.weapon_action.shot_observer_failures =
                     self.root.weapon_action.shot_observer_failures + 1
+                local failure = dispatched and observed or Result.err(
+                    "shot_observer_dispatch_failed",
+                    tostring(observed),
+                    "weapon_action_shot_observer"
+                )
                 self.logger:result(
                     "WARN",
                     "weapon_action_shot_observer_failed",
-                    observed,
-                    { key = key }
+                    failure,
+                    { key = entry.key }
                 )
             end
         end
@@ -1543,6 +1610,12 @@ function WeaponAction:on_shot(shooter_param)
     then
         return nil
     end
+    local state = self.root.weapon_action
+    state.shot_hook_entries = state.shot_hook_entries + 1
+    if not self:has_active_shot_route() then
+        state.shot_hot_path_skips = state.shot_hot_path_skips + 1
+        return nil
+    end
     local shooter = self.ue:unwrap_once(shooter_param)
     if not shooter.ok then
         return nil
@@ -1582,7 +1655,6 @@ function WeaponAction:on_shot(shooter_param)
     if not remaining.ok then
         return nil
     end
-    local state = self.root.weapon_action
     state.shot_events = state.shot_events + 1
     state.shots_observed = record.shots_observed
     self.logger:emit("INFO", "weapon_action_shot_observed", {
@@ -1752,6 +1824,7 @@ function WeaponAction:clear(reason)
         reason or "weapon_action_clear"
     )
     self.shot_observers = {}
+    self.shot_observer_order = {}
     self.root.weapon_action.shot_observer_count = 0
     return Result.combine("weapon_action_clear", { finished, unregistered })
 end

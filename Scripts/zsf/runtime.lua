@@ -1458,6 +1458,8 @@ local function new_root(generation, logger)
                 and self.dodge_counter.grenades_spawned or 0,
             dodge_counter_grenade_monitor_registrations = self.dodge_counter
                 and self.dodge_counter.grenade_monitor_registrations or 0,
+            dodge_counter_grenade_diagnostics_enabled = self.dodge_counter
+                and self.dodge_counter.grenade_diagnostics_enabled == true,
             dodge_counter_grenade_impact_schedules = self.dodge_counter
                 and self.dodge_counter.grenade_impact_schedules or 0,
             dodge_counter_grenade_core_block_skips = self.dodge_counter
@@ -1478,6 +1480,10 @@ local function new_root(generation, logger)
                 and self.dodge_counter.deferred_dodge_flushes or 0,
             dodge_counter_deferred_dodge_pending = self.dodge_counter
                 and self.dodge_counter.deferred_dodge_pending == true,
+            dodge_counter_reload_end_hook_activations = self.dodge_counter
+                and self.dodge_counter.reload_end_hook_activations or 0,
+            dodge_counter_reload_end_hook_deactivations = self.dodge_counter
+                and self.dodge_counter.reload_end_hook_deactivations or 0,
             dodge_counter_deferred_hit_rejections = self.dodge_counter
                 and self.dodge_counter.deferred_hit_rejections or 0,
             dodge_counter_state = self.dodge_counter
@@ -1663,6 +1669,12 @@ local function new_root(generation, logger)
             retired_callback_count = self.actions
                 and type(self.actions.retired_count) == "function"
                 and self.actions:retired_count() or 0,
+            retired_callback_prune_entries = self.actions
+                and self.actions.retired_prune_entries or 0,
+            retired_callback_prune_runs = self.actions
+                and self.actions.retired_prune_runs or 0,
+            retired_callback_prune_skips = self.actions
+                and self.actions.retired_prune_skips or 0,
             hook_count = self.hooks and self.hooks:count("hook") or 0,
             mounting_enabled = self.features.mounting_enabled,
             movement_control_enabled = self.features.movement_control_enabled,
@@ -1743,6 +1755,12 @@ local function new_root(generation, logger)
                 and self.weapon_action.same_weapon_reload_retry_requests or 0,
             discharge_shot_events = self.weapon_action
                 and self.weapon_action.shot_events or 0,
+            discharge_shot_hook_entries = self.weapon_action
+                and self.weapon_action.shot_hook_entries or 0,
+            discharge_shot_hot_path_skips = self.weapon_action
+                and self.weapon_action.shot_hot_path_skips or 0,
+            discharge_shot_observer_dispatches = self.weapon_action
+                and self.weapon_action.shot_observer_dispatches or 0,
             discharge_shots_observed = self.weapon_action
                 and self.weapon_action.shots_observed or 0,
             discharge_shots_required = self.weapon_action

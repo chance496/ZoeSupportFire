@@ -93,6 +93,23 @@ do
         "no reload occurs during the four-shot salvo")
     assert_equal(status.discharge_action_owner_count, 0,
         "the legacy weapon action remains a hook observer only")
+    assert_equal(status.discharge_shot_hook_entries, 4,
+        "the four missile boundaries enter the global hook")
+    assert_equal(status.discharge_shot_observer_dispatches, 4,
+        "only the active missile observer receives those boundaries")
+
+    mock:invoke_hook(
+        "/Script/Pal.PalShooterComponent:OnShootBullet",
+        "after",
+        { address = 999999, valid = true }
+    )
+    status = root:status()
+    assert_equal(status.discharge_shot_hook_entries, 5,
+        "an unrelated world shot still reaches the inert native boundary")
+    assert_equal(status.discharge_shot_hot_path_skips, 1,
+        "an unrelated world shot exits before UObject processing")
+    assert_equal(status.discharge_shot_observer_dispatches, 4,
+        "an unrelated world shot dispatches no Lua observer")
     assert_true(root:teardown("actual_shot_boundary_complete").ok,
         "actual-shot boundary teardown")
 end

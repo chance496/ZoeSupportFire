@@ -6992,7 +6992,12 @@ function HelicopterService:bind_shot_observer()
         HELICOPTER_SHOT_OBSERVER_KEY,
         function(shooter, shooter_address)
             return self:on_mounted_machinegun_shot(shooter, shooter_address)
-        end
+        end,
+        function()
+            return self.active == true
+                and self.state == HelicopterService.STATES.MOUNTED
+        end,
+        true
     )
     self.shot_observer_bound = bound.ok == true
     return bound

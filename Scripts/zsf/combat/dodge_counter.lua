@@ -14,18 +14,6 @@ local APPLICABILITY_HOOK = {
     path = "/Script/Pal.PalUtility:IsApplicableDamage",
     route = "PAL_UTILITY_IS_APPLICABLE_DAMAGE",
 }
-local GRENADE_BEGIN_PLAY_HOOK = {
-    key = "p2_dodge_counter_grenade_begin_play",
-    path = "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/"
-        .. "BP_ZoePinkFragGrenade_NPC.BP_ZoePinkFragGrenade_NPC_C:"
-        .. "ReceiveBeginPlay",
-}
-local GRENADE_FUSE_HOOK = {
-    key = "p2_dodge_counter_grenade_fuse",
-    path = "/Game/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/"
-        .. "BP_ZoePinkFragGrenade_NPC.BP_ZoePinkFragGrenade_NPC_C:"
-        .. "GetExplosionClass",
-}
 local RELOAD_END_HOOK = {
     key = "p2_dodge_counter_reload_end",
     path = "/Script/Pal.PalShooterComponent:OnEndReloadAnimation",
@@ -62,10 +50,6 @@ local GRENADE_DETONATION_KEY_PREFIX =
     "p2_dodge_counter_grenade_detonation:"
 local GRENADE_SAFETY_KEY_PREFIX =
     "p2_dodge_counter_grenade_safety:"
-local GRENADE_LIFECYCLE_CHECK_KEY_PREFIX =
-    "p2_dodge_counter_grenade_lifecycle_check:"
-local GRENADE_DAMAGE_CHECK_KEY_PREFIX =
-    "p2_dodge_counter_grenade_damage_check:"
 local DODGE_ACTION_LEFT = 71
 local DODGE_ACTION_RIGHT = 72
 local DODGE_WINDOW_MS = 800
@@ -109,8 +93,6 @@ local GRENADE_DAMAGE = 120
 local GRENADE_GRAVITY = 1470.0
 local GRENADE_SPAWN_DELAY_MS = 80
 local GRENADE_FUSE_MS = 3000
-local GRENADE_LIFECYCLE_CHECK_MS = 150
-local GRENADE_DAMAGE_CHECK_MS = 100
 local GRENADE_MIN_FLIGHT_SECONDS = 0.55
 local GRENADE_MAX_FLIGHT_SECONDS = 1.20
 local GRENADE_MAX_SPAWN_POSITION_ERROR = 100.0
@@ -252,6 +234,7 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         grenade_visual_identity_verified = 0,
         grenade_visibility_verified = 0,
         grenade_monitor_registrations = 0,
+        grenade_diagnostics_enabled = settings.grenade_diagnostics ~= nil,
         grenade_impact_schedules = 0,
         grenade_core_block_skips = 0,
         core_asset_blocked = false,
@@ -267,6 +250,8 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         deferred_dodge_count = 0,
         deferred_dodge_flushes = 0,
         deferred_dodge_pending = false,
+        reload_end_hook_activations = 0,
+        reload_end_hook_deactivations = 0,
         deferred_hit_rejections = 0,
         state = DodgeCounter.STATES.DORMANT,
         applicability_callbacks = 0,
@@ -335,6 +320,7 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         pending_grenade_keys = {},
         grenade_begin_play_hook_active = false,
         grenade_blueprint_events = {},
+        grenade_diagnostics = settings.grenade_diagnostics,
         grenade_explosion_class = nil,
         grenade_flights = {},
         grenade_fuse_hook_active = false,
@@ -718,6 +704,26 @@ function DodgeCounter:on_reload_end(shooter_param)
     return nil
 end
 
+function DodgeCounter:deactivate_reload_end_observer(reason)
+    if self.reload_end_hook_active ~= true then
+        return Result.ok(
+            false,
+            "dodge_reload_end_observer_inactive",
+            "dodge_reload_end_observer"
+        )
+    end
+    local removed = self.hooks:unregister(
+        RELOAD_END_HOOK.key,
+        reason or "deferred_dodge_complete"
+    )
+    if removed.ok then
+        self.reload_end_hook_active = false
+        self.root.dodge_counter.reload_end_hook_deactivations =
+            self.root.dodge_counter.reload_end_hook_deactivations + 1
+    end
+    return removed
+end
+
 function DodgeCounter:register_reload_end_observer()
     if self.reload_end_hook_active == true then
         return Result.ok(
@@ -736,6 +742,10 @@ function DodgeCounter:register_reload_end_observer()
         end
     )
     self.reload_end_hook_active = registered.ok == true
+    if registered.ok and registered.value ~= false then
+        self.root.dodge_counter.reload_end_hook_activations =
+            self.root.dodge_counter.reload_end_hook_activations + 1
+    end
     return registered
 end
 
@@ -750,15 +760,11 @@ function DodgeCounter:start()
         state.active = false
         return native_callback
     end
-    local reload_end = self:register_reload_end_observer()
-    if not reload_end.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_reload_end_observer_unavailable",
-            reload_end,
-            { next_damage_event_fallback = true }
-        )
-    end
+    local reload_end = Result.ok(
+        false,
+        "dodge_reload_end_observer_dormant",
+        "dodge_reload_end_observer"
+    )
     local fallback = Result.ok(
         false,
         "native_bridge_ready_no_fallback_timer",
@@ -811,11 +817,15 @@ function DodgeCounter:start()
         grenade_projectile_resolution = "DEFERRED_AFTER_HIT_REJECTION",
         grenade_projectile_class = GRENADE_PROJECTILE_CLASS,
         grenade_weapon_class = GRENADE_WEAPON_CLASS,
-        grenade_begin_play_observer = "DEFERRED_UNTIL_FIRST_DODGE",
-        grenade_fuse_observer = "DEFERRED_UNTIL_FIRST_DODGE",
-        grenade_observers_result = "NOT_LOADED_AT_SPLASH_SCREEN",
+        grenade_begin_play_observer = self.grenade_diagnostics ~= nil
+            and "TEST_PROFILE_DEFERRED" or "DISABLED",
+        grenade_fuse_observer = self.grenade_diagnostics ~= nil
+            and "TEST_PROFILE_DEFERRED" or "DISABLED",
+        grenade_observers_result = self.grenade_diagnostics ~= nil
+            and "TEST_PROFILE_NOT_LOADED_AT_SPLASH_SCREEN" or "DISABLED",
         grenade_launch_check_ms = 0,
-        grenade_lifecycle_check_ms = GRENADE_LIFECYCLE_CHECK_MS,
+        grenade_lifecycle_check_ms = self.grenade_diagnostics ~= nil
+            and 150 or 0,
         grenade_speed = GRENADE_SPEED,
         grenade_spawn_route = "BP_PalBulletCreator.CreateBullet+"
             .. "custom_grenade_weapon_cdo",
@@ -1864,148 +1874,15 @@ function DodgeCounter:get_gameplay_statics()
     )
 end
 
-function DodgeCounter:observe_grenade_blueprint_event(kind, context_param)
-    local projectile = unwrap_hook_uobject(
-        self.ue,
-        context_param,
-        "dodge_grenade_" .. string.lower(kind) .. "_context"
-    )
-    if not projectile.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_grenade_blueprint_event_unresolved",
-            projectile,
-            { blueprint_event = kind }
-        )
-        return nil
-    end
-    local address = self:stable_address(
-        projectile.value,
-        "dodge_grenade_" .. string.lower(kind) .. "_address"
-    )
-    if not address.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_grenade_blueprint_event_unresolved",
-            address,
-            { blueprint_event = kind }
-        )
-        return nil
-    end
-
-    local events = self.grenade_blueprint_events[address.value]
-    if type(events) ~= "table" then
-        events = {}
-        self.grenade_blueprint_events[address.value] = events
-    end
-    local flight = self.grenade_flights[address.value]
-    local state = self.root.dodge_counter
-    local first_observation = false
-    if kind == "BEGIN_PLAY" and events.begin_play ~= true then
-        events.begin_play = true
-        first_observation = true
-        state.grenade_begin_plays = state.grenade_begin_plays + 1
-        if type(flight) == "table" then
-            flight.begin_play_observed = true
-        end
-    elseif kind == "FUSE" and events.fuse ~= true then
-        events.fuse = true
-        first_observation = true
-        state.grenade_fuses_observed = state.grenade_fuses_observed + 1
-        if type(flight) == "table" then
-            flight.fuse_observed = true
-        end
-    end
-    self.logger:emit("INFO", "dodge_grenade_blueprint_event_observed", {
-        action_id = type(flight) == "table" and flight.action_id or "unclaimed",
-        blueprint_event = kind,
-        first_observation = first_observation,
-        grenade_address = address.value,
-        correlated_launch = type(flight) == "table",
-    })
-    return nil
-end
-
 function DodgeCounter:install_grenade_observers()
-    if self.grenade_begin_play_hook_active == true
-        and self.grenade_fuse_hook_active == true
-    then
+    if self.grenade_diagnostics == nil then
         return Result.ok(
             false,
-            "dodge_grenade_observers_already_installed",
+            "dodge_grenade_diagnostics_disabled",
             "dodge_grenade_observers"
         )
     end
-    if self.bullet_class == nil
-        or not self.ue:is_valid(self.bullet_class).ok
-    then
-        return Result.err(
-            "dodge_grenade_class_not_loaded",
-            "grenade observers are installed only after world-safe class load",
-            "dodge_grenade_observers"
-        )
-    end
-
-    local begin_play = self.grenade_begin_play_hook_active == true
-        and Result.ok(
-            false,
-            "dodge_grenade_begin_play_observer_already_installed",
-            "dodge_grenade_observers"
-        )
-        or self.hooks:register_hook(
-            GRENADE_BEGIN_PLAY_HOOK.key,
-            GRENADE_BEGIN_PLAY_HOOK.path,
-            nil,
-            function(context_param)
-                return self:observe_grenade_blueprint_event(
-                    "BEGIN_PLAY",
-                    context_param
-                )
-            end
-        )
-    self.grenade_begin_play_hook_active = begin_play.ok == true
-    if not begin_play.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_grenade_begin_play_observer_failed",
-            begin_play,
-            { gameplay_continues = true }
-        )
-    end
-
-    local fuse = self.grenade_fuse_hook_active == true
-        and Result.ok(
-            false,
-            "dodge_grenade_fuse_observer_already_installed",
-            "dodge_grenade_observers"
-        )
-        or self.hooks:register_hook(
-            GRENADE_FUSE_HOOK.key,
-            GRENADE_FUSE_HOOK.path,
-            nil,
-            function(context_param)
-                return self:observe_grenade_blueprint_event(
-                    "FUSE",
-                    context_param
-                )
-            end
-        )
-    self.grenade_fuse_hook_active = fuse.ok == true
-    if not fuse.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_grenade_fuse_observer_failed",
-            fuse,
-            { gameplay_continues = true }
-        )
-    end
-    return Result.ok(
-        self.grenade_begin_play_hook_active
-            or self.grenade_fuse_hook_active,
-        "dodge_grenade_observers_installed",
-        "dodge_grenade_observers",
-        { begin_play = begin_play, fuse = fuse }
-    )
+    return self.grenade_diagnostics:install(self)
 end
 
 function DodgeCounter:get_bullet_creator()
@@ -2783,17 +2660,19 @@ function DodgeCounter:spawn_grenade(
     if not creator.ok then
         return creator
     end
-    local observers = self:install_grenade_observers()
-    if not observers.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_grenade_observers_unavailable",
-            observers,
-            {
-                gameplay_continues = true,
-                observer_install_phase = "FIRST_COMBAT_GRENADE",
-            }
-        )
+    if self.grenade_diagnostics ~= nil then
+        local observers = self:install_grenade_observers()
+        if not observers.ok then
+            self.logger:result(
+                "WARN",
+                "dodge_grenade_observers_unavailable",
+                observers,
+                {
+                    gameplay_continues = true,
+                    observer_install_phase = "FIRST_COMBAT_GRENADE",
+                }
+            )
+        end
     end
     local bullet = self.ue:method_object(
         creator.value,
@@ -3035,7 +2914,8 @@ function DodgeCounter:spawn_grenade(
         self.ue:method(bullet.value, "K2_DestroyActor", nil)
         return bullet_address
     end
-    local events = self.grenade_blueprint_events[bullet_address.value] or {}
+    local events = self.grenade_diagnostics ~= nil
+        and (self.grenade_blueprint_events[bullet_address.value] or {}) or {}
     local flight = {
         action_id = action_id,
         address = bullet_address.value,
@@ -3055,7 +2935,8 @@ function DodgeCounter:spawn_grenade(
         speed = speed,
         target = target_record.actor,
         target_address = target_record.address,
-        target_hp_before = target_record.actor ~= nil
+        target_hp_before = self.grenade_diagnostics ~= nil
+            and target_record.actor ~= nil
             and self:read_actor_hp(
                 target_record.actor,
                 "dodge_grenade_target_hp_before"
@@ -3093,7 +2974,6 @@ function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
             "dodge_grenade_detonation"
         )
     end
-    local events = self.grenade_blueprint_events[flight.address] or {}
     local bullet_valid = self.ue:is_valid(flight.bullet)
     local bullet_address = self:stable_address(
         flight.bullet,
@@ -3168,17 +3048,19 @@ function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
         end,
         non_nil
     )
-    local hp_before = flight.target ~= nil
-        and self:read_actor_hp(
-            flight.target,
-            "dodge_grenade_target_hp_before_explosion"
-        ) or Result.err(
-            "target_hp_unavailable",
-            "grenade has no live target actor",
-            "dodge_grenade_target_hp_before_explosion"
-        )
-    if hp_before.ok then
-        flight.target_hp_before_explosion = hp_before.value
+    if self.grenade_diagnostics ~= nil then
+        local hp_before = flight.target ~= nil
+            and self:read_actor_hp(
+                flight.target,
+                "dodge_grenade_target_hp_before_explosion"
+            ) or Result.err(
+                "target_hp_unavailable",
+                "grenade has no live target actor",
+                "dodge_grenade_target_hp_before_explosion"
+            )
+        if hp_before.ok then
+            flight.target_hp_before_explosion = hp_before.value
+        end
     end
     -- Configure the deferred explosion before FinishSpawningActor so its
     -- BeginPlay/damage pass cannot run with the stock zero/default power.
@@ -3339,42 +3221,6 @@ function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
     )
 end
 
-function DodgeCounter:verify_grenade_damage(record, flight, attempt)
-    if self.grenade_flights[flight.address] ~= flight then
-        return Result.ok(false, "stale_grenade_damage_check_noop",
-            "dodge_grenade_damage_check")
-    end
-    local target_valid = flight.target ~= nil
-        and self.ue:is_valid(flight.target).ok
-    local target_address = target_valid and self:stable_address(
-        flight.target,
-        "dodge_grenade_damage_target_address"
-    ) or Result.err("target_invalid", "target is invalid",
-        "dodge_grenade_damage_target_address")
-    local hp_after = target_address.ok
-        and target_address.value == tostring(flight.target_address)
-        and self:read_actor_hp(
-            flight.target,
-            "dodge_grenade_target_hp_after_explosion"
-        ) or target_address
-    local hp_before = flight.target_hp_before_explosion
-        or flight.target_hp_before
-    local verified = hp_after.ok
-        and type(hp_before) == "number"
-        and hp_after.value < hp_before
-    if verified and flight.damage_verified ~= true then
-        flight.damage_verified = true
-        self.root.dodge_counter.grenade_damage_verified =
-            self.root.dodge_counter.grenade_damage_verified + 1
-    end
-    return Result.ok(
-        verified,
-        verified and "grenade_target_damage_verified"
-            or "grenade_target_damage_unverified",
-        "dodge_grenade_damage_check"
-    )
-end
-
 function DodgeCounter:schedule_grenade_post_detonation(
     record,
     flight,
@@ -3389,137 +3235,20 @@ function DodgeCounter:schedule_grenade_post_detonation(
         GRENADE_SAFETY_KEY_PREFIX .. action_id,
         "grenade_detonated"
     )
-    local token = {
-        action_id = record.action_id,
-        actor_generation = record.token.actor_generation,
-        runtime_generation = record.token.runtime_generation,
-    }
-    local damage = self.actions:schedule(
-        GRENADE_DAMAGE_CHECK_KEY_PREFIX .. action_id,
-        GRENADE_DAMAGE_CHECK_MS,
-        token,
-        function()
-            return self:verify_grenade_damage(record, flight, attempt)
-        end
-    )
-    local lifecycle = self.actions:schedule(
-        GRENADE_LIFECYCLE_CHECK_KEY_PREFIX .. action_id,
-        GRENADE_LIFECYCLE_CHECK_MS,
-        token,
-        function()
-            return self:verify_grenade_lifecycle(record, flight, attempt)
-        end
-    )
-    return Result.combine(
-        "dodge_grenade_post_detonation_schedule",
-        { damage, lifecycle }
-    )
-end
-
-function DodgeCounter:verify_grenade_lifecycle(record, flight, attempt)
-    if self.grenade_flights[flight.address] ~= flight then
-        return Result.ok(
-            false,
-            "stale_grenade_lifecycle_check_noop",
-            "dodge_grenade_lifecycle_check"
+    if self.grenade_diagnostics ~= nil then
+        return self.grenade_diagnostics:schedule_post_detonation(
+            self,
+            record,
+            flight,
+            attempt
         )
-    end
-    local events = self.grenade_blueprint_events[flight.address] or {}
-    flight.fuse_observed = flight.fuse_observed == true
-        or events.fuse == true
-    -- Do not touch flight.bullet here. The crash report from the dedicated
-    -- world placed an UE4SS game-thread access violation exactly at this
-    -- post-destroy check. Lifecycle verification therefore means that every
-    -- inert-state request and K2_DestroyActor were dispatched successfully
-    -- before crossing the ownership boundary.
-    local retirement = flight.retirement or {}
-    local verified = flight.detonated == true
-        and (flight.detonation_trigger == "PREDICTED_IMPACT"
-            or flight.detonation_trigger == "SAFETY_FUSE"
-            or flight.detonation_trigger == "PROXIMITY"
-            or flight.detonation_trigger == "COLLISION")
-        and flight.visual_identity_verified == true
-        and flight.visibility_verified == true
-        and flight.direction_verified == true
-        and flight.retirement_dispatched == true
-        and retirement.collision_disabled == true
-        and retirement.destroy_requested == true
-        and retirement.hidden_requested == true
-        and retirement.movement_deactivated == true
-        and retirement.movement_stopped == true
-        and flight.projectile_reference_released == true
-    local state = self.root.dodge_counter
-    if verified then
-        state.grenade_lifecycle_verified =
-            state.grenade_lifecycle_verified + 1
-        self.logger:emit("INFO", "dodge_grenade_completed", {
-            action_id = record.action_id,
-            attempt = attempt,
-            blueprint_fuse_observed = events.fuse == true,
-            collision_disable_dispatched =
-                retirement.collision_disabled == true,
-            destroy_dispatched = retirement.destroy_requested == true,
-            grenade_address = flight.address,
-            hidden_dispatched = retirement.hidden_requested == true,
-            movement_deactivate_dispatched =
-                retirement.movement_deactivated == true,
-            movement_stop_dispatched = retirement.movement_stopped == true,
-            projectile_reference_released =
-                flight.projectile_reference_released == true,
-            scheduled_detonation_dispatched = flight.detonated == true,
-            detonation_trigger = flight.detonation_trigger or "none",
-            direction_verified = flight.direction_verified == true,
-            target_damage_verified = flight.damage_verified == true,
-            terminal_guidance_applied =
-                flight.terminal_guidance_applied == true,
-            visual_identity_verified =
-                flight.visual_identity_verified == true,
-            visual_material_object = flight.visual_material_object,
-            visual_mesh_object = flight.visual_mesh_object,
-            visibility_verified = flight.visibility_verified == true,
-            observed_after_ms = GRENADE_LIFECYCLE_CHECK_MS,
-            post_destroy_object_dereferenced = false,
-            verification_basis = "INITIAL_TRAJECTORY_AND_SCHEDULED_EXPLOSION",
-        })
-    else
-        state.grenade_failures = state.grenade_failures + 1
-        state.last_reason = "DODGE_GRENADE_LIFECYCLE_UNVERIFIED"
-        self.logger:emit("WARN", "dodge_grenade_completion_failed", {
-            action_id = record.action_id,
-            attempt = attempt,
-            blueprint_fuse_observed = events.fuse == true,
-            collision_disable_dispatched =
-                retirement.collision_disabled == true,
-            destroy_dispatched = retirement.destroy_requested == true,
-            fuse_observer_active = self.grenade_fuse_hook_active == true,
-            grenade_address = flight.address,
-            hidden_dispatched = retirement.hidden_requested == true,
-            movement_deactivate_dispatched =
-                retirement.movement_deactivated == true,
-            movement_stop_dispatched = retirement.movement_stopped == true,
-            observed_after_ms = GRENADE_LIFECYCLE_CHECK_MS,
-            post_destroy_object_dereferenced = false,
-            projectile_reference_released =
-                flight.projectile_reference_released == true,
-            scheduled_detonation_dispatched = flight.detonated == true,
-            detonation_trigger = flight.detonation_trigger or "none",
-            direction_verified = flight.direction_verified == true,
-            target_damage_verified = flight.damage_verified == true,
-            terminal_guidance_applied =
-                flight.terminal_guidance_applied == true,
-            visual_identity_verified =
-                flight.visual_identity_verified == true,
-            visibility_verified = flight.visibility_verified == true,
-            verification_basis = "INITIAL_TRAJECTORY_AND_SCHEDULED_EXPLOSION",
-        })
     end
     self.grenade_flights[flight.address] = nil
     self.grenade_blueprint_events[flight.address] = nil
     return Result.ok(
-        verified,
-        verified and "dodge_grenade_lifecycle_verified"
-            or "dodge_grenade_lifecycle_unverified",
-        "dodge_grenade_lifecycle_check"
+        true,
+        "dodge_grenade_production_tracking_released",
+        "dodge_grenade_post_detonation"
     )
 end
 
@@ -3770,7 +3499,7 @@ function DodgeCounter:schedule_counter_grenade(record, attempt, sample)
             impact_delay_ms = grenade.value.impact_delay_ms,
             safety_delay_ms = GRENADE_FUSE_MS,
             launch_check_ms = 0,
-            lifecycle_check_ms = GRENADE_LIFECYCLE_CHECK_MS,
+            lifecycle_check_ms = self.grenade_diagnostics ~= nil and 150 or 0,
             launch_verified = true,
             target_address = grenade.value.target_address,
             target_route = grenade.value.target_route,
@@ -3852,14 +3581,13 @@ function DodgeCounter:cancel_grenade_observations(reason)
             GRENADE_SAFETY_KEY_PREFIX .. action_id,
             reason or "dodge_grenade_observation_cancel"
         )
-        results[#results + 1] = self.actions:cancel(
-            GRENADE_LIFECYCLE_CHECK_KEY_PREFIX .. action_id,
-            reason or "dodge_grenade_observation_cancel"
-        )
-        results[#results + 1] = self.actions:cancel(
-            GRENADE_DAMAGE_CHECK_KEY_PREFIX .. action_id,
-            reason or "dodge_grenade_observation_cancel"
-        )
+        if self.grenade_diagnostics ~= nil then
+            results[#results + 1] = self.grenade_diagnostics:cancel_actions(
+                self,
+                action_id,
+                reason or "dodge_grenade_observation_cancel"
+            )
+        end
     end
     self.grenade_flights = {}
     self.grenade_blueprint_events = {}
@@ -3953,6 +3681,7 @@ function DodgeCounter:cancel_for_helicopter(reason)
     self.last_start_result = nil
     self.deferred_dodge = nil
     state.deferred_dodge_pending = false
+    self:deactivate_reload_end_observer(operation)
     self.decision_cache = {}
 
     local results = {}
@@ -4267,6 +3996,15 @@ function DodgeCounter:defer_selected_dodge(context)
     state.deferred_dodge_pending = true
     state.damage_ignored = state.damage_ignored + 1
     state.last_reason = "DODGE_DEFERRED_FOR_MISSILE_SALVO"
+    local reload_end = self:register_reload_end_observer()
+    if not reload_end.ok then
+        self.logger:result(
+            "WARN",
+            "dodge_reload_end_observer_unavailable",
+            reload_end,
+            { next_damage_event_fallback = true }
+        )
+    end
     self:cache_decision(
         context.key,
         "REJECT",
@@ -4305,6 +4043,7 @@ function DodgeCounter:flush_deferred_dodge(reason)
     self.deferred_dodge = nil
     local state = self.root.dodge_counter
     state.deferred_dodge_pending = false
+    self:deactivate_reload_end_observer(reason or "deferred_dodge_flushed")
     if self.root.active ~= true
         or state.active ~= true
         or context.runtime_generation ~= self.root.runtime_generation
@@ -4349,6 +4088,7 @@ function DodgeCounter:flush_deferred_dodge(reason)
         -- decision, grenade, or polling monitor is introduced.
         self.deferred_dodge = context
         state.deferred_dodge_pending = true
+        self:register_reload_end_observer()
     end
     return started
 end
@@ -4370,6 +4110,7 @@ function DodgeCounter:reject_hit_during_deferred_dodge(
     then
         self.deferred_dodge = nil
         self.root.dodge_counter.deferred_dodge_pending = false
+        self:deactivate_reload_end_observer("deferred_dodge_stale")
         return nil
     end
     if not self:is_missile_salvo_active() then
@@ -4944,13 +4685,18 @@ function DodgeCounter:clear(reason)
     self.last_start_result = nil
     self.deferred_dodge = nil
     self.pending_grenade_keys = {}
+    if self.grenade_diagnostics ~= nil then
+        results[#results + 1] = self.grenade_diagnostics:clear(
+            self,
+            reason or "dodge_clear"
+        )
+    end
     self.grenade_begin_play_hook_active = false
     self.grenade_explosion_class = nil
     self.grenade_fuse_hook_active = false
     self.grenade_weapon = nil
     self.gameplay_statics = nil
     self.primitive_component_class = nil
-    self.reload_end_hook_active = false
     self.root.dodge_counter.active = false
     self.root.dodge_counter.core_asset_blocked = false
     self.root.dodge_counter.native_bridge_ready = false
@@ -4961,16 +4707,7 @@ function DodgeCounter:clear(reason)
         APPLICABILITY_HOOK.key,
         reason or "dodge_clear"
     )
-    results[#results + 1] = self.hooks:unregister(
-        GRENADE_BEGIN_PLAY_HOOK.key,
-        reason or "dodge_clear"
-    )
-    results[#results + 1] = self.hooks:unregister(
-        GRENADE_FUSE_HOOK.key,
-        reason or "dodge_clear"
-    )
-    results[#results + 1] = self.hooks:unregister(
-        RELOAD_END_HOOK.key,
+    results[#results + 1] = self:deactivate_reload_end_observer(
         reason or "dodge_clear"
     )
     return Result.combine("dodge_counter_clear", results)
@@ -4996,6 +4733,5 @@ DodgeCounter.DODGE_WINDOW_MS = DODGE_WINDOW_MS
 DodgeCounter.DECISION_CACHE_SECONDS = DECISION_CACHE_SECONDS
 DodgeCounter.GRENADE_SPEED = GRENADE_SPEED
 DodgeCounter.GRENADE_FUSE_MS = GRENADE_FUSE_MS
-DodgeCounter.GRENADE_LIFECYCLE_CHECK_MS = GRENADE_LIFECYCLE_CHECK_MS
 
 return DodgeCounter

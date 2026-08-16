@@ -97,6 +97,7 @@ function Bootstrap.start(options)
             clock = settings.clock,
             applicability_fallback_enabled =
                 settings.dodge_applicability_fallback_enabled,
+            grenade_diagnostics = settings.grenade_diagnostics,
             random = settings.dodge_random,
             safety = combat.safety,
         }

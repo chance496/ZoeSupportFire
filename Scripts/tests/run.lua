@@ -1118,6 +1118,42 @@ function tests.completed_callbacks_remain_rooted_through_native_cleanup()
     root:teardown("test_complete")
 end
 
+function tests.retired_callbacks_prune_only_expired_buckets()
+    local root = new_runtime()
+    local actions = root.actions
+    for index = 1, 100 do
+        actions:retire_callback(
+            "bucket_test_" .. tostring(index),
+            {
+                action_id = index,
+                callback = function() end,
+            },
+            60
+        )
+    end
+    assert_equal(actions:retired_count(), 100,
+        "test callbacks were not retained")
+
+    local expired_id = "bucket_test_1:1"
+    local expired = actions.retired_callbacks[expired_id]
+    assert_true(type(expired) == "table", "expired callback is missing")
+    actions:set_retired_expiry(expired_id, expired, 0)
+    local entries_before = actions.retired_prune_entries
+    assert_equal(actions:prune_retired_callbacks(true), 1,
+        "one expired callback was not pruned")
+    assert_equal(actions.retired_prune_entries - entries_before, 1,
+        "future callbacks were scanned while pruning one expired bucket")
+    assert_equal(actions:retired_count(), 99,
+        "future callback retention changed")
+
+    entries_before = actions.retired_prune_entries
+    assert_equal(actions:prune_retired_callbacks(true), 0,
+        "a future expiry bucket was removed early")
+    assert_equal(actions.retired_prune_entries, entries_before,
+        "a future expiry bucket was scanned early")
+    root:teardown("test_complete")
+end
+
 local names = {}
 for name in pairs(tests) do
     names[#names + 1] = name
