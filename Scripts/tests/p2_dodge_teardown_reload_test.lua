@@ -86,9 +86,13 @@ for cycle = 1, cycles do
         assert_equal(hit.override, false,
             "fallback false override")
     else
-        local native_callback = rawget(_G, "ZSF_NativeShouldRejectDamage")
-        assert_true(type(native_callback) == "function",
-            "native damage bridge callback")
+        local native_route = rawget(_G, "ZSF_NativeDamageRouteV2")
+        local native_callback = rawget(_G, "ZSF_NativeDamageDecisionV2")
+        assert_true(type(native_route) == "function"
+                and type(native_callback) == "function",
+            "native V2 damage bridge callbacks")
+        assert_equal(native_route(mock.objects.actor:GetAddress()), 1,
+            "exact Zoe raw-address route " .. tostring(cycle))
         hit = {
             rejected = native_callback(
                 mock.objects.actor,

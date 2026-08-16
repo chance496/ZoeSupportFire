@@ -181,6 +181,33 @@ if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
     throw "Native dodge bridge output is missing: $output"
 }
 
+$dllText = [Text.Encoding]::ASCII.GetString(
+    [IO.File]::ReadAllBytes($output)
+)
+$requiredAbiMarkers = @(
+    'ZSF_NativeDamageRouteV2',
+    'ZSF_NativeDamageDecisionV2',
+    'ZSF_NativeBridgeOnReady'
+)
+foreach ($marker in $requiredAbiMarkers) {
+    if (-not $dllText.Contains($marker)) {
+        throw "Native bridge ABI marker is missing from the DLL: $marker"
+    }
+}
+if ($Configuration -ne 'Debug') {
+    $forbiddenReleaseMarkers = @(
+        'ZSF_NativeShouldRejectDamage',
+        'ZSF_NativeIsMountedHelicopterDamage',
+        'ZSF_NativeDamagePopupEvent',
+        'zoe-native-dodge.log'
+    )
+    foreach ($marker in $forbiddenReleaseMarkers) {
+        if ($dllText.Contains($marker)) {
+            throw "Diagnostic or legacy marker leaked into the release DLL: $marker"
+        }
+    }
+}
+
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $output).Hash
 $file = Get-Item -LiteralPath $output
 Write-Output "NATIVE_DODGE_BRIDGE PASS configuration=$Configuration"

@@ -116,6 +116,7 @@ local started = Bootstrap.start({
     environment = {},
     grenade_diagnostics = GrenadeDiagnostics,
     log_level = "DEBUG",
+    performance_metrics_enabled = true,
     sink = function(line)
         logs[#logs + 1] = line
     end,
@@ -773,14 +774,17 @@ assert_equal(late, nil,
 assert_equal(#stale_mock.spawned_bullets, 0,
     "late callback cannot spawn a grenade")
 
-local native_callback_name = "ZSF_NativeShouldRejectDamage"
+local native_route_callback_name = "ZSF_NativeDamageRouteV2"
+local native_callback_name = "ZSF_NativeDamageDecisionV2"
 local native_ready_callback_name = "ZSF_NativeBridgeOnReady"
 local native_popup_event_callback_name = "ZSF_NativeDamagePopupEvent"
 local native_ready_latch_name = "ZSF_NativeBridgeReadyLatched"
 local previous_native_callback = function() return "previous" end
+local previous_native_route_callback = function() return -1 end
 local previous_native_ready_callback = function() return "previous_ready" end
 local previous_native_popup_event_callback =
     function() return "previous_popup_event" end
+rawset(_G, native_route_callback_name, previous_native_route_callback)
 rawset(_G, native_callback_name, previous_native_callback)
 rawset(_G, native_ready_callback_name, previous_native_ready_callback)
 rawset(
@@ -803,6 +807,7 @@ local native_started = Bootstrap.start({
         return native_samples[native_sample_index]
     end,
     environment = {},
+    performance_metrics_enabled = true,
     sink = function() end,
 })
 assert_true(native_started.ok, "native bridge startup")
@@ -811,7 +816,7 @@ local native_ready_callback = rawget(_G, native_ready_callback_name)
 assert_true(type(native_ready_callback) == "function"
         and native_ready_callback ~= previous_native_ready_callback,
     "native bridge ready callback installed")
-assert_equal(native_ready_callback(true), true,
+assert_equal(native_ready_callback(true, 2), true,
     "native bridge readiness cancels the fallback timer")
 assert_equal(native_mock.hooks[Mock.APPLICABILITY_PATH], nil,
     "ready native bridge leaves the global fallback uninstalled")
@@ -836,18 +841,62 @@ assert_equal(native_root.actions.entries[
 ], nil, "latched readiness does not schedule a fallback timer")
 deploy(native_root, native_mock)
 bind_enemy_target(native_root, native_mock)
-local native_callback = rawget(_G, native_callback_name)
+local native_route_callback = rawget(_G, native_route_callback_name)
+local native_decision_callback = rawget(_G, native_callback_name)
 local native_popup_event_callback =
     rawget(_G, native_popup_event_callback_name)
-assert_true(type(native_callback) == "function"
-        and native_callback ~= previous_native_callback,
-    "native bridge callback installed")
+assert_true(type(native_route_callback) == "function"
+        and native_route_callback ~= previous_native_route_callback,
+    "native raw-address route callback installed")
+assert_true(type(native_decision_callback) == "function"
+        and native_decision_callback ~= previous_native_callback,
+    "native full decision callback installed")
 assert_true(type(native_popup_event_callback) == "function"
         and native_popup_event_callback
             ~= previous_native_popup_event_callback,
     "native popup diagnostic callback installed")
 assert_true(type(native_root.dodge_counter_service.start_dodge) == "function",
     "stable start_dodge(zoe, causer) interface")
+
+local native_direct_types = { [0] = true, [1] = true, [2] = true, [4] = true }
+local function native_callback(
+    defender,
+    attacker,
+    attack_type,
+    weapon_type,
+    is_explosion,
+    damage_info_address,
+    popup_boundary
+)
+    local route = native_route_callback(defender:GetAddress())
+    if route ~= 1 or native_direct_types[attack_type] ~= true then
+        return false
+    end
+    return native_decision_callback(
+        defender,
+        attacker,
+        attack_type,
+        weapon_type,
+        is_explosion,
+        damage_info_address,
+        popup_boundary
+    )
+end
+
+local native_helicopter = native_root.helicopter_service
+local previous_helicopter_active = native_helicopter.active
+local previous_helicopter_state = native_helicopter.state
+local previous_mounted_damage_mode = native_helicopter.mounted_damage_mode
+native_helicopter.active = true
+native_helicopter.state = "MOUNTED"
+native_helicopter.mounted_damage_mode = "native_bridge"
+assert_equal(native_route_callback(native_mock.objects.actor:GetAddress()), 2,
+    "mounted Zoe is classified from the raw defender address")
+assert_equal(native_root:status().native_bridge_full_lua_decisions, 0,
+    "mounted Zoe never enters the full Lua dodge decision")
+native_helicopter.active = previous_helicopter_active
+native_helicopter.state = previous_helicopter_state
+native_helicopter.mounted_damage_mode = previous_mounted_damage_mode
 
 assert_equal(native_callback(
     native_mock.objects.target,
@@ -1021,8 +1070,16 @@ assert_equal(native_status.native_bridge_active_roll_rejections, 1,
     "one new damage-info hit is rejected during the roll")
 assert_true(native_status.native_bridge_duplicate_checks >= 1,
     "native duplicate damage check is deduplicated")
-assert_equal(native_status.native_bridge_filtered_callbacks, 3,
-    "slip/work/rolling-slip damage stays outside direct-hit handling")
+assert_equal(native_status.native_bridge_filtered_callbacks, 0,
+    "native V2 filters non-direct damage before the full Lua decision")
+assert_equal(native_status.native_bridge_full_lua_decisions, 4,
+    "only exact-Zoe direct attacks enter the full Lua decision")
+assert_equal(native_status.native_bridge_route_callbacks, 9,
+    "every emulated native damage entry uses the raw-address route")
+assert_equal(native_status.native_bridge_route_foreign, 1,
+    "foreign defenders leave through the raw-address route")
+assert_equal(native_status.native_bridge_route_mounted_zoe, 1,
+    "mounted Zoe is classified without constructing a UObject wrapper")
 local native_window = native_root.actions.entries["p2_dodge_counter_window"]
 assert_true(native_window ~= nil,
     "the deferred roll owns one fixed dodge-window callback")
@@ -1041,6 +1098,11 @@ assert_true(native_root:teardown("native_bridge_test").ok,
 assert_equal(rawget(_G, native_callback_name), previous_native_callback,
     "native bridge callback restores the previous global")
 assert_equal(
+    rawget(_G, native_route_callback_name),
+    previous_native_route_callback,
+    "native route callback restores the previous global"
+)
+assert_equal(
     rawget(_G, native_ready_callback_name),
     previous_native_ready_callback,
     "native bridge ready callback restores the previous global"
@@ -1051,6 +1113,7 @@ assert_equal(
     "native popup event callback restores the previous global"
 )
 rawset(_G, native_callback_name, nil)
+rawset(_G, native_route_callback_name, nil)
 rawset(_G, native_ready_callback_name, nil)
 rawset(_G, native_popup_event_callback_name, nil)
 rawset(_G, native_ready_latch_name, nil)
@@ -1091,7 +1154,7 @@ assert_equal(cold_root.dodge_counter_service:load_grenade_class().ok, false,
 assert_equal(cold_root:status().dodge_counter_core_asset_failures, 1,
     "subsequent access does not duplicate failure accounting")
 local late_native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
-assert_equal(late_native_ready(), true,
+assert_equal(late_native_ready(false, 2), true,
     "late native readiness takes ownership from the fallback")
 assert_equal(cold_mock.hooks[Mock.APPLICABILITY_PATH], nil,
     "late native readiness unregisters the fallback hook")

@@ -159,7 +159,6 @@ local PARTNER_SKILL_DESCRIPTION_TEXT =
 local MACHINE_GUN_TEXT_ID = "ACTION_SKILL_ZoeHelicopterMachineGun"
 local MACHINE_GUN_TEXT_FALLBACK = "기관총 사격"
 
-local NATIVE_HELI_QUERY = "ZSF_NativeIsMountedHelicopterDamage"
 local NATIVE_BRIDGE_READY_LATCH = "ZSF_NativeBridgeReadyLatched"
 local CAMERA_COLLISION_CHANNEL = 4
 local COLLISION_RESPONSE_IGNORE = 0
@@ -599,7 +598,6 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         partner_hold_consumed = false,
         partner_interaction_latched = false,
         input_keys = {},
-        previous_native_query = nil,
         last_tick_clock = nil,
         next_context_check_at = 0.0,
         next_health_check_at = 0.0,
@@ -6929,49 +6927,6 @@ function HelicopterService:install_hooks()
     return combined
 end
 
-function HelicopterService:install_native_callbacks()
-    if self.native_query_callback ~= nil then
-        return Result.ok(false, "native_callbacks_installed", "helicopter_native")
-    end
-    self.previous_native_query = rawget(_G, NATIVE_HELI_QUERY)
-    self.native_query_callback = function(
-        defender,
-        damage_info_address,
-        native_damage,
-        base_power
-    )
-        local ok, mounted = pcall(
-            self.before_native_damage,
-            self,
-            defender,
-            damage_info_address,
-            native_damage,
-            base_power
-        )
-        if not ok then
-            self.logger:emit("ERROR", "helicopter_native_pre_failed", {
-                error = tostring(mounted),
-            })
-            return false
-        end
-        return mounted == true
-    end
-    rawset(_G, NATIVE_HELI_QUERY, self.native_query_callback)
-    return Result.ok(true, "native_callbacks_installed", "helicopter_native")
-end
-
-function HelicopterService:remove_native_callbacks()
-    if self.native_query_callback == nil then
-        return Result.ok(false, "native_callbacks_absent", "helicopter_native")
-    end
-    if rawget(_G, NATIVE_HELI_QUERY) == self.native_query_callback then
-        rawset(_G, NATIVE_HELI_QUERY, self.previous_native_query)
-    end
-    self.native_query_callback = nil
-    self.previous_native_query = nil
-    return Result.ok(true, "native_callbacks_removed", "helicopter_native")
-end
-
 function HelicopterService:bind_shot_observer()
     if self.shot_observer_bound then
         return Result.ok(
@@ -10478,7 +10433,6 @@ function HelicopterService:start()
     -- previous service teardown succeeds. Do not scan the global object array
     -- here: it can still contain an old pending-kill proxy whose Lua wrapper
     -- must never be dereferenced after K2_DestroyActor.
-    local callbacks = self:install_native_callbacks()
     local hooks = self:install_hooks()
     local shot_observer = self:bind_shot_observer()
     -- One stable game-thread loop owns flight, cleanup and the guarded human
@@ -10487,7 +10441,7 @@ function HelicopterService:start()
     local scheduled = self:schedule_tick_driver()
     return Result.combine(
         "helicopter_start",
-        { callbacks, hooks, shot_observer, scheduled }
+        { hooks, shot_observer, scheduled }
     )
 end
 
@@ -10608,9 +10562,6 @@ function HelicopterService:clear(reason)
     self.mounted_control_signature = nil
     self.context_actor_generation = nil
     self.root.helicopter.partner_skill_ready = false
-    if self.root.active ~= true then
-        self:remove_native_callbacks()
-    end
     return Result.ok(
         true,
         "helicopter_cleared",

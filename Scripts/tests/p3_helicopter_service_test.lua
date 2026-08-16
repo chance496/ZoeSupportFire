@@ -4001,6 +4001,74 @@ do
         1,
         true
     ) ~= nil, "caller native damage field is restored")
+    for _, abi_token in ipairs({
+        "ZSF_NativeDamageRouteV2",
+        "ZSF_NativeDamageDecisionV2",
+        "DamageRoute::Foreign",
+        "DamageRoute::Zoe",
+        "DamageRoute::MountedZoe",
+        "DamageDecision::Pass",
+        "DamageDecision::Mounted",
+        "DamageDecision::Reject",
+    }) do
+        assert_true(source:find(abi_token, 1, true) ~= nil,
+            "native ABI V2 includes " .. abi_token)
+    end
+    assert_equal(source:find(
+        "ZSF_NativeIsMountedHelicopterDamage",
+        1,
+        true
+    ), nil, "the legacy mounted-damage Lua callback is removed")
+    assert_equal(source:find(
+        "ZSF_NativeShouldRejectDamage",
+        1,
+        true
+    ), nil, "the legacy full-wrapper damage ABI is removed")
+
+    local entry_start = assert(source:find(
+        "void __fastcall damage_entry_hook",
+        1,
+        true
+    ))
+    local entry_finish = assert(source:find(
+        "bool write_absolute_jump",
+        entry_start,
+        true
+    ))
+    local entry_source = source:sub(entry_start, entry_finish - 1)
+    local route_position = assert(entry_source:find(
+        "lua_damage_route(defender)",
+        1,
+        true
+    ))
+    local attacker_position = assert(entry_source:find(
+        "&attacker",
+        1,
+        true
+    ))
+    assert_true(route_position < attacker_position,
+        "foreign actors exit before attacker fields are inspected")
+    assert_equal(entry_source:find("auto_construct_object", 1, true), nil,
+        "the damage entry hot path never constructs a foreign UObject wrapper")
+
+    local update_start = assert(source:find(
+        "virtual void on_update()",
+        1,
+        true
+    ))
+    local update_finish = assert(source:find(
+        "virtual void on_unreal_init()",
+        update_start,
+        true
+    ))
+    local update_source = source:sub(update_start, update_finish - 1)
+    assert_true(update_source:find(
+        "g_ready_notified.load(std::memory_order_acquire)",
+        1,
+        true
+    ) ~= nil, "ready native updates take an atomic fast return")
+    assert_equal(update_source:find("prune_", 1, true), nil,
+        "native on_update performs no token maintenance")
     assert_equal(source:find("kCannotKillOffset", 1, true), nil,
         "reduced damage can still legitimately down Zoe")
 

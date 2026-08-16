@@ -51,6 +51,7 @@ local function new_root(generation, logger)
         party_context_initialized = false,
         party_context_signature = nil,
         party_context_dispatch_count = 0,
+        performance_metrics_enabled = false,
         target_probe_active = false,
         target_probe_backoff_index = 1,
         target_probe_count = 0,
@@ -258,6 +259,8 @@ local function new_root(generation, logger)
         self.features.weapon_preparation_policy = preparation_enabled
             and preparation_policy or "DISABLED"
         self.party_watchdog_profile = watchdog_profile
+        self.performance_metrics_enabled =
+            options.performance_metrics_enabled == true
         return Result.ok({
             director_enabled = director_enabled,
             dodge_enabled = dodge_enabled == true,
@@ -1516,6 +1519,16 @@ local function new_root(generation, logger)
                 and self.dodge_counter.applicability_boundary_proof_events or 0,
             native_bridge_callbacks = self.dodge_counter
                 and self.dodge_counter.native_bridge_callbacks or 0,
+            native_bridge_route_callbacks = self.dodge_counter
+                and self.dodge_counter.native_bridge_route_callbacks or 0,
+            native_bridge_route_foreign = self.dodge_counter
+                and self.dodge_counter.native_bridge_route_foreign or 0,
+            native_bridge_route_zoe = self.dodge_counter
+                and self.dodge_counter.native_bridge_route_zoe or 0,
+            native_bridge_route_mounted_zoe = self.dodge_counter
+                and self.dodge_counter.native_bridge_route_mounted_zoe or 0,
+            native_bridge_full_lua_decisions = self.dodge_counter
+                and self.dodge_counter.native_bridge_full_lua_decisions or 0,
             native_bridge_direct_callbacks = self.dodge_counter
                 and self.dodge_counter.native_bridge_direct_callbacks or 0,
             native_bridge_filtered_callbacks = self.dodge_counter

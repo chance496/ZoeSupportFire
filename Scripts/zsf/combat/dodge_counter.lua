@@ -18,7 +18,8 @@ local RELOAD_END_HOOK = {
     key = "p2_dodge_counter_reload_end",
     path = "/Script/Pal.PalShooterComponent:OnEndReloadAnimation",
 }
-local NATIVE_BRIDGE_CALLBACK = "ZSF_NativeShouldRejectDamage"
+local NATIVE_ROUTE_CALLBACK = "ZSF_NativeDamageRouteV2"
+local NATIVE_DECISION_CALLBACK = "ZSF_NativeDamageDecisionV2"
 local NATIVE_BRIDGE_READY_CALLBACK = "ZSF_NativeBridgeOnReady"
 local NATIVE_POPUP_EVENT_CALLBACK = "ZSF_NativeDamagePopupEvent"
 -- The native DLL lives for the process, while world transitions restart the Lua
@@ -36,6 +37,11 @@ local NATIVE_POPUP_EVENTS = {
     [2] = "SUPPRESSED",
     [3] = "EXPIRED",
     [4] = "CONSUMED",
+}
+local NATIVE_DAMAGE_ROUTES = {
+    FOREIGN = 0,
+    ZOE = 1,
+    MOUNTED_ZOE = 2,
 }
 local DIRECT_ATTACK_TYPES = {
     [0] = "WAZA",
@@ -268,6 +274,11 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         applicability_boundary_proven = false,
         applicability_boundary_proof_events = 0,
         native_bridge_callbacks = 0,
+        native_bridge_route_callbacks = 0,
+        native_bridge_route_foreign = 0,
+        native_bridge_route_zoe = 0,
+        native_bridge_route_mounted_zoe = 0,
+        native_bridge_full_lua_decisions = 0,
         native_bridge_direct_callbacks = 0,
         native_bridge_filtered_callbacks = 0,
         native_bridge_exact_zoe = 0,
@@ -331,11 +342,13 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         pending_start_context = nil,
         last_start_result = nil,
         native_bridge_callback = nil,
+        native_route_callback = nil,
         native_bridge_ready_callback = nil,
         native_popup_event_callback = nil,
         applicability_fallback_enabled =
             settings.applicability_fallback_enabled ~= false,
         previous_native_bridge_callback = nil,
+        previous_native_route_callback = nil,
         previous_native_bridge_ready_callback = nil,
         previous_native_popup_event_callback = nil,
         primitive_component_class = nil,
@@ -436,11 +449,15 @@ function DodgeCounter:install_native_bridge_callback()
             "dodge_native_bridge_install"
         )
     end
-    self.previous_native_bridge_callback = rawget(_G, NATIVE_BRIDGE_CALLBACK)
+    self.previous_native_route_callback = rawget(_G, NATIVE_ROUTE_CALLBACK)
+    self.previous_native_bridge_callback = rawget(_G, NATIVE_DECISION_CALLBACK)
     self.previous_native_bridge_ready_callback =
         rawget(_G, NATIVE_BRIDGE_READY_CALLBACK)
     self.previous_native_popup_event_callback =
         rawget(_G, NATIVE_POPUP_EVENT_CALLBACK)
+    self.native_route_callback = function(defender_address)
+        return self:native_damage_route_v2(defender_address)
+    end
     self.native_bridge_callback = function(
         receiver,
         attacker,
@@ -495,9 +512,13 @@ function DodgeCounter:install_native_bridge_callback()
         end
         return true
     end
-    self.native_bridge_ready_callback = function(popup_hook_active)
+    self.native_bridge_ready_callback = function(popup_hook_active, abi_version)
         local state = self.root.dodge_counter
         if state.active ~= true or self.root.active ~= true then
+            return false
+        end
+        if abi_version ~= nil and tonumber(abi_version) ~= 2 then
+            state.last_reason = "NATIVE_BRIDGE_ABI_MISMATCH"
             return false
         end
         state.damage_popup_hook_active = popup_hook_active == true
@@ -534,7 +555,8 @@ function DodgeCounter:install_native_bridge_callback()
         })
         return true
     end
-    rawset(_G, NATIVE_BRIDGE_CALLBACK, self.native_bridge_callback)
+    rawset(_G, NATIVE_ROUTE_CALLBACK, self.native_route_callback)
+    rawset(_G, NATIVE_DECISION_CALLBACK, self.native_bridge_callback)
     rawset(
         _G,
         NATIVE_BRIDGE_READY_CALLBACK,
@@ -558,8 +580,10 @@ function DodgeCounter:install_native_bridge_callback()
         })
     end
     self.logger:emit("INFO", "dodge_native_bridge_callback_installed", {
-        callback = NATIVE_BRIDGE_CALLBACK,
+        callback = NATIVE_DECISION_CALLBACK,
+        route_callback = NATIVE_ROUTE_CALLBACK,
         popup_event_callback = NATIVE_POPUP_EVENT_CALLBACK,
+        abi_version = 2,
         reject_contract = "TRUE_SKIPS_COMPLETE_NATIVE_DAMAGE_PIPELINE",
         route = NATIVE_DAMAGE_ROUTE,
     })
@@ -572,6 +596,7 @@ end
 
 function DodgeCounter:remove_native_bridge_callback()
     if self.native_bridge_callback == nil
+        and self.native_route_callback == nil
         and self.native_bridge_ready_callback == nil
         and self.native_popup_event_callback == nil
     then
@@ -581,10 +606,17 @@ function DodgeCounter:remove_native_bridge_callback()
             "dodge_native_bridge_remove"
         )
     end
-    if rawget(_G, NATIVE_BRIDGE_CALLBACK) == self.native_bridge_callback then
+    if rawget(_G, NATIVE_ROUTE_CALLBACK) == self.native_route_callback then
         rawset(
             _G,
-            NATIVE_BRIDGE_CALLBACK,
+            NATIVE_ROUTE_CALLBACK,
+            self.previous_native_route_callback
+        )
+    end
+    if rawget(_G, NATIVE_DECISION_CALLBACK) == self.native_bridge_callback then
+        rawset(
+            _G,
+            NATIVE_DECISION_CALLBACK,
             self.previous_native_bridge_callback
         )
     end
@@ -607,9 +639,11 @@ function DodgeCounter:remove_native_bridge_callback()
         )
     end
     self.native_bridge_callback = nil
+    self.native_route_callback = nil
     self.native_bridge_ready_callback = nil
     self.native_popup_event_callback = nil
     self.previous_native_bridge_callback = nil
+    self.previous_native_route_callback = nil
     self.previous_native_bridge_ready_callback = nil
     self.previous_native_popup_event_callback = nil
     return Result.ok(
@@ -829,7 +863,8 @@ function DodgeCounter:start()
         grenade_speed = GRENADE_SPEED,
         grenade_spawn_route = "BP_PalBulletCreator.CreateBullet+"
             .. "custom_grenade_weapon_cdo",
-        native_bridge_callback = NATIVE_BRIDGE_CALLBACK,
+        native_bridge_callback = NATIVE_DECISION_CALLBACK,
+        native_bridge_route_callback = NATIVE_ROUTE_CALLBACK,
         native_bridge_fallback_ms = NATIVE_BRIDGE_FALLBACK_MS,
         native_bridge_ready_callback = NATIVE_BRIDGE_READY_CALLBACK,
         native_damage_route = NATIVE_DAMAGE_ROUTE,
@@ -4348,6 +4383,54 @@ function DodgeCounter:handle_direct_hit(
     return true
 end
 
+function DodgeCounter:native_damage_route_v2(defender_address)
+    local state = self.root.dodge_counter
+    local metrics_enabled = self.root.performance_metrics_enabled == true
+    if metrics_enabled then
+        state.native_bridge_route_callbacks =
+            state.native_bridge_route_callbacks + 1
+    end
+    if state.active ~= true
+        or state.applicability_fallback_active == true
+        or self.root.active ~= true
+        or self.root.zoe == nil
+        or self.root.zoe.deployment_active ~= true
+        or self.root.zoe.actor_address == nil
+        or tostring(defender_address) ~= tostring(self.root.zoe.actor_address)
+    then
+        if metrics_enabled then
+            state.native_bridge_route_foreign =
+                state.native_bridge_route_foreign + 1
+        end
+        return NATIVE_DAMAGE_ROUTES.FOREIGN
+    end
+
+    local helicopter = self.root.helicopter_service
+    if helicopter ~= nil
+        and helicopter.active == true
+        and helicopter.state == "MOUNTED"
+        and helicopter.mounted_damage_mode == "native_bridge"
+    then
+        if metrics_enabled then
+            state.native_bridge_route_mounted_zoe =
+                state.native_bridge_route_mounted_zoe + 1
+        end
+        local helicopter_state = self.root.helicopter
+        if type(helicopter_state) == "table" then
+            helicopter_state.mounted_zoe_damage_observations =
+                (helicopter_state.mounted_zoe_damage_observations or 0) + 1
+            helicopter_state.reduced_damage_hits =
+                (helicopter_state.reduced_damage_hits or 0) + 1
+        end
+        return NATIVE_DAMAGE_ROUTES.MOUNTED_ZOE
+    end
+
+    if metrics_enabled then
+        state.native_bridge_route_zoe = state.native_bridge_route_zoe + 1
+    end
+    return NATIVE_DAMAGE_ROUTES.ZOE
+end
+
 function DodgeCounter:on_native_damage(
     receiver,
     attacker,
@@ -4362,6 +4445,10 @@ function DodgeCounter:on_native_damage(
         return false
     end
     state.native_bridge_callbacks = state.native_bridge_callbacks + 1
+    if self.root.performance_metrics_enabled == true then
+        state.native_bridge_full_lua_decisions =
+            state.native_bridge_full_lua_decisions + 1
+    end
     if state.applicability_fallback_active == true then
         state.native_bridge_filtered_callbacks =
             state.native_bridge_filtered_callbacks + 1
@@ -4719,7 +4806,8 @@ DodgeCounter.GRENADE_EXPLOSION_CLASS = GRENADE_EXPLOSION_CLASS
 DodgeCounter.BULLET_CREATOR_CLASS = BULLET_CREATOR_CLASS
 DodgeCounter.HOOK_PATH = APPLICABILITY_HOOK.path
 DodgeCounter.RELOAD_END_HOOK_PATH = RELOAD_END_HOOK.path
-DodgeCounter.NATIVE_BRIDGE_CALLBACK = NATIVE_BRIDGE_CALLBACK
+DodgeCounter.NATIVE_BRIDGE_CALLBACK = NATIVE_DECISION_CALLBACK
+DodgeCounter.NATIVE_ROUTE_CALLBACK = NATIVE_ROUTE_CALLBACK
 DodgeCounter.NATIVE_BRIDGE_READY_CALLBACK = NATIVE_BRIDGE_READY_CALLBACK
 DodgeCounter.NATIVE_POPUP_EVENT_CALLBACK = NATIVE_POPUP_EVENT_CALLBACK
 DodgeCounter.NATIVE_BRIDGE_READY_LATCH = NATIVE_BRIDGE_READY_LATCH

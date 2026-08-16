@@ -60,11 +60,12 @@ namespace
     constexpr std::size_t kActionQueueCountOffset = 0x180;
 
     constexpr char kLuaModName[] = "ZoeSupportFire";
-    constexpr char kLuaCallback[] = "ZSF_NativeShouldRejectDamage";
+    constexpr char kLuaRouteCallback[] = "ZSF_NativeDamageRouteV2";
+    constexpr char kLuaDecisionCallback[] = "ZSF_NativeDamageDecisionV2";
     constexpr char kLuaReadyCallback[] = "ZSF_NativeBridgeOnReady";
+#if ZSF_NATIVE_DIAGNOSTICS
     constexpr char kLuaPopupEventCallback[] = "ZSF_NativeDamagePopupEvent";
-    constexpr char kLuaHelicopterQueryCallback[] =
-        "ZSF_NativeIsMountedHelicopterDamage";
+#endif
     constexpr std::int32_t kMountedDamagePercent = 50;
     constexpr bool kVerboseDiagnostics = false;
 
@@ -110,6 +111,8 @@ namespace
 
     constexpr std::uint64_t kPopupTokenLifetimeMs = 250;
     constexpr std::size_t kPopupTokenCapacity = 16;
+    constexpr std::uint64_t kLuaAttachRetryMs = 250;
+    constexpr std::uint64_t kLuaAttachTimeoutMs = 60000;
 
     enum class PopupEvent : std::int64_t
     {
@@ -117,6 +120,20 @@ namespace
         Suppressed = 2,
         Expired = 3,
         Consumed = 4,
+    };
+
+    enum class DamageRoute : std::int64_t
+    {
+        Foreign = 0,
+        Zoe = 1,
+        MountedZoe = 2,
+    };
+
+    enum class DamageDecision : std::uint8_t
+    {
+        Pass = 0,
+        Mounted = 1,
+        Reject = 2,
     };
 
     enum class AttackType : std::uint8_t
@@ -155,6 +172,8 @@ namespace
     using LuaSetBool = void(__fastcall*)(const void*, bool);
     using LuaIsBool = bool(__fastcall*)(const void*, std::int32_t);
     using LuaGetBool = bool(__fastcall*)(const void*, std::int32_t);
+    using LuaIsInteger = bool(__fastcall*)(const void*, std::int32_t);
+    using LuaGetInteger = std::int64_t(__fastcall*)(const void*, std::int32_t);
     using LuaAutoConstructObject = void(__fastcall*)(const void*, void*);
 
     struct InlineHook
@@ -177,6 +196,8 @@ namespace
         LuaSetBool set_bool{};
         LuaIsBool is_bool{};
         LuaGetBool get_bool{};
+        LuaIsInteger is_integer{};
+        LuaGetInteger get_integer{};
         LuaAutoConstructObject auto_construct_object{};
     };
 
@@ -207,10 +228,11 @@ namespace
         unsigned char hit_location[kHitLocationSize]{};
     };
 
-    struct PopupSuppressionToken
+    struct DamageDecisionToken
     {
         DamageHitKey hit{};
         std::uint64_t created_at_ms{};
+        DamageDecision decision{DamageDecision::Pass};
         bool active{};
     };
 
@@ -310,6 +332,7 @@ namespace
     };
     LuaProxy g_lua_proxy{};
     std::atomic<const void*> g_lua_instance{};
+#if ZSF_NATIVE_DIAGNOSTICS
     std::atomic<std::uint64_t> g_entry_calls{};
     std::atomic<std::uint64_t> g_direct_hits{};
     std::atomic<std::uint64_t> g_rejected_hits{};
@@ -318,15 +341,18 @@ namespace
     std::atomic<std::uint64_t> g_popup_tokens_consumed{};
     std::atomic<std::uint64_t> g_popup_tokens_expired{};
     std::atomic<std::uint64_t> g_lua_call_attempts{};
+#endif
     std::atomic<std::uint64_t> g_lua_unavailable{};
     std::atomic<std::uint64_t> g_lua_failures{};
     std::atomic<bool> g_bridge_operational{};
     std::atomic<bool> g_popup_hook_operational{};
     std::atomic<bool> g_ready_notified{};
+    std::atomic<std::uint64_t> g_next_attach_attempt_ms{};
+    std::atomic<std::uint64_t> g_attach_deadline_ms{};
     thread_local bool g_inside_lua_callback{};
     thread_local bool g_inside_action_promotion{};
     SRWLOCK g_popup_token_lock = SRWLOCK_INIT;
-    PopupSuppressionToken g_popup_tokens[kPopupTokenCapacity]{};
+    DamageDecisionToken g_damage_tokens[kPopupTokenCapacity]{};
 
     void write_text(const char* text)
     {
@@ -433,7 +459,7 @@ namespace
         return key;
     }
 
-    bool popup_token_matches(
+    bool damage_token_matches(
         const DamageHitKey& expected,
         const DamageHitKey& observed)
     {
@@ -457,10 +483,10 @@ namespace
                 kHitLocationSize) == 0;
     }
 
-    std::uint64_t prune_popup_tokens_locked(std::uint64_t now)
+    std::uint64_t prune_damage_tokens_locked(std::uint64_t now)
     {
         std::uint64_t expired{};
-        for (auto& token : g_popup_tokens)
+        for (auto& token : g_damage_tokens)
         {
             if (token.active
                 && now - token.created_at_ms > kPopupTokenLifetimeMs)
@@ -472,13 +498,15 @@ namespace
         return expired;
     }
 
-    std::uint64_t store_popup_token(const DamageHitKey& hit)
+    std::uint64_t store_damage_token(
+        const DamageHitKey& hit,
+        DamageDecision decision)
     {
         const auto now = GetTickCount64();
         AcquireSRWLockExclusive(&g_popup_token_lock);
-        std::uint64_t expired = prune_popup_tokens_locked(now);
-        PopupSuppressionToken* destination{};
-        for (auto& token : g_popup_tokens)
+        std::uint64_t expired = prune_damage_tokens_locked(now);
+        DamageDecisionToken* destination{};
+        for (auto& token : g_damage_tokens)
         {
             if (!token.active)
             {
@@ -488,8 +516,8 @@ namespace
         }
         if (destination == nullptr)
         {
-            destination = &g_popup_tokens[0];
-            for (auto& token : g_popup_tokens)
+            destination = &g_damage_tokens[0];
+            for (auto& token : g_damage_tokens)
             {
                 if (token.created_at_ms < destination->created_at_ms)
                 {
@@ -500,27 +528,32 @@ namespace
         }
         destination->hit = hit;
         destination->created_at_ms = now;
+        destination->decision = decision;
         destination->active = true;
         ReleaseSRWLockExclusive(&g_popup_token_lock);
         if (expired != 0)
         {
+#if ZSF_NATIVE_DIAGNOSTICS
             g_popup_tokens_expired.fetch_add(expired, std::memory_order_relaxed);
+#endif
         }
         return expired;
     }
 
-    bool consume_popup_token(
+    bool consume_damage_token(
         const DamageHitKey& hit,
+        DamageDecision& decision,
         std::uint64_t& expired)
     {
         const auto now = GetTickCount64();
         AcquireSRWLockExclusive(&g_popup_token_lock);
-        expired = prune_popup_tokens_locked(now);
+        expired = prune_damage_tokens_locked(now);
         bool matched{};
-        for (auto& token : g_popup_tokens)
+        for (auto& token : g_damage_tokens)
         {
-            if (token.active && popup_token_matches(token.hit, hit))
+            if (token.active && damage_token_matches(token.hit, hit))
             {
+                decision = token.decision;
                 token = {};
                 matched = true;
                 break;
@@ -529,35 +562,37 @@ namespace
         ReleaseSRWLockExclusive(&g_popup_token_lock);
         if (expired != 0)
         {
+#if ZSF_NATIVE_DIAGNOSTICS
             g_popup_tokens_expired.fetch_add(expired, std::memory_order_relaxed);
+#endif
         }
         if (matched)
         {
+#if ZSF_NATIVE_DIAGNOSTICS
             g_popup_tokens_consumed.fetch_add(1, std::memory_order_relaxed);
+#endif
         }
         return matched;
     }
 
-    std::uint64_t prune_popup_tokens()
+    void clear_damage_tokens()
     {
         AcquireSRWLockExclusive(&g_popup_token_lock);
-        const auto expired = prune_popup_tokens_locked(GetTickCount64());
-        ReleaseSRWLockExclusive(&g_popup_token_lock);
-        if (expired != 0)
-        {
-            g_popup_tokens_expired.fetch_add(expired, std::memory_order_relaxed);
-        }
-        return expired;
-    }
-
-    void clear_popup_tokens()
-    {
-        AcquireSRWLockExclusive(&g_popup_token_lock);
-        for (auto& token : g_popup_tokens)
+        for (auto& token : g_damage_tokens)
         {
             token = {};
         }
         ReleaseSRWLockExclusive(&g_popup_token_lock);
+    }
+
+    void reset_lua_attach_window()
+    {
+        const auto now = GetTickCount64();
+        g_next_attach_attempt_ms.store(now, std::memory_order_release);
+        g_attach_deadline_ms.store(
+            now + kLuaAttachTimeoutMs,
+            std::memory_order_release);
+        g_ready_notified.store(false, std::memory_order_release);
     }
 
     void log_event(
@@ -629,6 +664,8 @@ namespace
         g_lua.set_bool = export_by_ordinal<LuaSetBool>(ue4ss, 4057);
         g_lua.is_bool = export_by_ordinal<LuaIsBool>(ue4ss, 3896);
         g_lua.get_bool = export_by_ordinal<LuaGetBool>(ue4ss, 3774);
+        g_lua.is_integer = export_by_ordinal<LuaIsInteger>(ue4ss, 3905);
+        g_lua.get_integer = export_by_ordinal<LuaGetInteger>(ue4ss, 3810);
         g_lua.auto_construct_object = export_by_ordinal<LuaAutoConstructObject>(ue4ss, 3700);
 
         return g_lua.get_lua_state_by_mod_name != nullptr
@@ -641,6 +678,8 @@ namespace
             && g_lua.set_bool != nullptr
             && g_lua.is_bool != nullptr
             && g_lua.get_bool != nullptr
+            && g_lua.is_integer != nullptr
+            && g_lua.get_integer != nullptr
             && g_lua.auto_construct_object != nullptr;
     }
 
@@ -660,6 +699,7 @@ namespace
 
     void notify_popup_event(PopupEvent event, std::uint64_t count = 1)
     {
+#if ZSF_NATIVE_DIAGNOSTICS
         if (count == 0 || g_inside_lua_callback)
         {
             return;
@@ -688,6 +728,10 @@ namespace
             g_lua_failures.fetch_add(1, std::memory_order_relaxed);
             log_event("POPUP_EVENT_NOTIFICATION_FAILED");
         }
+#else
+        (void)event;
+        (void)count;
+#endif
     }
 
     bool try_attach_lua_state()
@@ -722,7 +766,9 @@ namespace
         }
         const void* lua = g_lua_instance.load(std::memory_order_acquire);
         if (lua == nullptr
-            || !g_lua.is_global_function(lua, kLuaReadyCallback))
+            || !g_lua.is_global_function(lua, kLuaReadyCallback)
+            || !g_lua.is_global_function(lua, kLuaRouteCallback)
+            || !g_lua.is_global_function(lua, kLuaDecisionCallback))
         {
             return false;
         }
@@ -734,7 +780,8 @@ namespace
             g_lua.set_bool(
                 lua,
                 g_popup_hook_operational.load(std::memory_order_acquire));
-            g_lua.call_function(lua, 1, 0);
+            g_lua.set_integer(lua, 2);
+            g_lua.call_function(lua, 2, 0);
             restore_lua_stack(lua, baseline);
             g_inside_lua_callback = false;
             g_ready_notified.store(true, std::memory_order_release);
@@ -751,70 +798,62 @@ namespace
         }
     }
 
-    bool lua_is_mounted_helicopter_damage(
-        void* defender,
-        void* damage_info,
-        std::int32_t native_damage,
-        std::int32_t base_power)
+    DamageRoute lua_damage_route(void* defender)
     {
         if (g_inside_lua_callback)
         {
-            return false;
+            return DamageRoute::Foreign;
         }
         const void* lua = g_lua_instance.load(std::memory_order_acquire);
         if (lua == nullptr
-            || !g_lua.is_global_function(lua, kLuaHelicopterQueryCallback))
+            || !g_lua.is_global_function(lua, kLuaRouteCallback))
         {
-            return false;
+            return DamageRoute::Foreign;
         }
 
         const std::int32_t baseline = g_lua.get_stack_size(lua);
         g_inside_lua_callback = true;
         try
         {
-            g_lua.prepare_function_call(lua, kLuaHelicopterQueryCallback);
-            g_lua.auto_construct_object(lua, defender);
+            g_lua.prepare_function_call(lua, kLuaRouteCallback);
             g_lua.set_integer(
                 lua,
                 static_cast<std::int64_t>(
-                    reinterpret_cast<std::uintptr_t>(damage_info)));
-            g_lua.set_integer(lua, native_damage);
-            g_lua.set_integer(lua, base_power);
-            g_lua.call_function(lua, 4, 1);
-            if (!g_lua.is_bool(lua, -1))
+                    reinterpret_cast<std::uintptr_t>(defender)));
+            g_lua.call_function(lua, 1, 1);
+            if (!g_lua.is_integer(lua, -1))
             {
                 restore_lua_stack(lua, baseline);
                 g_inside_lua_callback = false;
                 g_lua_failures.fetch_add(1, std::memory_order_relaxed);
-                log_event(
-                    "HELICOPTER_QUERY_NON_BOOLEAN",
-                    defender,
-                    nullptr,
-                    0,
-                    damage_info);
-                return false;
+                log_event("DAMAGE_ROUTE_NON_INTEGER", defender);
+                return DamageRoute::Foreign;
             }
-            const bool mounted = g_lua.get_bool(lua, -1);
+            const auto route_value = g_lua.get_integer(lua, -1);
             restore_lua_stack(lua, baseline);
             g_inside_lua_callback = false;
-            return mounted;
+            if (route_value == static_cast<std::int64_t>(DamageRoute::Zoe))
+            {
+                return DamageRoute::Zoe;
+            }
+            if (route_value
+                == static_cast<std::int64_t>(DamageRoute::MountedZoe))
+            {
+                return DamageRoute::MountedZoe;
+            }
+            return DamageRoute::Foreign;
         }
         catch (...)
         {
             restore_lua_stack(lua, baseline);
             g_inside_lua_callback = false;
             g_lua_failures.fetch_add(1, std::memory_order_relaxed);
-            log_event(
-                "HELICOPTER_QUERY_FAILED",
-                defender,
-                nullptr,
-                0,
-                damage_info);
-            return false;
+            log_event("DAMAGE_ROUTE_FAILED", defender);
+            return DamageRoute::Foreign;
         }
     }
 
-    bool lua_should_reject(
+    bool lua_should_reject_v2(
         void* defender,
         void* attacker,
         std::uint8_t attack_type,
@@ -841,7 +880,9 @@ namespace
             }
             return false;
         }
-        const auto call_sequence = g_lua_call_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::uint64_t call_sequence{};
+#if ZSF_NATIVE_DIAGNOSTICS
+        call_sequence = g_lua_call_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
         if constexpr (kVerboseDiagnostics)
         {
             if (call_sequence <= 3)
@@ -849,7 +890,8 @@ namespace
                 log_event("LUA_CALL_BEGIN", defender, attacker, attack_type, damage_info);
             }
         }
-        if (!g_lua.is_global_function(lua, kLuaCallback))
+#endif
+        if (!g_lua.is_global_function(lua, kLuaDecisionCallback))
         {
             const auto count = g_lua_unavailable.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count <= 3)
@@ -870,7 +912,7 @@ namespace
         g_inside_lua_callback = true;
         try
         {
-            g_lua.prepare_function_call(lua, kLuaCallback);
+            g_lua.prepare_function_call(lua, kLuaDecisionCallback);
             g_lua.auto_construct_object(lua, defender);
             g_lua.auto_construct_object(lua, attacker);
             g_lua.set_integer(lua, attack_type);
@@ -1059,6 +1101,38 @@ namespace
         return action;
     }
 
+    void dispatch_mounted_damage(
+        void* reaction_component,
+        void* damage_info,
+        std::int32_t native_damage,
+        std::int32_t base_power)
+    {
+        auto* bytes = static_cast<unsigned char*>(damage_info);
+        const std::int32_t scaled_native_damage =
+            scale_mounted_damage(native_damage);
+        const std::int32_t scaled_base_power =
+            scale_mounted_damage(base_power);
+        std::memcpy(
+            bytes + kNativeDamageOffset,
+            &scaled_native_damage,
+            sizeof(scaled_native_damage));
+        std::memcpy(
+            bytes + kBasePowerOffset,
+            &scaled_base_power,
+            sizeof(scaled_base_power));
+        const auto snapshot = suppress_helicopter_damage_reaction(damage_info);
+        g_damage_original(reaction_component, damage_info);
+        restore_helicopter_damage_reaction(damage_info, snapshot);
+        std::memcpy(
+            bytes + kNativeDamageOffset,
+            &native_damage,
+            sizeof(native_damage));
+        std::memcpy(
+            bytes + kBasePowerOffset,
+            &base_power,
+            sizeof(base_power));
+    }
+
     void __fastcall damage_popup_hook(
         void* popup_manager,
         void* damage_info,
@@ -1074,6 +1148,13 @@ namespace
             return;
         }
 
+        const auto route = lua_damage_route(defender);
+        if (route == DamageRoute::Foreign)
+        {
+            g_damage_popup_original(popup_manager, damage_info, defender);
+            return;
+        }
+
         const auto hit = make_damage_hit_key(defender, damage_info);
         if (!is_direct_attack(hit.attack_type)
             || hit.attacker == nullptr
@@ -1084,21 +1165,41 @@ namespace
             return;
         }
 
+#if ZSF_NATIVE_DIAGNOSTICS
         g_popup_detected.fetch_add(1, std::memory_order_relaxed);
+#endif
         notify_popup_event(PopupEvent::Detected);
 
         std::uint64_t expired{};
-        if (consume_popup_token(hit, expired))
+        DamageDecision cached_decision{DamageDecision::Pass};
+        if (consume_damage_token(hit, cached_decision, expired))
         {
             notify_popup_event(PopupEvent::Expired, expired);
             notify_popup_event(PopupEvent::Consumed);
-            g_popup_suppressed.fetch_add(1, std::memory_order_relaxed);
-            notify_popup_event(PopupEvent::Suppressed);
+            if (cached_decision == DamageDecision::Reject)
+            {
+#if ZSF_NATIVE_DIAGNOSTICS
+                g_popup_suppressed.fetch_add(1, std::memory_order_relaxed);
+#endif
+                notify_popup_event(PopupEvent::Suppressed);
+                return;
+            }
+            g_damage_popup_original(popup_manager, damage_info, defender);
             return;
         }
         notify_popup_event(PopupEvent::Expired, expired);
 
-        if (lua_should_reject(
+        if (route == DamageRoute::MountedZoe)
+        {
+            const auto replaced = store_damage_token(
+                hit,
+                DamageDecision::Mounted);
+            notify_popup_event(PopupEvent::Expired, replaced);
+            g_damage_popup_original(popup_manager, damage_info, defender);
+            return;
+        }
+
+        if (lua_should_reject_v2(
                 defender,
                 hit.attacker,
                 hit.attack_type,
@@ -1107,13 +1208,19 @@ namespace
                 damage_info,
                 true))
         {
-            const auto replaced = store_popup_token(hit);
+            const auto replaced = store_damage_token(
+                hit,
+                DamageDecision::Reject);
             notify_popup_event(PopupEvent::Expired, replaced);
+#if ZSF_NATIVE_DIAGNOSTICS
             g_popup_suppressed.fetch_add(1, std::memory_order_relaxed);
+#endif
             notify_popup_event(PopupEvent::Suppressed);
             return;
         }
 
+        const auto replaced = store_damage_token(hit, DamageDecision::Pass);
+        notify_popup_event(PopupEvent::Expired, replaced);
         g_damage_popup_original(popup_manager, damage_info, defender);
     }
 
@@ -1129,6 +1236,7 @@ namespace
 
         auto* bytes = static_cast<unsigned char*>(damage_info);
         const std::uint8_t attack_type = bytes[kAttackTypeOffset];
+#if ZSF_NATIVE_DIAGNOSTICS
         const auto entry_sequence = g_entry_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         if constexpr (kVerboseDiagnostics)
         {
@@ -1143,58 +1251,50 @@ namespace
                     reaction_component);
             }
         }
+#endif
+        void* defender = g_resolve_owner(reaction_component);
+        const auto route = defender != nullptr
+            ? lua_damage_route(defender)
+            : DamageRoute::Foreign;
+        if (route == DamageRoute::Foreign)
+        {
+            g_damage_original(reaction_component, damage_info);
+            return;
+        }
         void* attacker{};
         std::memcpy(
             &attacker,
             bytes + kAttackerOffset,
             sizeof(attacker));
-        void* defender = g_resolve_owner(reaction_component);
-        const std::uint8_t weapon_type = bytes[kWeaponTypeOffset];
-        const bool is_explosion = bytes[kExplosionOffset] != 0;
-        std::int32_t native_damage{};
-        std::int32_t base_power{};
-        std::memcpy(
-            &native_damage,
-            bytes + kNativeDamageOffset,
-            sizeof(native_damage));
-        std::memcpy(
-            &base_power,
-            bytes + kBasePowerOffset,
-            sizeof(base_power));
-        if (defender != nullptr
-            && lua_is_mounted_helicopter_damage(
-                defender,
-                damage_info,
-                native_damage,
-                base_power))
+        if (route == DamageRoute::MountedZoe)
         {
-            // Zoe remains the real defender and HP owner. Scale the two damage
-            // inputs before the stock calculation, suppress mount-breaking hit
-            // reactions, then restore the caller-owned damage info exactly.
-            const std::int32_t scaled_native_damage =
-                scale_mounted_damage(native_damage);
-            const std::int32_t scaled_base_power =
-                scale_mounted_damage(base_power);
+            std::int32_t native_damage{};
+            std::int32_t base_power{};
             std::memcpy(
-                bytes + kNativeDamageOffset,
-                &scaled_native_damage,
-                sizeof(scaled_native_damage));
-            std::memcpy(
-                bytes + kBasePowerOffset,
-                &scaled_base_power,
-                sizeof(scaled_base_power));
-            const auto snapshot = suppress_helicopter_damage_reaction(
-                damage_info);
-            g_damage_original(reaction_component, damage_info);
-            restore_helicopter_damage_reaction(damage_info, snapshot);
-            std::memcpy(
-                bytes + kNativeDamageOffset,
                 &native_damage,
+                bytes + kNativeDamageOffset,
                 sizeof(native_damage));
             std::memcpy(
-                bytes + kBasePowerOffset,
                 &base_power,
+                bytes + kBasePowerOffset,
                 sizeof(base_power));
+            if (is_direct_attack(attack_type)
+                && attacker != nullptr
+                && attacker != defender
+                && is_valid_game_object(attacker)
+                && g_popup_hook_operational.load(std::memory_order_acquire))
+            {
+                const auto hit = make_damage_hit_key(defender, damage_info);
+                const auto replaced = store_damage_token(
+                    hit,
+                    DamageDecision::Mounted);
+                notify_popup_event(PopupEvent::Expired, replaced);
+            }
+            dispatch_mounted_damage(
+                reaction_component,
+                damage_info,
+                native_damage,
+                base_power);
             return;
         }
 
@@ -1204,8 +1304,9 @@ namespace
             return;
         }
         if (attacker == nullptr
-            || defender == nullptr
-            || defender == attacker)
+            || defender == attacker
+            || !is_valid_game_object(attacker)
+            || !is_valid_game_object(defender))
         {
             g_damage_original(reaction_component, damage_info);
             return;
@@ -1215,16 +1316,44 @@ namespace
         if (g_popup_hook_operational.load(std::memory_order_acquire))
         {
             std::uint64_t expired{};
-            if (consume_popup_token(hit, expired))
+            DamageDecision cached_decision{DamageDecision::Pass};
+            if (consume_damage_token(hit, cached_decision, expired))
             {
                 notify_popup_event(PopupEvent::Expired, expired);
                 notify_popup_event(PopupEvent::Consumed);
-                g_rejected_hits.fetch_add(1, std::memory_order_relaxed);
+                if (cached_decision == DamageDecision::Reject)
+                {
+#if ZSF_NATIVE_DIAGNOSTICS
+                    g_rejected_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    return;
+                }
+                if (cached_decision == DamageDecision::Mounted)
+                {
+                    std::int32_t native_damage{};
+                    std::int32_t base_power{};
+                    std::memcpy(
+                        &native_damage,
+                        bytes + kNativeDamageOffset,
+                        sizeof(native_damage));
+                    std::memcpy(
+                        &base_power,
+                        bytes + kBasePowerOffset,
+                        sizeof(base_power));
+                    dispatch_mounted_damage(
+                        reaction_component,
+                        damage_info,
+                        native_damage,
+                        base_power);
+                    return;
+                }
+                g_damage_original(reaction_component, damage_info);
                 return;
             }
             notify_popup_event(PopupEvent::Expired, expired);
         }
 
+#if ZSF_NATIVE_DIAGNOSTICS
         const auto direct_sequence = g_direct_hits.fetch_add(1, std::memory_order_relaxed) + 1;
         if constexpr (kVerboseDiagnostics)
         {
@@ -1239,7 +1368,10 @@ namespace
                     reaction_component);
             }
         }
-        if (lua_should_reject(
+#endif
+        const std::uint8_t weapon_type = bytes[kWeaponTypeOffset];
+        const bool is_explosion = bytes[kExplosionOffset] != 0;
+        if (lua_should_reject_v2(
                 defender,
                 attacker,
                 attack_type,
@@ -1248,15 +1380,26 @@ namespace
                 damage_info,
                 false))
         {
+#if ZSF_NATIVE_DIAGNOSTICS
             g_rejected_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (g_popup_hook_operational.load(std::memory_order_acquire))
             {
-                const auto replaced = store_popup_token(hit);
+                const auto replaced = store_damage_token(
+                    hit,
+                    DamageDecision::Reject);
                 notify_popup_event(PopupEvent::Expired, replaced);
             }
             return;
         }
 
+        if (g_popup_hook_operational.load(std::memory_order_acquire))
+        {
+            const auto replaced = store_damage_token(
+                hit,
+                DamageDecision::Pass);
+            notify_popup_event(PopupEvent::Expired, replaced);
+        }
         g_damage_original(reaction_component, damage_info);
     }
 
@@ -1440,7 +1583,7 @@ namespace
             remove_inline_hook(g_damage_popup_hook);
             g_damage_popup_original = nullptr;
             g_popup_hook_operational.store(false, std::memory_order_release);
-            clear_popup_tokens();
+            clear_damage_tokens();
             log_event("DAMAGE_POPUP_HOOK_DISABLED");
         }
         return true;
@@ -1459,7 +1602,7 @@ namespace
         g_play_action_by_type_original = nullptr;
         remove_inline_hook(g_play_action_hook);
         g_play_action_original = nullptr;
-        clear_popup_tokens();
+        clear_damage_tokens();
     }
 
 #if ZSF_NATIVE_DIAGNOSTICS
@@ -1483,6 +1626,7 @@ namespace
 
     bool initialize_bridge()
     {
+        reset_lua_attach_window();
         g_game_base = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
         if (g_game_base == nullptr)
         {
@@ -1580,9 +1724,29 @@ namespace
         virtual ~ZoeNativeDodgeBridgeMod() = default;
         virtual void on_update()
         {
-            try_attach_lua_state();
+            if (g_ready_notified.load(std::memory_order_acquire)
+                || !g_bridge_operational.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            const auto now = GetTickCount64();
+            if (now > g_attach_deadline_ms.load(std::memory_order_acquire)
+                || now < g_next_attach_attempt_ms.load(
+                    std::memory_order_acquire))
+            {
+                return;
+            }
+            g_next_attach_attempt_ms.store(
+                now + kLuaAttachRetryMs,
+                std::memory_order_release);
+            if (g_lua_instance.load(std::memory_order_acquire) == nullptr)
+            {
+                if (!try_attach_lua_state())
+                {
+                    return;
+                }
+            }
             notify_lua_ready();
-            notify_popup_event(PopupEvent::Expired, prune_popup_tokens());
         }
         virtual void on_unreal_init() {}
         virtual void on_ui_init() {}
@@ -1600,8 +1764,8 @@ namespace
             void*,
             void*)
         {
+            reset_lua_attach_window();
             g_lua_instance.store(lua, std::memory_order_release);
-            g_ready_notified.store(false, std::memory_order_release);
             log_event("LUA_STATE_ATTACHED");
             notify_lua_ready();
         }
@@ -1613,8 +1777,8 @@ namespace
             void*)
         {
             g_lua_instance.store(nullptr, std::memory_order_release);
-            g_ready_notified.store(false, std::memory_order_release);
-            clear_popup_tokens();
+            reset_lua_attach_window();
+            clear_damage_tokens();
             log_event("LUA_STATE_DETACHED");
         }
         virtual void on_cpp_mods_loaded() {}
