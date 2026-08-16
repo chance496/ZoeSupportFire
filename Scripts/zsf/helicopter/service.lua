@@ -10113,7 +10113,9 @@ function HelicopterService:tick()
         return TICK_INACTIVE_RESULT
     end
     self.tick_serial = (self.tick_serial or 0) + 1
-    self.root.helicopter.tick_count = self.root.helicopter.tick_count + 1
+    if self.root.performance_metrics_enabled == true then
+        self.root.helicopter.tick_count = self.root.helicopter.tick_count + 1
+    end
     if not self:needs_tick_driver() then
         return self:suspend_tick_driver("absent_without_zoe")
     end
@@ -10335,7 +10337,9 @@ function HelicopterService:suspend_tick_driver(reason)
     )
     self.tick_driver = "dormant"
     self.root.helicopter.tick_driver = self.tick_driver
-    if previous_driver ~= "unstarted" and previous_driver ~= "stopped" then
+    if previous_driver ~= "unstarted" and previous_driver ~= "stopped"
+        and self.root.performance_metrics_enabled == true
+    then
         self.root.helicopter.tick_halt_count =
             self.root.helicopter.tick_halt_count + 1
     end
@@ -10352,7 +10356,9 @@ function HelicopterService:wake_tick_driver(reason)
         return Result.ok(false, "helicopter_tick_wake_not_needed", "helicopter_tick")
     end
     local scheduled = self:schedule_tick_driver()
-    if scheduled.ok and scheduled.value ~= false then
+    if scheduled.ok and scheduled.value ~= false
+        and self.root.performance_metrics_enabled == true
+    then
         self.root.helicopter.tick_wake_count =
             self.root.helicopter.tick_wake_count + 1
         self.root.helicopter.last_tick_wake_reason = reason or "unspecified"

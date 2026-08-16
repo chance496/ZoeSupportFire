@@ -2103,7 +2103,9 @@ function VoiceDirector:observe_event(context)
     if inactive ~= nil then
         return inactive
     end
-    self.root.voice.event_ticks = self.root.voice.event_ticks + 1
+    if self.root.performance_metrics_enabled == true then
+        self.root.voice.event_ticks = self.root.voice.event_ticks + 1
+    end
     if self.event_only ~= true and self:is_voice_available() then
         self:observe_hook_events(now)
         self:observe_runtime_events(now)
@@ -2124,7 +2126,9 @@ function VoiceDirector:observe_ambient(context)
     if inactive ~= nil then
         return inactive
     end
-    self.root.voice.ambient_ticks = self.root.voice.ambient_ticks + 1
+    if self.root.performance_metrics_enabled == true then
+        self.root.voice.ambient_ticks = self.root.voice.ambient_ticks + 1
+    end
     local deployed = self.event_only ~= true
         and type(self.root.zoe) == "table"
         and self.root.zoe.deployment_active == true
@@ -2150,7 +2154,9 @@ function VoiceDirector:observe_deadline(context)
     if inactive ~= nil then
         return inactive
     end
-    self.root.voice.deadline_ticks = self.root.voice.deadline_ticks + 1
+    if self.root.performance_metrics_enabled == true then
+        self.root.voice.deadline_ticks = self.root.voice.deadline_ticks + 1
+    end
     if self.event_only ~= true and self:is_voice_available() then
         local current = type(self.root.combat) == "table"
             and self.root.combat.selected_target_address or nil

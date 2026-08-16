@@ -122,6 +122,7 @@ local function new_fixture()
     local root = {
         active = true,
         actor_generation = 1,
+        performance_metrics_enabled = true,
         runtime_generation = 1,
         next_action_sequence = 0,
         zoe = { deployment_active = true },

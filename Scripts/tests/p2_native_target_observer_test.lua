@@ -32,6 +32,7 @@ local started = Bootstrap.start({
         return now
     end,
     environment = {},
+    performance_metrics_enabled = true,
     sink = function() end,
 })
 assert_true(started.ok, "native target startup")

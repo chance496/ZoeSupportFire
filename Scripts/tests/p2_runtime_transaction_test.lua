@@ -231,6 +231,7 @@ end
 
 do
     local root = assert((Runtime.acquire({}, logger)))
+    root.performance_metrics_enabled = true
     local scheduled = {}
     local actions = {}
     function actions:schedule_unique(key, delay_ms)
@@ -315,6 +316,7 @@ do
         local root = assert((Runtime.acquire({}, logger)))
         assert_true(root:configure_features({
             party_watchdog_profile = profile,
+            performance_metrics_enabled = true,
             weapon_preparation_enabled = false,
         }, "unused").ok, "party watchdog profile configures")
 

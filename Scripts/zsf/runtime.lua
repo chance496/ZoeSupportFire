@@ -823,7 +823,9 @@ local function new_root(generation, logger)
     -- The 100 ms loop is intentionally narrow: it only advances cached weapon
     -- state. It never scans party slots, re-probes targets, or touches voice.
     function root:observe_transition_tick(_token)
-        self.transition_tick_count = self.transition_tick_count + 1
+        if self.performance_metrics_enabled == true then
+            self.transition_tick_count = self.transition_tick_count + 1
+        end
         local weapon_result = self:observe_weapon_service(
             self.observation_context,
             "transition_tick"
@@ -870,8 +872,10 @@ local function new_root(generation, logger)
     end
 
     function root:observe_voice_tick(_token)
-        self.voice_tick_count = self.voice_tick_count + 1
-        self.voice_event_tick_count = self.voice_event_tick_count + 1
+        if self.performance_metrics_enabled == true then
+            self.voice_tick_count = self.voice_tick_count + 1
+            self.voice_event_tick_count = self.voice_event_tick_count + 1
+        end
         local context = self.observation_context
         local voice_result = self:observe_voice_profile(
             context,
@@ -893,8 +897,10 @@ local function new_root(generation, logger)
     end
 
     function root:observe_voice_ambient_tick(_token)
-        self.voice_tick_count = self.voice_tick_count + 1
-        self.voice_ambient_tick_count = self.voice_ambient_tick_count + 1
+        if self.performance_metrics_enabled == true then
+            self.voice_tick_count = self.voice_tick_count + 1
+            self.voice_ambient_tick_count = self.voice_ambient_tick_count + 1
+        end
         local context = self.observation_context
         local voice_result = self:observe_voice_profile(
             context,
@@ -929,8 +935,10 @@ local function new_root(generation, logger)
     end
 
     function root:observe_voice_deadline_tick(_token)
-        self.voice_tick_count = self.voice_tick_count + 1
-        self.voice_deadline_tick_count = self.voice_deadline_tick_count + 1
+        if self.performance_metrics_enabled == true then
+            self.voice_tick_count = self.voice_tick_count + 1
+            self.voice_deadline_tick_count = self.voice_deadline_tick_count + 1
+        end
         return self:observe_voice_profile(
             self.observation_context,
             "deadline",
@@ -983,7 +991,9 @@ local function new_root(generation, logger)
             token,
             callback
         )
-        if scheduled.ok and scheduled.value ~= false then
+        if scheduled.ok and scheduled.value ~= false
+            and self.performance_metrics_enabled == true
+        then
             self.voice_wake_count = self.voice_wake_count + 1
             self.voice_last_wake_reason = reason
                 or (exact_event == true and "exact_event" or "ambient")
@@ -1009,7 +1019,9 @@ local function new_root(generation, logger)
                 return self:observe_voice_deadline_tick(token)
             end
         )
-        if scheduled.ok and scheduled.value ~= false then
+        if scheduled.ok and scheduled.value ~= false
+            and self.performance_metrics_enabled == true
+        then
             self.voice_wake_count = self.voice_wake_count + 1
             self.voice_last_wake_reason = reason or "deadline"
         end
@@ -1111,16 +1123,20 @@ local function new_root(generation, logger)
         end
         self.target_probe_active = true
         self.target_probe_backoff_index = 1
-        self.target_probe_wake_count = self.target_probe_wake_count + 1
-        self.target_probe_last_wake_reason = reason or "unspecified"
+        if self.performance_metrics_enabled == true then
+            self.target_probe_wake_count = self.target_probe_wake_count + 1
+            self.target_probe_last_wake_reason = reason or "unspecified"
+        end
         return self:schedule_target_probe(TARGET_PROBE_BACKOFF_MS[1])
     end
 
     function root:halt_target_probe(reason)
         local was_active = self.target_probe_active == true
         self.target_probe_active = false
-        self.target_probe_last_halt_reason = reason or "unspecified"
-        if was_active then
+        if self.performance_metrics_enabled == true then
+            self.target_probe_last_halt_reason = reason or "unspecified"
+        end
+        if was_active and self.performance_metrics_enabled == true then
             self.target_probe_halt_count = self.target_probe_halt_count + 1
         end
         if self.actions ~= nil and type(self.actions.cancel) == "function" then
@@ -1133,7 +1149,9 @@ local function new_root(generation, logger)
     end
 
     function root:observe_target_probe_tick(_token)
-        self.target_probe_count = self.target_probe_count + 1
+        if self.performance_metrics_enabled == true then
+            self.target_probe_count = self.target_probe_count + 1
+        end
         local context = self.observation_context
         local results = {}
         if self.native_target_observer ~= nil then
@@ -1189,7 +1207,9 @@ local function new_root(generation, logger)
             )
         end
 
-        self.party_scan_count = self.party_scan_count + 1
+        if self.performance_metrics_enabled == true then
+            self.party_scan_count = self.party_scan_count + 1
+        end
         self.party_recovery_attempts = self.party_recovery_attempts + 1
         local scan_result = self.observer:scan()
         local warmup_context = type(scan_result.value) == "table"
@@ -1235,8 +1255,10 @@ local function new_root(generation, logger)
             and (cache_ready or initial_budget_spent)
         if should_halt then
             if self.party_watchdog_halted ~= true then
-                self.party_watchdog_halt_count =
-                    self.party_watchdog_halt_count + 1
+                if self.performance_metrics_enabled == true then
+                    self.party_watchdog_halt_count =
+                        self.party_watchdog_halt_count + 1
+                end
             end
             self.party_watchdog_halted = true
         elseif self.active == true then
@@ -1291,8 +1313,10 @@ local function new_root(generation, logger)
             math.floor(budget)))
         self.party_recovery_attempts = self.party_recovery_limit - budget
         self.party_watchdog_halted = false
-        self.party_watchdog_wake_count = self.party_watchdog_wake_count + 1
-        self.party_watchdog_last_wake_reason = reason or "unspecified"
+        if self.performance_metrics_enabled == true then
+            self.party_watchdog_wake_count = self.party_watchdog_wake_count + 1
+            self.party_watchdog_last_wake_reason = reason or "unspecified"
+        end
         return self:schedule_observation(0)
     end
 

@@ -872,6 +872,7 @@ local split_root = {
     actor_generation = 30,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
+    performance_metrics_enabled = true,
     weapon_director = { native_missile_salvo_serial = 0 },
     zoe = { deployment_active = true },
 }
