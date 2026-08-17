@@ -46,6 +46,7 @@ function ZoeObserver.new(root, ue, logger)
         holder_class = nil,
         last_failures = {},
         last_deployment_evidence_signature = nil,
+        cached_trainer = nil,
         controller_address = nil,
         controller_probe_emitted = false,
         controller_route_emitted = false,
@@ -304,6 +305,11 @@ function ZoeObserver:accept_lifecycle_context(context, active)
     self.root.zoe.deployment_route = LIFECYCLE_ROUTE
     self.initial_baseline_committed = true
     self.root.observation_context = context
+    -- 수명주기 이벤트의 trainer 는 방금 네이티브에서 온 확실한 참조다.
+    -- 스캔 캐시를 여기서 갱신하면 월드 로드 직후의 첫 전역 검색도 아낀다.
+    if context.trainer ~= nil then
+        self.cached_trainer = context.trainer
+    end
     self:reset_initial_candidate(false)
     self:transition(
         active and "PARTY_ZOE_DEPLOYED" or "PARTY_ZOE_RECALLED",
@@ -705,8 +711,28 @@ end
 
 function ZoeObserver:scan()
     self.scan_count = self.scan_count + 1
-    local trainer = self.ue:find_first("PalPlayerCharacter")
+    -- FindFirstOf 는 전체 UObject 배열을 순회하므로 1회 수십 ms 가 든다
+    -- (docs/02_PERFORMANCE_CP0.md 측정 기록 1·2). 직전에 찾은 trainer 가
+    -- 아직 유효하면 재사용하고, 사망·월드 전환 등으로 무효가 되었을 때만
+    -- 다시 검색한다. 유효성은 매 스캔 is_valid 로 확인한다.
+    local trainer = nil
+    if self.cached_trainer ~= nil
+        and self.ue:is_valid(self.cached_trainer).ok
+    then
+        trainer = Result.ok(
+            self.cached_trainer,
+            "cached_trainer",
+            "zoe_observer_scan"
+        )
+    else
+        self.cached_trainer = nil
+        trainer = self.ue:find_first("PalPlayerCharacter")
+        if trainer.ok then
+            self.cached_trainer = trainer.value
+        end
+    end
     if not self:observe_result("trainer", trainer) then
+        self.cached_trainer = nil
         self.controller_address = nil
         self:reset_initial_baseline("world_unavailable")
         self:transition("WAITING_FOR_WORLD", trainer.code)

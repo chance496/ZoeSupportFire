@@ -976,6 +976,12 @@ function MockUE4SS.new(options)
     function trainer:GetAddress()
         return self.address
     end
+    -- 실제 엔진에서는 월드가 해체되면 플레이어 폰도 pending-kill 로
+    -- 무효가 된다. world_ready 를 폰 유효성에 반영해야 관찰자가 캐시한
+    -- 참조가 월드 수명을 넘겨 살아남는 시나리오를 mock 이 감출 수 없다.
+    function trainer:IsValid()
+        return self.valid == true and state.world_ready == true
+    end
 
     local controller_member = settings.controller_member or "function"
     local controller_return = controller
