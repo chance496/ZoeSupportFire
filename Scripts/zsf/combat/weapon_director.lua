@@ -236,6 +236,11 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         grenade_ready_at = 0,
         last_terminal = "NONE",
         last_weapon_action_terminal_serial = 0,
+        -- 관찰된 현재 무기가 미사일 런처인지의 캐시. 헬기 접근 중 무기
+        -- 서비스 유예 여부를 런타임이 리플렉션 없이 판단하는 데 쓴다.
+        launcher_equipped = false,
+        -- MeleeAttackWithGun 억제 패치를 적용한 조이 세대. 소환마다 1회.
+        melee_patch_actor_generation = nil,
         missile_completed_target_address = nil,
         missile_completed_target_presence_epoch = nil,
         missile_cooldown_remaining_seconds = 0,
@@ -1100,6 +1105,130 @@ function WeaponDirector:retire_native_missile_salvo(reason)
     self.native_salvo = nil
 end
 
+-- 헬기 세션 시작 시의 무기 정리. 회피(cancel_for_helicopter)와 대칭이다.
+-- 접근 중 살보 완주를 기다리는 원래 설계는 탑승 무기 복구가 살보 무기를
+-- 강제로 갈아치우는 경합을 막지 못한다 (2026-08-17 16:56,
+-- NATIVE_MISSILE_WEAPON_REFERENCE_CHANGED 로 살보 붕괴 후 근접 폴백).
+-- 세션 시작 시 미사일 사이클을 즉시 정리하고, 소총 복원은 탑승 게이트와
+-- 무기 인계(launcher_equipped)가 굴린다.
+function WeaponDirector:quiesce_for_helicopter(reason)
+    local operation = reason or "helicopter_session_started"
+    local record = self.native_salvo
+    if record ~= nil then
+        if record.trigger_held == true then
+            self:release_native_missile_trigger(record, operation)
+        end
+        self:retire_native_missile_salvo(operation)
+    end
+    if self.root.weapon_director.action_id ~= nil then
+        self:cancel_action(operation, false)
+    end
+    if self.root.weapon_action ~= nil
+        and self.root.weapon_action.owner_count == 1
+        and self.weapon_action ~= nil
+    then
+        self.weapon_action:cancel(operation)
+    end
+    self.logger:emit("INFO", "weapon_quiesced_for_helicopter", {
+        reason = operation,
+        salvo_retired = record ~= nil,
+    })
+    return Result.ok(true, "weapon_quiesced_for_helicopter",
+        "director_quiesce")
+end
+
+-- 조이는 총잡이다. GrassBoss 무기 핸들의 전투 정보에는 근접 거리에서
+-- "총 든 채 근접 공격"(MeleeAttackWithGun)이 켜져 있어, 근접전마다 무기를
+-- 집어넣고 주먹질하며 런처 살보·소총 복원과 충돌한다 (2026-08-17 보고).
+-- 소환마다 한 번, 조이 컨트롤러의 CombatAIParamMap 에서 소총(3)과
+-- 런처(14)의 해당 플래그를 끈다. 어떤 단계가 실패해도 게임 진행에는
+-- 영향이 없고 로그만 남긴다.
+function WeaponDirector:suppress_melee_with_gun(context)
+    local director = self.root.weapon_director
+    if director.melee_patch_actor_generation == self.root.actor_generation then
+        return Result.ok(false, "melee_patch_current", "melee_with_gun_patch")
+    end
+    local controller = self.ue:method_object(context.zoe_actor, "GetController")
+    if not controller.ok then
+        self.logger:result("WARN", "melee_with_gun_patch_skipped", controller)
+        return controller
+    end
+    local handle = self.ue:method_object(controller.value, "GetWeaponHandle")
+    if not handle.ok then
+        handle = self.ue:member(
+            controller.value,
+            "WeaponHandle",
+            function(value)
+                return value ~= nil, "weapon handle is nil"
+            end
+        )
+    end
+    if not handle.ok then
+        self.logger:result("WARN", "melee_with_gun_patch_skipped", handle)
+        return handle
+    end
+    -- CombatAIParamMap 은 이 UE4SS 빌드에서 Lua 로 열 수 없다
+    -- (TrivialObject, 2026-08-17 실패 로그). 대신 조이 핸들의 주소를
+    -- 캐시해 두고, GetIsMeleeAttackWithGun 네이티브 훅이 그 핸들의
+    -- 반환값만 false 로 덮어쓴다.
+    local address = self.ue:address(handle.value)
+    if not address.ok then
+        self.logger:result("WARN", "melee_with_gun_patch_skipped", address)
+        return address
+    end
+    director.melee_handle_address = tostring(address.value)
+    director.melee_patch_actor_generation = self.root.actor_generation
+    local hook = self:ensure_melee_query_hook()
+    self.logger:emit("INFO", "melee_with_gun_patch", {
+        handle_address = director.melee_handle_address,
+        hook_ok = hook.ok,
+        outcome = hook.code,
+        patch_ok = hook.ok,
+    })
+    return hook
+end
+
+-- GetIsMeleeAttackWithGun 은 근접 거리에서 "총 든 채 근접"을 택할지 AI 가
+-- 묻는 지점이다. 조이 핸들에서만 false 를 돌려주면 조이는 항상 사수로
+-- 남는다. 다른 NPC 는 주소가 달라 원본 동작 그대로다.
+function WeaponDirector:ensure_melee_query_hook()
+    if self.melee_query_hook_registered == true then
+        return Result.ok(false, "melee_query_hook_current",
+            "melee_with_gun_patch")
+    end
+    local hooks = self.root.hooks
+    if type(hooks) ~= "table" or type(hooks.register_hook) ~= "function" then
+        return Result.err("hook_registry_unavailable",
+            "runtime hook registry is required", "melee_with_gun_patch")
+    end
+    local director = self.root.weapon_director
+    local registered = hooks:register_hook(
+        "zsf_zoe_melee_with_gun",
+        "/Script/Pal.PalNPCAIWeaponHandle:GetIsMeleeAttackWithGun",
+        function(handle_parameter, return_value_parameter)
+            local expected = director.melee_handle_address
+            if expected == nil or return_value_parameter == nil then
+                return nil
+            end
+            local matched = pcall(function()
+                if tostring(handle_parameter:GetAddress()) == expected then
+                    return_value_parameter:set(false)
+                end
+            end)
+            if not matched then
+                director.melee_override_failures =
+                    (director.melee_override_failures or 0) + 1
+            end
+            return nil
+        end,
+        nil
+    )
+    if registered.ok then
+        self.melee_query_hook_registered = true
+    end
+    return registered
+end
+
 function WeaponDirector:update_cooldowns(now)
     local director = self.root.weapon_director
     director.missile_cooldown_remaining_seconds = math.max(
@@ -1131,6 +1260,16 @@ function WeaponDirector:schedule_missile_cooldown_wake(ready_at)
         1,
         math.ceil(math.max(0, ready_at - clock.value) * 1000)
     )
+    -- 이 wake 는 항상 최신 missile_ready_at 을 따라가야 한다. 이전 쿨다운
+    -- (예: 소환 직후의 초기 쿨다운)의 wake 가 아직 대기 중이면
+    -- schedule_unique 의 중복 제거가 새 예약을 거부하고 낡은 ready 시각의
+    -- wake 를 남기므로, 교체 의미론으로 기존 wake 를 먼저 해제한다.
+    if type(self.root.actions.cancel) == "function" then
+        self.root.actions:cancel(
+            MISSILE_COOLDOWN_WAKE_KEY,
+            "missile_cooldown_rearmed"
+        )
+    end
     local token = self.root:make_actor_token(self.root:next_action_id())
     return self.root.actions:schedule_unique(
         MISSILE_COOLDOWN_WAKE_KEY,
@@ -1169,11 +1308,12 @@ function WeaponDirector:schedule_missile_cooldown_wake(ready_at)
     )
 end
 
-function WeaponDirector:start_cooldown(weapon, now, reason)
+function WeaponDirector:start_cooldown(weapon, now, reason, seconds_override)
     local director = self.root.weapon_director
     local seconds = nil
     if weapon == MISSILE then
-        seconds = TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds
+        seconds = tonumber(seconds_override)
+            or TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds
         director.missile_ready_at = now + seconds
         director.missile_retry_ready_at = 0
     else
@@ -1214,6 +1354,29 @@ function WeaponDirector:reserve_automatic_missile(context)
         return Result.ok(
             false,
             "weapon_action_already_reserved",
+            "director_reserve_missile"
+        )
+    end
+    -- 소환 플랩이 상태 기계를 EVALUATING 으로 되돌려도, 블루프린트 연발이
+    -- 아직 발사 중이면 새 살보를 겹쳐 예약하지 않는다 (4발 초과 방지).
+    if self.native_salvo ~= nil then
+        return Result.ok(
+            false,
+            "native_salvo_in_flight",
+            "director_reserve_missile"
+        )
+    end
+    -- 헬기 세션(접근~복귀) 동안에는 새 무기 교체를 시작하지 않는다.
+    -- 하차 직전에 시작된 예약이 세션 유예와 겹치면 교체가 수십 초 정지해
+    -- 그동안 AI 가 맨손 근접으로 폴백한다 (2026-08-17 16:28 로그).
+    -- is_helicopter_weapon_handoff_active 의 주석대로, 세션 중 인계는
+    -- 진행 중 거래의 완료용이지 신규 예약용이 아니다.
+    if type(self.root.is_helicopter_session_active) == "function"
+        and self.root:is_helicopter_session_active()
+    then
+        return Result.ok(
+            false,
+            "helicopter_session_active",
             "director_reserve_missile"
         )
     end
@@ -2380,11 +2543,29 @@ function WeaponDirector:restart_native_assault_combat(
                         exact_boolean
                     )
                     if reloading.ok and reloading.value == false then
+                        -- 빈 소총 + 재장전 애니메이션(수 초) 동안 NPC AI 는
+                        -- 근접(주먹질)으로 폴백하고, 전투 압박으로 재장전이
+                        -- 끊기면 그 상태가 지속된다 (2026-08-17 17:07 로그:
+                        -- after_bullets=0 → 주먹질 보고). NPC 무기는 소비할
+                        -- 인벤토리 탄이 없으므로 즉시 장전 경로로 채운다.
+                        -- 실패 시에만 종전 애니메이션 장전으로 폴백한다.
                         local reload = self.ue:method(
                             shooter_component,
-                            "ReloadWeapon",
+                            "ReloadWeaponImmediate_ToServer",
+                            nil,
+                            0,
                             nil
                         )
+                        local reload_route =
+                            "PalShooterComponent.ReloadWeaponImmediate_ToServer"
+                        if not reload.ok then
+                            reload = self.ue:method(
+                                shooter_component,
+                                "ReloadWeapon",
+                                nil
+                            )
+                            reload_route = "PalShooterComponent.ReloadWeapon"
+                        end
                         if reload.ok then
                             reload_requested = true
                             self.logger:emit(
@@ -2393,7 +2574,7 @@ function WeaponDirector:restart_native_assault_combat(
                                     .. "_native_reload_requested_after_action_start",
                                 {
                                     remaining_bullets = remaining.value,
-                                    route = "PalShooterComponent.ReloadWeapon",
+                                    route = reload_route,
                                     weapon_address = shooter_ref.address or "none",
                                 }
                             )
@@ -2824,9 +3005,12 @@ function WeaponDirector:observe(context)
         or type(context) ~= "table"
         or context.zoe_actor == nil
     then
-        if self.native_salvo ~= nil then
-            self:retire_native_missile_salvo("zoe_not_deployed")
-        end
+        -- 발사 중인 블루프린트 연발은 Lua 가 물리적으로 멈출 수 없다.
+        -- 여기서 살보 기록을 지우면 (1) 남은 탄이 추적 없이 계속 나가
+        -- 소총 복원 후에도 미사일이 날아가고 (2) 소환 플랩 직후 고아
+        -- 복원·신규 예약이 겹쳐 4발 초과가 된다 (2026-08-17 보고).
+        -- 기록과 타이머를 유지해 플랩을 넘겨 완주를 추적하고, 실제
+        -- 회수로 무기가 사라지면 기존 살보 실패 경로가 정리한다.
         if director.action_id ~= nil then
             self:cancel_action("zoe_not_deployed", false)
         end
@@ -2860,13 +3044,23 @@ function WeaponDirector:observe(context)
     end
     local now = clock.value
     if deployment_started then
-        local initial_cooldown = self:start_cooldown(
-            MISSILE,
-            now,
-            "ZOE_DEPLOYED_DEFAULT_ASSAULT_RIFLE"
-        )
-        if not initial_cooldown.ok then
-            return initial_cooldown
+        self:suppress_melee_with_gun(context)
+        -- 소환 플랩(1초 주기 재소환)마다 초기 쿨다운을 다시 걸면 미사일이
+        -- 계속 굶는다. 아직 만료되지 않은 쿨다운은 플랩을 넘어 유지하고,
+        -- 만료되었거나 최초 소환일 때만 초기 쿨다운을 건다.
+        local ready_at = tonumber(director.missile_ready_at) or 0
+        if ready_at > now then
+            self:update_cooldowns(now)
+        else
+            local initial_cooldown = self:start_cooldown(
+                MISSILE,
+                now,
+                "ZOE_DEPLOYED_DEFAULT_ASSAULT_RIFLE",
+                TacticalWeaponPolicy.DEFAULTS.missile_initial_cooldown_seconds
+            )
+            if not initial_cooldown.ok then
+                return initial_cooldown
+            end
         end
     else
         self:update_cooldowns(now)
@@ -3080,7 +3274,17 @@ function WeaponDirector:observe(context)
         weapon_context.value.current_identity,
         weapon_context.value.shooter.status
     )
+    director.launcher_equipped = current_weapon == W.MISSILE_LAUNCHER
+    -- 소환 플랩(네이티브 OnChangeOtomoActive 가 1초 주기로 뒤집히는
+    -- 상황)이 살보 복원 타이밍을 끊으면 MISSILE_LAUNCHER_READY 상태는
+    -- 사라지고 런처만 장착된 채 남는다. 활성 액션도 살보도 없이 런처가
+    -- 관찰되면 상태와 무관하게 소총 복원으로 회수한다. 이게 없으면
+    -- 헬기 탑승이 소총을 영원히 기다리다 접근 타임아웃으로 소멸한다
+    -- (2026-08-17 INFO 진단, docs/02 참조).
     local restore_assault = director.state == S.MISSILE_LAUNCHER_READY
+        or (current_weapon == W.MISSILE_LAUNCHER
+            and director.action_id == nil
+            and self.native_salvo == nil)
     if not restore_assault then
         local automatic_target_ready =
             (director.state == S.EVALUATING

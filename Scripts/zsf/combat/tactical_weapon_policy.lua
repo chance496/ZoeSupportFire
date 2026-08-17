@@ -17,6 +17,9 @@ TacticalWeaponPolicy.DECISIONS = {
 
 TacticalWeaponPolicy.DEFAULTS = {
     missile_cooldown_seconds = 15,
+    -- 소환 직후에는 라이플로 시작하되, 첫 미사일까지 15초를 다 기다리지
+    -- 않는다. 재발사 주기(missile_cooldown_seconds)와는 별개의 값이다.
+    missile_initial_cooldown_seconds = 5,
 }
 
 TacticalWeaponPolicy.MISSILE_IDENTITY =
