@@ -656,8 +656,14 @@ local function new_root(generation, logger)
         local exact_request_active = director.action_id ~= nil
             and (requested == "MISSILE_LAUNCHER"
                 or requested == "ASSAULT_RIFLE")
+        -- launcher_equipped: 소환 플랩이 복원 타이밍을 끊어 상태 기계는
+        -- 이미 EVALUATING/DORMANT 인데 런처만 장착된 채 남은 경우까지
+        -- "돌격소총을 돌려줄 때까지"라는 이 함수의 계약에 포함시킨다.
+        -- 이게 빠지면 무기 서비스가 유예된 채 탑승이 소총을 기다리는
+        -- 교착으로 접근 타임아웃이 난다.
         return exact_request_active
             or director.state == "MISSILE_LAUNCHER_READY"
+            or director.launcher_equipped == true
     end
 
     function root:is_transition_active()
@@ -1164,20 +1170,31 @@ local function new_root(generation, logger)
             )
         end
 
+        -- AI 경계 훅(FindTrainerBattleEnemy 등)은 실전에서 발화가 극히
+        -- 드물어 타깃 공급원이 되지 못한다 (2026-08-17 INFO 진단: 3분
+        -- 전투에 1회). 훅이 모두 등록된 뒤에도 조이가 소환된 동안에는
+        -- 현재 액션 타깃 프로브를 유지해야 자동 미사일이 쿨다운마다
+        -- 발사된다. 프로브는 쿨다운 중 스스로 조기 반려하므로 유지 비용은
+        -- 5초당 리플렉션 몇 회다. 회수 시 dispatch_party_context 가
+        -- halt_target_probe 로 멈춘다.
         local hooks_ready = self.native_target_observer ~= nil
             and type(self.native_target_observer.all_target_hooks_registered)
                 == "function"
             and self.native_target_observer:all_target_hooks_registered()
-        if hooks_ready then
-            self.target_probe_active = false
-        elseif self.target_probe_active == true then
-            self.target_probe_backoff_index = math.min(
-                self.target_probe_backoff_index + 1,
-                #TARGET_PROBE_BACKOFF_MS
-            )
-            results[#results + 1] = self:schedule_target_probe(
-                TARGET_PROBE_BACKOFF_MS[self.target_probe_backoff_index]
-            )
+        if self.target_probe_active == true then
+            if hooks_ready then
+                results[#results + 1] = self:schedule_target_probe(
+                    self.target_probe_interval_ms
+                )
+            else
+                self.target_probe_backoff_index = math.min(
+                    self.target_probe_backoff_index + 1,
+                    #TARGET_PROBE_BACKOFF_MS
+                )
+                results[#results + 1] = self:schedule_target_probe(
+                    TARGET_PROBE_BACKOFF_MS[self.target_probe_backoff_index]
+                )
+            end
         end
         if #results == 0 then
             return Result.ok(false, "target_probe_idle", "target_probe_tick")
@@ -1200,6 +1217,11 @@ local function new_root(generation, logger)
             and helicopter.state == "MOUNTED"
         then
             self.party_watchdog_halted = true
+            -- halt 와 동일한 이유로, 검증이 멈추는 동안 UObject 참조를
+            -- 들고 있지 않는다.
+            if type(self.observer) == "table" then
+                self.observer.cached_trainer = nil
+            end
             return Result.ok(
                 false,
                 "mounted_party_watchdog_idle",
@@ -1261,6 +1283,13 @@ local function new_root(generation, logger)
                 end
             end
             self.party_watchdog_halted = true
+            -- 워치독이 멈추면 스캔이 캐시를 더 이상 검증하지 않는다.
+            -- 검증 없는 UObject 참조는 GC 이후 IsValid 호출만으로도
+            -- 네이티브 크래시를 낼 수 있으므로, halt 와 동시에 버린다.
+            -- 다음 wake 의 첫 스캔이 전역 검색 1회로 다시 채운다.
+            if type(self.observer) == "table" then
+                self.observer.cached_trainer = nil
+            end
         elseif self.active == true then
             local next_delay = self.party_recovery_interval_ms
             if bounded and self.party_watchdog_degraded == true

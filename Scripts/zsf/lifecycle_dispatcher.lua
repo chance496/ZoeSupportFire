@@ -1,3 +1,4 @@
+local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 
 local LifecycleDispatcher = {}
@@ -8,6 +9,10 @@ local HOOK_PATH =
     "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive"
 local ROUTE = "PalOtomoHolderComponentBase.OnChangeOtomoActive"
 local ZOE_CHARACTER_ID = "GrassBoss"
+-- CP0 계측용 고정 스코프 키. 콜백 안에서 문자열을 만들지 않는다.
+local PREPARE_SCOPE = "lifecycle:prepare_event"
+local ACCEPT_SCOPE = "lifecycle:accept_context"
+local RECOVERY_WAKE_SCOPE = "lifecycle:wake_party_recovery"
 
 local function non_nil(value)
     return value ~= nil, "expected a value"
@@ -68,10 +73,16 @@ function LifecycleDispatcher.new(root, ue, logger, hooks, observer)
 end
 
 function LifecycleDispatcher:add_listener(name, before, after)
+    local listener_name = name or ("listener_" .. tostring(#self.listeners + 1))
     self.listeners[#self.listeners + 1] = {
         after = after,
         before = before,
-        name = name or ("listener_" .. tostring(#self.listeners + 1)),
+        name = listener_name,
+        -- CP0: 수명주기 훅 1회가 58~75 ms 로 측정되었다 (docs/02 측정
+        -- 기록 1~3). 어느 리스너가 비용을 내는지 나누기 위해 스코프 키를
+        -- 등록 시점에 한 번만 만든다.
+        scope_before = "lifecycle:" .. listener_name .. ":before",
+        scope_after = "lifecycle:" .. listener_name .. ":after",
     }
 end
 
@@ -190,7 +201,18 @@ function LifecycleDispatcher:notify(stage, event)
     for _, listener in ipairs(self.listeners) do
         local callback = listener[stage]
         if type(callback) == "function" then
+            local scope = nil
+            if Profiler.enabled then
+                scope = Profiler.begin()
+            end
             local ok, failure = pcall(callback, event)
+            if Profiler.enabled then
+                Profiler.finish(
+                    stage == "before" and listener.scope_before
+                        or listener.scope_after,
+                    scope
+                )
+            end
             if not ok then
                 self.root.lifecycle.listener_failures =
                     self.root.lifecycle.listener_failures + 1
@@ -208,7 +230,14 @@ function LifecycleDispatcher:on_before(...)
     if self.active ~= true or self.root.map_loading == true then
         return nil
     end
+    local scope = nil
+    if Profiler.enabled then
+        scope = Profiler.begin()
+    end
     local prepared = self:prepare_event(...)
+    if Profiler.enabled then
+        Profiler.finish(PREPARE_SCOPE, scope)
+    end
     local event = prepared.ok and prepared.value or {
         is_zoe = false,
         prepare_error = prepared,
@@ -241,10 +270,17 @@ function LifecycleDispatcher:on_after(...)
         return nil
     end
 
+    local scope = nil
+    if Profiler.enabled then
+        scope = Profiler.begin()
+    end
     local accepted = self.observer:accept_lifecycle_context(
         event.context,
         event.active
     )
+    if Profiler.enabled then
+        Profiler.finish(ACCEPT_SCOPE, scope)
+    end
     if not accepted.ok then
         self.logger:result("WARN", "zoe_lifecycle_event_rejected", accepted, {
             route = ROUTE,
@@ -252,17 +288,61 @@ function LifecycleDispatcher:on_after(...)
         return nil
     end
     self.root.lifecycle.events = self.root.lifecycle.events + 1
+    -- 네이티브 훅 안에서 리스너 팬아웃과 워치독 wake 까지 돌리면 소환
+    -- 1회에 58~75 ms 가 걸리고(docs/02 측정 기록 1~3), 이 UE4SS 빌드에서는
+    -- 훅 내부 작업량이 간헐적 EXCEPTION_ACCESS_VIOLATION 으로 이어지는
+    -- 정황이 관측되었다(2026-08-17 소환 크래시 3건 — 로그가 모두 after
+    -- 체인 한복판에서 끊김). 훅 안에서는 accept 까지의 상태 갱신만 마치고
+    -- 나머지는 다음 게임 스레드 틱으로 이관한다. 지연 예약이 불가능한
+    -- 환경에서만 종전대로 동기 실행한다.
+    self.after_serial = (self.after_serial or 0) + 1
+    local deferred = false
+    local actions = self.root.actions
+    if type(actions) == "table" and type(actions.schedule) == "function"
+        and type(self.root.make_token) == "function"
+        and type(self.root.next_action_id) == "function"
+    then
+        local key = "zsf_lifecycle_after:" .. tostring(self.after_serial)
+        local token = self.root:make_token(self.root:next_action_id())
+        local scheduled = actions:schedule(key, 0, token, function()
+            self:run_after_work(event)
+            return Result.ok(
+                true,
+                "lifecycle_after_dispatched",
+                "lifecycle_event"
+            )
+        end)
+        deferred = scheduled.ok == true
+    end
+    if not deferred then
+        self:run_after_work(event)
+    end
+    return nil
+end
+
+-- on_after 의 훅 밖 작업 본체. 지연 예약이 실패하면 동기로도 호출된다.
+function LifecycleDispatcher:run_after_work(event)
     self:notify("after", event)
     if event.active ~= true then
         self.root.observation_context = nil
     end
     if type(self.root.wake_party_recovery) == "function" then
+        local scope = nil
+        if Profiler.enabled then
+            scope = Profiler.begin()
+        end
         local wake = self.root:wake_party_recovery(ROUTE, 1)
+        if Profiler.enabled then
+            Profiler.finish(RECOVERY_WAKE_SCOPE, scope)
+        end
         if not wake.ok then
-            self.logger:result("WARN", "zoe_lifecycle_recovery_wake_failed", wake)
+            self.logger:result(
+                "WARN",
+                "zoe_lifecycle_recovery_wake_failed",
+                wake
+            )
         end
     end
-    return nil
 end
 
 function LifecycleDispatcher:start()
