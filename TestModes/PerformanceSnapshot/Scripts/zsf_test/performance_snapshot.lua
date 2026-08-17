@@ -230,6 +230,33 @@ function PerformanceSnapshot:set_deferred_profile(profile)
     return true
 end
 
+-- 콘솔 키와 UE4SS 키바인드가 모두 동작하지 않는 설치가 확인되어, 측정
+-- 빌드는 사람 입력 없이 주기적으로 스스로 한 줄을 낸다. 게임 상태는 읽기
+-- 전용 그대로다. os.clock 기준 60초 간격이며, 타이머 검사는 이미 돌고 있는
+-- 콜백(네이티브 on_update 통지, 전역 훅 카운터)에 얹혀 별도 루프를 만들지
+-- 않는다.
+local AUTO_EMIT_SECONDS = 60
+
+function PerformanceSnapshot:maybe_auto_emit()
+    if self.installed ~= true
+        or type(self.root) ~= "table"
+        or self.root.active ~= true
+    then
+        return false
+    end
+    local now = os.clock()
+    if self.next_auto_emit_at == nil then
+        self.next_auto_emit_at = now + AUTO_EMIT_SECONDS
+        return false
+    end
+    if now < self.next_auto_emit_at then
+        return false
+    end
+    self.next_auto_emit_at = now + AUTO_EMIT_SECONDS
+    pcall(self.emit_once, self)
+    return true
+end
+
 function PerformanceSnapshot:install_native_on_update_counter()
     local scope = self.environment
     self.original_native_on_update_callback =
@@ -242,6 +269,7 @@ function PerformanceSnapshot:install_native_on_update_counter()
         )
         self.metrics.native_on_update_publish_count =
             self.metrics.native_on_update_publish_count + 1
+        self:maybe_auto_emit()
         return true
     end
     rawset(scope, NATIVE_ON_UPDATE_CALLBACK, self.native_on_update_callback)
@@ -270,6 +298,9 @@ function PerformanceSnapshot:wrap_global_hook_api()
                 local processed = "global_hook_processed_" .. phase .. "_count"
                 self.metrics[processed] = self.metrics[processed] + 1
             end
+            -- 네이티브 on_update 통지가 오지 않는 환경에서도 자동 보고가
+            -- 나가도록 훅 발화 시점에도 같은 타이머를 검사한다.
+            self:maybe_auto_emit()
             return callback(...)
         end
     end
@@ -532,13 +563,10 @@ function PerformanceSnapshot:install(root, api, sink)
             "snapshot"
         )
     end
-    if type(api) ~= "table"
-        or type(api.RegisterConsoleCommandHandler) ~= "function"
-        or type(api.UnregisterConsoleCommandHandler) ~= "function"
-    then
+    if type(api) ~= "table" then
         return err_result(
-            "performance_snapshot_console_unavailable",
-            "console registration and unregistration are required",
+            "performance_snapshot_api_unavailable",
+            "api capture table is required",
             "snapshot"
         )
     end
@@ -562,25 +590,47 @@ function PerformanceSnapshot:install(root, api, sink)
         end
         return true
     end
-    local command = root.hooks:register_resource(
-        "local_performance_snapshot_command",
-        "command",
-        function()
-            return api.RegisterConsoleCommandHandler(self.COMMAND, handler)
-        end,
-        function()
-            return api.UnregisterConsoleCommandHandler(self.COMMAND)
-        end,
-        function(value)
-            return value ~= false, "console command registration was rejected"
-        end,
-        function(value)
-            return value ~= false, "console command unregistration was rejected"
+    -- 이 설치본의 UE4SS 에는 UnregisterConsoleCommandHandler 가 없다.
+    -- 콘솔 명령은 등록·해제 API 가 모두 있을 때만 선택적으로 걸고, 없으면
+    -- 키바인드와 자동 보고만으로 동작한다.
+    self.command_installed = false
+    if type(api.RegisterConsoleCommandHandler) == "function"
+        and type(api.UnregisterConsoleCommandHandler) == "function"
+    then
+        local command = root.hooks:register_resource(
+            "local_performance_snapshot_command",
+            "command",
+            function()
+                return api.RegisterConsoleCommandHandler(self.COMMAND, handler)
+            end,
+            function()
+                return api.UnregisterConsoleCommandHandler(self.COMMAND)
+            end,
+            function(value)
+                return value ~= false, "console command registration was rejected"
+            end,
+            function(value)
+                return value ~= false, "console command unregistration was rejected"
+            end
+        )
+        if not command.ok then
+            self:cleanup("command_registration_failed")
+            return command
         end
-    )
-    if not command.ok then
-        self:cleanup("command_registration_failed")
-        return command
+        self.command_installed = true
+    end
+    -- 콘솔을 열 수 없는 환경(게임 내 콘솔 키가 동작하지 않는 설치)을 위한
+    -- 보조 입력. F8 한 번이 콘솔 명령 한 번과 동일하다. UE4SS 에는 키바인드
+    -- 해제 API 가 없지만 handler 가 root.active 를 검사하므로 teardown 후의
+    -- 키 입력은 아무것도 출력하지 않는다. 등록 자체는 침묵한다.
+    self.keybind_installed = false
+    local register_key_bind = rawget(self.environment, "RegisterKeyBind")
+    local key_enum = rawget(self.environment, "Key")
+    if type(register_key_bind) == "function"
+        and type(key_enum) == "table"
+        and key_enum.F8 ~= nil
+    then
+        self.keybind_installed = pcall(register_key_bind, key_enum.F8, handler)
     end
     local cleanup = root.hooks:register_resource(
         "zz_local_performance_snapshot_cleanup",

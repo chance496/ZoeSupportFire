@@ -117,8 +117,11 @@ function Assert-ExactPakEntries {
             -DifferenceObject @($Actual | Sort-Object -Unique)
     )
     foreach ($entry in $difference) {
-        $kind = $entry.SideIndicator -eq '=>' `
-            ? 'unexpected_entry' : 'missing_allowlisted_entry'
+        if ($entry.SideIndicator -eq '=>') {
+            $kind = 'unexpected_entry'
+        } else {
+            $kind = 'missing_allowlisted_entry'
+        }
         Add-Failure "$Label $kind path=$($entry.InputObject)"
     }
 }

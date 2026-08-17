@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$SaveRoot =
         'C:\Users\wjdck\AppData\Local\Pal\Saved\SaveGames\76561198117066637\23F28B874FC25B71A0340A811A8B9D91'
