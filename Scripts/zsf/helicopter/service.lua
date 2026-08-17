@@ -5514,11 +5514,16 @@ function HelicopterService:on_skill_start()
             )
         end
     end
-    -- Keep ordinary combat ownership alive during the approach. In
-    -- particular, a four-shot missile salvo must be allowed to finish and
-    -- hand the Shooter back to its assault rifle before native Ride starts.
-    -- The exact Shooter trigger is quiesced synchronously in seat_passengers
-    -- after the boarding weapon gate has accepted that rifle.
+    -- 미사일 사이클(교체·살보)은 세션 시작 시 즉시 정리한다. "접근 중
+    -- 살보 완주" 설계는 탑승 무기 복구가 살보 무기를 강제 교체하는 경합
+    -- (NATIVE_MISSILE_WEAPON_REFERENCE_CHANGED)을 막지 못했다. 정리 후의
+    -- 소총 복원은 탑승 무기 게이트와 무기 인계가 굴린다.
+    local director_service = self.root.weapon_director_service
+    if type(director_service) == "table"
+        and type(director_service.quiesce_for_helicopter) == "function"
+    then
+        director_service:quiesce_for_helicopter("helicopter_session_started")
+    end
     local summoned = self:spawn_session()
     if not summoned.ok then
         self.logger:result("WARN", "helicopter_summon_rejected", summoned)
@@ -8591,13 +8596,20 @@ function HelicopterService:restore_zoe_flight()
     local movement = self:movement_component(self.zoe)
     local static_parameter = self.static_parameter
     local snapshot = self.zoe_movement_snapshot
-    self.zoe_movement_snapshot = nil
-    if not self:is_valid(movement)
-        or not self:is_valid(static_parameter)
-        or type(snapshot) ~= "table"
-    then
+    if type(snapshot) ~= "table" then
         return false
     end
+    -- 가드를 통과하기 전에는 스냅샷을 소비하지 않는다. 먼저 지우면
+    -- 일시적으로 무효한 컴포넌트 때문에 복원 기회가 영구히 사라져 조이가
+    -- 비행 모드에 갇힌 채 체공·저속낙하한다 (2026-08-17 보고).
+    if not self:is_valid(movement) or not self:is_valid(static_parameter) then
+        self.logger:emit("WARN", "helicopter_zoe_flight_restore_deferred", {
+            movement_valid = self:is_valid(movement) == true,
+            static_parameter_valid = self:is_valid(static_parameter) == true,
+        })
+        return false
+    end
+    self.zoe_movement_snapshot = nil
     local restored = true
     local function restore(callback)
         if not pcall(callback) then
@@ -8665,6 +8677,11 @@ function HelicopterService:restore_zoe_flight()
             snapshot.custom_movement_mode or 0
         )
     end)
+    self.logger:emit(restored and "INFO" or "WARN",
+        "helicopter_zoe_flight_restored", {
+            complete = restored,
+            movement_mode = snapshot.movement_mode or 1,
+        })
     return restored
 end
 
@@ -9853,6 +9870,87 @@ function HelicopterService:finish_session(reason)
     self:clear_mounted_combat_context()
     self:restore_zoe_camera_collision()
     self:restore_zoe_shooter()
+    -- 사격 중 하차 등으로 스냅샷 복원이 어긋나면 조이 사수의 임시 사격
+    -- 비활성 플래그나 눌린 트리거가 남을 수 있다. 그러면 이후 전투에서
+    -- 원거리 공격이 막혀 AI 가 근접(주먹질)으로 폴백한다 (2026-08-17
+    -- 16:5x 보고). 세션이 끝나면 스냅샷 소유권과 무관하게 확실히 푼다.
+    if self:is_valid(self.zoe) then
+        local resolved, zoe_shooter = pcall(function()
+            return self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
+        end)
+        if resolved and self:is_valid(zoe_shooter) then
+            pcall(function()
+                zoe_shooter:ReleaseTrigger()
+            end)
+            local cleared = false
+            pcall(function()
+                if unwrap(zoe_shooter.bIsDisableShootingTemporarily)
+                    == true
+                then
+                    zoe_shooter.bIsDisableShootingTemporarily = false
+                    cleared = true
+                end
+            end)
+            if cleared then
+                self.logger:emit(
+                    "INFO",
+                    "helicopter_zoe_shooter_failsafe_cleared",
+                    { reason = reason or "session_finish" }
+                )
+            end
+        end
+    end
+    -- 정상 해제가 소유권 가드에 걸려 실패한 채 세션이 끝나면, 라이드가
+    -- 남긴 조준 오버라이드가 고착되어 하차 후에도 마지막 조준점으로만
+    -- 사격한다 (2026-08-17 보고). 리스가 아직 남아 있다면 세션 종료
+    -- 시점에 플래그를 강제로 끈다.
+    local stale_ride_lease = self.ride_target_override_lease
+    if type(stale_ride_lease) == "table" then
+        local override_parameter = stale_ride_lease.parameter
+        if not self:is_valid(override_parameter) then
+            override_parameter = self.zoe_parameter
+        end
+        if self:is_valid(override_parameter) then
+            local cleared = self.ue:method(
+                override_parameter,
+                "SetIsOverrideTarget",
+                nil,
+                false
+            )
+            self.logger:emit(
+                "INFO",
+                "helicopter_ride_target_override_failsafe",
+                {
+                    cleared = cleared.ok == true,
+                    reason = reason or "session_finish",
+                }
+            )
+        end
+    end
+    -- 비행 복원이 유예·소실된 채 세션이 끝나면 조이가 비행 모드(5)에
+    -- 갇혀 체공한다. 세션 종료 시점에 아직 비행 모드면 걷기(1)로 강제
+    -- 복귀한다. 공중이면 걷기→낙하 전환은 엔진이 처리한다.
+    if self:is_valid(self.zoe) then
+        local zoe_movement = self:movement_component(self.zoe)
+        if self:is_valid(zoe_movement) then
+            local read_ok, mode = pcall(function()
+                return unwrap(zoe_movement.MovementMode)
+            end)
+            if read_ok and (mode == 5 or tostring(mode) == "5"
+                or tostring(mode):find("Flying") ~= nil)
+            then
+                local forced = pcall(function()
+                    zoe_movement:SetMovementMode(1, 0)
+                end)
+                self.logger:emit("INFO",
+                    "helicopter_zoe_flight_failsafe_grounded", {
+                        forced = forced == true,
+                        previous_mode = tostring(mode),
+                        reason = reason or "session_finish",
+                    })
+            end
+        end
+    end
     self:destroy_session_ride_marker()
     local actor = self.controller_actor
     local session_token = self.session_token
@@ -9949,6 +10047,84 @@ function HelicopterService:finish_session(reason)
         HelicopterService.STATES.ABSENT,
         reason or "session_finished"
     )
+    -- 세션이 끝나 무기 서비스 유예가 풀려도, 유예 중 대기하던 무기 거래를
+    -- 다시 굴릴 신호가 없으면 다음 우연한 이벤트까지 수십 초 정지한다
+    -- (2026-08-17 16:28 로그: 하차 직전 예약이 20초 정지해 AI 가 맨손
+    -- 근접으로 폴백). 종료 직후 전이 틱을 한 번 예약해 재가동한다.
+    if type(self.root.schedule_service_observation) == "function"
+        and self.root.active == true
+    then
+        self.root:schedule_service_observation(0)
+    end
+    -- 진단: 하차 2초 뒤 조이의 이동/사격/조준/액션 상태를 한 번 찍는다.
+    -- 체공·조준 고착의 소유자를 특정하기 위한 임시 계측이며, 읽기 전용이다.
+    if self.root.active == true and type(self.root.actions) == "table"
+        and type(self.root.actions.schedule) == "function"
+        and type(self.root.make_token) == "function"
+    then
+        local service = self
+        local token = self.root:make_token(self.root:next_action_id())
+        self.root.actions:schedule(
+            "zsf_post_dismount_probe:" .. tostring(token.action_id),
+            2000,
+            token,
+            function()
+                local zoe = service.zoe
+                if not service:is_valid(zoe) then
+                    return Result.ok(false, "probe_zoe_absent", "dismount_probe")
+                end
+                local report = {}
+                pcall(function()
+                    local movement = service:movement_component(zoe)
+                    if service:is_valid(movement) then
+                        report.movement_mode =
+                            tostring(unwrap(movement.MovementMode))
+                    end
+                end)
+                pcall(function()
+                    local parameter = service:cached_parameter(
+                        zoe,
+                        "zoe_parameter"
+                    )
+                    if service:is_valid(parameter) then
+                        report.is_override_target =
+                            tostring(unwrap(parameter.IsOverrideTarget))
+                    end
+                end)
+                pcall(function()
+                    local shooter = service:get_component(
+                        zoe,
+                        SHOOTER_COMPONENT_CLASS
+                    )
+                    if service:is_valid(shooter) then
+                        report.is_shooting =
+                            tostring(unwrap(shooter.IsShooting))
+                        report.shooting_disabled = tostring(
+                            unwrap(shooter.bIsDisableShootingTemporarily)
+                        )
+                    end
+                end)
+                pcall(function()
+                    local controller = zoe:GetController()
+                    local component = controller:GetAIActionComponent()
+                    local action = component:GetCurrentAction_BP()
+                    report.current_action =
+                        tostring(action:GetClass():GetFullName())
+                end)
+                report.event = nil
+                service.logger:emit("INFO", "helicopter_post_dismount_probe", {
+                    current_action = report.current_action or "unavailable",
+                    is_override_target = report.is_override_target
+                        or "unavailable",
+                    is_shooting = report.is_shooting or "unavailable",
+                    movement_mode = report.movement_mode or "unavailable",
+                    shooting_disabled = report.shooting_disabled
+                        or "unavailable",
+                })
+                return Result.ok(true, "probe_emitted", "dismount_probe")
+            end
+        )
+    end
     return true
 end
 
@@ -10076,6 +10252,16 @@ function HelicopterService:update_approach(now)
                     weapon_status = type(identity) == "table"
                         and identity.status or "unavailable",
                 })
+        end
+        -- 기다리기만 하면 복원 주체가 없다. 무기 인계가 활성인 동안
+        -- (런처 장착 포함) 무기 서비스를 직접 깨워 소총 복원을 굴린다.
+        -- 인계가 비활성이면 observe_weapon_service 가 스스로 유예하므로
+        -- 이 호출은 안전하다. 헬기 tick(100 ms)이 호출 주기를 이끈다.
+        if type(self.root.observe_weapon_service) == "function" then
+            self.root:observe_weapon_service(
+                self.root.observation_context,
+                "helicopter_boarding_weapon_restore"
+            )
         end
         return
     end
