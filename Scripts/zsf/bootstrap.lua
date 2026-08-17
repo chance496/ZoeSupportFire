@@ -9,6 +9,7 @@ local HelicopterService = require("zsf.helicopter.service")
 local Logger = require("zsf.logger")
 local LifecycleDispatcher = require("zsf.lifecycle_dispatcher")
 local NativeTargetObserver = require("zsf.combat.native_target_observer")
+local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
@@ -42,6 +43,14 @@ function Bootstrap.start(options)
         settings.sink or default_sink,
         log_level
     )
+    -- CP0 계측. 기본값은 off 이며 로그 레벨과 무관하게 동작한다.
+    -- 측정을 마치면 performance_profiler_enabled 를 다시 false 로 되돌린다.
+    Profiler.configure({
+        enabled = settings.performance_profiler_enabled == true,
+        gc_probe = settings.performance_profiler_gc_probe == true,
+        report_seconds = settings.performance_profiler_report_seconds,
+        sink = settings.sink or default_sink,
+    })
     local root, previous = Runtime.acquire(environment, logger)
     if not previous.ok then
         logger:result("ERROR", "previous_runtime_teardown_failed", previous)

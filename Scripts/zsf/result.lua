@@ -1,3 +1,5 @@
+local Profiler = require("zsf.profiler")
+
 local Result = {}
 
 local function copy_values(packed, first)
@@ -9,6 +11,9 @@ local function copy_values(packed, first)
 end
 
 function Result.ok(value, code, operation, meta)
+    if Profiler.enabled then
+        Profiler.tally("result_ok")
+    end
     return {
         ok = true,
         verified = true,
@@ -21,6 +26,9 @@ function Result.ok(value, code, operation, meta)
 end
 
 function Result.err(code, message, operation, meta)
+    if Profiler.enabled then
+        Profiler.tally("result_err")
+    end
     return {
         ok = false,
         verified = false,
@@ -32,6 +40,9 @@ function Result.err(code, message, operation, meta)
 end
 
 function Result.call(operation, callable, validator)
+    if Profiler.enabled then
+        Profiler.tally("result_call")
+    end
     if type(callable) ~= "function" then
         return Result.err("invalid_callable", "callable is not a function", operation)
     end

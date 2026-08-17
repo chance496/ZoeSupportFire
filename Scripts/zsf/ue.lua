@@ -1,3 +1,4 @@
+local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 local ue_helpers_loaded, UEHelpers = pcall(require, "UEHelpers")
 
@@ -13,6 +14,9 @@ function UE.new(api)
 end
 
 function UE:is_valid(object)
+    if Profiler.enabled then
+        Profiler.tally("ue_is_valid")
+    end
     if object == nil then
         return Result.err("object_missing", "object is nil", "object_is_valid")
     end
@@ -188,6 +192,9 @@ function UE:load_packaged_object(package_name, asset_name)
 end
 
 function UE:method(object, method_name, validator, ...)
+    if Profiler.enabled then
+        Profiler.tally("ue_method")
+    end
     if object == nil then
         return Result.err("object_missing", method_name, "ue_method")
     end
@@ -206,6 +213,9 @@ function UE:method(object, method_name, validator, ...)
 end
 
 function UE:member(object, member_name, validator)
+    if Profiler.enabled then
+        Profiler.tally("ue_member")
+    end
     if object == nil then
         return Result.err("object_missing", member_name, "ue_member")
     end
@@ -219,6 +229,9 @@ function UE:member(object, member_name, validator)
 end
 
 function UE:set_member(object, member_name, value, validator)
+    if Profiler.enabled then
+        Profiler.tally("ue_set_member")
+    end
     if object == nil then
         return Result.err("object_missing", member_name, "ue_set_member")
     end

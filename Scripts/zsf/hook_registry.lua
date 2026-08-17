@@ -1,3 +1,4 @@
+local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 
 local HookRegistry = {}
@@ -84,10 +85,21 @@ function HookRegistry:register_hook(key, path, before, after)
         if type(callback) ~= "function" then
             return nil
         end
+        -- CP0: 스코프 키는 훅 등록 시점에 한 번만 만든다. 콜백 안에서
+        -- 문자열을 새로 만들면 계측이 측정 대상 자체를 무겁게 만든다.
+        local scope_key = "hook:" .. key .. ":" .. phase
+        local noop_scope_key = scope_key .. ":noop"
         return function(...)
+            local scope = nil
+            if Profiler.enabled then
+                scope = Profiler.begin()
+            end
             if self.root.active ~= true
                 or self.root.runtime_generation ~= runtime_generation
             then
+                if Profiler.enabled then
+                    Profiler.finish(noop_scope_key, scope)
+                end
                 self.logger:emit("DEBUG", "hook_callback_noop", {
                     key = key,
                     phase = phase,
@@ -105,6 +117,9 @@ function HookRegistry:register_hook(key, path, before, after)
                     return true
                 end
             )
+            if Profiler.enabled then
+                Profiler.finish(scope_key, scope)
+            end
             if not callback_result.ok then
                 self.logger:result("ERROR", "hook_callback_failed", callback_result, {
                     key = key,

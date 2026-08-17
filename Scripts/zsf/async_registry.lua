@@ -1,3 +1,4 @@
+local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 
 local AsyncRegistry = {}
@@ -266,17 +267,33 @@ function AsyncRegistry:schedule_loop(key, delay_ms, token, callback)
     end
 
     local handle = nil
+    -- CP0: 루프 스코프 키는 예약 시점에 한 번만 만든다.
+    local loop_scope_key = "loop:" .. tostring(key)
+    local loop_stale_scope_key = loop_scope_key .. ":stale"
     local function guarded_loop_callback()
+        local scope = nil
+        if Profiler.enabled then
+            scope = Profiler.begin()
+        end
         local entry = self.entries[key]
         if entry == nil or entry.action_id ~= token.action_id then
+            if Profiler.enabled then
+                Profiler.finish(loop_stale_scope_key, scope)
+            end
             return nil
         end
         if not token_is_current(self.root, token) then
             self:cancel(key, "loop_token_stale")
+            if Profiler.enabled then
+                Profiler.finish(loop_stale_scope_key, scope)
+            end
             return nil
         end
 
         local dispatched, callback_result = pcall(callback)
+        if Profiler.enabled then
+            Profiler.finish(loop_scope_key, scope)
+        end
         if not dispatched
             or (type(callback_result) == "table"
                 and callback_result.ok == false)
@@ -330,6 +347,10 @@ function AsyncRegistry:schedule_loop(key, delay_ms, token, callback)
 end
 
 function AsyncRegistry:schedule(key, delay_ms, token, callback)
+    if Profiler.enabled then
+        -- 재예약 횟수는 EngineTick 콜백 등록/해제 부하의 직접 지표다.
+        Profiler.tally("async_schedule_call")
+    end
     self:prune_retired_callbacks()
     if type(self.api.ExecuteInGameThreadWithDelay) ~= "function" then
         return Result.err("delay_api_unavailable", key, "schedule_action")
@@ -348,7 +369,14 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
     end
 
     local handle = nil
+    -- CP0: 일회성 예약 스코프 키도 예약 시점에 한 번만 만든다.
+    local once_scope_key = "once:" .. tostring(key)
     local function guarded_callback()
+        local scope = nil
+        if Profiler.enabled then
+            scope = Profiler.begin()
+            Profiler.tally("async_schedule_fire")
+        end
         local entry = self.entries[key]
         if entry == nil or entry.action_id ~= token.action_id then
             local retired_id = tostring(key) .. ":" .. tostring(token.action_id)
@@ -401,6 +429,9 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
                 return true
             end
         )
+        if Profiler.enabled then
+            Profiler.finish(once_scope_key, scope)
+        end
         if not callback_result.ok then
             self.logger:result("ERROR", "async_callback_failed", callback_result, {
                 action_id = token.action_id,
@@ -469,6 +500,9 @@ function AsyncRegistry:cancel(key, reason)
         remaining_delay_seconds + CANCELLED_CALLBACK_GRACE_SECONDS
     )
 
+    if Profiler.enabled then
+        Profiler.tally("async_cancel_call")
+    end
     local result = Result.call(
         "cancel_action:" .. key,
         function()
