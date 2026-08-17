@@ -633,18 +633,22 @@ local function new_root(generation, logger)
     end
 
     -- A summon may begin while Zoe is already finishing the authored
-    -- four-rocket action. During APPROACHING only, keep that existing weapon
-    -- transaction alive until it hands the exact assault rifle back. This is
-    -- deliberately narrower than resuming the ordinary weapon director: an
-    -- idle/evaluating Zoe cannot reserve a new missile while the helicopter
-    -- is inbound.
+    -- four-rocket action. During APPROACHING/BOARDING only, keep that existing
+    -- weapon transaction alive until it hands the exact assault rifle back.
+    -- This is deliberately narrower than resuming the ordinary weapon
+    -- director: an idle/evaluating Zoe cannot reserve a new missile while the
+    -- helicopter is inbound.
+    -- BOARDING 포함이 필수다. 접근이 짧으면 소총 복원이 끝나기 전에 탑승
+    -- 게이트(런처 대기)로 넘어가는데, BOARDING 에서 이 인계가 닫히면 게이트가
+    -- 무기 서비스를 깨워도 유예 응답만 받아 런처를 영원히 기다린다
+    -- (2026-08-17 21:00 로그: BOARDING 대기 + 복원 무진행 교착).
     function root:is_helicopter_weapon_handoff_active()
         local state = type(self.helicopter_service) == "table"
             and self.helicopter_service.state or nil
         if type(state) ~= "string" and type(self.helicopter) == "table" then
             state = self.helicopter.state
         end
-        if state ~= "APPROACHING" then
+        if state ~= "APPROACHING" and state ~= "BOARDING" then
             return false
         end
 
@@ -667,10 +671,12 @@ local function new_root(generation, logger)
     end
 
     function root:is_transition_active()
-        if self:is_helicopter_session_active()
-            and not self:is_helicopter_weapon_handoff_active()
-        then
-            return false
+        local helicopter_handoff = false
+        if self:is_helicopter_session_active() then
+            helicopter_handoff = self:is_helicopter_weapon_handoff_active()
+            if not helicopter_handoff then
+                return false
+            end
         end
         local director = self.weapon_director
         local weapon_action = self.weapon_action
@@ -683,7 +689,14 @@ local function new_root(generation, logger)
         return (type(director) == "table"
                 and (director.action_id ~= nil
                     or (director.state == "MISSILE_LAUNCHER_READY"
-                        and missile_terminal)))
+                        and missile_terminal)
+                    -- 헬기 인계 중 살보를 정리하고 런처만 남은 구간. 활성
+                    -- 액션도 살보 기록도 없어 위의 조건이 모두 거짓이라,
+                    -- 이게 없으면 소총 복원을 굴릴 100 ms 관찰자가 사라지고
+                    -- 헬기가 머리 위에 도착한 뒤의 탑승 게이트만 남는다.
+                    or (helicopter_handoff
+                        and missile_terminal
+                        and director.launcher_equipped == true)))
             or (type(weapon_action) == "table"
                 and weapon_action.owner_count == 1)
             or (type(weapon) == "table"

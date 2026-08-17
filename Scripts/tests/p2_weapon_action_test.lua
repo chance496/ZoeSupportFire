@@ -67,7 +67,7 @@ do
         clock = function()
             return now
         end,
-        distance_m = 500,
+        distance_m = 250,
         weapon = {
             missile_auto_shot = true,
         },

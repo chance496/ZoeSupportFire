@@ -25,7 +25,7 @@ local api, mock = Mock.new({
         candidate_sources = { zoe_native_action = true },
         target_present = false,
     },
-    distance_m = 500,
+    distance_m = 250,
     weapon = {
         missile_shot_sequence = { true, true, true, true },
     },

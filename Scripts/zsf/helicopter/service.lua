@@ -3825,6 +3825,375 @@ function HelicopterService:restore_zoe_state(preserve_native_collision)
     return restored
 end
 
+-- 하차 완료 직후 조이의 물리 소유권을 되찾는다. 스톡 입력으로 하차하면
+-- 네이티브 Ride 종료와 모드의 복원 사이(라이드 소실 감시 0.3초 + 서비스
+-- 틱)에 조이 쪽 '탑승당함' 캐릭터 액션과 라이드가 만진 물리 값이 살아남을
+-- 수 있고, 그러면 조이가 낙하 모드인 채 공중에 박혀 마지막 조준 방향으로만
+-- 사격한다 (2026-08-17 매 하차 재현 보고). 하차마다 값을 기록하고 즉시
+-- 정상화한다. 위치·회전은 쓰지 않는다.
+function HelicopterService:normalize_zoe_dismount_physics(reason)
+    if not self:is_valid(self.zoe) then
+        return false
+    end
+    local report = { reason = reason or "dismount" }
+    local movement = nil
+    pcall(function()
+        movement = self:movement_component(self.zoe)
+    end)
+    -- 하차 직후 캐릭터 액션. 라이드 잔존 액션이면 아래 선점이 끊는다.
+    pcall(function()
+        local component = self:zoe_action_component()
+        local current = self.ue:method_object(component, "GetCurrentAction")
+        if current.ok then
+            local description = self.ue:describe_object(current.value)
+            report.character_action = description.class or "unavailable"
+        else
+            report.character_action = "none"
+        end
+    end)
+    report.character_action_preempted = self:preempt_zoe_character_action(
+        reason or "post_dismount_normalize"
+    ) == true
+    if self:is_valid(movement) then
+        pcall(function()
+            local gravity = tonumber(unwrap(movement.GravityScale))
+            report.gravity_scale = tostring(gravity)
+            if gravity ~= nil and gravity < 0.5 then
+                movement.GravityScale = 1.0
+                report.gravity_restored = true
+            end
+        end)
+        pcall(function()
+            if movement:IsComponentTickEnabled() ~= true then
+                movement:SetComponentTickEnabled(true)
+                report.movement_tick_restored = true
+            end
+        end)
+    end
+    pcall(function()
+        local dilation = tonumber(unwrap(self.zoe.CustomTimeDilation))
+        report.time_dilation = tostring(dilation)
+        if dilation ~= nil and dilation < 0.5 then
+            self.zoe.CustomTimeDilation = 1.0
+            report.time_dilation_restored = true
+        end
+    end)
+    pcall(function()
+        if self.zoe:IsActorTickEnabled() ~= true then
+            self.zoe:SetActorTickEnabled(true)
+            report.actor_tick_restored = true
+        end
+    end)
+    -- 조준 잔존 계측. 하차 뒤 첫 전투에서 헬기 최종 조준점으로 사격하고
+    -- 조준 자세와 투사체 방향이 갈라지는 보고(2026-08-17 21:00)의 저장소를
+    -- 특정한다. IsOverrideTarget 이 남았으면 강제로 끈다. 위치 중화(조이
+    -- 자신 위치 쓰기)는 하지 않는다 — 플래그를 무시하는 조준 소비자가
+    -- 있다면 '자기 자신 조준'이라는 퇴화 해가 되어 몸 떨림을 만들 수 있고
+    -- (2026-08-17 21:11 보고 직후 철회), 실측(21:07 빌드)에서 중화가
+    -- 증상을 없애지도 못했다. 값은 판정용으로 기록만 한다.
+    pcall(function()
+        local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+        if not self:is_valid(parameter) then
+            return
+        end
+        local is_override = unwrap(parameter.IsOverrideTarget)
+        report.is_override_target = tostring(is_override)
+        local stale = copy_vector(parameter.OverrideTargetLocation)
+        if stale ~= nil then
+            report.override_target_x =
+                math.floor((tonumber(stale.X) or 0) + 0.5)
+            report.override_target_y =
+                math.floor((tonumber(stale.Y) or 0) + 0.5)
+            report.override_target_z =
+                math.floor((tonumber(stale.Z) or 0) + 0.5)
+        end
+        if is_override == true then
+            local forced = pcall(function()
+                parameter:SetIsOverrideTarget(false)
+            end)
+            report.override_flag_forced_off = forced == true
+        end
+    end)
+    pcall(function()
+        local shooter = self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
+        if self:is_valid(shooter) then
+            local rotation = shooter.RideCameraRotation
+            report.ride_camera_pitch =
+                math.floor((tonumber(rotation.Pitch) or 0) + 0.5)
+            report.ride_camera_yaw =
+                math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+        end
+    end)
+    self.logger:emit("INFO", "helicopter_zoe_dismount_normalized", report)
+    self:begin_post_dismount_landing_assist(reason)
+    return true
+end
+
+-- 공중 하차 상태 요약. 낙하/비행 모드이면서 발밑에 액터가 없으면 공중이다.
+function HelicopterService:zoe_airborne_snapshot()
+    local zoe = self.zoe
+    if not self:is_valid(zoe) then
+        return nil
+    end
+    local state = { airborne_mode = false, base_present = false }
+    pcall(function()
+        local movement = self:movement_component(zoe)
+        if self:is_valid(movement) then
+            local mode = tostring(unwrap(movement.MovementMode))
+            state.mode = mode
+            state.airborne_mode = mode == "3" or mode == "5"
+                or mode:find("Falling") ~= nil
+                or mode:find("Flying") ~= nil
+        end
+    end)
+    pcall(function()
+        local base = unwrap(zoe:GetMovementBaseActor(zoe))
+        state.base_present = self:is_valid(base) == true
+    end)
+    pcall(function()
+        state.z = math.floor(
+            (tonumber(zoe:K2_GetActorLocation().Z) or 0) + 0.5
+        )
+    end)
+    return state
+end
+
+-- 공중 하차 착지 보조 v4: 같이 낙하 (2026-08-18 사용자 결정).
+-- 전투 중 하차에서만 낙하가 막힌다는 사용자 관찰이 열쇠였다: AI 틱을
+-- 동결하면(21:35 빌드) 전투 액션이 마지막으로 등록한 이동 요청이 지워지지
+-- 않은 채 얼어붙어 낙하를 계속 깎는다. 동결이 아니라 취소가 답이다.
+-- 하차 순간 전투 AI 액션을 취소해 이동 요청 잔재를 청소하고, AI 틱을
+-- 잠시 멈춰 낙하 중 재교전을 막는다. 조이는 보이는 채로 플레이어와 함께
+-- 자유낙하하고(같이 떨어지는 그림), 착지하면 AI 를 되살린다. 헬기는
+-- 세션의 정상 복귀(RETURN)로 하늘로 떠난다. 그래도 낙하가 정체되면
+-- 플레이어 착지 시 옆으로 워프하는 예비 경로가 남는다.
+function HelicopterService:begin_post_dismount_landing_assist(reason)
+    if self.root.active ~= true or type(self.root.actions) ~= "table"
+        or type(self.root.actions.schedule) ~= "function"
+        or type(self.root.make_actor_token) ~= "function"
+    then
+        return
+    end
+    self.landing_assist_serial = (self.landing_assist_serial or 0) + 1
+    local my_serial = self.landing_assist_serial
+    local service = self
+    local assist = {
+        ai_component = nil,
+        ai_suppressed = false,
+        combat_cancelled = false,
+        freefall_started = false,
+        grounded_streak = 0,
+        iterations = 0,
+        last_z = nil,
+        preemptions = 0,
+        reason = reason or "dismount",
+        stuck_samples = 0,
+        warped = false,
+    }
+    local function suppress_ai()
+        if assist.ai_suppressed then
+            return
+        end
+        if not service:is_valid(assist.ai_component) then
+            assist.ai_component = nil
+            pcall(function()
+                local controller = unwrap(service.zoe:GetController())
+                local component =
+                    service:zoe_ai_action_component(controller)
+                if service:is_valid(component) then
+                    assist.ai_component = component
+                end
+            end)
+        end
+        if assist.ai_component ~= nil then
+            assist.ai_suppressed = pcall(function()
+                assist.ai_component:SetComponentTickEnabled(false)
+            end) == true
+        end
+    end
+    local function restore_ai()
+        if not assist.ai_suppressed then
+            return
+        end
+        assist.ai_suppressed = false
+        pcall(function()
+            assist.ai_component:SetComponentTickEnabled(true)
+        end)
+    end
+    -- 하차 순간의 전투 청산. 캐릭터 액션(루트모션 스텝)을 선점하고, AI
+    -- 액션을 취소해 이동 요청 잔재까지 지운다. 취소 뒤 곧바로 AI 틱을
+    -- 멈춰 낙하 중 재교전을 막는다.
+    local function clear_combat_for_freefall()
+        if service:preempt_zoe_character_action("landing_assist") then
+            assist.preemptions = assist.preemptions + 1
+        end
+        pcall(function()
+            local controller = unwrap(service.zoe:GetController())
+            local component = service:zoe_ai_action_component(controller)
+            if not service:is_valid(component) then
+                return
+            end
+            assist.ai_component = component
+            local cancelled = pcall(function()
+                component:AllCancelAction_Logic_HardScript_Reaction()
+            end)
+            if not cancelled then
+                cancelled = pcall(function()
+                    component:AllCancelActionPriorThanSoftScript()
+                end)
+            end
+            assist.combat_cancelled = cancelled == true
+        end)
+        suppress_ai()
+    end
+    local run_assist
+    local function schedule_next()
+        local token = service.root:make_actor_token(service.root:next_action_id())
+        service.root.actions:schedule(
+            "zsf_landing_assist:" .. tostring(token.action_id),
+            300,
+            token,
+            run_assist
+        )
+    end
+    local function finish(outcome, state)
+        restore_ai()
+        service.logger:emit("INFO",
+            "helicopter_post_dismount_landing_assist", {
+                combat_cancelled = assist.combat_cancelled,
+                final_mode = state and state.mode or "unavailable",
+                final_z = state and state.z or "unavailable",
+                iterations = assist.iterations,
+                outcome = outcome,
+                preemptions = assist.preemptions,
+                reason = assist.reason,
+                stuck_samples = assist.stuck_samples,
+                warped = assist.warped,
+            })
+    end
+    local function worked()
+        return assist.freefall_started
+    end
+    local function player_is_grounded()
+        local grounded = false
+        pcall(function()
+            local player_movement =
+                service:movement_component(service.player)
+            if service:is_valid(player_movement) then
+                local mode = tostring(unwrap(player_movement.MovementMode))
+                grounded = mode == "1" or mode:find("Walking") ~= nil
+            end
+        end)
+        return grounded
+    end
+    local function warp_zoe_to_player()
+        local player_location = service:get_location(service.player)
+        local zoe_rotation = service:get_rotation(service.zoe)
+        if player_location == nil or zoe_rotation == nil then
+            return false
+        end
+        return service:teleport(
+            service.zoe,
+            {
+                X = (tonumber(player_location.X) or 0) + 200.0,
+                Y = player_location.Y,
+                Z = player_location.Z,
+            },
+            zoe_rotation
+        ) == true
+    end
+    run_assist = function()
+        if service.landing_assist_serial ~= my_serial then
+            restore_ai()
+            return Result.ok(false, "assist_superseded", "landing_assist")
+        end
+        assist.iterations = assist.iterations + 1
+        local state = service:zoe_airborne_snapshot()
+        if state == nil then
+            restore_ai()
+            return Result.ok(false, "assist_zoe_absent", "landing_assist")
+        end
+        if service.state == HelicopterService.STATES.APPROACHING
+            or service.state == HelicopterService.STATES.BOARDING
+            or service.state == HelicopterService.STATES.MOUNTED
+        then
+            -- 새 세션이 시작됐다. 그 세션의 하차가 새 보조를 연다.
+            if worked() then
+                finish("superseded_by_new_session", state)
+            else
+                restore_ai()
+            end
+            return Result.ok(false, "assist_superseded", "landing_assist")
+        end
+        local airborne = state.airborne_mode and not state.base_present
+        if not airborne then
+            assist.grounded_streak = assist.grounded_streak + 1
+            restore_ai()
+            if assist.grounded_streak >= 2 or not worked() then
+                -- 지상 하차(정상)면 조용히, 일을 했으면 요약을 남긴다.
+                if worked() then
+                    finish("grounded", state)
+                end
+                return Result.ok(true, "assist_grounded", "landing_assist")
+            end
+            schedule_next()
+            return Result.ok(true, "assist_confirming_ground", "landing_assist")
+        end
+        assist.grounded_streak = 0
+        -- 활공을 따라가는 낙하는 수십 초일 수 있다 (200 회 x 0.3 초 = 60 초).
+        if assist.iterations > 200 then
+            finish("iteration_limit", state)
+            return Result.ok(false, "assist_iteration_limit", "landing_assist")
+        end
+        -- 구르기(회피 반격) 중에는 그 액션을 존중한다. 다음 회차가 잡는다.
+        local rolling = type(service.root.dodge_counter_service) == "table"
+            and type(service.root.dodge_counter_service.is_rolling)
+                == "function"
+            and service.root.dodge_counter_service:is_rolling()
+        if rolling then
+            schedule_next()
+            return Result.ok(true, "assist_waiting_for_roll", "landing_assist")
+        end
+        -- 첫 공중 확인: 전투를 청산하고 자유낙하를 시작한다.
+        if not assist.freefall_started then
+            assist.freefall_started = true
+            clear_combat_for_freefall()
+            service.logger:emit("INFO", "helicopter_freefall_started", {
+                combat_cancelled = assist.combat_cancelled,
+                reason = assist.reason,
+                z = state.z or "unavailable",
+            })
+            schedule_next()
+            return Result.ok(true, "assist_freefall_started", "landing_assist")
+        end
+        -- 낙하 감시. 0.3 초에 30cm 미만 하강이 이어지면 정체로 본다.
+        if assist.last_z ~= nil and state.z ~= nil then
+            if (assist.last_z - state.z) < 30 then
+                assist.stuck_samples = assist.stuck_samples + 1
+                -- 정체가 확인되면 전투 청산을 한 번 더 시도한다. 낙하 중
+                -- 피격 반응 등이 새 액션을 밀어 넣었을 수 있다.
+                if assist.stuck_samples == 2 then
+                    clear_combat_for_freefall()
+                end
+            else
+                assist.stuck_samples = 0
+            end
+        end
+        assist.last_z = state.z
+        -- 예비 경로: 정체가 지속되고 플레이어가 착지했으면 옆으로 워프한다.
+        if assist.stuck_samples >= 4 and not assist.warped
+            and player_is_grounded()
+        then
+            assist.warped = warp_zoe_to_player()
+        end
+        schedule_next()
+        return Result.ok(true, "assist_freefalling", "landing_assist")
+    end
+    -- 하차 순간 즉시 첫 회를 실행한다. 전투 청산이 늦으면 낙하가 막힌
+    -- 채 몇 초를 흘려보낸다 (21:35 실측).
+    run_assist()
+end
+
 function HelicopterService:restore_native_zoe_dismount_collision()
     if not self:is_valid(self.zoe) then
         return false
@@ -6305,6 +6674,7 @@ function HelicopterService:clear_mounted_combat_context()
     self:release_mounted_player_shoot_blocks("mounted_context_cleared")
     self.mounted_active_skill_slot = nil
     self.mounted_active_skill_slot_address = nil
+    self.mounted_magazine_fill_weapon_address = nil
     self.mounted_shooters = {}
     self.mounted_weapons = {}
     self.next_mounted_combat_context_refresh_at = 0.0
@@ -6551,6 +6921,70 @@ function HelicopterService:recover_mounted_machinegun_weapon(shooter, now)
     return nil, "weapon_recovery_pending"
 end
 
+-- 탑승 기관총 탄창 보증. 탄수를 읽어 비어 있으면 네이티브 즉시 재장전
+-- (ReloadWeaponImmediate_ToServer)을 무기의 실제 ownWeaponDynamicData 로
+-- 시도하고, 그래도 비면 RemainingBullets 를 탄창 크기로 직접 채운다.
+-- GetRemainBulletCount 판독은 이 빌드의 NPC 소총에서 신뢰할 수 없다:
+-- 충전 후에도 0 을 유지하면서 실제 발사는 된다 (2026-08-17 20:32 로그
+-- + 실게임 단발 확인). 그래서 판독은 진단용이고, 충전 시도는 무기당
+-- 한 번만 한다 — 매 갱신마다 재시도하면 0.5초 주기 재장전 디스패치가
+-- 사격을 끊는다. 반환값은 최종 판독(읽기 불가면 nil).
+function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
+    local function read_bullets()
+        local ok, count = pcall(function()
+            return tonumber(unwrap(weapon:GetRemainBulletCount()))
+        end)
+        if not ok then
+            return nil
+        end
+        return count
+    end
+    local initial = read_bullets()
+    if initial ~= nil and initial > 0 then
+        return initial
+    end
+    local weapon_address = self:address(weapon)
+    if weapon_address ~= nil
+        and self.mounted_magazine_fill_weapon_address == weapon_address
+    then
+        return initial
+    end
+    self.mounted_magazine_fill_weapon_address = weapon_address
+    local report = {
+        initial_bullets = initial == nil and "unreadable" or initial,
+        weapon_address = weapon_address or "unavailable",
+    }
+    local dynamic_data = nil
+    pcall(function()
+        dynamic_data = weapon.ownWeaponDynamicData
+    end)
+    local native_reload = self.ue:method(
+        shooter,
+        "ReloadWeaponImmediate_ToServer",
+        nil,
+        0,
+        dynamic_data
+    )
+    report.native_reload_dispatched = native_reload.ok == true
+    local bullets = read_bullets()
+    report.bullets_after_native_reload = bullets == nil
+        and "unreadable" or bullets
+    if bullets == nil or bullets <= 0 then
+        local filled = pcall(function()
+            local magazine = tonumber(unwrap(weapon:GetMagazineSize()))
+            if magazine == nil or magazine <= 0 then
+                magazine = 15
+            end
+            weapon.ownWeaponDynamicData.RemainingBullets = magazine
+        end)
+        report.direct_fill_dispatched = filled == true
+        bullets = read_bullets()
+    end
+    report.remaining_bullets = bullets == nil and "unreadable" or bullets
+    self.logger:emit("INFO", "helicopter_mounted_machinegun_loaded", report)
+    return bullets
+end
+
 function HelicopterService:cache_mounted_combat_context(
     marker,
     now,
@@ -6637,6 +7071,18 @@ function HelicopterService:cache_mounted_combat_context(
     if type(self.mounted_session) == "table" then
         self.mounted_session.mounted_wrong_weapon_address = nil
     end
+    -- 재생성된 NPC 소총은 탄창이 비어 나온다(0/15, 2026-08-17 19:42 로그
+    -- 5회 전부). 지상에서는 NPC 무기 사용 캐릭터 액션이 재장전하지만 탑승
+    -- 중에는 AI 액션 틱이 억제되어 재장전 주체가 없다. 여기서 무기당 한 번
+    -- 충전을 시도한다. 판독(GetRemainBulletCount)은 게이트가 아니다 —
+    -- 충전 후에도 0 을 유지하면서 발사가 되는 것이 관찰된 정상이고, 이걸
+    -- 게이트로 쓰면 컨텍스트가 0.5초마다 재캐시되며 그때마다
+    -- ReleaseTrigger 가 연발을 끊는다 (2026-08-17 20:32: context_cached
+    -- 95회 + 단발 사격 보고).
+    local remaining_bullets = self:ensure_mounted_machinegun_loaded(
+        shooter,
+        weapon
+    )
     -- Release the exact Zoe Shooter only after the equipped object is proven
     -- to be an assault rifle. A missile launcher must never receive Ride fire
     -- input while combat restoration is crossing an empty weapon slot.
@@ -6694,6 +7140,8 @@ function HelicopterService:cache_mounted_combat_context(
             player_shooter_address =
                 self.mounted_player_shooter_address or "unavailable",
             player_weapon_blocked = player_weapon_blocked,
+            remaining_bullets = remaining_bullets == nil
+                and "unreadable" or remaining_bullets,
         })
     end
     -- The active skill slot is HUD/skill state owned by the native ride and may
@@ -8376,6 +8824,16 @@ function HelicopterService:ride_components()
 end
 
 function HelicopterService:snapshot_zoe_flight(movement, static_parameter)
+    -- 이전 복원이 아직 소비하지 못한 스냅샷이 있으면 덮어쓰지 않는다.
+    -- 재탑승 시점의 관찰값은 이미 비행 상태(MovementType=Fly, mode=5)일 수
+    -- 있고, 그걸 원본으로 저장하면 복원이 '비행'을 충실히 복원해 조이가
+    -- 영구 체공한다 (2026-08-17 보고: 공중 고착 + 마지막 조준점 사격).
+    if type(self.zoe_movement_snapshot) == "table" then
+        self.logger:emit("WARN", "helicopter_zoe_flight_snapshot_preserved", {
+            reason = "previous_restore_not_consumed",
+        })
+        return
+    end
     local snapshot = {}
     pcall(function() snapshot.movement_type = static_parameter.MovementType end)
     pcall(function() snapshot.override_fly_speed = movement.OverrideFlySpeed end)
@@ -8409,6 +8867,10 @@ function HelicopterService:snapshot_zoe_flight(movement, static_parameter)
     pcall(function()
         snapshot.custom_movement_mode = movement.CustomMovementMode
     end)
+    -- 이 스냅샷을 만든 세션의 표식. finish_session 의 하차 복원 게이트가
+    -- "이번 세션이 실제로 만든" 스냅샷과 이전 세션에서 보존된 스냅샷을
+    -- 구분하는 데 쓴다.
+    snapshot.owner_session_token = tostring(self.session_token)
     self.zoe_movement_snapshot = snapshot
 end
 
@@ -8427,7 +8889,10 @@ function HelicopterService:configure_zoe_as_flying_mount(
         static_parameter.MovementType = 1
     end)
     if not movement_type_ok then
-        self.zoe_movement_snapshot = nil
+        -- 스냅샷이 방금 만든 것이면 아무것도 안 바뀐 상태의 되쓰기라
+        -- 무해하고, 이전 세션에서 보존된 것이면 미해결 오염을 여기서
+        -- 되돌린다. 폐기하면 원본이 영구 소실된다.
+        self:restore_zoe_flight()
         return false
     end
     local mode_ok = pcall(function()
@@ -8595,6 +9060,18 @@ end
 function HelicopterService:restore_zoe_flight()
     local movement = self:movement_component(self.zoe)
     local static_parameter = self.static_parameter
+    -- 캐시된 컴포넌트가 무효면 조이에게서 다시 찾는다. 캐시 하나 때문에
+    -- 복원이 유예되고, 유예를 재시도할 주체가 없어 MovementType=Fly 가
+    -- 영구히 남는 것이 체공 고착의 한 경로다 (2026-08-17 보고).
+    if not self:is_valid(static_parameter) and self:is_valid(self.zoe) then
+        local reacquired, component = pcall(function()
+            return self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
+        end)
+        if reacquired and self:is_valid(component) then
+            static_parameter = component
+            self.static_parameter = component
+        end
+    end
     local snapshot = self.zoe_movement_snapshot
     if type(snapshot) ~= "table" then
         return false
@@ -8616,9 +9093,30 @@ function HelicopterService:restore_zoe_flight()
             restored = false
         end
     end
-    if snapshot.movement_type ~= nil then
+    -- 소독: 조이는 지상 인간 NPC 라 '비행'이 올바른 원본일 수 없다.
+    -- 복원이 어긋난 세션의 관찰값이 스냅샷에 섞여 들어와도(비행 타입,
+    -- 비행 모드) 여기서 지상값으로 바로잡는다.
+    local restore_type = snapshot.movement_type
+    if restore_type ~= nil then
+        local type_text = tostring(restore_type)
+        if restore_type == 1 or type_text == "1"
+            or type_text:find("Fly") ~= nil
+        then
+            restore_type = 0
+        end
+    end
+    local restore_mode = snapshot.movement_mode
+    if restore_mode ~= nil then
+        local mode_text = tostring(restore_mode)
+        if restore_mode == 5 or mode_text == "5"
+            or mode_text:find("Flying") ~= nil
+        then
+            restore_mode = 1
+        end
+    end
+    if restore_type ~= nil then
         restore(function()
-            static_parameter.MovementType = snapshot.movement_type
+            static_parameter.MovementType = restore_type
         end)
     end
     if snapshot.override_fly_speed ~= nil then
@@ -8673,14 +9171,16 @@ function HelicopterService:restore_zoe_flight()
     end
     restore(function()
         movement:SetMovementMode(
-            snapshot.movement_mode or 1,
+            restore_mode or 1,
             snapshot.custom_movement_mode or 0
         )
     end)
     self.logger:emit(restored and "INFO" or "WARN",
         "helicopter_zoe_flight_restored", {
             complete = restored,
-            movement_mode = snapshot.movement_mode or 1,
+            movement_mode = restore_mode or 1,
+            movement_mode_sanitized = restore_mode ~= snapshot.movement_mode
+                or restore_type ~= snapshot.movement_type,
         })
     return restored
 end
@@ -9521,6 +10021,7 @@ function HelicopterService:restore_passengers(reason)
             self:restore_zoe_state(true)
         end
         self:restore_native_zoe_dismount_collision()
+        self:normalize_zoe_dismount_physics(reason or "passengers_restored")
         if type(zoe_visual_snapshot) == "table" then
             self:restore_expected_character_visual(zoe_visual_snapshot)
             -- Native GetOff can enqueue one later render-state callback. This
@@ -9846,7 +10347,13 @@ function HelicopterService:finish_session(reason)
     self:restore_mounted_partner_component_tick(reason or "session_finish")
     -- Every mounted path must restore Zoe's transient movement/damage state
     -- before cached component references are cleared.
-    if self.zoe_movement_snapshot ~= nil
+    -- 이전 세션에서 보존된 비행 스냅샷은 이 게이트를 열지 않는다. 탑승한
+    -- 적 없는 세션을 DISMOUNTING 하차 기계로 보내지 않고, 아래의
+    -- 마지막 복원 재시도가 그 스냅샷을 소비한다.
+    local session_flight_snapshot = type(self.zoe_movement_snapshot) == "table"
+        and self.zoe_movement_snapshot.owner_session_token
+            == tostring(self.session_token)
+    if session_flight_snapshot
         or self.zoe_receive_damage_rate_snapshot ~= nil
         or self.ride_aim_speed_rate_snapshot ~= nil
         or self.zoe_state_snapshot ~= nil
@@ -9927,6 +10434,13 @@ function HelicopterService:finish_session(reason)
             )
         end
     end
+    -- 유예된 비행 복원의 마지막 재시도. 하차 경로가 컴포넌트 일시 무효로
+    -- 복원을 미뤘다면 세션이 끝나는 지금이 마지막 기회다. 여기서도 실패한
+    -- 스냅샷은 폐기하지 않고 남긴다 — 다음 세션의 스냅샷 가드가 이 원본을
+    -- 보존하고, 그 복원이 마저 소비한다 (2026-08-17 체공 고착 보고).
+    if type(self.zoe_movement_snapshot) == "table" then
+        self:restore_zoe_flight()
+    end
     -- 비행 복원이 유예·소실된 채 세션이 끝나면 조이가 비행 모드(5)에
     -- 갇혀 체공한다. 세션 종료 시점에 아직 비행 모드면 걷기(1)로 강제
     -- 복귀한다. 공중이면 걷기→낙하 전환은 엔진이 처리한다.
@@ -9946,6 +10460,41 @@ function HelicopterService:finish_session(reason)
                     "helicopter_zoe_flight_failsafe_grounded", {
                         forced = forced == true,
                         previous_mode = tostring(mode),
+                        reason = reason or "session_finish",
+                    })
+            end
+        end
+        -- MovementMode 만 걷기로 돌려도 MovementType 이 Fly(1)로 남아
+        -- 있으면 파트너 AI 가 조이를 비행 팰로 취급해 다시 띄운다. 이게
+        -- "공중에서 안 떨어지고, 그 상태에서 조준이 멎어 마지막 조준점으로만
+        -- 사격"의 지속 원인이다 (2026-08-17 보고). 조이는 지상 인간 NPC 라
+        -- Fly 가 정당한 값일 수 없으므로 세션 종료 시점에 무조건 지상으로
+        -- 되돌린다.
+        local checked, type_parameter = pcall(function()
+            local cached = self.static_parameter
+            if self:is_valid(cached) then
+                return cached
+            end
+            return self:get_component(
+                self.zoe,
+                STATIC_PARAMETER_COMPONENT_CLASS
+            )
+        end)
+        if checked and self:is_valid(type_parameter) then
+            local read_type, movement_type = pcall(function()
+                return unwrap(type_parameter.MovementType)
+            end)
+            if read_type and (movement_type == 1
+                or tostring(movement_type) == "1"
+                or tostring(movement_type):find("Fly") ~= nil)
+            then
+                local grounded = pcall(function()
+                    type_parameter.MovementType = 0
+                end)
+                self.logger:emit("INFO",
+                    "helicopter_zoe_movement_type_failsafe_grounded", {
+                        forced = grounded == true,
+                        previous_type = tostring(movement_type),
                         reason = reason or "session_finish",
                     })
             end
@@ -10004,7 +10553,11 @@ function HelicopterService:finish_session(reason)
     self.ride_marker = nil
     self.ride_marker_created = false
     self.static_parameter = nil
-    self.zoe_movement_snapshot = nil
+    -- zoe_movement_snapshot 은 여기서 지우지 않는다. 복원이 유예된 채
+    -- 세션이 끝났다면 이 스냅샷이 조이의 지상 원본을 아는 유일한 기록이고,
+    -- 다음 세션의 스냅샷 가드와 복원이 이어받아 소비한다. 같은 월드의
+    -- 같은 조이라 값은 그대로 유효하다 (2026-08-17 체공 고착 보고).
+    -- 맵 전환·전체 해체는 clear() 가 지운다.
     self.ride_aim_speed_rate_snapshot = nil
     self.mounted_shooter_aim_speed_snapshots = {}
     self.zoe_state_snapshot = nil
@@ -10056,76 +10609,251 @@ function HelicopterService:finish_session(reason)
     then
         self.root:schedule_service_observation(0)
     end
-    -- 진단: 하차 2초 뒤 조이의 이동/사격/조준/액션 상태를 한 번 찍는다.
-    -- 체공·조준 고착의 소유자를 특정하기 위한 임시 계측이며, 읽기 전용이다.
-    if self.root.active == true and type(self.root.actions) == "table"
-        and type(self.root.actions.schedule) == "function"
-        and type(self.root.make_token) == "function"
+    -- 진단: 하차 뒤 2·5·9·14·20초에 조이의 물리/사격/조준/액션 상태를
+    -- 연쇄로 찍는다. "낙하 모드인데 안 떨어지고, 그 상태에서 마지막
+    -- 조준점으로만 사격"(2026-08-17 재보고)의 소유자를 특정하기 위한
+    -- 계측이고, 공중 정지가 확인되면 이동을 한 번 되살린다(un-stick).
+    self:schedule_post_dismount_probe_chain(reason)
+    return true
+end
+
+-- 하차 후 프로브 연쇄. 각 프로브는 위치 Z·속도·이동 모드·MovementBase(발밑에
+-- 얹힌 액터)·중력·틱 상태를 찍는다. 낙하 모드로 속도 없이 공중에 박힌 것이
+-- 두 번 확인되면 이동 컴포넌트를 되살리고 걷기 모드로 강제해 중력 적분을
+-- 다시 굴린다. 위치는 절대 쓰지 않는다.
+function HelicopterService:schedule_post_dismount_probe_chain(reason)
+    if self.root.active ~= true or type(self.root.actions) ~= "table"
+        or type(self.root.actions.schedule) ~= "function"
+        or type(self.root.make_actor_token) ~= "function"
     then
-        local service = self
-        local token = self.root:make_token(self.root:next_action_id())
-        self.root.actions:schedule(
+        return
+    end
+    local service = self
+    local chain = {
+        -- 프로브 시각: 하차 후 1, 2.5, 5, 9, 15초. 공중 정지 2회 연속이면
+        -- 약 2.5초 시점에 un-stick 이 발화한다.
+        delays_ms = { 1000, 1500, 2500, 4000, 6000 },
+        reason = reason or "session_finish",
+        serial = 0,
+        stuck_samples = 0,
+        unstick_done = false,
+    }
+    local run_probe
+    local function schedule_next()
+        local index = chain.serial + 1
+        local delay = chain.delays_ms[index]
+        if delay == nil then
+            return
+        end
+        local token = service.root:make_actor_token(service.root:next_action_id())
+        service.root.actions:schedule(
             "zsf_post_dismount_probe:" .. tostring(token.action_id),
-            2000,
+            delay,
             token,
-            function()
-                local zoe = service.zoe
-                if not service:is_valid(zoe) then
-                    return Result.ok(false, "probe_zoe_absent", "dismount_probe")
-                end
-                local report = {}
-                pcall(function()
-                    local movement = service:movement_component(zoe)
-                    if service:is_valid(movement) then
-                        report.movement_mode =
-                            tostring(unwrap(movement.MovementMode))
-                    end
-                end)
-                pcall(function()
-                    local parameter = service:cached_parameter(
-                        zoe,
-                        "zoe_parameter"
-                    )
-                    if service:is_valid(parameter) then
-                        report.is_override_target =
-                            tostring(unwrap(parameter.IsOverrideTarget))
-                    end
-                end)
-                pcall(function()
-                    local shooter = service:get_component(
-                        zoe,
-                        SHOOTER_COMPONENT_CLASS
-                    )
-                    if service:is_valid(shooter) then
-                        report.is_shooting =
-                            tostring(unwrap(shooter.IsShooting))
-                        report.shooting_disabled = tostring(
-                            unwrap(shooter.bIsDisableShootingTemporarily)
-                        )
-                    end
-                end)
-                pcall(function()
-                    local controller = zoe:GetController()
-                    local component = controller:GetAIActionComponent()
-                    local action = component:GetCurrentAction_BP()
-                    report.current_action =
-                        tostring(action:GetClass():GetFullName())
-                end)
-                report.event = nil
-                service.logger:emit("INFO", "helicopter_post_dismount_probe", {
-                    current_action = report.current_action or "unavailable",
-                    is_override_target = report.is_override_target
-                        or "unavailable",
-                    is_shooting = report.is_shooting or "unavailable",
-                    movement_mode = report.movement_mode or "unavailable",
-                    shooting_disabled = report.shooting_disabled
-                        or "unavailable",
-                })
-                return Result.ok(true, "probe_emitted", "dismount_probe")
-            end
+            run_probe
         )
     end
-    return true
+    run_probe = function()
+        chain.serial = chain.serial + 1
+        local zoe = service.zoe
+        if not service:is_valid(zoe) then
+            return Result.ok(false, "probe_zoe_absent", "dismount_probe")
+        end
+        if service.state ~= HelicopterService.STATES.ABSENT then
+            -- 새 세션이 시작됐다. 세션 중 상태는 세션 이벤트가 이미 찍는다.
+            return Result.ok(false, "probe_superseded", "dismount_probe")
+        end
+        local report = {}
+        local movement = nil
+        pcall(function()
+            movement = service:movement_component(zoe)
+        end)
+        pcall(function()
+            if service:is_valid(movement) then
+                report.movement_mode = tostring(unwrap(movement.MovementMode))
+                report.gravity_scale = tostring(unwrap(movement.GravityScale))
+                report.movement_tick = tostring(
+                    movement:IsComponentTickEnabled()
+                )
+                local velocity = copy_vector(movement.Velocity)
+                local vx = velocity and tonumber(velocity.X) or nil
+                local vy = velocity and tonumber(velocity.Y) or nil
+                local vz = velocity and tonumber(velocity.Z) or nil
+                if vx ~= nil and vy ~= nil and vz ~= nil then
+                    report.speed = math.floor(
+                        math.sqrt(vx * vx + vy * vy + vz * vz) + 0.5
+                    )
+                    report.velocity_z = math.floor(vz + 0.5)
+                end
+            end
+        end)
+        pcall(function()
+            local location = zoe:K2_GetActorLocation()
+            report.location_z = math.floor(
+                (tonumber(location.Z) or 0) + 0.5
+            )
+        end)
+        pcall(function()
+            report.time_dilation = tostring(unwrap(zoe.CustomTimeDilation))
+        end)
+        -- 발밑에 얹힌 액터. 보이지 않는 프록시 위에 서서 같이 날아다니는
+        -- 시나리오를 확정/기각하는 결정적 필드다.
+        local base_actor = nil
+        pcall(function()
+            local direct = pcall(function()
+                base_actor = unwrap(zoe:GetMovementBaseActor(zoe))
+            end)
+            if (not direct or not service:is_valid(base_actor))
+                and service:is_valid(movement)
+            then
+                pcall(function()
+                    local base = unwrap(movement:GetMovementBase())
+                    if service:is_valid(base) then
+                        base_actor = unwrap(base:GetOwner())
+                    end
+                end)
+            end
+            if service:is_valid(base_actor) then
+                report.movement_base =
+                    tostring(base_actor:GetClass():GetFullName())
+                report.movement_base_address =
+                    tostring(base_actor:GetAddress())
+            else
+                base_actor = nil
+                report.movement_base = "none"
+            end
+        end)
+        -- 캐릭터 액션 컴포넌트. AI 액션과 별개로, 라이드 잔존 액션이
+        -- 남는 곳이 여기다.
+        pcall(function()
+            local component = service:zoe_action_component()
+            local current = service.ue:method_object(
+                component,
+                "GetCurrentAction"
+            )
+            if current.ok then
+                local description = service.ue:describe_object(current.value)
+                report.character_action = description.class or "unavailable"
+            else
+                report.character_action = "none"
+            end
+        end)
+        pcall(function()
+            local static_parameter = service:get_component(
+                zoe,
+                STATIC_PARAMETER_COMPONENT_CLASS
+            )
+            if service:is_valid(static_parameter) then
+                report.movement_type =
+                    tostring(unwrap(static_parameter.MovementType))
+            end
+        end)
+        pcall(function()
+            local parameter = service:cached_parameter(zoe, "zoe_parameter")
+            if service:is_valid(parameter) then
+                report.is_override_target =
+                    tostring(unwrap(parameter.IsOverrideTarget))
+                -- 조준 잔존 추적: 하차 시점에 기록된 마지막 조준점이
+                -- 이후에 바뀌는지(재기록 주체 존재 여부)를 본다.
+                local location = copy_vector(parameter.OverrideTargetLocation)
+                if location ~= nil then
+                    report.override_target_x =
+                        math.floor((tonumber(location.X) or 0) + 0.5)
+                    report.override_target_y =
+                        math.floor((tonumber(location.Y) or 0) + 0.5)
+                    report.override_target_z =
+                        math.floor((tonumber(location.Z) or 0) + 0.5)
+                end
+            end
+        end)
+        pcall(function()
+            local shooter = service:get_component(zoe, SHOOTER_COMPONENT_CLASS)
+            if service:is_valid(shooter) then
+                report.is_shooting = tostring(unwrap(shooter:IsShooting()))
+                report.shooting_disabled = tostring(
+                    unwrap(shooter.bIsDisableShootingTemporarily)
+                )
+            end
+        end)
+        pcall(function()
+            local controller = zoe:GetController()
+            local component = controller:GetAIActionComponent()
+            local action = component:GetCurrentAction_BP()
+            report.current_action = tostring(action:GetClass():GetFullName())
+        end)
+        local mode_text = report.movement_mode or ""
+        local falling = mode_text == "3" or mode_text:find("Falling") ~= nil
+        local stationary = report.speed ~= nil and report.speed < 10
+        if falling and stationary then
+            chain.stuck_samples = chain.stuck_samples + 1
+        else
+            chain.stuck_samples = 0
+        end
+        report.event = nil
+        report.probe_serial = chain.serial
+        report.reason = chain.reason
+        report.stuck_samples = chain.stuck_samples
+        service.logger:emit("INFO", "helicopter_post_dismount_probe", report)
+        -- 공중 정지 2회 연속 확인 시 1회 un-stick. 잔존 캐릭터 액션을
+        -- 선점하고, 틱·중력·시간 배율을 되살린 뒤, 이동을 멈추고 걷기
+        -- 모드로 강제한다. 바닥이 없으면 엔진이 새 낙하로 전환해 중력
+        -- 적분이 재개된다. 발밑이 이 모드의 프록시면 그 액터만 파괴한다.
+        -- 위치·회전은 쓰지 않는다.
+        if chain.stuck_samples >= 2 and not chain.unstick_done
+            and service:is_valid(movement)
+        then
+            chain.unstick_done = true
+            local preempted = service:preempt_zoe_character_action(
+                "post_dismount_unstick"
+            )
+            local ticks_forced = pcall(function()
+                movement:SetComponentTickEnabled(true)
+                zoe:SetActorTickEnabled(true)
+            end)
+            local gravity_forced = false
+            pcall(function()
+                local gravity = tonumber(unwrap(movement.GravityScale))
+                if gravity ~= nil and gravity < 0.5 then
+                    movement.GravityScale = 1.0
+                    gravity_forced = true
+                end
+            end)
+            local dilation_forced = false
+            pcall(function()
+                local dilation = tonumber(unwrap(zoe.CustomTimeDilation))
+                if dilation ~= nil and dilation < 0.5 then
+                    zoe.CustomTimeDilation = 1.0
+                    dilation_forced = true
+                end
+            end)
+            local base_destroyed = false
+            if base_actor ~= nil
+                and (report.movement_base or ""):find("ZSFHelicopter") ~= nil
+            then
+                base_destroyed = pcall(function()
+                    base_actor:K2_DestroyActor()
+                end)
+            end
+            local mode_forced = pcall(function()
+                movement:StopMovementImmediately()
+                movement:SetMovementMode(1, 0)
+            end)
+            service.logger:emit("WARN", "helicopter_post_dismount_unstick", {
+                base_destroyed = base_destroyed,
+                character_action_preempted = preempted == true,
+                dilation_forced = dilation_forced,
+                gravity_forced = gravity_forced,
+                mode_forced = mode_forced == true,
+                movement_base = report.movement_base or "unavailable",
+                probe_serial = chain.serial,
+                reason = chain.reason,
+                ticks_forced = ticks_forced == true,
+            })
+        end
+        schedule_next()
+        return Result.ok(true, "probe_emitted", "dismount_probe")
+    end
+    schedule_next()
 end
 
 function HelicopterService:force_teardown(reason)

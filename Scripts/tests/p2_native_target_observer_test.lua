@@ -24,7 +24,7 @@ local api, mock = Mock.new({
     },
     auto_shot = true,
     auto_shots_per_pull = 1,
-    distance_m = 500,
+    distance_m = 250,
 })
 local started = Bootstrap.start({
     api = api,

@@ -29,7 +29,7 @@ local api, mock = Mock.new({
         candidate_sources = { zoe_native_action = true },
         target_present = false,
     },
-    distance_m = 500,
+    distance_m = 250,
     auto_shots_per_pull = 1,
 })
 local started = Bootstrap.start({

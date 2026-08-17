@@ -534,6 +534,21 @@ do
     assert_true(root:is_transition_active(),
         "the terminal salvo immediately owns assault restoration")
 
+    -- 헬기 세션 시작이 살보를 정리하면 활성 액션도 살보 기록도 남지 않고
+    -- 런처만 장착된 상태가 된다. 이 구간에도 100 ms 관찰자가 살아 있어야
+    -- 소총 복원이 시작된다. 없으면 탑승이 런처를 무한정 기다린다.
+    director_service.native_salvo = nil
+    root.weapon_director.state = "EVALUATING"
+    root.weapon_director.launcher_equipped = true
+    assert_true(root:is_helicopter_weapon_handoff_active(),
+        "a quiesced launcher still owns the approach handoff")
+    assert_true(root:is_transition_active(),
+        "the quiesced launcher keeps the 100 ms assault restore observer")
+
+    root.weapon_director.launcher_equipped = false
+    assert_equal(root:is_transition_active(), false,
+        "the restored rifle releases the 100 ms observer")
+
     root.weapon_director.action_id = 42
     root.weapon_director.requested_weapon = "ASSAULT_RIFLE"
     root.weapon_director.state = "ACTION_ACTIVE"

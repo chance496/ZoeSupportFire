@@ -587,6 +587,11 @@ function MockUE4SS.new(options)
         function actor:GetController()
             return state.zoe_controller
         end
+        -- 자동 미사일 거리 게이트가 읽는 교전 거리(cm). 기본 20m 는 게이트
+        -- 한도(80m) 안의 평범한 교전 거리다.
+        function actor:GetDistanceTo(_target)
+            return state.zoe_target_distance_cm or 2000
+        end
         function actor:GetComponentByClass(class_value)
             if class_value == shooter_class
                 and weapon_settings.shooter_missing ~= true
