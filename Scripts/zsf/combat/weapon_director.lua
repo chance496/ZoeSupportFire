@@ -50,6 +50,9 @@ local MELEE_SWING_PREEMPT_KEY =
 -- (예: 멀리 두고 온 적 캠프)에 살보가 고착되는 것을 막는다. 지원사격
 -- 컨셉을 위해 넉넉히 두되, 화면 밖 킬로미터급 표적은 거부한다.
 local MISSILE_MAX_TARGET_DISTANCE_M = 300
+-- 원거리 어그로 절단에 쓰는 스톡 배틀 종료 유형 (EPalPlayerBattleFinishType).
+local BATTLE_FINISH_ESCAPE = 1
+local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
 local MISSILE_SALVO_TIMEOUT_MS = 5000
 local MISSILE_DODGE_POLL_MS = 100
 local MISSILE_SHOTS_REQUIRED = 4
@@ -1798,6 +1801,12 @@ function WeaponDirector:reserve_automatic_missile(context)
                 target_address = target.target_address,
             })
         end
+        -- 거리 게이트는 모드발 갱신만 멈춘다. 네이티브 AI 는 hate 가 남은
+        -- 원거리 표적과 계속 교전해 질주-후퇴 진동을 만든다. 실측 거리가
+        -- 있는 원거리 표적은 여기서 교전 자체를 끊는다 (근본판 ②).
+        if target.distance_m ~= nil then
+            self:cut_far_target_aggro(target, "distance_gate")
+        end
         return Result.ok(
             false,
             "director_target_too_far",
@@ -1973,6 +1982,102 @@ function WeaponDirector:validate_callback_token(token)
         )
     end
     return Result.ok(true, "director_callback_current", "validate_director_callback")
+end
+
+-- 원거리 어그로 절단 (근본판 ②). 라이드 기관총이 어그로시킨 원거리 적
+-- 캠프는 하차 후에도 hate 와 배틀 매니저 충돌 목록에 남아, 네이티브 AI 가
+-- 그쪽으로 질주하고 오토모 리시가 되당기는 진동을 만든다 (2026-08-17
+-- 21:11 실측). 스톡 종료 API 두 개로 교전을 실제로 닫는다:
+-- (1) PalBattleManager:RemoveEnemyActor_AllPlayer — 플레이어 측 충돌
+--     목록에서 그 적을 제거해 SetHateEnemiesToOtomo 재동기화 고리를 끊고,
+-- (2) 조이 컨트롤러 HateSystem 의 ChangeHate 음수 상쇄 — FindMostHateTarget
+--     이 그 표적을 다시 고르지 않게 한다.
+-- 표적당 세대별 1회만 시도한다. 실패해도 게임플레이는 계속된다.
+function WeaponDirector:cut_far_target_aggro(target, trigger)
+    local enemy = target and target.target
+    if enemy == nil or target.target_address == nil then
+        return false
+    end
+    if self.aggro_cut_generation ~= self.root.actor_generation then
+        self.aggro_cut_generation = self.root.actor_generation
+        self.aggro_cut_addresses = {}
+    end
+    if self.aggro_cut_addresses[target.target_address] == true then
+        return false
+    end
+    self.aggro_cut_addresses[target.target_address] = true
+
+    local actor = self.root.weapon_director_actor
+    local battle_removed = false
+    if actor ~= nil then
+        local utility = self.ue:static_find(PAL_UTILITY_CDO)
+        if utility.ok then
+            local manager = self.ue:method_object(
+                utility.value,
+                "GetBattleManager",
+                actor
+            )
+            if manager.ok then
+                local removed = self.ue:method(
+                    manager.value,
+                    "RemoveEnemyActor_AllPlayer",
+                    nil,
+                    enemy,
+                    BATTLE_FINISH_ESCAPE
+                )
+                battle_removed = removed.ok == true
+            end
+        end
+    end
+
+    local hate_cut = false
+    if actor ~= nil then
+        local controller = self.ue:method_object(actor, "GetController")
+        if controller.ok then
+            local hate = self.ue:method_object(
+                controller.value,
+                "GetHateSystem"
+            )
+            if hate.ok then
+                local changed = self.ue:method(
+                    hate.value,
+                    "ChangeHate",
+                    nil,
+                    enemy,
+                    -1000000.0
+                )
+                hate_cut = changed.ok == true
+            end
+        end
+    end
+
+    self.logger:emit("INFO", "ranged_aggro_cut", {
+        battle_removed = battle_removed,
+        distance_m = target.distance_m == nil and "unreadable"
+            or math.floor(target.distance_m + 0.5),
+        hate_cut = hate_cut,
+        target_address = target.target_address,
+        trigger = trigger or "unspecified",
+    })
+    return battle_removed or hate_cut
+end
+
+-- 하차 시점 진입점. 헬기 서비스가 하차 정규화에서 호출한다. 현재 선택된
+-- 표적이 교전 반경 밖이면 즉시 끊는다. 캠프의 나머지 원거리 구성원은 AI 가
+-- 재표적할 때마다 거리 게이트 경로가 이어서 끊는다.
+function WeaponDirector:cut_far_target_aggro_after_dismount(trigger)
+    local context = self:target_context({})
+    if not context.ok or context.value == nil then
+        return false
+    end
+    local target = context.value
+    if target.target_present ~= true
+        or target.distance_m == nil
+        or target.distance_m <= MISSILE_MAX_TARGET_DISTANCE_M
+    then
+        return false
+    end
+    return self:cut_far_target_aggro(target, trigger or "dismount")
 end
 
 function WeaponDirector:target_context(context)

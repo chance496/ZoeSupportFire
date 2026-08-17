@@ -395,8 +395,115 @@ do
         "a preempt landing after the window closed cancels nothing")
 end
 
+-- 5. 원거리 어그로 절단(근본판 ②)은 스톡 종료 API 로 교전을 닫는다:
+--    배틀 매니저에서 그 적을 제거(Escape)하고 조이 hate 를 음수로 상쇄한다.
+--    표적당 세대별 1회만 시도하며, 하차 진입점은 교전 반경 안 표적을
+--    건드리지 않는다.
+do
+    local logger = new_logger()
+    local director, root = new_director(logger, new_hooks())
+    local zoe = { address = "zoe_actor" }
+    root.weapon_director_actor = zoe
+    local enemy = { address = "far_enemy" }
+    local utility = { address = "pal_utility" }
+    local manager = { address = "battle_manager" }
+    local controller = { address = "zoe_controller" }
+    local hate = { address = "hate_system" }
+    local removed = {}
+    local hate_changes = {}
+    director.ue = {
+        static_find = function(_, path)
+            assert_equal(path, "/Script/Pal.Default__PalUtility",
+                "the stock utility CDO is resolved")
+            return Result.ok(utility, "found", "test")
+        end,
+        method_object = function(_, target, name, ...)
+            if target == utility and name == "GetBattleManager" then
+                local args = table.pack(...)
+                assert_equal(args[1], zoe,
+                    "the world context is the deployed Zoe actor")
+                return Result.ok(manager, name, "test")
+            end
+            if target == zoe and name == "GetController" then
+                return Result.ok(controller, name, "test")
+            end
+            if target == controller and name == "GetHateSystem" then
+                return Result.ok(hate, name, "test")
+            end
+            return Result.err("missing", name, "test")
+        end,
+        method = function(_, target, name, _validator, ...)
+            if target == manager
+                and name == "RemoveEnemyActor_AllPlayer"
+            then
+                local args = table.pack(...)
+                removed[#removed + 1] = {
+                    enemy = args[1],
+                    finish = args[2],
+                }
+                return Result.ok(true, name, "test")
+            end
+            if target == hate and name == "ChangeHate" then
+                local args = table.pack(...)
+                hate_changes[#hate_changes + 1] = {
+                    enemy = args[1],
+                    value = args[2],
+                }
+                return Result.ok(true, name, "test")
+            end
+            return Result.err("missing", name, "test")
+        end,
+    }
+    local target = {
+        target = enemy,
+        target_address = "far_enemy",
+        distance_m = 750,
+    }
+    assert_true(director:cut_far_target_aggro(target, "distance_gate"),
+        "a far target is cut through the stock battle APIs")
+    assert_equal(#removed, 1, "the enemy leaves the player battle list once")
+    assert_equal(removed[1].enemy, enemy,
+        "the exact far enemy actor is removed")
+    assert_equal(removed[1].finish, 1,
+        "the escape finish type closes the conflict")
+    assert_equal(#hate_changes, 1, "Zoe hate is cut once")
+    assert_equal(hate_changes[1].enemy, enemy,
+        "the exact far enemy actor loses hate")
+    assert_true(hate_changes[1].value < 0,
+        "hate is cut with a negative delta")
+    assert_true(logger:find("ranged_aggro_cut") ~= nil,
+        "the aggro cut is observable")
+
+    assert_equal(director:cut_far_target_aggro(target, "distance_gate"),
+        false,
+        "the same target is cut once per generation")
+    assert_equal(#removed, 1, "the dedup prevents repeated battle removals")
+
+    root.actor_generation = root.actor_generation + 1
+    assert_true(director:cut_far_target_aggro(target, "distance_gate"),
+        "a new Zoe generation may cut the same address again")
+    assert_equal(#removed, 2, "the new generation performs a fresh cut")
+
+    director.target_context = function()
+        return Result.ok({
+            target_present = true,
+            target = enemy,
+            target_address = "near_enemy",
+            distance_m = 50,
+        }, "ok", "test")
+    end
+    assert_equal(
+        director:cut_far_target_aggro_after_dismount("dismount"),
+        false,
+        "a near target is never cut at dismount"
+    )
+    assert_equal(#removed, 2,
+        "dismount leaves in-range engagements untouched")
+end
+
 io.write(
     "P2_HELICOPTER_QUIESCE_MELEE_SCOPE_TEST PASS ",
     "quiesce_arms_assault_restore=true launcher_phase_window=true ",
-    "melee_scope=zoe_shooter_human_only garbage_owner_address_rejected=true\n"
+    "melee_scope=zoe_shooter_human_only garbage_owner_address_rejected=true ",
+    "ranged_aggro_cut=stock_battle_apis_once_per_generation\n"
 )

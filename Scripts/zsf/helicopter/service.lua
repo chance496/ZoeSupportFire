@@ -54,6 +54,19 @@ local PARTNER_RESTRICTION_HOOK = {
     key = "zsf_helicopter_partner_restriction",
     path = "/Script/Pal.PalPartnerSkillParameterComponent:IsRestrictedByItems",
 }
+-- 스톡 지도 아이콘은 로컬 플레이어일 때 플레이어 폰의 ActorRotation.Yaw 를
+-- Arrow 각도로 쓴다 (BreakTransform/SelectRotator/SetRenderTransformAngle,
+-- 2026-08-18 바이트코드 해석). 탑승 중에는 네이티브 Ride 가 소유한 폰
+-- 회전과 기체의 시각적 방향(VisualProxy)이 갈라져 지도 방향이 틀린다.
+-- 스톡 위젯 패키지는 교체 금지(부팅 크래시 전례)이므로, 이 post 훅이
+-- 갱신 직후 로컬 위젯 인스턴스의 Arrow 각도만 프록시 yaw 로 덮는다.
+local MAP_ICON_PLAYER_PACKAGE =
+    "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_IconPlayer"
+local MAP_ICON_PLAYER_HOOK = {
+    key = "zsf_helicopter_map_icon_heading",
+    path = MAP_ICON_PLAYER_PACKAGE
+        .. ".WBP_Map_IconPlayer_C:UpdateMapInfo",
+}
 local PARTNER_SKILL_NAME_HOOK = {
     key = "zsf_helicopter_partner_skill_name",
     path = "/Script/Pal.PalUIUtility:GetPartnerSkillName",
@@ -91,6 +104,8 @@ local AI_ACTION_COMPONENT_CLASS =
     "/Script/Pal.PalAIActionComponent"
 local DAMAGE_REACTION_COMPONENT_CLASS =
     "/Script/Pal.PalDamageReactionComponent"
+local AI_DAMAGE_REACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalAIDamageReactionComponent"
 local MOUNTED_DAMAGE_REACTION_FLAG = "ZSFHelicopterMounted"
 local SHOOTER_SPRING_ARM_COMPONENT_CLASS =
     "/Script/Pal.PalShooterSpringArmComponent"
@@ -3924,6 +3939,22 @@ function HelicopterService:normalize_zoe_dismount_physics(reason)
                 math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
         end
     end)
+    -- 원거리 어그로 절단 (근본판 ②). 라이드 사격이 어그로시킨 원거리
+    -- 표적이 하차 뒤에도 교전을 붙들지 않도록, 현재 표적이 교전 반경
+    -- 밖이면 배틀 매니저·hate 에서 즉시 끊는다. 나머지 원거리 표적은
+    -- 디렉터의 거리 게이트 경로가 재표적 시마다 이어서 끊는다.
+    pcall(function()
+        local director = self.root.weapon_director_service
+        if type(director) == "table"
+            and type(director.cut_far_target_aggro_after_dismount)
+                == "function"
+        then
+            report.ranged_aggro_cut =
+                director:cut_far_target_aggro_after_dismount(
+                    "helicopter_dismount"
+                ) == true
+        end
+    end)
     self.logger:emit("INFO", "helicopter_zoe_dismount_normalized", report)
     self:begin_post_dismount_landing_assist(reason)
     return true
@@ -3981,6 +4012,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         ai_component = nil,
         ai_suppressed = false,
         combat_cancelled = false,
+        combat_cancel_route = "not_attempted",
         freefall_started = false,
         grounded_streak = 0,
         iterations = 0,
@@ -4031,18 +4063,14 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             local controller = unwrap(service.zoe:GetController())
             local component = service:zoe_ai_action_component(controller)
             if not service:is_valid(component) then
+                assist.combat_cancel_route = "ai_component_unavailable"
                 return
             end
             assist.ai_component = component
-            local cancelled = pcall(function()
-                component:AllCancelAction_Logic_HardScript_Reaction()
-            end)
-            if not cancelled then
-                cancelled = pcall(function()
-                    component:AllCancelActionPriorThanSoftScript()
-                end)
-            end
+            local cancelled, route =
+                service:dispatch_zoe_ai_all_cancel(component)
             assist.combat_cancelled = cancelled == true
+            assist.combat_cancel_route = route
         end)
         suppress_ai()
     end
@@ -4061,6 +4089,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         service.logger:emit("INFO",
             "helicopter_post_dismount_landing_assist", {
                 combat_cancelled = assist.combat_cancelled,
+                combat_cancel_route = assist.combat_cancel_route,
                 final_mode = state and state.mode or "unavailable",
                 final_z = state and state.z or "unavailable",
                 iterations = assist.iterations,
@@ -4160,6 +4189,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             clear_combat_for_freefall()
             service.logger:emit("INFO", "helicopter_freefall_started", {
                 combat_cancelled = assist.combat_cancelled,
+                combat_cancel_route = assist.combat_cancel_route,
                 reason = assist.reason,
                 z = state.z or "unavailable",
             })
@@ -4792,6 +4822,53 @@ function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
         end
     end
 
+    -- 컨트롤러 쪽 AI 피격 반응 컴포넌트의 IsIgnoreDamageRolling. 스톡
+    -- OnEachDamage 의 확률 플린치("damage rolling" 주사위)를 데이터
+    -- 수준에서 잠그는 스위치 후보다. 탑승 확정 동안만 true 로 빌리고,
+    -- 원래 true 였다면 소유하지 않는다. 효과는 다음 실게임의
+    -- mounted_hit_reaction_observed 발화 여부가 판정한다.
+    local ai_reaction = nil
+    local ignore_rolling_original = nil
+    local ignore_rolling_owned = false
+    pcall(function()
+        local controller = unwrap(self.zoe:GetController())
+        if not self:is_valid(controller) then
+            return
+        end
+        ai_reaction = self:get_component(
+            controller,
+            AI_DAMAGE_REACTION_COMPONENT_CLASS
+        )
+        if not self:is_valid(ai_reaction) then
+            ai_reaction = nil
+            return
+        end
+        local read_ok, current = pcall(function()
+            return unwrap(ai_reaction.IsIgnoreDamageRolling)
+        end)
+        if not read_ok or type(current) ~= "boolean" then
+            return
+        end
+        ignore_rolling_original = current
+        if current ~= true then
+            local written = pcall(function()
+                ai_reaction.IsIgnoreDamageRolling = true
+            end)
+            local verified_ok, verified = pcall(function()
+                return unwrap(ai_reaction.IsIgnoreDamageRolling)
+            end)
+            ignore_rolling_owned = written and verified_ok
+                and verified == true
+        end
+    end)
+
+    -- 탑승 피격 반응 상세 로그 예산 (탑승당 처음 몇 회만 상세 기록).
+    self.mounted_hit_log_budget = 6
+    -- 지도 아이콘 훅이 초기 설치에 실패했다면 탑승 확정 시 재시도한다.
+    if self.map_icon_hook_installed ~= true then
+        self:ensure_map_icon_hook()
+    end
+
     local lease = {
         runtime_generation = self.root.runtime_generation,
         actor_generation = self.root.actor_generation,
@@ -4805,6 +4882,10 @@ function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
         reaction_address = self:address(reaction),
         large_down_original = large_down_original,
         large_down_owned = large_down_owned,
+        ai_reaction = ai_reaction,
+        ai_reaction_address = self:address(ai_reaction),
+        ignore_rolling_original = ignore_rolling_original,
+        ignore_rolling_owned = ignore_rolling_owned,
     }
     self.mounted_damage_reaction_lease = lease
     local acquired = lease.blow_owned and lease.lean_owned
@@ -4821,6 +4902,8 @@ function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
             blow_velocity_disabled = lease.blow_owned,
             damage_reaction_address = lease.reaction_address
                 or "unavailable",
+            ignore_damage_rolling = ignore_rolling_original == true
+                or ignore_rolling_owned,
             large_down_disabled = large_down_original == true
                 or large_down_owned,
             lean_back_disabled = lease.lean_owned,
@@ -4889,6 +4972,31 @@ function HelicopterService:restore_mounted_damage_reaction_lease(reason)
             restored = false
         end
     elseif lease.large_down_owned and same_context then
+        restored = false
+    end
+
+    local ai_reaction = lease.ai_reaction
+    local ai_reaction_current = same_context
+        and self:is_valid(ai_reaction)
+        and lease.ai_reaction_address == self:address(ai_reaction)
+    if lease.ignore_rolling_owned and ai_reaction_current then
+        local read_ok, current = pcall(function()
+            return unwrap(ai_reaction.IsIgnoreDamageRolling)
+        end)
+        if read_ok and current == true then
+            local written = pcall(function()
+                ai_reaction.IsIgnoreDamageRolling =
+                    lease.ignore_rolling_original
+            end)
+            local verified_ok, verified = pcall(function()
+                return unwrap(ai_reaction.IsIgnoreDamageRolling)
+            end)
+            restored = written and verified_ok
+                and verified == lease.ignore_rolling_original and restored
+        elseif not read_ok then
+            restored = false
+        end
+    elseif lease.ignore_rolling_owned and same_context then
         restored = false
     end
 
@@ -5058,6 +5166,168 @@ function HelicopterService:zoe_ai_action_component(controller)
         return class_component, "GetComponentByClass"
     end
     return nil, "unavailable"
+end
+
+-- 조이 AI 액션(피격 반응·전투)을 스톡 취소 API 로 끊는다. 두 AllCancel
+-- 함수 모두 Instigator(ObjectProperty) 인자를 요구한다 — 인자 없이 부르면
+-- 매 호출이 예외로 끝나 2026-08-18 세 하차 전부 combat_cancelled=false 로
+-- 남았고, 전투 중 공중 하차의 낙하 정체와 워프 폴백(사용자 관찰 "그냥
+-- 워프 된 것 같다")의 직접 원인이었다. 조이 자신을 instigator 로 넘긴다.
+-- 반환: ok(boolean), route(성공 함수명 또는 실패 지점).
+function HelicopterService:dispatch_zoe_ai_all_cancel(component)
+    if not self:is_valid(component) then
+        local controller_ok, controller = pcall(function()
+            return unwrap(self.zoe:GetController())
+        end)
+        if not controller_ok then
+            return false, "controller_unavailable"
+        end
+        component = self:zoe_ai_action_component(controller)
+        if not self:is_valid(component) then
+            return false, "ai_component_unavailable"
+        end
+    end
+    local zoe = self.zoe
+    if not self:is_valid(zoe) then
+        return false, "zoe_unavailable"
+    end
+    local cancelled = pcall(function()
+        component:AllCancelAction_Logic_HardScript_Reaction(zoe)
+    end)
+    if cancelled then
+        return true, "AllCancelAction_Logic_HardScript_Reaction"
+    end
+    cancelled = pcall(function()
+        component:AllCancelActionPriorThanSoftScript(zoe)
+    end)
+    if cancelled then
+        return true, "AllCancelActionPriorThanSoftScript"
+    end
+    return false, "dispatch_failed"
+end
+
+-- 스톡 피격 반응이 밀어 넣는 AI 반응 액션들. 탑승 중 이 클래스가 현재
+-- 액션으로 관찰되면 침입자다(정상 탑승은 얼어붙은 Combat_Standard 또는
+-- 없음). 이 집합 밖의 액션은 취소하지 않는다.
+local MOUNTED_REACTION_AI_ACTION_CLASSES = {
+    BP_AIAction_Damage_C = true,
+    BP_AIAction_BlowAway_C = true,
+    BP_AIAction_DodgeStep_C = true,
+    BP_AIAction_Stun_C = true,
+    BP_AIAction_HumanStun_C = true,
+    BP_AIAction_LargeDown_C = true,
+}
+
+-- 탑승 피격 반응 청소. 스톡 BP_AIADamageReaction 의 OnEachDamage 는 blow
+-- 플래그와 무관하게 확률 플린치(BP_AIAction_Damage)·사이드 스텝을 밀어
+-- 넣는다 (2026-08-18 스톡 그래프 해석: RandomFloatInRange + HasSideStep,
+-- 기존 플래그 억제·브리지 zero 는 이 경로를 막지 못함). 탑승 중에는
+-- ActionsComp 틱이 정지돼 들어온 반응 액션이 스스로 끝나지 못하고 이동
+-- 요청을 쥔 채 남는다 — 피격 시 조작 불능의 유력 메커니즘. 피격 직후
+-- 0ms 예약으로 현재 액션을 읽고, 반응 클래스일 때만 스톡 취소 API 로
+-- 끊는다. 관찰된 클래스는 탑승당 처음 몇 회만 상세 로그로 남겨 다음
+-- 실게임 로그가 메커니즘을 확정하게 한다.
+function HelicopterService:cancel_mounted_hit_reaction_actions()
+    if not self.active
+        or self.state ~= HelicopterService.STATES.MOUNTED
+    then
+        return Result.ok(false, "mounted_hit_cancel_not_mounted",
+            "mounted_hit_cancel")
+    end
+    local helicopter = self.root.helicopter
+    local ai_component = nil
+    local ai_action_class = nil
+    pcall(function()
+        local snapshot = self.mounted_ai_action_component_tick_snapshot
+        if type(snapshot) == "table"
+            and self:is_valid(snapshot.component)
+        then
+            ai_component = snapshot.component
+        else
+            local controller = unwrap(self.zoe:GetController())
+            ai_component = self:zoe_ai_action_component(controller)
+        end
+        if not self:is_valid(ai_component) then
+            return
+        end
+        local called, current = reflected_call(
+            ai_component,
+            "GetCurrentAction_BP"
+        )
+        current = unwrap(current)
+        if called and self:is_valid(current) then
+            ai_action_class = self.ue:describe_object(current).class
+        end
+    end)
+    local character_action_class = nil
+    pcall(function()
+        local component = self:zoe_action_component()
+        local current = self.ue:method_object(component, "GetCurrentAction")
+        if current.ok and self:is_valid(current.value) then
+            character_action_class =
+                self.ue:describe_object(current.value).class
+        end
+    end)
+    -- describe_object().class 는 "BlueprintGeneratedClass /Game/...().._C"
+    -- 풀네임이다. 집합 매칭은 꼬리 식별자로 한다.
+    local ai_action_short = ai_action_class ~= nil
+        and tostring(ai_action_class):match("([%w_]+)%s*$") or nil
+    local ai_intruder = ai_action_short ~= nil
+        and MOUNTED_REACTION_AI_ACTION_CLASSES[ai_action_short] == true
+    local cancelled_ai = false
+    local cancel_route = "not_needed"
+    if ai_intruder then
+        cancelled_ai, cancel_route =
+            self:dispatch_zoe_ai_all_cancel(ai_component)
+    end
+    local preempted = false
+    if character_action_class ~= nil then
+        preempted = self:preempt_zoe_character_action(
+            "mounted_hit_reaction"
+        ) == true
+    end
+    if ai_intruder or character_action_class ~= nil then
+        helicopter.mounted_hit_reaction_cancels =
+            (helicopter.mounted_hit_reaction_cancels or 0) + 1
+    end
+    local budget = self.mounted_hit_log_budget or 0
+    if budget > 0 and (ai_action_class ~= nil
+        or character_action_class ~= nil)
+    then
+        self.mounted_hit_log_budget = budget - 1
+        self.logger:emit("INFO",
+            "helicopter_mounted_hit_reaction_observed", {
+                ai_action = ai_action_class or "none",
+                ai_cancel_route = cancel_route,
+                ai_cancelled = cancelled_ai,
+                ai_intruder = ai_intruder,
+                character_action = character_action_class or "none",
+                character_preempted = preempted,
+            })
+    end
+    return Result.ok(true, "mounted_hit_cancel_complete",
+        "mounted_hit_cancel")
+end
+
+-- 훅 안에서는 게임플레이 호출을 하지 않는다. 피격 훅이 이 0ms 예약만
+-- 남기고, 실제 청소·계측은 다음 틱 경계에서 돈다. schedule_unique 라
+-- 같은 틱의 연속 피격은 한 번의 청소로 합쳐진다.
+function HelicopterService:schedule_mounted_hit_reaction_cancel()
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+        or type(self.root.make_actor_token) ~= "function"
+    then
+        return
+    end
+    local service = self
+    self.root.actions:schedule_unique(
+        "zsf_mounted_hit_reaction_cancel",
+        0,
+        self.root:make_actor_token(self.root:next_action_id()),
+        function()
+            return service:cancel_mounted_hit_reaction_actions()
+        end
+    )
 end
 
 function HelicopterService:enforce_mounted_ai_action_component_tick(reason)
@@ -7353,7 +7623,104 @@ function HelicopterService:on_mounted_damage_reaction(
             original_is_stun = original.is_stun,
             reaction_component = self:address(component) or "unavailable",
         })
+    -- 플래그 억제만으로는 OnEachDamage 의 확률 플린치·스텝 푸시를 막지
+    -- 못한다 (2026-08-18 16회 피격 전부 플래그 false 인데 조작 불능 재현).
+    -- 훅 밖 0ms 청소가 침입 반응 액션을 읽고 필요 시 끊는다.
+    self:schedule_mounted_hit_reaction_cancel()
     return nil
+end
+
+-- 스톡 지도 아이콘 갱신 직후, 탑승 중이면 로컬 화살표 각도만 기체의
+-- 시각적 방향(VisualProxy yaw)으로 덮는다. 스톡 위젯 패키지·다른 플레이어
+-- 아이콘·비탑승 동작은 그대로다. 이 훅은 지도 UI 가 아이콘을 갱신할 때만
+-- 발화하므로 평시 비용이 없다. 금지 경로 준수: 플레이어/조이의 실제
+-- ActorRotation 은 읽지도 쓰지도 않는다 — 프록시는 모드 소유 시각
+-- 액터이며 그 방향이 곧 화면의 기체 방향이다.
+function HelicopterService:on_map_icon_updated(widget_parameter)
+    if not self.active
+        or self.state ~= HelicopterService.STATES.MOUNTED
+    then
+        return nil
+    end
+    local proxy = self.controller_actor
+    if not self:is_valid(proxy) then
+        return nil
+    end
+    local widget = unwrap(widget_parameter)
+    if widget == nil then
+        return nil
+    end
+    -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로 false 면 손대지
+    -- 않는다. 플래그가 안 읽히면 단일 플레이어 세션으로 간주하고 진행.
+    local local_ok, is_local = pcall(function()
+        return unwrap(widget["Is Local"])
+    end)
+    if local_ok and is_local == false then
+        return nil
+    end
+    local applied = pcall(function()
+        local rotation = proxy:K2_GetActorRotation()
+        local yaw = tonumber(rotation.Yaw)
+        if yaw == nil then
+            error("proxy yaw unreadable")
+        end
+        local arrow = unwrap(widget.Arrow)
+        arrow:SetRenderTransformAngle(yaw)
+    end)
+    local helicopter = self.root.helicopter
+    if applied then
+        helicopter.map_icon_heading_overrides =
+            (helicopter.map_icon_heading_overrides or 0) + 1
+        if helicopter.map_icon_logged_generation
+            ~= self.root.actor_generation
+        then
+            helicopter.map_icon_logged_generation =
+                self.root.actor_generation
+            self.logger:emit("INFO",
+                "helicopter_map_icon_heading_aligned", {
+                    source = "visual_proxy_yaw",
+                })
+        end
+    else
+        helicopter.map_icon_heading_failures =
+            (helicopter.map_icon_heading_failures or 0) + 1
+    end
+    return nil
+end
+
+function HelicopterService:ensure_map_icon_hook()
+    if self.map_icon_hook_installed == true then
+        return Result.ok(false, "map_icon_hook_current", "helicopter_hooks")
+    end
+    local function register()
+        return self.hooks:register_hook(
+            MAP_ICON_PLAYER_HOOK.key,
+            MAP_ICON_PLAYER_HOOK.path,
+            nil,
+            function(...)
+                return self:on_map_icon_updated(...)
+            end
+        )
+    end
+    local registered = register()
+    if not registered.ok and type(self.ue.load_asset) == "function" then
+        -- 지도 위젯 BP 는 지연 로드된다. 클래스를 읽어 들인 뒤 한 번 더
+        -- 시도하고, 그래도 실패하면 다음 탑승 확정이 재시도한다.
+        self.ue:load_asset(
+            MAP_ICON_PLAYER_PACKAGE .. ".WBP_Map_IconPlayer"
+        )
+        registered = register()
+    end
+    self.map_icon_hook_installed = registered.ok == true
+    if not registered.ok then
+        self.logger:result(
+            "WARN",
+            "helicopter_map_icon_hook_unavailable",
+            registered,
+            { gameplay_continues = true }
+        )
+    end
+    return registered
 end
 
 function HelicopterService:install_hooks()
@@ -7421,6 +7788,9 @@ function HelicopterService:install_hooks()
             { gameplay_continues = true }
         )
     end
+    -- 지도 아이콘 방향 정렬 훅. 실패해도 게임플레이에는 영향이 없고
+    -- 다음 탑승 확정에서 재시도한다.
+    self:ensure_map_icon_hook()
     local combined = Result.combine("helicopter_hooks", results)
     self.hooks_installed = combined.ok == true
     return combined

@@ -124,11 +124,8 @@ for _, retired in ipairs({
     "BP_AssaultRifleBase_C:GetTargetPosition",
     'equipped.value, "OnPullTrigger"',
     '"OnReleaseTrigger"',
-    "WBP_Map_IconPlayer",
     "MAP_ICON_PACKAGE",
     "try_install_map_icon_hook",
-    "on_map_icon_updated",
-    "zsf_helicopter_map_icon_heading",
     "FrontDash",
     "function HelicopterService:update_non_aim_machinegun_input()",
     "function HelicopterService:release_non_aim_machinegun(",
@@ -168,6 +165,47 @@ for _, retired in ipairs({
     assert_equal(service_source:find(retired, 1, true), nil,
         "retired helicopter path returned: " .. retired)
 end
+
+-- 지도 방향 정렬은 원장이 허용한 유일한 형태여야 한다: 스톡 위젯의
+-- UpdateMapInfo post 훅에서 로컬 위젯 인스턴스의 렌더 각도만 쓴다.
+-- 금지 형태(스톡 패키지 PAK 교체, 액터 회전 읽기·쓰기 보정)로의 회귀를
+-- 여기서 잡는다.
+local map_icon_start = assert(service_source:find(
+    "function HelicopterService:on_map_icon_updated(",
+    1,
+    true
+), "map icon alignment hook is missing")
+local map_icon_finish = assert(service_source:find(
+    "function HelicopterService:ensure_map_icon_hook()",
+    map_icon_start,
+    true
+))
+local map_icon_source = service_source:sub(map_icon_start, map_icon_finish - 1)
+assert_true(
+    map_icon_source:find("SetRenderTransformAngle", 1, true) ~= nil,
+    "map icon alignment must write the widget render angle only"
+)
+assert_true(
+    map_icon_source:find("controller_actor", 1, true) ~= nil,
+    "map icon heading must come from the mod-owned visual proxy"
+)
+for _, forbidden in ipairs({
+    "SetActorRotation",
+    "SetControlRotation",
+    "self.player",
+    "self.zoe",
+}) do
+    assert_equal(map_icon_source:find(forbidden, 1, true), nil,
+        "map icon alignment must not touch pawn state: " .. forbidden)
+end
+assert_true(
+    service_source:find(
+        "WBP_Map_IconPlayer_C:UpdateMapInfo",
+        1,
+        true
+    ) ~= nil,
+    "map icon alignment must hook the stock widget update, not replace it"
+)
 
 local restore_start = assert(service_source:find(
     "function HelicopterService:restore_passengers(reason)",
@@ -353,7 +391,8 @@ assert_true(startup.ok,
     "summon UI service starts without touching a map widget package")
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
-assert_equal(mandatory_hook_calls, 5,
-    "four helicopter hooks plus the scoped mounted reaction hook were registered")
+assert_equal(mandatory_hook_calls, 6,
+    "four helicopter hooks plus the scoped mounted reaction hook and the"
+        .. " map icon alignment hook were registered")
 
 print("PASS p3_helicopter_finish_details_test")

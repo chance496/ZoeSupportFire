@@ -3045,6 +3045,197 @@ do
         "reaction lease restoration is observable")
 end
 
+-- Both stock AllCancel dispatchers require an Instigator argument. Calling
+-- them without one raised on every dispatch and left combat_cancelled=false
+-- on all 2026-08-18 dismounts, so combat-dismount freefall silently failed
+-- and fell back to the warp path.
+do
+    local service = select(1, new_fixture())
+    local zoe = object("all_cancel_zoe")
+    service.zoe = zoe
+
+    local component = object("all_cancel_component")
+    local hard_instigators = {}
+    component.AllCancelAction_Logic_HardScript_Reaction = function(
+        _, instigator
+    )
+        hard_instigators[#hard_instigators + 1] = instigator
+    end
+    local ok, route = service:dispatch_zoe_ai_all_cancel(component)
+    assert_true(ok, "the hard-script reaction cancel dispatches")
+    assert_equal(route, "AllCancelAction_Logic_HardScript_Reaction",
+        "the primary cancel route is reported")
+    assert_equal(hard_instigators[1], zoe,
+        "Zoe herself is passed as the Instigator")
+
+    local fallback = object("all_cancel_fallback")
+    local soft_instigators = {}
+    fallback.AllCancelAction_Logic_HardScript_Reaction = function()
+        error("primary cancel unavailable")
+    end
+    fallback.AllCancelActionPriorThanSoftScript = function(_, instigator)
+        soft_instigators[#soft_instigators + 1] = instigator
+    end
+    ok, route = service:dispatch_zoe_ai_all_cancel(fallback)
+    assert_true(ok, "the soft-script fallback dispatches")
+    assert_equal(route, "AllCancelActionPriorThanSoftScript",
+        "the fallback cancel route is reported")
+    assert_equal(soft_instigators[1], zoe,
+        "the fallback also passes Zoe as the Instigator")
+
+    local broken = object("all_cancel_broken")
+    broken.AllCancelAction_Logic_HardScript_Reaction = function()
+        error("unavailable")
+    end
+    broken.AllCancelActionPriorThanSoftScript = function()
+        error("unavailable")
+    end
+    ok, route = service:dispatch_zoe_ai_all_cancel(broken)
+    assert_equal(ok, false, "double dispatch failure is reported honestly")
+    assert_equal(route, "dispatch_failed",
+        "the failure point is distinguishable from a missing component")
+end
+
+-- While mounted, the AI damage-reaction dice switch is leased on so stock
+-- OnEachDamage cannot roll flinch/side-step actions into the tick-suspended
+-- ActionsComp. Only a false original is owned; the exact original returns
+-- before GetOff.
+do
+    local service = select(1, new_fixture())
+    local zoe = object("rolling_lease_zoe")
+    local controller = object("rolling_lease_controller")
+    local movement = object("rolling_lease_movement")
+    local reaction = object("rolling_lease_reaction")
+    local ai_reaction = object("rolling_lease_ai_reaction")
+    movement.blow_flags = {}
+    movement.lean_flags = {}
+    movement.SetBlowVelocityDisableFlag = function(self, flag, disabled)
+        self.blow_flags[flag] = disabled
+    end
+    movement.SetLeanBackDisableFlag = function(self, flag, disabled)
+        self.lean_flags[flag] = disabled
+    end
+    reaction.DisableLargeDown = false
+    ai_reaction.IsIgnoreDamageRolling = false
+    zoe.GetController = function()
+        return controller
+    end
+    service.zoe = zoe
+    service.get_component = function(_, owner, class_path)
+        if owner == zoe
+            and class_path == "/Script/Pal.PalDamageReactionComponent"
+        then
+            return reaction
+        end
+        if owner == controller
+            and class_path == "/Script/Pal.PalAIDamageReactionComponent"
+        then
+            return ai_reaction
+        end
+        return nil
+    end
+
+    assert_true(service:acquire_mounted_damage_reaction_lease(movement),
+        "mounted reaction lease is acquired with the dice switch")
+    assert_equal(ai_reaction.IsIgnoreDamageRolling, true,
+        "mounted flinch dice are disabled for the session")
+    assert_equal(
+        service.mounted_damage_reaction_lease.ignore_rolling_owned,
+        true,
+        "the false-to-true write is owned by this session"
+    )
+    assert_true(service:restore_mounted_damage_reaction_lease("test_getoff"),
+        "mounted reaction lease restores before GetOff")
+    assert_equal(ai_reaction.IsIgnoreDamageRolling, false,
+        "the exact original dice value returns")
+
+    -- An originally-true dice switch is observed but never owned.
+    local service2 = select(1, new_fixture())
+    local zoe2 = object("rolling_lease_zoe_2")
+    local controller2 = object("rolling_lease_controller_2")
+    local movement2 = object("rolling_lease_movement_2")
+    local ai_reaction2 = object("rolling_lease_ai_reaction_2")
+    movement2.SetBlowVelocityDisableFlag = function() end
+    movement2.SetLeanBackDisableFlag = function() end
+    ai_reaction2.IsIgnoreDamageRolling = true
+    zoe2.GetController = function()
+        return controller2
+    end
+    service2.zoe = zoe2
+    service2.get_component = function(_, owner, class_path)
+        if owner == controller2
+            and class_path == "/Script/Pal.PalAIDamageReactionComponent"
+        then
+            return ai_reaction2
+        end
+        return nil
+    end
+    service2:acquire_mounted_damage_reaction_lease(movement2)
+    assert_equal(
+        service2.mounted_damage_reaction_lease.ignore_rolling_owned,
+        false,
+        "an originally-true dice switch is never owned"
+    )
+    service2:restore_mounted_damage_reaction_lease("test_getoff")
+    assert_equal(ai_reaction2.IsIgnoreDamageRolling, true,
+        "an originally-true dice switch is left untouched")
+end
+
+-- A reaction action that lands in the tick-suspended ActionsComp during a
+-- mounted hit is recognized by its class tail and cancelled; the frozen
+-- combat brain action is left alone. Character-action intruders are
+-- preempted through the existing verified path.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    local zoe = object("hit_cancel_zoe")
+    service.zoe = zoe
+    service.mounted_hit_log_budget = 6
+
+    local ai_component = object("hit_cancel_ai_component")
+    local intruder = object("hit_cancel_intruder")
+    intruder.class = "BlueprintGeneratedClass /Game/Pal/Blueprint/Controller/"
+        .. "AIAction/Reaction/BP_AIAction_Damage.BP_AIAction_Damage_C"
+    ai_component.current_action = intruder
+    ai_component.GetCurrentAction_BP = function(self)
+        return self.current_action
+    end
+    local cancel_instigators = {}
+    ai_component.AllCancelAction_Logic_HardScript_Reaction = function(
+        self, instigator
+    )
+        cancel_instigators[#cancel_instigators + 1] = instigator
+        self.current_action = nil
+    end
+    service.mounted_ai_action_component_tick_snapshot = {
+        component = ai_component,
+    }
+
+    local character_component = object("hit_cancel_character_component")
+    character_component.ActionIsEmpty = function()
+        return true
+    end
+    service.zoe_action_component = function()
+        return character_component
+    end
+
+    local result = service:cancel_mounted_hit_reaction_actions()
+    assert_true(result.ok, "the mounted hit cancel pass completes")
+    assert_equal(cancel_instigators[1], zoe,
+        "the reaction intruder is cancelled with Zoe as Instigator")
+    assert_equal(root.helicopter.mounted_hit_reaction_cancels, 1,
+        "the reaction cancel is observable")
+
+    -- The frozen combat brain action is not an intruder.
+    local brain = object("hit_cancel_brain")
+    brain.class = "Class /Script/Pal.PalAIActionCombat_Standard"
+    ai_component.current_action = brain
+    service:cancel_mounted_hit_reaction_actions()
+    assert_equal(#cancel_instigators, 1,
+        "the frozen combat action is never cancelled by a hit")
+end
+
 -- A generator-owned rifle can repair the transient empty GetHasWeapon slot
 -- seen on combat reboarding without creating a new weapon or revoking Ride.
 do

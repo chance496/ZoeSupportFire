@@ -605,6 +605,12 @@ $expectedPartnerComponentEntry =
 if ($logicList -notmatch [regex]::Escape($expectedPartnerComponentEntry)) {
     Add-Failure "lua_partner_component_path_not_packaged entry=$expectedPartnerComponentEntry"
 }
+# The stock map widget package must never ship in a mod PAK: replacing it
+# crashed boot (AsyncLoading zero-prerequisite assert). The runtime hook on
+# the widget's UpdateMapInfo is the only sanctioned map-heading path.
+if ($logicList -match [regex]::Escape('WBP_Map_IconPlayer')) {
+    Add-Failure 'stock_map_icon_widget_packaged'
+}
 foreach ($forbidden in @(
     'AutopilotTarget',
     'AutopilotActive',
@@ -625,11 +631,8 @@ foreach ($forbidden in @(
     'on_coop_long_press',
     'native_coop_long_press'
     'SetActiveAI'
-    'WBP_Map_IconPlayer'
     'MAP_ICON_PACKAGE'
     'try_install_map_icon_hook'
-    'on_map_icon_updated'
-    'zsf_helicopter_map_icon_heading'
     'function HelicopterService:update_non_aim_machinegun_input()'
     'function HelicopterService:release_non_aim_machinegun('
     'self.non_aim_machinegun_'
