@@ -3529,6 +3529,22 @@ function WeaponDirector:observe(context)
         )
     end
     if not target_result.ok then
+        -- 표적이 방금 죽거나 교체되는 순간의 일시적 무효(invalid·주소
+        -- 불안정·세대 불일치)는 관찰자가 다음 틱에 새 표적을 고르면 바로
+        -- 회복된다. 진행 중 액션이 없다면 15초 BLOCKED 백오프 대신 이번
+        -- 관찰만 건너뛴다 (2026-08-18 23:19 로그: 장기 전투 중
+        -- director_target_invalid → BLOCKED 로 미사일 공백 발생).
+        if director.action_id == nil
+            and (target_result.code == "director_target_invalid"
+                or target_result.code == "director_target_changed"
+                or target_result.code == "stale_target_generation")
+        then
+            return Result.ok(
+                false,
+                target_result.code,
+                "director_observe_target_churn"
+            )
+        end
         if director.action_id ~= nil then
             self:cancel_action(target_result.code, false)
         end

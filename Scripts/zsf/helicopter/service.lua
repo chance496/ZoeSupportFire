@@ -79,6 +79,17 @@ local MAP_BODY_PLAYER_ICON_HOOK = {
     key = "zsf_helicopter_map_body_player_icon",
     path = MAP_BODY_PACKAGE .. ".WBP_Map_Body_C:Update Player Icon",
 }
+-- 지도 데이터의 진짜 소스. 지도 화면의 프레임 갱신자(Update Player Icon)는
+-- PalPlayerState:GetPlayerInfoForMap 이 돌려주는 PalPlayerInfoForMap 의
+-- Transform 을 분해해 아이콘을 그린다. 탑승 중 그 회전은 폰 회전이라
+-- 기체 방향과 다르고, 아이콘 각도를 나중에 덮어써도 스톡 기록과 경합해
+-- 왕복(깜빡임)이 남는다 (2026-08-18 실게임 2회). BP 가 VM 으로 부르는
+-- 네이티브 함수이므로 post 훅이 확실히 발화하고, 반환 구조체의 회전만
+-- 기체 방향으로 바꾸면 스톡 파이프라인이 스스로 우리 값을 그린다.
+local PLAYER_MAP_INFO_HOOK = {
+    key = "zsf_helicopter_player_map_info",
+    path = "/Script/Pal.PalPlayerState:GetPlayerInfoForMap",
+}
 local PARTNER_SKILL_NAME_HOOK = {
     key = "zsf_helicopter_partner_skill_name",
     path = "/Script/Pal.PalUIUtility:GetPartnerSkillName",
@@ -7978,6 +7989,89 @@ function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
     return applied_count, failed_count
 end
 
+-- 지도 데이터 소스 교정. 탑승 중 GetPlayerInfoForMap 의 반환 Transform
+-- 회전을 기체 방향(ControlRotation yaw)으로 바꾼다. 로컬 플레이어의
+-- 상태가 아니면 손대지 않는다(읽기 실패는 단일 플레이어로 간주하고
+-- 진행). 위치·스케일·다른 필드는 무접촉.
+function HelicopterService:on_player_map_info(
+    state_parameter,
+    return_parameter
+)
+    if not self.active
+        or self.state ~= HelicopterService.STATES.MOUNTED
+        or return_parameter == nil
+    then
+        return nil
+    end
+    local remote = false
+    pcall(function()
+        local state = unwrap(state_parameter)
+        if state == nil or not self:is_valid(self.player_controller) then
+            return
+        end
+        local called, owner = pcall(function()
+            return unwrap(state:GetPlayerController())
+        end)
+        if called and self:is_valid(owner)
+            and not self:is_same(owner, self.player_controller)
+        then
+            remote = true
+        end
+    end)
+    if remote then
+        return nil
+    end
+    local heading_yaw = self:mounted_map_heading(nil)
+    if heading_yaw == nil then
+        return nil
+    end
+    local helicopter = self.root.helicopter
+    local edited = pcall(function()
+        local info = unwrap(return_parameter)
+        if info == nil then
+            error("map info unavailable")
+        end
+        local transform = unwrap(info.Transform)
+        if transform == nil then
+            error("map transform unavailable")
+        end
+        local rotation = unwrap(transform.Rotation)
+        if rotation == nil then
+            error("map rotation unavailable")
+        end
+        local half = math.rad(heading_yaw) * 0.5
+        rotation.X = 0.0
+        rotation.Y = 0.0
+        rotation.Z = math.sin(half)
+        rotation.W = math.cos(half)
+        local setter = return_parameter
+            and return_parameter.set or nil
+        if type(setter) == "function" then
+            return_parameter:set(info)
+        end
+    end)
+    if edited then
+        helicopter.map_info_rotation_overrides =
+            (helicopter.map_info_rotation_overrides or 0) + 1
+        if helicopter.map_info_logged_generation
+            ~= self.root.actor_generation
+        then
+            helicopter.map_info_logged_generation =
+                self.root.actor_generation
+            self.logger:emit("INFO",
+                "helicopter_map_info_rotation_overridden", {
+                    applied_yaw = math.floor(heading_yaw + 0.5),
+                    source = "player_control_rotation_yaw",
+                })
+        end
+    else
+        helicopter.map_info_rotation_failures =
+            (helicopter.map_info_rotation_failures or 0) + 1
+        self:record_map_icon_probe("map_info_edit_failed")
+    end
+    return nil
+end
+
 -- 지도 화면의 프레임 갱신 직후 실행되는 post 훅. 스톡이 폰 회전으로
 -- 아이콘을 다시 쓴 그 프레임에 우리 값을 다시 얹어 왕복(깜빡임)을
 -- 없앤다. 지도가 닫혀 있으면 발화 자체가 없다.
@@ -8140,8 +8234,25 @@ function HelicopterService:ensure_map_icon_hook()
         )
         self.ue:load_asset(MAP_BODY_PACKAGE .. ".WBP_Map_Body")
     end
-    -- 지도 화면 프레임 갱신 직후에 덮어쓰는 post 훅. 이게 핵심 승부처고,
-    -- 아래의 아이콘 훅·0.25초 유지 루프는 수집·진단·폴백이다.
+    -- 소스 교정 훅. 지도 데이터의 회전 자체를 바꿔 스톡이 우리 값을
+    -- 그리게 한다 — 이게 핵심 승부처다.
+    local info_hook = self.hooks:register_hook(
+        PLAYER_MAP_INFO_HOOK.key,
+        PLAYER_MAP_INFO_HOOK.path,
+        nil,
+        function(...)
+            return self:on_player_map_info(...)
+        end
+    )
+    if not info_hook.ok then
+        self.logger:result(
+            "WARN",
+            "helicopter_player_map_info_hook_unavailable",
+            info_hook,
+            { gameplay_continues = true }
+        )
+    end
+    -- 지도 화면 프레임 갱신 직후에 덮어쓰는 post 훅(2차 방어).
     local frame_hook = self.hooks:register_hook(
         MAP_BODY_PLAYER_ICON_HOOK.key,
         MAP_BODY_PLAYER_ICON_HOOK.path,
