@@ -359,6 +359,7 @@ namespace
     // cadence; the PlayAction hooks only consult Lua when the exact cached Zoe
     // action component is the target, so ordinary combat pays no Lua round trip.
     std::atomic<bool> g_action_gate_active{};
+    std::atomic<bool> g_action_gate_faulted{};
     std::atomic<std::uintptr_t> g_action_gate_component{};
     std::atomic<std::uint64_t> g_action_gate_next_pull_ms{};
     std::atomic<std::uint64_t> g_action_gate_removals{};
@@ -1104,6 +1105,13 @@ namespace
     // from inside the hook path.
     void pull_action_gate_context()
     {
+        if (g_action_gate_faulted.load(std::memory_order_acquire))
+        {
+            // A caught fault retired the gate for the session. Keep it closed.
+            g_action_gate_active.store(false, std::memory_order_release);
+            g_action_gate_component.store(0, std::memory_order_release);
+            return;
+        }
         const void* lua = g_lua_instance.load(std::memory_order_acquire);
         if (lua == nullptr || g_inside_lua_callback
             || !g_lua.is_global_function(lua, kLuaActionGateContextCallback))
@@ -1185,6 +1193,53 @@ namespace
         return blocks;
     }
 
+    // SEH-guarded body for the queue edit. Every field access sits inside the
+    // structured handler so a torn/reallocating action component (observed as a
+    // crash in the live gate) degrades to "removed nothing" instead of an
+    // access violation. No C++ objects live here, so SEH and unwinding do not
+    // mix. Returns 1 on removal, 0 on no-op, -1 on a caught fault.
+    int seh_remove_queued_action(
+        unsigned char* component_bytes,
+        void* queued_action)
+    {
+        __try
+        {
+            void* current_action{};
+            void** queue_data{};
+            std::int32_t queue_count{};
+            std::memcpy(
+                &current_action,
+                component_bytes + kCurrentActionOffset,
+                sizeof(current_action));
+            std::memcpy(
+                &queue_data,
+                component_bytes + kActionQueueDataOffset,
+                sizeof(queue_data));
+            std::memcpy(
+                &queue_count,
+                component_bytes + kActionQueueCountOffset,
+                sizeof(queue_count));
+            if (current_action != nullptr
+                || queue_data == nullptr
+                || queue_count != 1
+                || !is_readable_region(queue_data, sizeof(void*))
+                || queue_data[0] != queued_action)
+            {
+                return 0;
+            }
+            const std::int32_t empty = 0;
+            std::memcpy(
+                component_bytes + kActionQueueCountOffset,
+                &empty,
+                sizeof(empty));
+            return 1;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return -1;
+        }
+    }
+
     // Remove the exact action PlayAction just queued, without touching the
     // running current action. Reuses the same validated layout as the dodge
     // promotion: current==null, queue holds exactly this one object. A mismatch
@@ -1200,43 +1255,30 @@ namespace
         {
             return false;
         }
-        auto* component_bytes = static_cast<unsigned char*>(component);
-        void* current_action{};
-        void** queue_data{};
-        std::int32_t queue_count{};
-        std::memcpy(
-            &current_action,
-            component_bytes + kCurrentActionOffset,
-            sizeof(current_action));
-        std::memcpy(
-            &queue_data,
-            component_bytes + kActionQueueDataOffset,
-            sizeof(queue_data));
-        std::memcpy(
-            &queue_count,
-            component_bytes + kActionQueueCountOffset,
-            sizeof(queue_count));
-        if (current_action != nullptr
-            || queue_data == nullptr
-            || queue_count != 1
-            || queue_data[0] != queued_action)
+        const int outcome = seh_remove_queued_action(
+            static_cast<unsigned char*>(component),
+            queued_action);
+        if (outcome == 1)
         {
-            return false;
+            g_action_gate_removals.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
-        // Lower only the logical count. The allocation and its slot pointer are
-        // left intact for the next Add; the action object is reclaimed by GC.
-        const std::int32_t empty = 0;
-        std::memcpy(
-            component_bytes + kActionQueueCountOffset,
-            &empty,
-            sizeof(empty));
-        g_action_gate_removals.fetch_add(1, std::memory_order_relaxed);
-        return true;
+        if (outcome == -1)
+        {
+            // A structured fault was caught rather than crashing. Retire the
+            // gate for the rest of the session so a repeating fault cannot
+            // keep paying that cost; the mod reverts to stock action flow.
+            g_action_gate_faulted.store(true, std::memory_order_release);
+            g_action_gate_active.store(false, std::memory_order_release);
+            log_event("ACTION_GATE_FAULTED");
+        }
+        return false;
     }
 
     bool component_is_gated(void* component)
     {
-        if (!g_action_gate_active.load(std::memory_order_acquire))
+        if (g_action_gate_faulted.load(std::memory_order_acquire)
+            || !g_action_gate_active.load(std::memory_order_acquire))
         {
             return false;
         }
@@ -1246,18 +1288,36 @@ namespace
             && reinterpret_cast<std::uintptr_t>(component) == cached;
     }
 
-    void* action_object_class(void* action)
+    // SEH-guarded ClassPrivate read. is_valid_game_object only guarantees the
+    // first 0x10 bytes; ClassPrivate sits at [0x10, 0x18), so the read is
+    // wrapped rather than trusted.
+    void* seh_read_object_class(unsigned char* action_bytes)
     {
-        if (!is_valid_game_object(action))
+        __try
+        {
+            void* cls{};
+            std::memcpy(
+                &cls,
+                action_bytes + kObjectClassPrivateOffset,
+                sizeof(cls));
+            return cls;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
         {
             return nullptr;
         }
-        void* cls{};
-        std::memcpy(
-            &cls,
-            static_cast<unsigned char*>(action) + kObjectClassPrivateOffset,
-            sizeof(cls));
-        return cls;
+    }
+
+    void* action_object_class(void* action)
+    {
+        if (!is_valid_game_object(action)
+            || !is_readable_region(
+                action,
+                kObjectClassPrivateOffset + sizeof(void*)))
+        {
+            return nullptr;
+        }
+        return seh_read_object_class(static_cast<unsigned char*>(action));
     }
 
     void* __fastcall play_action_hook(void* component, void* action_class)
