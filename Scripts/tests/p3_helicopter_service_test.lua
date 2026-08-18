@@ -3239,14 +3239,22 @@ do
         return value ~= nil
     end
 
-    -- Mounted context.
+    -- Mounted context (ABI v2: 8 returns feed the bridge's cached-integer
+    -- decision, so the context itself must carry flags and class slots).
     service.active = true
     service.state = HelicopterService.STATES.MOUNTED
     service.zoe = mounted_actor
-    local active, component = service:action_gate_context()
+    local active, component, mounted, launcher,
+        slot_a, slot_b, slot_c, slot_d = service:action_gate_context()
     assert_equal(active, true, "mounted context is gate-active")
     assert_equal(component, 999,
         "mounted context reports Zoe's action component address")
+    assert_equal(mounted, true, "the mounted flag is carried")
+    assert_equal(launcher, false, "the launcher flag stays off")
+    assert_equal(slot_a, step_addr, "step-left class fills slot one")
+    assert_equal(slot_b, step_addr, "step-right class fills slot two")
+    assert_equal(slot_c, melee_addr, "with-gun melee fills slot three")
+    assert_equal(slot_d, melee_addr, "bare melee fills slot four")
     assert_true(service.action_gate_classes.ready,
         "the gate resolved at least one blocked class")
     assert_equal(service:action_gate_blocks(step_addr), true,
@@ -3260,10 +3268,12 @@ do
     service.state = HelicopterService.STATES.ABSENT
     service.zoe = nil
     launcher_flag = true
-    active, component = service:action_gate_context()
+    active, component, mounted, launcher = service:action_gate_context()
     assert_equal(active, true, "the launcher phase is gate-active")
     assert_equal(component, 888,
         "the launcher context reports the deployed Zoe component")
+    assert_equal(mounted, false, "the mounted flag stays off on the ground")
+    assert_equal(launcher, true, "the launcher flag is carried")
     assert_equal(service:action_gate_blocks(melee_addr), true,
         "the with-gun melee swing is blocked during the launcher phase")
     assert_equal(service:action_gate_blocks(step_addr), false,

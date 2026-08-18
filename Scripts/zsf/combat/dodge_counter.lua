@@ -28,20 +28,14 @@ local NATIVE_ROUTE_CALLBACK = "ZSF_NativeDamageRouteV2"
 local NATIVE_DECISION_CALLBACK = "ZSF_NativeDamageDecisionV2"
 local NATIVE_BRIDGE_READY_CALLBACK = "ZSF_NativeBridgeOnReady"
 local NATIVE_POPUP_EVENT_CALLBACK = "ZSF_NativeDamagePopupEvent"
--- 액션 게이트(옵셔널, ABI v1). 브리지가 250ms 마다 context 를, 조이
--- 컴포넌트의 PlayAction 마다 decision 을 묻는다. 정책은 헬리콥터 서비스가
--- 소유하고 이 콜백은 위임만 한다.
---
--- 2026-08-18 22:xx 비활성: 게이트 활성 세션에서 브리지 프레임 크래시
--- (0xffffffffffffffff 읽기 AV)가 재현됐다. 큐 접근을 is_readable_region +
--- SEH 로 감쌌는데도 같은 크래시가 나 원인이 감싼 두 지점(큐 제거·클래스
--- 읽기)이 아님이 확정됐다. 크래시부터 멈추기 위해 콜백 등록을 끈다. 브리지
--- pull 은 콜백을 못 찾으면 게이트를 무동작으로 두므로(하위 호환) DLL 재빌드
--- 없이 완전 비활성이다. 큐를 건드리지 않는 안전한 차단 방식으로 재설계 후
--- 되살린다. 그때까지 스텝/근접은 mounted_hit 0ms 선점(미봉)으로 대응한다.
-local ACTION_GATE_ENABLED = false
-local NATIVE_ACTION_GATE_CONTEXT_CALLBACK = "ZSF_NativeActionGateContextV1"
-local NATIVE_ACTION_GATE_DECISION_CALLBACK = "ZSF_NativeActionGateDecisionV1"
+-- 액션 게이트(옵셔널, ABI v2). 브리지가 안전 지점(on_update)에서 250ms
+-- 마다 context 8값(활성·조이 컴포넌트 주소·탑승/런처 플래그·차단 클래스
+-- 주소 4개)을 당겨 캐시하고, PlayAction 훅은 그 정수만 비교한다 — 훅 안
+-- Lua 재진입이 크래시 원인이었으므로(2026-08-18, v1 구조) 훅은 Lua 를
+-- 절대 부르지 않는다. 정책은 헬리콥터 서비스가 소유하고 이 콜백은 위임만
+-- 한다. 콜백이 없으면 게이트는 무동작이다.
+local ACTION_GATE_ENABLED = true
+local NATIVE_ACTION_GATE_CONTEXT_CALLBACK = "ZSF_NativeActionGateContextV2"
 -- The native DLL lives for the process, while world transitions restart the Lua
 -- services.  Keep its readiness proof outside world-scoped state so a map load
 -- cannot install the global fallback alongside an already-active native bridge.
@@ -477,8 +471,6 @@ function DodgeCounter:install_native_bridge_callback()
         rawget(_G, NATIVE_POPUP_EVENT_CALLBACK)
     self.previous_native_action_gate_context_callback =
         rawget(_G, NATIVE_ACTION_GATE_CONTEXT_CALLBACK)
-    self.previous_native_action_gate_decision_callback =
-        rawget(_G, NATIVE_ACTION_GATE_DECISION_CALLBACK)
     self.native_route_callback = function(defender_address)
         return self:native_damage_route_v2(defender_address)
     end
@@ -579,38 +571,32 @@ function DodgeCounter:install_native_bridge_callback()
         })
         return true
     end
-    -- 액션 게이트 위임 콜백. 정책은 헬리콥터 서비스가 소유한다. 서비스가
-    -- 아직 없거나 오류면 게이트를 닫은 것으로(active=false / 미차단) 답해
+    -- 액션 게이트 위임 콜백(ABI v2, 8값). 정책은 헬리콥터 서비스가
+    -- 소유한다. 서비스가 아직 없거나 오류면 게이트를 닫은 것으로 답해
     -- 스톡 동작을 유지한다.
     self.native_action_gate_context_callback = function()
         local helicopter = self.root.helicopter_service
         if type(helicopter) ~= "table"
             or type(helicopter.action_gate_context) ~= "function"
         then
-            return false, 0
+            return false, 0, false, false, 0, 0, 0, 0
         end
-        local ok, active, component = pcall(
-            helicopter.action_gate_context,
-            helicopter
-        )
+        local ok, active, component, mounted, launcher,
+            class_a, class_b, class_c, class_d = pcall(
+                helicopter.action_gate_context,
+                helicopter
+            )
         if not ok then
-            return false, 0
+            return false, 0, false, false, 0, 0, 0, 0
         end
-        return active == true, component or 0
-    end
-    self.native_action_gate_decision_callback = function(class_address)
-        local helicopter = self.root.helicopter_service
-        if type(helicopter) ~= "table"
-            or type(helicopter.action_gate_blocks) ~= "function"
-        then
-            return false
-        end
-        local ok, blocks = pcall(
-            helicopter.action_gate_blocks,
-            helicopter,
-            class_address
-        )
-        return ok and blocks == true
+        return active == true,
+            component or 0,
+            mounted == true,
+            launcher == true,
+            class_a or 0,
+            class_b or 0,
+            class_c or 0,
+            class_d or 0
     end
     rawset(_G, NATIVE_ROUTE_CALLBACK, self.native_route_callback)
     rawset(_G, NATIVE_DECISION_CALLBACK, self.native_bridge_callback)
@@ -621,11 +607,6 @@ function DodgeCounter:install_native_bridge_callback()
             _G,
             NATIVE_ACTION_GATE_CONTEXT_CALLBACK,
             self.native_action_gate_context_callback
-        )
-        rawset(
-            _G,
-            NATIVE_ACTION_GATE_DECISION_CALLBACK,
-            self.native_action_gate_decision_callback
         )
     end
     rawset(
@@ -718,27 +699,16 @@ function DodgeCounter:remove_native_bridge_callback()
             self.previous_native_action_gate_context_callback
         )
     end
-    if rawget(_G, NATIVE_ACTION_GATE_DECISION_CALLBACK)
-        == self.native_action_gate_decision_callback
-    then
-        rawset(
-            _G,
-            NATIVE_ACTION_GATE_DECISION_CALLBACK,
-            self.previous_native_action_gate_decision_callback
-        )
-    end
     self.native_bridge_callback = nil
     self.native_route_callback = nil
     self.native_bridge_ready_callback = nil
     self.native_popup_event_callback = nil
     self.native_action_gate_context_callback = nil
-    self.native_action_gate_decision_callback = nil
     self.previous_native_bridge_callback = nil
     self.previous_native_route_callback = nil
     self.previous_native_bridge_ready_callback = nil
     self.previous_native_popup_event_callback = nil
     self.previous_native_action_gate_context_callback = nil
-    self.previous_native_action_gate_decision_callback = nil
     return Result.ok(
         true,
         "native_dodge_bridge_callback_removed",

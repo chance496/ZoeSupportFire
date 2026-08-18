@@ -4754,15 +4754,19 @@ function HelicopterService:ensure_action_gate_classes()
     local mounted = {}
     local launcher = {}
     local ready = false
-    for _, path in ipairs(ACTION_GATE_MOUNTED_CLASS_PATHS) do
+    local ordered = {}
+    for index, path in ipairs(ACTION_GATE_MOUNTED_CLASS_PATHS) do
         local address = self:resolve_action_gate_class_address(path)
+        ordered[index] = tonumber(address) or 0
         if address ~= nil then
             mounted[address] = true
             ready = true
         end
     end
-    for _, path in ipairs(ACTION_GATE_LAUNCHER_CLASS_PATHS) do
+    for index, path in ipairs(ACTION_GATE_LAUNCHER_CLASS_PATHS) do
         local address = self:resolve_action_gate_class_address(path)
+        ordered[#ACTION_GATE_MOUNTED_CLASS_PATHS + index] =
+            tonumber(address) or 0
         if address ~= nil then
             launcher[address] = true
             ready = true
@@ -4772,6 +4776,9 @@ function HelicopterService:ensure_action_gate_classes()
         mounted = mounted,
         launcher = launcher,
         ready = ready,
+        -- 브리지 pull 이 쓰는 고정 슬롯: [1]=스텝L, [2]=스텝R,
+        -- [3]=총든근접, [4]=맨손근접 (경로 배열 순서 그대로).
+        ordered = ordered,
     }
     if ready and self.action_gate_classes_logged ~= true then
         self.action_gate_classes_logged = true
@@ -4815,22 +4822,33 @@ function HelicopterService:action_gate_state()
     return mounted, launcher, actor
 end
 
--- 브리지 pull. active(bool), 조이 캐릭터 액션 컴포넌트 주소(정수, 없으면 0).
+-- 브리지 pull (ABI v2). 8값을 돌려준다: active, 조이 캐릭터 액션 컴포넌트
+-- 주소, mounted, launcher, 차단 클래스 주소 4개(스텝L·스텝R·근접 2종,
+-- 미해결 슬롯은 0). 훅은 이 캐시된 정수만 비교하고 Lua 를 재진입하지
+-- 않는다 — 재진입이 크래시의 원인이었다 (2026-08-18).
 function HelicopterService:action_gate_context()
     local mounted, launcher, actor = self:action_gate_state()
     if (not mounted and not launcher) or not self:is_valid(actor) then
-        return false, 0
+        return false, 0, false, false, 0, 0, 0, 0
     end
     local component = self.ue:method_object(actor, "GetActionComponent")
     if not component.ok or not self:is_valid(component.value) then
-        return false, 0
+        return false, 0, false, false, 0, 0, 0, 0
     end
-    local address = self.ue:address(component.value)
-    if not address.ok then
-        return false, 0
+    local address = tonumber(self.ue:address(component.value).value)
+    if address == nil then
+        return false, 0, false, false, 0, 0, 0, 0
     end
-    self:ensure_action_gate_classes()
-    return true, address.value
+    local classes = self:ensure_action_gate_classes()
+    local ordered = classes.ordered or {}
+    return true,
+        address,
+        mounted == true,
+        launcher == true,
+        ordered[1] or 0,
+        ordered[2] or 0,
+        ordered[3] or 0,
+        ordered[4] or 0
 end
 
 -- 브리지 decision(class_addr 정수). 현재 컨텍스트의 차단 집합에 있으면 true.
@@ -7967,7 +7985,13 @@ function HelicopterService:mounted_map_heading(probe)
     return heading_yaw
 end
 
--- 캐시된 로컬 아이콘 인스턴스 전부에 화살표 각도를 쓴다.
+-- 캐시된 로컬 아이콘 인스턴스 전부에 방향을 적용한다. 화살표(자식)의
+-- 각도는 스톡이 어떤 경로로든(직접 쓰기·바인딩·페인트) 계속 폰 yaw 로
+-- 되쓰기 때문에 그 값과 싸우면 항상 진다 (2026-08-18 실게임 3회: 직접
+-- 쓰기·프레임 훅·소스 편집 전부 왕복/불변). 대신 자식 각도를 그대로 두고
+-- **아이콘 위젯(부모)의 회전을 (목표 − 현재 자식각)으로** 맞춘다. 렌더
+-- 회전은 부모+자식이 합성되므로 스톡이 자식을 언제 몇 번 갱신하든 화면의
+-- 합은 목표 방향이 된다.
 function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
     local applied_count = 0
     local failed_count = 0
@@ -7975,7 +7999,12 @@ function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
         if self:is_valid(instance) then
             local applied = pcall(function()
                 local arrow = unwrap(instance.Arrow)
-                arrow:SetRenderTransformAngle(heading_yaw)
+                local child_angle = 0.0
+                local transform = unwrap(arrow.RenderTransform)
+                if transform ~= nil then
+                    child_angle = tonumber(unwrap(transform.Angle)) or 0.0
+                end
+                instance:SetRenderTransformAngle(heading_yaw - child_angle)
             end)
             if applied then
                 applied_count = applied_count + 1
@@ -7987,6 +8016,22 @@ function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
         end
     end
     return applied_count, failed_count
+end
+
+-- 탑승 밖에서는 부모 회전을 원상(0)으로 되돌린다.
+function HelicopterService:reset_map_icon_heading()
+    local widgets = self.map_icon_widgets
+    if type(widgets) ~= "table" then
+        return
+    end
+    for _, instance in ipairs(widgets) do
+        if self:is_valid(instance) then
+            pcall(function()
+                instance:SetRenderTransformAngle(0.0)
+            end)
+        end
+    end
+    self.map_icon_widgets = nil
 end
 
 -- 지도 데이터 소스 교정. 탑승 중 GetPlayerInfoForMap 의 반환 Transform
@@ -8101,7 +8146,7 @@ function HelicopterService:maintain_map_icon_heading(now)
     if now < (self.next_map_icon_update_at or 0.0) then
         return
     end
-    self.next_map_icon_update_at = now + 0.25
+    self.next_map_icon_update_at = now + 0.1
     -- 아이콘 위젯은 나침반·월드맵 등 복수 인스턴스가 존재할 수 있다.
     -- FindFirstOf 단일 캐시는 실게임에서 값을 썼는데도(applied 로그)
     -- 월드맵 화살표가 그대로였다 (2026-08-18 — 다른 인스턴스에 쓴 것).
@@ -11270,6 +11315,9 @@ end
 
 function HelicopterService:finish_session(reason)
     self.actions:cancel(DESTROY_FINISH_KEY, reason or "session_finish")
+    -- 지도 아이콘의 부모 합성 회전을 원상 복구한다. 탑승 밖에서는 스톡
+    -- 화살표가 그대로 보여야 한다.
+    self:reset_map_icon_heading()
     self:set_partner_toggle_ui_state(false, reason or "session_finish")
     self:restore_mounted_ai_action_component_tick(reason or "session_finish")
     self:restore_mounted_zoe_mesh_tick(reason or "session_finish")

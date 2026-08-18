@@ -63,12 +63,13 @@ namespace
     constexpr char kLuaRouteCallback[] = "ZSF_NativeDamageRouteV2";
     constexpr char kLuaDecisionCallback[] = "ZSF_NativeDamageDecisionV2";
     constexpr char kLuaReadyCallback[] = "ZSF_NativeBridgeOnReady";
-    // Optional action gate (ABI v1). Absent callbacks leave the gate inert,
-    // so an older Lua runtime keeps the exact prior bridge behaviour.
+    // Optional action gate (ABI v2). The context pull runs from on_update (a
+    // safe Lua point) and caches everything the hooks need; the PlayAction
+    // hooks themselves never call Lua - re-entering the Lua runtime from
+    // inside the game's action dispatch crashed reproducibly (2026-08-18).
+    // An absent callback leaves the gate inert.
     constexpr char kLuaActionGateContextCallback[] =
-        "ZSF_NativeActionGateContextV1";
-    constexpr char kLuaActionGateDecisionCallback[] =
-        "ZSF_NativeActionGateDecisionV1";
+        "ZSF_NativeActionGateContextV2";
     // Standard UObjectBase::ClassPrivate offset. PlayActionByType creates the
     // action from an enum, so the concrete class is read from the returned
     // object here rather than from an argument.
@@ -360,7 +361,15 @@ namespace
     // action component is the target, so ordinary combat pays no Lua round trip.
     std::atomic<bool> g_action_gate_active{};
     std::atomic<bool> g_action_gate_faulted{};
+    std::atomic<bool> g_action_gate_mounted{};
+    std::atomic<bool> g_action_gate_launcher{};
     std::atomic<std::uintptr_t> g_action_gate_component{};
+    // Blocked action classes, cached from Lua: [0]=step left, [1]=step right,
+    // [2]=bare melee, [3]=melee with gun. Zero means "not resolved".
+    std::atomic<std::uintptr_t> g_action_gate_step_left{};
+    std::atomic<std::uintptr_t> g_action_gate_step_right{};
+    std::atomic<std::uintptr_t> g_action_gate_melee_bare{};
+    std::atomic<std::uintptr_t> g_action_gate_melee_gun{};
     std::atomic<std::uint64_t> g_action_gate_next_pull_ms{};
     std::atomic<std::uint64_t> g_action_gate_removals{};
     std::atomic<bool> g_bridge_operational{};
@@ -1100,42 +1109,69 @@ namespace
         return promoted;
     }
 
-    // Pull {active, zoe_action_component} from Lua on a slow cadence. A missing
-    // callback (older Lua) clears the gate. Called only from on_update, never
-    // from inside the hook path.
+    void close_action_gate()
+    {
+        g_action_gate_active.store(false, std::memory_order_release);
+        g_action_gate_mounted.store(false, std::memory_order_release);
+        g_action_gate_launcher.store(false, std::memory_order_release);
+        g_action_gate_component.store(0, std::memory_order_release);
+    }
+
+    // Pull the complete gate context from Lua on a slow cadence: {active,
+    // component, mounted, launcher, step_l, step_r, melee_bare, melee_gun}.
+    // A missing callback (older Lua) clears the gate. Called only from
+    // on_update, never from inside the hook path - the hooks work purely on
+    // these cached integers.
     void pull_action_gate_context()
     {
         if (g_action_gate_faulted.load(std::memory_order_acquire))
         {
-            // A caught fault retired the gate for the session. Keep it closed.
-            g_action_gate_active.store(false, std::memory_order_release);
-            g_action_gate_component.store(0, std::memory_order_release);
+            // A caught fault retired the gate for the session.
+            close_action_gate();
             return;
         }
         const void* lua = g_lua_instance.load(std::memory_order_acquire);
         if (lua == nullptr || g_inside_lua_callback
             || !g_lua.is_global_function(lua, kLuaActionGateContextCallback))
         {
-            g_action_gate_active.store(false, std::memory_order_release);
-            g_action_gate_component.store(0, std::memory_order_release);
+            close_action_gate();
             return;
         }
         const std::int32_t baseline = g_lua.get_stack_size(lua);
         g_inside_lua_callback = true;
+        bool ok = false;
         bool active = false;
+        bool mounted = false;
+        bool launcher = false;
         std::uintptr_t component{};
+        std::uintptr_t step_left{};
+        std::uintptr_t step_right{};
+        std::uintptr_t melee_bare{};
+        std::uintptr_t melee_gun{};
         try
         {
             g_lua.prepare_function_call(lua, kLuaActionGateContextCallback);
-            g_lua.call_function(lua, 0, 2);
-            if (g_lua.is_bool(lua, -2))
+            g_lua.call_function(lua, 0, 8);
+            // Returns land in call order: the first value is deepest.
+            if (g_lua.is_bool(lua, -8) && g_lua.is_integer(lua, -7)
+                && g_lua.is_bool(lua, -6) && g_lua.is_bool(lua, -5)
+                && g_lua.is_integer(lua, -4) && g_lua.is_integer(lua, -3)
+                && g_lua.is_integer(lua, -2) && g_lua.is_integer(lua, -1))
             {
-                active = g_lua.get_bool(lua, -2);
-            }
-            if (g_lua.is_integer(lua, -1))
-            {
+                active = g_lua.get_bool(lua, -8);
                 component = static_cast<std::uintptr_t>(
+                    g_lua.get_integer(lua, -7));
+                mounted = g_lua.get_bool(lua, -6);
+                launcher = g_lua.get_bool(lua, -5);
+                step_left = static_cast<std::uintptr_t>(
+                    g_lua.get_integer(lua, -4));
+                step_right = static_cast<std::uintptr_t>(
+                    g_lua.get_integer(lua, -3));
+                melee_bare = static_cast<std::uintptr_t>(
+                    g_lua.get_integer(lua, -2));
+                melee_gun = static_cast<std::uintptr_t>(
                     g_lua.get_integer(lua, -1));
+                ok = true;
             }
             restore_lua_stack(lua, baseline);
         }
@@ -1143,54 +1179,60 @@ namespace
         {
             restore_lua_stack(lua, baseline);
             g_lua_failures.fetch_add(1, std::memory_order_relaxed);
-            active = false;
-            component = 0;
+            ok = false;
         }
         g_inside_lua_callback = false;
-        g_action_gate_active.store(active, std::memory_order_release);
+        if (!ok || !active || component == 0)
+        {
+            close_action_gate();
+            return;
+        }
         g_action_gate_component.store(component, std::memory_order_release);
+        g_action_gate_mounted.store(mounted, std::memory_order_release);
+        g_action_gate_launcher.store(launcher, std::memory_order_release);
+        g_action_gate_step_left.store(step_left, std::memory_order_release);
+        g_action_gate_step_right.store(step_right, std::memory_order_release);
+        g_action_gate_melee_bare.store(melee_bare, std::memory_order_release);
+        g_action_gate_melee_gun.store(melee_gun, std::memory_order_release);
+        g_action_gate_active.store(true, std::memory_order_release);
     }
 
-    // Ask Lua whether this exact action class is blocked in the current gate
-    // context. Only reached for the cached Zoe component, so the round trip is
-    // rare. Any failure defaults to "do not block".
-    bool lua_action_gate_blocks(void* action_class)
+    // Pure cached-integer decision. No Lua, no reflection, no reads outside
+    // the atomics - safe at any hook point.
+    bool action_gate_blocks_class(void* action_class)
     {
-        if (g_inside_lua_callback || action_class == nullptr)
+        if (action_class == nullptr)
         {
             return false;
         }
-        const void* lua = g_lua_instance.load(std::memory_order_acquire);
-        if (lua == nullptr
-            || !g_lua.is_global_function(lua, kLuaActionGateDecisionCallback))
+        const auto cls = reinterpret_cast<std::uintptr_t>(action_class);
+        const auto melee_bare =
+            g_action_gate_melee_bare.load(std::memory_order_acquire);
+        const auto melee_gun =
+            g_action_gate_melee_gun.load(std::memory_order_acquire);
+        if (g_action_gate_mounted.load(std::memory_order_acquire))
         {
-            return false;
-        }
-        const std::int32_t baseline = g_lua.get_stack_size(lua);
-        g_inside_lua_callback = true;
-        bool blocks = false;
-        try
-        {
-            g_lua.prepare_function_call(lua, kLuaActionGateDecisionCallback);
-            g_lua.set_integer(
-                lua,
-                static_cast<std::int64_t>(
-                    reinterpret_cast<std::uintptr_t>(action_class)));
-            g_lua.call_function(lua, 1, 1);
-            if (g_lua.is_bool(lua, -1))
+            const auto step_left =
+                g_action_gate_step_left.load(std::memory_order_acquire);
+            const auto step_right =
+                g_action_gate_step_right.load(std::memory_order_acquire);
+            if ((step_left != 0 && cls == step_left)
+                || (step_right != 0 && cls == step_right)
+                || (melee_bare != 0 && cls == melee_bare)
+                || (melee_gun != 0 && cls == melee_gun))
             {
-                blocks = g_lua.get_bool(lua, -1);
+                return true;
             }
-            restore_lua_stack(lua, baseline);
         }
-        catch (...)
+        if (g_action_gate_launcher.load(std::memory_order_acquire))
         {
-            restore_lua_stack(lua, baseline);
-            g_lua_failures.fetch_add(1, std::memory_order_relaxed);
-            blocks = false;
+            if ((melee_bare != 0 && cls == melee_bare)
+                || (melee_gun != 0 && cls == melee_gun))
+            {
+                return true;
+            }
         }
-        g_inside_lua_callback = false;
-        return blocks;
+        return false;
     }
 
     // SEH-guarded body for the queue edit. Every field access sits inside the
@@ -1322,14 +1364,13 @@ namespace
 
     void* __fastcall play_action_hook(void* component, void* action_class)
     {
+        void* action = g_play_action_original(component, action_class);
         if (component_is_gated(component)
-            && lua_action_gate_blocks(action_class))
+            && action_gate_blocks_class(action_class))
         {
-            void* action = g_play_action_original(component, action_class);
             try_remove_queued_action(component, action);
             return action;
         }
-        void* action = g_play_action_original(component, action_class);
         try_promote_queued_dodge(component, action);
         return action;
     }
@@ -1344,7 +1385,7 @@ namespace
             action_target,
             action_type);
         if (component_is_gated(component)
-            && lua_action_gate_blocks(action_object_class(action)))
+            && action_gate_blocks_class(action_object_class(action)))
         {
             try_remove_queued_action(component, action);
             return action;
@@ -2050,10 +2091,10 @@ namespace
             g_lua_instance.store(nullptr, std::memory_order_release);
             reset_lua_attach_window();
             clear_damage_tokens();
-            // A detached Lua runtime can no longer answer gate queries. Close
-            // the gate so the hooks fall straight through to stock behaviour.
-            g_action_gate_active.store(false, std::memory_order_release);
-            g_action_gate_component.store(0, std::memory_order_release);
+            // A detached Lua runtime can no longer refresh the gate context.
+            // Close the gate so the hooks fall straight through to stock
+            // behaviour.
+            close_action_gate();
             log_event("LUA_STATE_DETACHED");
         }
         virtual void on_cpp_mods_loaded() {}
