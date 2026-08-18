@@ -1475,6 +1475,16 @@ function WeaponPreparation:inspect()
 
     if shooter_ref.status == "UNKNOWN" then
         self:reset_verification()
+        -- READY 확정 직후 장착 애니메이션 스왑 중 사수 무기 참조가 한
+        -- 순간 비는 블립이 있다 (2026-08-18 22:56 로그: 소총 복원이
+        -- complete_readiness_evidence 로 READY 가 된 다음 관찰에서 UNKNOWN
+        -- → request_equip 이 READY 에서 불법 전이를 시도 → 액션 취소·
+        -- 디렉터 15초 BLOCKED → 그동안 맨손 접근). READY 에서는 새 장착을
+        -- 디스패치하지 않고 잠깐 기다린다. 블립이 지나면 다음 관찰이
+        -- references_match 로 돌아오고, 지속되면 감시가 실패 처리한다.
+        if weapon.state == S.READY then
+            return self:wait_or_fail("READY_REFERENCE_BLIP")
+        end
         if weapon.generation_requests > 0
             and self.policy ~= WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY
         then
