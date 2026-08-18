@@ -1194,6 +1194,11 @@ end
 function WeaponDirector:quiesce_for_helicopter(reason)
     local operation = reason or "helicopter_session_started"
     local director = self.root.weapon_director
+    -- 세션 시작 시점의 상태를 취소 전에 붙잡는다. cancel_action 이 상태와
+    -- requested_weapon 을 지우고 나면, 아래 인계 무장 판정이 "런처 사이클
+    -- 도중이었다"는 사실을 알 수 없다.
+    local entry_state = director.state
+    local entry_requested = director.requested_weapon
     local record = self.native_salvo
     if record ~= nil then
         if record.trigger_held == true then
@@ -1219,17 +1224,45 @@ function WeaponDirector:quiesce_for_helicopter(reason)
     -- 런처가 장착돼 있다는 사실만 남기고 상태를 내려, 다음 관찰이
     -- "런처 장착 + 액션 없음 + 살보 없음" 복원 경로를 타게 한다.
     local restore_armed = false
-    if director.state == S.MISSILE_LAUNCHER_READY then
+    if entry_state == S.MISSILE_LAUNCHER_READY then
         director.launcher_equipped = true
-        restore_armed = self:transition(S.EVALUATING, operation).ok
-    elseif (director.state == S.BLOCKED
-            or director.state == S.RECOVERING)
+        restore_armed = director.state == S.EVALUATING
+            or self:transition(S.EVALUATING, operation).ok
+    elseif (entry_state == S.BLOCKED
+            or entry_state == S.RECOVERING)
         and director.launcher_equipped == true
     then
         -- 미사일 준비 실패 백오프 중 세션이 시작되면, 런처가 장착된 채
         -- BLOCKED 로 남아 복원이 시작될 수 없다. 상태만 내려 인계가
         -- 소총 복원을 굴릴 수 있게 한다 (2026-08-17 21:26 로그).
-        restore_armed = self:transition(S.EVALUATING, operation).ok
+        restore_armed = director.state == S.EVALUATING
+            or self:transition(S.EVALUATING, operation).ok
+    elseif entry_state == S.REQUESTING_MISSILE_LAUNCHER
+        or entry_state == S.WAITING_FOR_MISSILE_LAUNCHER_READY
+        or entry_state == S.ACTION_ACTIVE
+        or entry_requested == "MISSILE_LAUNCHER"
+        or entry_requested == "ASSAULT_RIFLE"
+    then
+        -- 세션이 무기 사이클 도중(런처 장착 진행·살보 대기·소총 반환
+        -- 트랜잭션) 시작됐다. 방금 디스패치된 장착은 quiesce 직후에
+        -- 착탄할 수 있는데, 그것을 관찰해 launcher_equipped 를 갱신할
+        -- 관찰자는 인계가 열려 있어야 돌고, 인계는 launcher_equipped 가
+        -- 참이어야 열린다 — 순환 대기로 탑승 게이트가 굶어 접근
+        -- 타임아웃이 났다 (2026-08-18 로그: quiesce 3회 연속
+        -- assault_restore_armed=false 뒤 clearance 반복·approach_timeout).
+        -- 장착 사실을 선제 기록해 인계를 연다. 실제로는 소총이 남아
+        -- 있었다면 다음 관찰이 플래그를 끄고 인계는 스스로 닫힌다.
+        -- WAITING/REQUESTING 에서 EVALUATING 직접 전이는 불법이므로
+        -- 합법 경유지 RECOVERING 을 거친다 (BLOCKED 복원과 같은 규칙).
+        director.launcher_equipped = true
+        if director.state ~= S.EVALUATING then
+            local lowered = self:transition(S.EVALUATING, operation)
+            if not lowered.ok then
+                self:transition(S.RECOVERING, operation)
+                self:transition(S.EVALUATING, operation)
+            end
+        end
+        restore_armed = director.state == S.EVALUATING
     end
     self.logger:emit("INFO", "weapon_quiesced_for_helicopter", {
         assault_restore_armed = restore_armed,

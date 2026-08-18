@@ -132,6 +132,49 @@ do
         "the log states that assault restoration is armed")
 end
 
+-- 2c. 세션이 무기 사이클 도중(런처 장착 진행·소총 반환) 시작되면 장착
+--     사실을 선제 기록하고 인계를 열어야 한다. 방금 디스패치된 장착은
+--     quiesce 직후 착탄하는데, 그것을 관찰할 관찰자는 launcher_equipped
+--     가 참이어야 돌고 인계는 그 관찰자가 있어야 열린다 — 순환 대기로
+--     탑승 게이트가 굶어 approach_timeout 이 났다 (2026-08-18: quiesce
+--     3회 연속 assault_restore_armed=false 뒤 clearance 반복·헬기 소멸).
+do
+    local logger = new_logger()
+    local director, root = new_director(logger, new_hooks())
+    local state = root.weapon_director
+    state.state = S.WAITING_FOR_MISSILE_LAUNCHER_READY
+    state.requested_weapon = "MISSILE_LAUNCHER"
+    state.launcher_equipped = false
+
+    assert_true(director:quiesce_for_helicopter("helicopter_session_started").ok,
+        "quiesce succeeds mid launcher cycle")
+    assert_equal(state.state, S.EVALUATING,
+        "the interrupted launcher cycle lowers to the restore-capable state")
+    assert_equal(state.launcher_equipped, true,
+        "the in-flight launcher equip is declared to the approach handoff")
+    local quiesced = logger:find("weapon_quiesced_for_helicopter")
+    assert_true(quiesced ~= nil, "quiesce is logged")
+    assert_equal(quiesced.fields.assault_restore_armed, true,
+        "the mid-cycle quiesce arms assault restoration")
+
+    -- 소총 반환 트랜잭션 도중의 세션 시작도 같은 계약이다.
+    local logger2 = new_logger()
+    local director2, root2 = new_director(logger2, new_hooks())
+    local state2 = root2.weapon_director
+    state2.state = S.ACTION_ACTIVE
+    state2.requested_weapon = "ASSAULT_RIFLE"
+    state2.launcher_equipped = false
+
+    assert_true(
+        director2:quiesce_for_helicopter("helicopter_session_started").ok,
+        "quiesce succeeds mid assault restore"
+    )
+    assert_equal(state2.state, S.EVALUATING,
+        "the interrupted restore lowers to the restore-capable state")
+    assert_equal(state2.launcher_equipped, true,
+        "the possibly-still-equipped launcher stays declared")
+end
+
 -- 3. 억제 창. 런처 단계 밖(소총 대기)에서는 창이 닫혀 있어야 원래 근접 AI
 --    가 살아나고 접근-금지-후퇴 진동이 생기지 않는다.
 do

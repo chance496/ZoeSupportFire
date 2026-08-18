@@ -5291,10 +5291,31 @@ function HelicopterService:cancel_mounted_hit_reaction_actions()
             (helicopter.mounted_hit_reaction_cancels or 0) + 1
     end
     local budget = self.mounted_hit_log_budget or 0
-    if budget > 0 and (ai_action_class ~= nil
-        or character_action_class ~= nil)
-    then
+    if budget > 0 then
+        -- 액션 침입이 없는 피격도 기록한다. 2026-08-18 실게임에서 피격
+        -- 대부분이 양쪽 슬롯 빈 상태였는데도 경직이 체감됐다 — 액션이
+        -- 아닌 층(이동 모드·속도·시간 배율)을 같은 순간에 찍어 다음
+        -- 로그가 경직의 실체를 판정하게 한다.
         self.mounted_hit_log_budget = budget - 1
+        local movement_mode = "unavailable"
+        local speed = "unavailable"
+        local dilation = "unavailable"
+        pcall(function()
+            local movement = self:movement_component(self.zoe)
+            if self:is_valid(movement) then
+                movement_mode = tostring(unwrap(movement.MovementMode))
+                local velocity = unwrap(self.zoe:GetVelocity())
+                if velocity ~= nil then
+                    local x = tonumber(velocity.X) or 0
+                    local y = tonumber(velocity.Y) or 0
+                    local z = tonumber(velocity.Z) or 0
+                    speed = math.floor(
+                        math.sqrt(x * x + y * y + z * z) + 0.5
+                    )
+                end
+            end
+            dilation = tostring(unwrap(self.zoe.CustomTimeDilation))
+        end)
         self.logger:emit("INFO",
             "helicopter_mounted_hit_reaction_observed", {
                 ai_action = ai_action_class or "none",
@@ -5303,6 +5324,9 @@ function HelicopterService:cancel_mounted_hit_reaction_actions()
                 ai_intruder = ai_intruder,
                 character_action = character_action_class or "none",
                 character_preempted = preempted,
+                movement_mode = movement_mode,
+                speed = speed,
+                time_dilation = dilation,
             })
     end
     return Result.ok(true, "mounted_hit_cancel_complete",
@@ -7636,18 +7660,43 @@ end
 -- 발화하므로 평시 비용이 없다. 금지 경로 준수: 플레이어/조이의 실제
 -- ActorRotation 은 읽지도 쓰지도 않는다 — 프록시는 모드 소유 시각
 -- 액터이며 그 방향이 곧 화면의 기체 방향이다.
+-- 프로브: 훅이 발화하는지, 어느 지점에서 빠지는지, 쓰기가 실패하는지를
+-- 세대당 결과별 1회 로그로 남긴다. 2026-08-18 실게임에서 정렬 성공 로그가
+-- 0회였는데 실패가 전혀 보이지 않아 원인(미발화 vs 조용한 실패)을 구분할
+-- 수 없었다.
+function HelicopterService:record_map_icon_probe(outcome, detail)
+    if type(self.map_icon_probe_logged) ~= "table"
+        or self.map_icon_probe_generation ~= self.root.actor_generation
+    then
+        self.map_icon_probe_logged = {}
+        self.map_icon_probe_generation = self.root.actor_generation
+    end
+    if self.map_icon_probe_logged[outcome] == true then
+        return
+    end
+    self.map_icon_probe_logged[outcome] = true
+    self.logger:emit("INFO", "helicopter_map_icon_probe", {
+        detail = detail or "none",
+        outcome = outcome,
+        state = tostring(self.state),
+    })
+end
+
 function HelicopterService:on_map_icon_updated(widget_parameter)
     if not self.active
         or self.state ~= HelicopterService.STATES.MOUNTED
     then
+        self:record_map_icon_probe("not_mounted")
         return nil
     end
     local proxy = self.controller_actor
     if not self:is_valid(proxy) then
+        self:record_map_icon_probe("proxy_missing")
         return nil
     end
     local widget = unwrap(widget_parameter)
     if widget == nil then
+        self:record_map_icon_probe("widget_missing")
         return nil
     end
     -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로 false 면 손대지
@@ -7656,9 +7705,10 @@ function HelicopterService:on_map_icon_updated(widget_parameter)
         return unwrap(widget["Is Local"])
     end)
     if local_ok and is_local == false then
+        self:record_map_icon_probe("remote_icon")
         return nil
     end
-    local applied = pcall(function()
+    local applied, apply_error = pcall(function()
         local rotation = proxy:K2_GetActorRotation()
         local yaw = tonumber(rotation.Yaw)
         if yaw == nil then
@@ -7671,19 +7721,14 @@ function HelicopterService:on_map_icon_updated(widget_parameter)
     if applied then
         helicopter.map_icon_heading_overrides =
             (helicopter.map_icon_heading_overrides or 0) + 1
-        if helicopter.map_icon_logged_generation
-            ~= self.root.actor_generation
-        then
-            helicopter.map_icon_logged_generation =
-                self.root.actor_generation
-            self.logger:emit("INFO",
-                "helicopter_map_icon_heading_aligned", {
-                    source = "visual_proxy_yaw",
-                })
-        end
+        self:record_map_icon_probe("applied", "visual_proxy_yaw")
     else
         helicopter.map_icon_heading_failures =
             (helicopter.map_icon_heading_failures or 0) + 1
+        self:record_map_icon_probe(
+            "apply_failed",
+            reflected_value_text(apply_error)
+        )
     end
     return nil
 end
@@ -7702,15 +7747,15 @@ function HelicopterService:ensure_map_icon_hook()
             end
         )
     end
-    local registered = register()
-    if not registered.ok and type(self.ue.load_asset) == "function" then
-        -- 지도 위젯 BP 는 지연 로드된다. 클래스를 읽어 들인 뒤 한 번 더
-        -- 시도하고, 그래도 실패하면 다음 탑승 확정이 재시도한다.
+    -- 지도 위젯 BP 는 지연 로드된다. 등록 전에 클래스를 읽어 들여 첫
+    -- 시도가 ERROR 소음 없이 성공하게 하고, 그래도 실패하면 다음 탑승
+    -- 확정이 재시도한다.
+    if type(self.ue.load_asset) == "function" then
         self.ue:load_asset(
             MAP_ICON_PLAYER_PACKAGE .. ".WBP_Map_IconPlayer"
         )
-        registered = register()
     end
+    local registered = register()
     self.map_icon_hook_installed = registered.ok == true
     if not registered.ok then
         self.logger:result(

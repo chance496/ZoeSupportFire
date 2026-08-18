@@ -1129,6 +1129,56 @@ function WeaponPreparation:request_generation(preexisting_address)
     )
 end
 
+-- 장착 요청 직전, 소유 캐릭터의 액션 슬롯을 비운다. 살보 소진 뒤 인접
+-- 적에게 맨손 근접·스텝이 도는 동안에는 ChangeWeapon/EquipWeapon 이
+-- 반영되지 않아 검증 20 샘플(2초)이 그대로 소진되고
+-- (EQUIPPED_REFERENCE_NOT_OBSERVED → 디렉터 BLOCKED), 조이는 발사 불능
+-- 무기로 계속 주먹질만 한다 (2026-08-18 실게임: 소총 복원 실패 → 맨손
+-- 폴백 → 헬기 접근 타임아웃 연쇄의 기점). 슬롯이 비어 있으면 아무것도
+-- 하지 않고, 회피 구르기 중에는 그 액션을 존중해 개입하지 않는다.
+function WeaponPreparation:clear_owner_character_action()
+    local rolling = type(self.root.dodge_counter_service) == "table"
+        and type(self.root.dodge_counter_service.is_rolling) == "function"
+        and self.root.dodge_counter_service:is_rolling()
+    if rolling then
+        return false
+    end
+    local owner = self.ue:method_object(self.shooter, "GetOwner")
+    if not owner.ok then
+        return false
+    end
+    local component = self.ue:method_object(owner.value, "GetActionComponent")
+    if not component.ok then
+        component = self.ue:member(
+            owner.value,
+            "ActionComponent",
+            function(value)
+                return value ~= nil, "action component is nil"
+            end
+        )
+    end
+    if not component.ok then
+        return false
+    end
+    local empty = self.ue:method(component.value, "ActionIsEmpty", nil)
+    if empty.ok and empty.value == true then
+        return true
+    end
+    local previous = self.ue:method_object(component.value, "GetCurrentAction")
+    local cancelled = self.ue:method(component.value, "CancelAllAction", nil)
+    local verified = self.ue:method(component.value, "ActionIsEmpty", nil)
+    local cleared = cancelled.ok and verified.ok and verified.value == true
+    local description = previous.ok
+        and self.ue:describe_object(previous.value) or {}
+    self.logger:emit(cleared and "INFO" or "WARN",
+        "weapon_equip_action_preempted", {
+            cleared = cleared,
+            previous_action_class = description.class or "unavailable",
+            requested_weapon_type = self.root.weapon.requested_weapon_type,
+        })
+    return cleared
+end
+
 function WeaponPreparation:request_equip(reference, readiness_path)
     if self.policy == WeaponPreparation.POLICIES.ADOPT_EXISTING_ONLY then
         return self.state:fail("ADOPT_EXISTING_ONLY_EQUIP_BLOCKED")
@@ -1165,6 +1215,10 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         return self.state:fail(custom_missile_visual.code)
     end
 
+    -- 활성 캐릭터 액션(맨손 근접·스텝)이 장착 반영을 막지 않게 슬롯을
+    -- 비우고 디스패치한다. 실패해도 장착은 그대로 시도한다 — 2초 검증
+    -- 창 안에 액션이 스스로 끝나면 여전히 성공할 수 있다.
+    self:clear_owner_character_action()
     weapon.readiness_path = readiness_path
     weapon.change_requests = weapon.change_requests + 1
     weapon.approved_weapon_mutation_count =
