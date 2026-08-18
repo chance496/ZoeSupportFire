@@ -257,8 +257,9 @@ do
     local patched = director:suppress_melee_with_gun({})
 
     assert_true(patched.ok, "the suppression hooks install")
-    assert_equal(#hooks.registrations, 2,
-        "the query hook and the swing-begin hook are registered")
+    assert_equal(#hooks.registrations, 3,
+        "the query hook and both swing-begin hooks (with-gun and bare"
+            .. " melee) are registered")
     assert_true(logger:find("melee_with_gun_patch") ~= nil,
         "the per-generation install is logged")
 
@@ -290,7 +291,7 @@ do
     -- 재호출은 훅을 다시 걸지 않는다.
     assert_true(director:suppress_melee_with_gun({}).ok,
         "a repeated install call is idempotent")
-    assert_equal(#hooks.registrations, 2,
+    assert_equal(#hooks.registrations, 3,
         "the hooks are registered exactly once")
 
     -- 훅 콜백. 조이 소유 핸들이면서 런처 단계일 때만 false 로 덮는다.

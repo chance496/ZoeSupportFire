@@ -1433,22 +1433,46 @@ function WeaponDirector:ensure_melee_swing_hook()
         service:schedule_melee_swing_preempt()
         return nil
     end
-    local function register()
-        return hooks:register_hook(
-            "zsf_zoe_melee_swing_begin",
-            "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttackWithGun."
-                .. "BP_Action_NPC_MeleeAttackWithGun_C:OnBeginAction",
+    -- 두 근접 액션을 모두 잡는다. 발사 불능 런처를 든 AI 는 총 든 근접
+    -- (MeleeAttackWithGun)만이 아니라 맨손 근접(MeleeAttack)으로도 폴백하며
+    -- (2026-08-17 21:30 확인), 실게임에서 사용자가 본 "런처를 주먹질하듯
+    -- 휘두르며 발사"는 후자였다 (2026-08-18: WithGun 훅 발화 0 인데 휘두름
+    -- 재현). 같은 창(런처 단계)·같은 선점 경로를 쓴다.
+    local function register(key, package_path, class_name)
+        local hook = hooks:register_hook(
+            key,
+            package_path .. "." .. class_name .. ":OnBeginAction",
             nil,
             on_swing_begin
         )
+        if not hook.ok then
+            self.ue:load_asset(package_path .. "." .. class_name)
+            hook = hooks:register_hook(
+                key,
+                package_path .. "." .. class_name .. ":OnBeginAction",
+                nil,
+                on_swing_begin
+            )
+        end
+        return hook
     end
-    local registered = register()
-    if not registered.ok then
-        self.ue:load_asset(
-            "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttackWithGun."
-                .. "BP_Action_NPC_MeleeAttackWithGun_C"
+    local registered = register(
+        "zsf_zoe_melee_swing_begin",
+        "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttackWithGun",
+        "BP_Action_NPC_MeleeAttackWithGun_C"
+    )
+    local bare_registered = register(
+        "zsf_zoe_bare_melee_begin",
+        "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttack",
+        "BP_Action_NPC_MeleeAttack_C"
+    )
+    if not bare_registered.ok then
+        self.logger:result(
+            "WARN",
+            "melee_bare_swing_hook_unavailable",
+            bare_registered,
+            { gameplay_continues = true }
         )
-        registered = register()
     end
     if registered.ok then
         self.melee_swing_hook_registered = true

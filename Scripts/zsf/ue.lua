@@ -32,6 +32,26 @@ function UE:is_valid(object)
     )
 end
 
+function UE:find_all(class_name)
+    if type(self.api.FindAllOf) ~= "function" then
+        return Result.err("find_api_unavailable", class_name, "find_all")
+    end
+    local found = Result.call(
+        "find_all:" .. class_name,
+        function()
+            return self.api.FindAllOf(class_name)
+        end,
+        nil
+    )
+    if not found.ok then
+        return found
+    end
+    if found.value == nil then
+        return Result.ok({}, "find_all_empty", "find_all")
+    end
+    return found
+end
+
 function UE:find_first(class_name)
     if type(self.api.FindFirstOf) ~= "function" then
         return Result.err("find_api_unavailable", class_name, "find_first")

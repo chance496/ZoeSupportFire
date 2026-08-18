@@ -7905,28 +7905,77 @@ function HelicopterService:maintain_map_icon_heading(now)
         return
     end
     self.next_map_icon_update_at = now + 0.25
-    local widget = self.map_icon_widget
-    if not self:is_valid(widget) then
-        self.map_icon_widget = nil
-        widget = nil
+    -- 아이콘 위젯은 나침반·월드맵 등 복수 인스턴스가 존재할 수 있다.
+    -- FindFirstOf 단일 캐시는 실게임에서 값을 썼는데도(applied 로그)
+    -- 월드맵 화살표가 그대로였다 (2026-08-18 — 다른 인스턴스에 쓴 것).
+    -- 전 인스턴스를 1초 간격으로 수집해 로컬 인스턴스 전부에 쓴다.
+    local widgets = self.map_icon_widgets
+    local have_valid = false
+    if type(widgets) == "table" then
+        for _, candidate in ipairs(widgets) do
+            if self:is_valid(candidate) then
+                have_valid = true
+                break
+            end
+        end
+    end
+    if not have_valid then
+        self.map_icon_widgets = nil
+        widgets = nil
         if now < (self.next_map_icon_find_at or 0.0) then
             return
         end
         self.next_map_icon_find_at = now + 1.0
-        local found = self.ue:find_first("WBP_Map_IconPlayer_C")
-        if not found.ok or not self:is_valid(found.value) then
+        if type(self.ue.find_all) ~= "function" then
             return
         end
-        -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로 false 인
-        -- 인스턴스는 캐시하지 않는다.
-        local local_ok, is_local = pcall(function()
-            return unwrap(found.value["Is Local"])
+        local found = self.ue:find_all("WBP_Map_IconPlayer_C")
+        if not found.ok or found.value == nil then
+            return
+        end
+        local collected = {}
+        local skipped_remote = 0
+        pcall(function()
+            found.value:ForEach(function(_, element)
+                local instance = unwrap(element)
+                if instance == nil or not self:is_valid(instance) then
+                    return
+                end
+                -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로
+                -- false 인 인스턴스는 제외한다.
+                local local_ok, is_local = pcall(function()
+                    return unwrap(instance["Is Local"])
+                end)
+                if local_ok and is_local == false then
+                    skipped_remote = skipped_remote + 1
+                    return
+                end
+                collected[#collected + 1] = instance
+            end)
         end)
-        if local_ok and is_local == false then
+        if #collected == 0 and type(found.value.ForEach) ~= "function" then
+            -- 배열형 반환(빌드에 따라 다름)도 지원한다.
+            for _, element in ipairs(found.value) do
+                local instance = unwrap(element)
+                if instance ~= nil and self:is_valid(instance) then
+                    local local_ok, is_local = pcall(function()
+                        return unwrap(instance["Is Local"])
+                    end)
+                    if not (local_ok and is_local == false) then
+                        collected[#collected + 1] = instance
+                    end
+                end
+            end
+        end
+        if #collected == 0 then
             return
         end
-        widget = found.value
-        self.map_icon_widget = widget
+        widgets = collected
+        self.map_icon_widgets = widgets
+        self:record_map_icon_probe(
+            "instances_collected",
+            tostring(#collected) .. "+skip" .. tostring(skipped_remote)
+        )
     end
     local proxy = self.controller_actor
     if not self:is_valid(proxy) then
@@ -7968,33 +8017,51 @@ function HelicopterService:maintain_map_icon_heading(now)
     if heading_yaw == nil then
         heading_yaw = tonumber(probe.proxy_actor_yaw)
     end
-    local applied = heading_yaw ~= nil and pcall(function()
-        local arrow = unwrap(widget.Arrow)
-        arrow:SetRenderTransformAngle(heading_yaw)
-    end)
+    if heading_yaw == nil then
+        return
+    end
+    local applied_count = 0
+    local failed_count = 0
+    for _, instance in ipairs(widgets) do
+        if self:is_valid(instance) then
+            local applied = pcall(function()
+                local arrow = unwrap(instance.Arrow)
+                arrow:SetRenderTransformAngle(heading_yaw)
+            end)
+            if applied then
+                applied_count = applied_count + 1
+            else
+                failed_count = failed_count + 1
+            end
+        else
+            failed_count = failed_count + 1
+        end
+    end
     local helicopter = self.root.helicopter
-    if applied then
+    if applied_count > 0 then
         helicopter.map_icon_heading_overrides =
-            (helicopter.map_icon_heading_overrides or 0) + 1
+            (helicopter.map_icon_heading_overrides or 0) + applied_count
         if helicopter.map_icon_probe_logged_generation
             ~= self.root.actor_generation
         then
             helicopter.map_icon_probe_logged_generation =
                 self.root.actor_generation
             self.logger:emit("INFO", "helicopter_map_icon_heading_applied", {
+                applied_count = applied_count,
                 applied_yaw = math.floor((heading_yaw or 0) + 0.5),
                 control_yaw = probe.control_yaw or "unavailable",
+                instance_count = #widgets,
                 player_actor_yaw = probe.player_actor_yaw or "unavailable",
                 proxy_actor_yaw = probe.proxy_actor_yaw or "unavailable",
                 source = "player_control_rotation_yaw",
             })
         end
-    else
-        -- 죽은 위젯일 수 있으니 캐시를 버리고 다음 주기에 다시 찾는다.
-        self.map_icon_widget = nil
+    end
+    if failed_count > 0 then
+        -- 죽은 인스턴스가 섞여 있다. 캐시를 버리고 다음 주기에 다시 찾는다.
+        self.map_icon_widgets = nil
         helicopter.map_icon_heading_failures =
-            (helicopter.map_icon_heading_failures or 0) + 1
-        self:record_map_icon_probe("apply_failed_direct")
+            (helicopter.map_icon_heading_failures or 0) + failed_count
     end
 end
 
@@ -11294,6 +11361,23 @@ function HelicopterService:finish_session(reason)
     -- 조준점으로만 사격"(2026-08-17 재보고)의 소유자를 특정하기 위한
     -- 계측이고, 공중 정지가 확인되면 이동을 한 번 되살린다(un-stick).
     self:schedule_post_dismount_probe_chain(reason)
+    -- 낙하 도중 재소환하면 진행 중이던 착지 보조가 새 세션에 양보하고
+    -- 끝난다(superseded_by_new_session). 그 세션이 하차 없이 끝나면 아무도
+    -- 낙하를 재개하지 않아 조이가 전투 액션 루트모션으로 공중에 남는다
+    -- (2026-08-18 22:38 로그: supersede 2건 final_mode=3 후 체공 재보고).
+    -- 세션이 끝나는 지금 조이가 공중이면 보조를 다시 연다. 보조는 지상을
+    -- 확인하면 조용히 닫히므로 지상 종료에는 비용이 없다.
+    local airborne_state = self:zoe_airborne_snapshot()
+    if airborne_state ~= nil
+        and airborne_state.airborne_mode
+        and not airborne_state.base_present
+    then
+        self.logger:emit("INFO", "helicopter_session_finish_airborne", {
+            reason = reason or "session_finish",
+            z = airborne_state.z or "unavailable",
+        })
+        self:begin_post_dismount_landing_assist("session_finish_airborne")
+    end
     return true
 end
 
