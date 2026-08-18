@@ -4048,6 +4048,13 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             return
         end
         assist.ai_suppressed = false
+        -- 보조는 하차 뒤 최대 60초를 살 수 있어, 그 사이 조이 소환 플랩이
+        -- 컨트롤러·컴포넌트를 갈아치울 수 있다. 죽은 컴포넌트에 네이티브
+        -- 호출을 보내지 않는다 (pcall 은 네이티브 접근 위반을 못 잡는다).
+        if not service:is_valid(assist.ai_component) then
+            assist.ai_component = nil
+            return
+        end
         pcall(function()
             assist.ai_component:SetComponentTickEnabled(true)
         end)
@@ -5290,6 +5297,36 @@ function HelicopterService:cancel_mounted_hit_reaction_actions()
         helicopter.mounted_hit_reaction_cancels =
             (helicopter.mounted_hit_reaction_cancels or 0) + 1
     end
+    -- 탑승 계약 재확립. 피격 처리 도중 조이의 이동 모드가 낙하(3)로
+    -- 떨어진 표본이 실측됐다 (2026-08-18: 탑승 중 mode=3 두 건, 그 탑승은
+    -- native_ride_lost 로 끝남). 탑승 중 조이의 이동 모드는 정의상
+    -- 비행(5)이다. 낙하로 떨어져 있으면 즉시 비행으로 되돌려, 피격당
+    -- 조작 공백(경직 체감)과 라이드 소실로의 진행을 막는다. 위치·회전·
+    -- 속도는 건드리지 않는다.
+    local mode_reasserted = false
+    local movement_mode = "unavailable"
+    local speed = "unavailable"
+    pcall(function()
+        local movement = self:movement_component(self.zoe)
+        if not self:is_valid(movement) then
+            return
+        end
+        movement_mode = tostring(unwrap(movement.MovementMode))
+        local velocity = unwrap(self.zoe:GetVelocity())
+        if velocity ~= nil then
+            local x = tonumber(velocity.X) or 0
+            local y = tonumber(velocity.Y) or 0
+            local z = tonumber(velocity.Z) or 0
+            speed = math.floor(math.sqrt(x * x + y * y + z * z) + 0.5)
+        end
+        if movement_mode == "3" then
+            movement:SetMovementMode(5, 0)
+            local verified = tostring(unwrap(movement.MovementMode))
+            mode_reasserted = verified == "5"
+            helicopter.mounted_mode_reasserts =
+                (helicopter.mounted_mode_reasserts or 0) + 1
+        end
+    end)
     local budget = self.mounted_hit_log_budget or 0
     if budget > 0 then
         -- 액션 침입이 없는 피격도 기록한다. 2026-08-18 실게임에서 피격
@@ -5297,23 +5334,8 @@ function HelicopterService:cancel_mounted_hit_reaction_actions()
         -- 아닌 층(이동 모드·속도·시간 배율)을 같은 순간에 찍어 다음
         -- 로그가 경직의 실체를 판정하게 한다.
         self.mounted_hit_log_budget = budget - 1
-        local movement_mode = "unavailable"
-        local speed = "unavailable"
         local dilation = "unavailable"
         pcall(function()
-            local movement = self:movement_component(self.zoe)
-            if self:is_valid(movement) then
-                movement_mode = tostring(unwrap(movement.MovementMode))
-                local velocity = unwrap(self.zoe:GetVelocity())
-                if velocity ~= nil then
-                    local x = tonumber(velocity.X) or 0
-                    local y = tonumber(velocity.Y) or 0
-                    local z = tonumber(velocity.Z) or 0
-                    speed = math.floor(
-                        math.sqrt(x * x + y * y + z * z) + 0.5
-                    )
-                end
-            end
             dilation = tostring(unwrap(self.zoe.CustomTimeDilation))
         end)
         self.logger:emit("INFO",
@@ -5324,6 +5346,7 @@ function HelicopterService:cancel_mounted_hit_reaction_actions()
                 ai_intruder = ai_intruder,
                 character_action = character_action_class or "none",
                 character_preempted = preempted,
+                mode_reasserted = mode_reasserted,
                 movement_mode = movement_mode,
                 speed = speed,
                 time_dilation = dilation,
@@ -7731,6 +7754,67 @@ function HelicopterService:on_map_icon_updated(widget_parameter)
         )
     end
     return nil
+end
+
+-- 지도 화살표 직접 정렬. UpdateMapInfo post 훅은 실게임에서 한 번도
+-- 발화하지 않았다 (2026-08-18 크래시 런 프로브 0회 — 스톡 화살표의 실제
+-- 갱신 경로가 아님). 탑승 중에만 로컬 아이콘 위젯 인스턴스를 캐시해 두고
+-- 0.25초마다 Arrow 각도를 프록시 yaw 로 직접 쓴다. 인스턴스가 없으면
+-- (지도 미개방) 1초에 한 번만 찾는다. 훅과 프로브는 발화 여부 증거용으로
+-- 남긴다.
+function HelicopterService:maintain_map_icon_heading(now)
+    if now < (self.next_map_icon_update_at or 0.0) then
+        return
+    end
+    self.next_map_icon_update_at = now + 0.25
+    local widget = self.map_icon_widget
+    if not self:is_valid(widget) then
+        self.map_icon_widget = nil
+        widget = nil
+        if now < (self.next_map_icon_find_at or 0.0) then
+            return
+        end
+        self.next_map_icon_find_at = now + 1.0
+        local found = self.ue:find_first("WBP_Map_IconPlayer_C")
+        if not found.ok or not self:is_valid(found.value) then
+            return
+        end
+        -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로 false 인
+        -- 인스턴스는 캐시하지 않는다.
+        local local_ok, is_local = pcall(function()
+            return unwrap(found.value["Is Local"])
+        end)
+        if local_ok and is_local == false then
+            return
+        end
+        widget = found.value
+        self.map_icon_widget = widget
+    end
+    local proxy = self.controller_actor
+    if not self:is_valid(proxy) then
+        return
+    end
+    local applied = pcall(function()
+        local rotation = proxy:K2_GetActorRotation()
+        local yaw = tonumber(rotation.Yaw)
+        if yaw == nil then
+            error("proxy yaw unreadable")
+        end
+        local arrow = unwrap(widget.Arrow)
+        arrow:SetRenderTransformAngle(yaw)
+    end)
+    local helicopter = self.root.helicopter
+    if applied then
+        helicopter.map_icon_heading_overrides =
+            (helicopter.map_icon_heading_overrides or 0) + 1
+        self:record_map_icon_probe("applied_direct", "visual_proxy_yaw")
+    else
+        -- 죽은 위젯일 수 있으니 캐시를 버리고 다음 주기에 다시 찾는다.
+        self.map_icon_widget = nil
+        helicopter.map_icon_heading_failures =
+            (helicopter.map_icon_heading_failures or 0) + 1
+        self:record_map_icon_probe("apply_failed_direct")
+    end
 end
 
 function HelicopterService:ensure_map_icon_hook()
@@ -11544,6 +11628,7 @@ function HelicopterService:tick()
             self:enforce_mounted_ai_action_component_tick(
                 "mounted_fast_guard"
             )
+            self:maintain_map_icon_heading(now)
             if now >= (
                 self.next_mounted_ai_action_context_check_at or 0.0
             ) then

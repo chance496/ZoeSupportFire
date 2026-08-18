@@ -1215,10 +1215,6 @@ function WeaponPreparation:request_equip(reference, readiness_path)
         return self.state:fail(custom_missile_visual.code)
     end
 
-    -- 활성 캐릭터 액션(맨손 근접·스텝)이 장착 반영을 막지 않게 슬롯을
-    -- 비우고 디스패치한다. 실패해도 장착은 그대로 시도한다 — 2초 검증
-    -- 창 안에 액션이 스스로 끝나면 여전히 성공할 수 있다.
-    self:clear_owner_character_action()
     weapon.readiness_path = readiness_path
     weapon.change_requests = weapon.change_requests + 1
     weapon.approved_weapon_mutation_count =
@@ -1393,6 +1389,17 @@ end
 function WeaponPreparation:wait_or_fail(reason)
     local weapon = self.root.weapon
     weapon.wait_samples = weapon.wait_samples + 1
+    -- 장착이 반영되지 않은 채 검증 창의 절반이 지났다면, 활성 캐릭터
+    -- 액션(맨손 근접·스텝)이 장착을 막고 있을 가능성이 높다. 이때 한 번만
+    -- 슬롯을 비워 남은 1초 안에 장착이 붙게 한다. 처음부터(디스패치
+    -- 시점에) 선점하면 정상 사이클마다 전투 액션을 끊어 조이가 맞으면서
+    -- 미끄러지는 문워크가 생겼다 (2026-08-18 실게임: 선점 15회 남발).
+    -- 정상 장착은 1~3샘플에 관측되므로 이 경로는 평소에 돌지 않는다.
+    if reason == "EQUIPPED_REFERENCE_NOT_OBSERVED"
+        and weapon.wait_samples == math.floor(MAX_WAIT_SAMPLES / 2)
+    then
+        self:clear_owner_character_action()
+    end
     if weapon.wait_samples >= MAX_WAIT_SAMPLES then
         return self.state:fail(reason, {
             observed_samples = weapon.wait_samples,
