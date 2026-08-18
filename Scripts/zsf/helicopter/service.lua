@@ -4813,31 +4813,53 @@ function HelicopterService:action_gate_state()
     return mounted, launcher, actor
 end
 
--- 브리지가 pull 마다 전달하는 누적 큐 제거 카운터. 값이 오를 때만 한 줄
--- 남겨 게이트가 실제로 액션을 제거하고 있음을 수치로 증명한다 (2026-08-19
--- 체크포인트: 게이트가 켜져도 제거 0 이던 결함의 가시화 장치).
-function HelicopterService:note_action_gate_removals(removals)
-    local count = tonumber(removals)
-    if count == nil or count <= 0 then
+-- 브리지가 pull 마다 전달하는 누적 게이트 텔레메트리. 제거·퍼지·클래스
+-- 일치가 오르거나 게이트 컴포넌트 목격이 처음 생길 때만 한 줄 남긴다 —
+-- 게이트가 실제로 일하는지, 그리고 근접 액션이 어느 경로(PlayAction 훅
+-- vs 승격 퍼지)로 들어오는지를 수치로 증명한다 (run12: 게이트 활성인데
+-- 제거 0 = PlayAction 훅이 전투 push 를 못 보는 문제의 판별 장치).
+function HelicopterService:note_action_gate_stats(
+    removals,
+    purges,
+    hits,
+    matches
+)
+    local last = self.action_gate_stats_reported
+    if type(last) ~= "table" then
+        last = { removals = 0, purges = 0, hits = 0, matches = 0 }
+        self.action_gate_stats_reported = last
+    end
+    local next_values = {
+        removals = tonumber(removals) or 0,
+        purges = tonumber(purges) or 0,
+        hits = tonumber(hits) or 0,
+        matches = tonumber(matches) or 0,
+    }
+    local report = next_values.removals > last.removals
+        or next_values.purges > last.purges
+        or next_values.matches > last.matches
+        or (next_values.hits > 0 and last.hits == 0)
+    if not report then
         return
     end
-    local last = self.action_gate_removals_reported or 0
-    if count <= last then
-        return
-    end
-    self.action_gate_removals_reported = count
-    self.logger:emit("INFO", "helicopter_action_gate_removals", {
-        delta = count - last,
-        removals = count,
+    self.logger:emit("INFO", "helicopter_action_gate_stats", {
+        blocked_class_matches = next_values.matches,
+        gated_play_actions = next_values.hits,
+        play_action_removals = next_values.removals,
+        promotion_purges = next_values.purges,
     })
+    last.removals = math.max(last.removals, next_values.removals)
+    last.purges = math.max(last.purges, next_values.purges)
+    last.hits = math.max(last.hits, next_values.hits)
+    last.matches = math.max(last.matches, next_values.matches)
 end
 
 -- 브리지 pull (ABI v2). 8값을 돌려준다: active, 조이 캐릭터 액션 컴포넌트
 -- 주소, mounted, launcher, 차단 클래스 주소 4개(스텝L·스텝R·근접 2종,
 -- 미해결 슬롯은 0). 훅은 이 캐시된 정수만 비교하고 Lua 를 재진입하지
 -- 않는다 — 재진입이 크래시의 원인이었다 (2026-08-18).
-function HelicopterService:action_gate_context(removals)
-    self:note_action_gate_removals(removals)
+function HelicopterService:action_gate_context(removals, purges, hits, matches)
+    self:note_action_gate_stats(removals, purges, hits, matches)
     local mounted, launcher, actor = self:action_gate_state()
     if (not mounted and not launcher) or not self:is_valid(actor) then
         return false, 0, false, false, 0, 0, 0, 0

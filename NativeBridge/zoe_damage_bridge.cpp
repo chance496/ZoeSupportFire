@@ -332,6 +332,7 @@ namespace
     InlineHook g_damage_popup_hook{};
     InlineHook g_play_action_hook{};
     InlineHook g_play_action_by_type_hook{};
+    InlineHook g_advance_action_queue_hook{};
     DamageEntryFunction g_damage_original{};
     DamagePopupFunction g_damage_popup_original{};
     PlayActionFunction g_play_action_original{};
@@ -375,7 +376,14 @@ namespace
     std::atomic<std::uintptr_t> g_action_gate_melee_bare{};
     std::atomic<std::uintptr_t> g_action_gate_melee_gun{};
     std::atomic<std::uint64_t> g_action_gate_next_pull_ms{};
+    // Route-attribution telemetry, reported to Lua with every context pull.
+    // run12 (2026-08-19 07:39) showed a live gate with zero removals while
+    // melee was visibly playing, so the counters distinguish "the PlayAction
+    // hooks never see combat pushes" from "seen but not matched".
     std::atomic<std::uint64_t> g_action_gate_removals{};
+    std::atomic<std::uint64_t> g_action_gate_promotion_purges{};
+    std::atomic<std::uint64_t> g_action_gate_component_hits{};
+    std::atomic<std::uint64_t> g_action_gate_class_matches{};
     std::atomic<bool> g_bridge_operational{};
     std::atomic<bool> g_popup_hook_operational{};
     std::atomic<bool> g_ready_notified{};
@@ -1156,14 +1164,29 @@ namespace
         try
         {
             g_lua.prepare_function_call(lua, kLuaActionGateContextCallback);
-            // The cumulative queue-removal count rides along as the only
-            // argument so Lua can log gate firings numerically. Lua ignores
-            // extra arguments, so an older script stays compatible.
+            // Cumulative gate telemetry rides along as arguments so Lua can
+            // log firings and attribute the melee route numerically. Lua
+            // ignores extra arguments, so an older script stays compatible.
             g_lua.set_integer(
                 lua,
                 static_cast<std::int64_t>(
                     g_action_gate_removals.load(std::memory_order_relaxed)));
-            g_lua.call_function(lua, 1, 8);
+            g_lua.set_integer(
+                lua,
+                static_cast<std::int64_t>(
+                    g_action_gate_promotion_purges.load(
+                        std::memory_order_relaxed)));
+            g_lua.set_integer(
+                lua,
+                static_cast<std::int64_t>(
+                    g_action_gate_component_hits.load(
+                        std::memory_order_relaxed)));
+            g_lua.set_integer(
+                lua,
+                static_cast<std::int64_t>(
+                    g_action_gate_class_matches.load(
+                        std::memory_order_relaxed)));
+            g_lua.call_function(lua, 4, 8);
             // Returns land in call order: the first value is deepest.
             if (g_lua.is_bool(lua, -8) && g_lua.is_integer(lua, -7)
                 && g_lua.is_bool(lua, -6) && g_lua.is_bool(lua, -5)
@@ -1352,6 +1375,81 @@ namespace
         return false;
     }
 
+    // SEH-guarded purge of every blocked-class entry in the pending queue,
+    // run at the queue-promotion boundary. run12 (2026-08-19) proved the
+    // PlayAction hooks never fire for combat-AI pushes (live gate, visible
+    // melee, zero removals), so enforcement moved to the one choke point
+    // every queued action must pass to start. Bounded scan, class pointers
+    // read defensively; kept entries keep their relative order. Returns the
+    // removed count, or -1 on a caught fault.
+    int seh_purge_blocked_queue(unsigned char* component_bytes)
+    {
+        __try
+        {
+            void** queue_data{};
+            std::int32_t queue_count{};
+            std::memcpy(
+                &queue_data,
+                component_bytes + kActionQueueDataOffset,
+                sizeof(queue_data));
+            std::memcpy(
+                &queue_count,
+                component_bytes + kActionQueueCountOffset,
+                sizeof(queue_count));
+            if (queue_data == nullptr
+                || queue_count < 1
+                || queue_count > kActionQueueMaxScan
+                || !is_readable_region(
+                    queue_data,
+                    static_cast<std::size_t>(queue_count) * sizeof(void*)))
+            {
+                return 0;
+            }
+            std::int32_t kept = 0;
+            std::int32_t removed = 0;
+            for (std::int32_t index = 0; index < queue_count; ++index)
+            {
+                void* action = queue_data[index];
+                void* action_class = nullptr;
+                if (action != nullptr
+                    && is_readable_region(
+                        action,
+                        kObjectClassPrivateOffset + sizeof(void*)))
+                {
+                    std::memcpy(
+                        &action_class,
+                        static_cast<unsigned char*>(action)
+                            + kObjectClassPrivateOffset,
+                        sizeof(action_class));
+                }
+                if (action_gate_blocks_class(action_class))
+                {
+                    ++removed;
+                    continue;
+                }
+                queue_data[kept] = action;
+                ++kept;
+            }
+            if (removed == 0)
+            {
+                return 0;
+            }
+            for (std::int32_t index = kept; index < queue_count; ++index)
+            {
+                queue_data[index] = nullptr;
+            }
+            std::memcpy(
+                component_bytes + kActionQueueCountOffset,
+                &kept,
+                sizeof(kept));
+            return removed;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return -1;
+        }
+    }
+
     bool component_is_gated(void* component)
     {
         if (g_action_gate_faulted.load(std::memory_order_acquire)
@@ -1400,11 +1498,17 @@ namespace
     void* __fastcall play_action_hook(void* component, void* action_class)
     {
         void* action = g_play_action_original(component, action_class);
-        if (component_is_gated(component)
-            && action_gate_blocks_class(action_class))
+        if (component_is_gated(component))
         {
-            try_remove_queued_action(component, action);
-            return action;
+            g_action_gate_component_hits.fetch_add(
+                1, std::memory_order_relaxed);
+            if (action_gate_blocks_class(action_class))
+            {
+                g_action_gate_class_matches.fetch_add(
+                    1, std::memory_order_relaxed);
+                try_remove_queued_action(component, action);
+                return action;
+            }
         }
         try_promote_queued_dodge(component, action);
         return action;
@@ -1419,14 +1523,48 @@ namespace
             component,
             action_target,
             action_type);
-        if (component_is_gated(component)
-            && action_gate_blocks_class(action_object_class(action)))
+        if (component_is_gated(component))
         {
-            try_remove_queued_action(component, action);
-            return action;
+            g_action_gate_component_hits.fetch_add(
+                1, std::memory_order_relaxed);
+            if (action_gate_blocks_class(action_object_class(action)))
+            {
+                g_action_gate_class_matches.fetch_add(
+                    1, std::memory_order_relaxed);
+                try_remove_queued_action(component, action);
+                return action;
+            }
         }
         try_promote_queued_dodge(component, action);
         return action;
+    }
+
+    // Queue-promotion boundary. Whatever native route queued an action, it
+    // can only become the running action through this routine, so the gate's
+    // enforcement lives here; the PlayAction hooks stay as telemetry and as
+    // the earliest removal point for the routes they do see. The dodge
+    // promotion path calls the trampoline directly and never re-enters.
+    void __fastcall advance_action_queue_hook(void* component)
+    {
+        if (component_is_gated(component)
+            && is_valid_game_object(component))
+        {
+            const int purged = seh_purge_blocked_queue(
+                static_cast<unsigned char*>(component));
+            if (purged > 0)
+            {
+                g_action_gate_promotion_purges.fetch_add(
+                    static_cast<std::uint64_t>(purged),
+                    std::memory_order_relaxed);
+            }
+            else if (purged == -1)
+            {
+                g_action_gate_faulted.store(true, std::memory_order_release);
+                g_action_gate_active.store(false, std::memory_order_release);
+                log_event("ACTION_GATE_FAULTED");
+            }
+        }
+        g_advance_action_queue(component);
     }
 
     void dispatch_mounted_damage(
@@ -1877,6 +2015,25 @@ namespace
             reinterpret_cast<PlayActionByTypeFunction>(
                 g_play_action_by_type_hook.trampoline);
 
+        // Promotion-boundary hook. The internal caller pointer is repointed
+        // to the trampoline so the dodge promotion path (and the hook body
+        // itself) reach the original routine without re-entering the gate.
+        if (!install_inline_hook(
+                g_advance_action_queue_hook,
+                kAdvanceActionQueueRva,
+                kAdvanceActionQueueSignature,
+                sizeof(kAdvanceActionQueueSignature),
+                reinterpret_cast<const void*>(&advance_action_queue_hook)))
+        {
+            remove_inline_hook(g_play_action_by_type_hook);
+            remove_inline_hook(g_play_action_hook);
+            g_play_action_by_type_original = nullptr;
+            g_play_action_original = nullptr;
+            return false;
+        }
+        g_advance_action_queue = reinterpret_cast<AdvanceActionQueueFunction>(
+            g_advance_action_queue_hook.trampoline);
+
         if (!install_inline_hook(
                 g_damage_hook,
                 kDamageEntryRva,
@@ -1884,8 +2041,10 @@ namespace
                 sizeof(kDamageEntrySignature),
                 reinterpret_cast<const void*>(&damage_entry_hook)))
         {
+            remove_inline_hook(g_advance_action_queue_hook);
             remove_inline_hook(g_play_action_by_type_hook);
             remove_inline_hook(g_play_action_hook);
+            g_advance_action_queue = nullptr;
             g_play_action_by_type_original = nullptr;
             g_play_action_original = nullptr;
             return false;
@@ -1926,6 +2085,8 @@ namespace
         g_damage_popup_original = nullptr;
         remove_inline_hook(g_damage_hook);
         g_damage_original = nullptr;
+        remove_inline_hook(g_advance_action_queue_hook);
+        g_advance_action_queue = nullptr;
         remove_inline_hook(g_play_action_by_type_hook);
         g_play_action_by_type_original = nullptr;
         remove_inline_hook(g_play_action_hook);

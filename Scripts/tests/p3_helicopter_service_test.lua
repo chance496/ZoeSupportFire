@@ -3199,10 +3199,10 @@ do
         end,
         result = function() end,
     }
-    local function removal_logs()
+    local function stats_logs()
         local found = {}
         for _, record in ipairs(emitted) do
-            if record.event == "helicopter_action_gate_removals" then
+            if record.event == "helicopter_action_gate_stats" then
                 found[#found + 1] = record
             end
         end
@@ -3296,24 +3296,35 @@ do
     assert_equal(active, false, "idle rifle combat leaves the gate closed")
     assert_equal(component, 0, "a closed gate reports no component")
 
-    -- The removal counter surfaces as a log only when it grows, with the
-    -- delta since the last report; a closed gate still reports (the count
-    -- is the bridge's, not the context's).
-    assert_equal(#removal_logs(), 0, "no removals means no removal log")
-    service:action_gate_context(0)
-    assert_equal(#removal_logs(), 0, "a zero counter stays silent")
-    service:action_gate_context(5)
-    local first = removal_logs()
-    assert_equal(#first, 1, "a grown counter is reported once")
-    assert_equal(first[1].fields.removals, 5, "the total rides along")
-    assert_equal(first[1].fields.delta, 5, "the first delta is the total")
-    service:action_gate_context(5)
-    assert_equal(#removal_logs(), 1, "an unchanged counter is not repeated")
-    service:action_gate_context(9)
-    local second = removal_logs()
-    assert_equal(#second, 2, "further growth is reported again")
-    assert_equal(second[2].fields.removals, 9, "the new total is carried")
-    assert_equal(second[2].fields.delta, 4, "the delta is since last report")
+    -- The gate telemetry surfaces as a log when enforcement counters grow
+    -- (removals, purges, class matches) or when the gated component is
+    -- first seen at the PlayAction hooks; hit-count growth alone stays
+    -- silent so combat does not spam a line per pull. A closed gate still
+    -- reports (the counters are the bridge's, not the context's).
+    assert_equal(#stats_logs(), 0, "no telemetry means no stats log")
+    service:action_gate_context(0, 0, 0, 0)
+    assert_equal(#stats_logs(), 0, "all-zero counters stay silent")
+    service:action_gate_context(0, 0, 5, 0)
+    local first = stats_logs()
+    assert_equal(#first, 1, "the first gated sighting is reported")
+    assert_equal(first[1].fields.gated_play_actions, 5,
+        "the sighting count rides along")
+    service:action_gate_context(0, 0, 9, 0)
+    assert_equal(#stats_logs(), 1, "hit growth alone is not repeated")
+    service:action_gate_context(2, 0, 9, 1)
+    local second = stats_logs()
+    assert_equal(#second, 2, "removal growth is reported")
+    assert_equal(second[2].fields.play_action_removals, 2,
+        "the removal total is carried")
+    assert_equal(second[2].fields.blocked_class_matches, 1,
+        "the match total is carried")
+    service:action_gate_context(2, 3, 9, 1)
+    local third = stats_logs()
+    assert_equal(#third, 3, "promotion purge growth is reported")
+    assert_equal(third[3].fields.promotion_purges, 3,
+        "the purge total is carried")
+    service:action_gate_context(2, 3, 9, 1)
+    assert_equal(#stats_logs(), 3, "unchanged counters are not repeated")
 end
 
 -- A reaction action that lands in the tick-suspended ActionsComp during a
