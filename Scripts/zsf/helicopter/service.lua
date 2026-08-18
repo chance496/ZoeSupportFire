@@ -67,6 +67,18 @@ local MAP_ICON_PLAYER_HOOK = {
     path = MAP_ICON_PLAYER_PACKAGE
         .. ".WBP_Map_IconPlayer_C:UpdateMapInfo",
 }
+-- 지도 화면의 실제 갱신자. WBP_Map_Body 의 Tick 이 매 프레임
+-- "Update Player Icon" 으로 GetPlayerInfoForMap 트랜스폼(탑승 중에는
+-- 폰 회전이라 기체 방향과 다름)을 아이콘에 다시 쓴다. 0.25초 직접
+-- 쓰기는 이 갱신자와 싸워 맞는 방향↔틀린 방향 왕복으로 보였다
+-- (2026-08-18 23:06 실게임). 그 함수의 post 훅에서 같은 프레임에
+-- 덮어써 항상 우리 값이 남게 한다. 지도가 열려 있을 때만 발화한다.
+local MAP_BODY_PACKAGE =
+    "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_Body"
+local MAP_BODY_PLAYER_ICON_HOOK = {
+    key = "zsf_helicopter_map_body_player_icon",
+    path = MAP_BODY_PACKAGE .. ".WBP_Map_Body_C:Update Player Icon",
+}
 local PARTNER_SKILL_NAME_HOOK = {
     key = "zsf_helicopter_partner_skill_name",
     path = "/Script/Pal.PalUIUtility:GetPartnerSkillName",
@@ -7900,6 +7912,97 @@ end
 -- 0.25초마다 Arrow 각도를 프록시 yaw 로 직접 쓴다. 인스턴스가 없으면
 -- (지도 미개방) 1초에 한 번만 찾는다. 훅과 프로브는 발화 여부 증거용으로
 -- 남긴다.
+-- 탑승 중 지도 화살표가 가리켜야 할 yaw. 플레이어 ControlRotation 이
+-- 소스다(기체 시각 방향과 같은 입력, 로그 실측으로 프록시 yaw 와 일치).
+-- probe 테이블이 오면 세 후보 각도를 채워 진단에 쓴다.
+function HelicopterService:mounted_map_heading(probe)
+    local heading_yaw = nil
+    pcall(function()
+        if self:is_valid(self.player_controller) then
+            local called, control = reflected_call(
+                self.player_controller,
+                "GetControlRotation"
+            )
+            control = unwrap(control)
+            if called and control ~= nil then
+                heading_yaw = tonumber(control.Yaw)
+                if probe ~= nil then
+                    probe.control_yaw =
+                        math.floor((heading_yaw or 0) + 0.5)
+                end
+            end
+        end
+    end)
+    if probe ~= nil then
+        pcall(function()
+            local proxy = self.controller_actor
+            if self:is_valid(proxy) then
+                local rotation = proxy:K2_GetActorRotation()
+                probe.proxy_actor_yaw =
+                    math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+            end
+        end)
+        pcall(function()
+            if self:is_valid(self.player) then
+                local rotation = self.player:K2_GetActorRotation()
+                probe.player_actor_yaw =
+                    math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+            end
+        end)
+    end
+    if heading_yaw == nil and probe ~= nil then
+        heading_yaw = tonumber(probe.proxy_actor_yaw)
+    end
+    return heading_yaw
+end
+
+-- 캐시된 로컬 아이콘 인스턴스 전부에 화살표 각도를 쓴다.
+function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
+    local applied_count = 0
+    local failed_count = 0
+    for _, instance in ipairs(widgets) do
+        if self:is_valid(instance) then
+            local applied = pcall(function()
+                local arrow = unwrap(instance.Arrow)
+                arrow:SetRenderTransformAngle(heading_yaw)
+            end)
+            if applied then
+                applied_count = applied_count + 1
+            else
+                failed_count = failed_count + 1
+            end
+        else
+            failed_count = failed_count + 1
+        end
+    end
+    return applied_count, failed_count
+end
+
+-- 지도 화면의 프레임 갱신 직후 실행되는 post 훅. 스톡이 폰 회전으로
+-- 아이콘을 다시 쓴 그 프레임에 우리 값을 다시 얹어 왕복(깜빡임)을
+-- 없앤다. 지도가 닫혀 있으면 발화 자체가 없다.
+function HelicopterService:on_map_body_player_icon_updated()
+    if not self.active
+        or self.state ~= HelicopterService.STATES.MOUNTED
+    then
+        return nil
+    end
+    local widgets = self.map_icon_widgets
+    if type(widgets) ~= "table" or #widgets == 0 then
+        return nil
+    end
+    local heading_yaw = self:mounted_map_heading(nil)
+    if heading_yaw == nil then
+        return nil
+    end
+    local applied = self:write_map_icon_heading(widgets, heading_yaw)
+    if applied > 0 then
+        self.root.helicopter.map_icon_frame_overrides =
+            (self.root.helicopter.map_icon_frame_overrides or 0) + applied
+    end
+    return nil
+end
+
 function HelicopterService:maintain_map_icon_heading(now)
     if now < (self.next_map_icon_update_at or 0.0) then
         return
@@ -7977,66 +8080,15 @@ function HelicopterService:maintain_map_icon_heading(now)
             tostring(#collected) .. "+skip" .. tostring(skipped_remote)
         )
     end
-    local proxy = self.controller_actor
-    if not self:is_valid(proxy) then
-        return
-    end
-    -- 화면상 기체 방향의 소스. 프록시 Actor yaw(applied_direct)는 실게임에서
-    -- 방향이 틀렸다 (2026-08-18 사용자 확인) — VisualProxy 는 Actor 회전이
-    -- 아니라 내부 메시/속도·ControlRotation 으로 방향을 만들어 Actor yaw 가
-    -- 시각 방향과 다르다. 원장 계획 B: "VisualProxy 가 수평 속도와 플레이어
-    -- ControlRotation 을 읽어 방향 계산". 가장 가까운 단일 소스인 플레이어
-    -- ControlRotation yaw 로 바꾸고, 세 후보를 모두 진단 로그로 남겨 다음
-    -- 실행이 올바른 소스를 확정하게 한다.
-    local heading_yaw = nil
+    -- 방향 소스는 mounted_map_heading 이 소유한다 (ControlRotation yaw —
+    -- 기체 시각 방향과 같은 입력, 실측으로 프록시 yaw 와 일치 확인).
     local probe = {}
-    pcall(function()
-        local rotation = proxy:K2_GetActorRotation()
-        probe.proxy_actor_yaw = math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
-    end)
-    pcall(function()
-        if self:is_valid(self.player_controller) then
-            local called, control = reflected_call(
-                self.player_controller,
-                "GetControlRotation"
-            )
-            control = unwrap(control)
-            if called and control ~= nil then
-                heading_yaw = tonumber(control.Yaw)
-                probe.control_yaw = math.floor((heading_yaw or 0) + 0.5)
-            end
-        end
-    end)
-    pcall(function()
-        if self:is_valid(self.player) then
-            local rotation = self.player:K2_GetActorRotation()
-            probe.player_actor_yaw =
-                math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
-        end
-    end)
-    if heading_yaw == nil then
-        heading_yaw = tonumber(probe.proxy_actor_yaw)
-    end
+    local heading_yaw = self:mounted_map_heading(probe)
     if heading_yaw == nil then
         return
     end
-    local applied_count = 0
-    local failed_count = 0
-    for _, instance in ipairs(widgets) do
-        if self:is_valid(instance) then
-            local applied = pcall(function()
-                local arrow = unwrap(instance.Arrow)
-                arrow:SetRenderTransformAngle(heading_yaw)
-            end)
-            if applied then
-                applied_count = applied_count + 1
-            else
-                failed_count = failed_count + 1
-            end
-        else
-            failed_count = failed_count + 1
-        end
-    end
+    local applied_count, failed_count =
+        self:write_map_icon_heading(widgets, heading_yaw)
     local helicopter = self.root.helicopter
     if applied_count > 0 then
         helicopter.map_icon_heading_overrides =
@@ -8085,6 +8137,25 @@ function HelicopterService:ensure_map_icon_hook()
     if type(self.ue.load_asset) == "function" then
         self.ue:load_asset(
             MAP_ICON_PLAYER_PACKAGE .. ".WBP_Map_IconPlayer"
+        )
+        self.ue:load_asset(MAP_BODY_PACKAGE .. ".WBP_Map_Body")
+    end
+    -- 지도 화면 프레임 갱신 직후에 덮어쓰는 post 훅. 이게 핵심 승부처고,
+    -- 아래의 아이콘 훅·0.25초 유지 루프는 수집·진단·폴백이다.
+    local frame_hook = self.hooks:register_hook(
+        MAP_BODY_PLAYER_ICON_HOOK.key,
+        MAP_BODY_PLAYER_ICON_HOOK.path,
+        nil,
+        function(...)
+            return self:on_map_body_player_icon_updated(...)
+        end
+    )
+    if not frame_hook.ok then
+        self.logger:result(
+            "WARN",
+            "helicopter_map_body_hook_unavailable",
+            frame_hook,
+            { gameplay_continues = true }
         )
     end
     local registered = register()
