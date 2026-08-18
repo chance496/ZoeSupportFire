@@ -54,12 +54,17 @@ local PARTNER_RESTRICTION_HOOK = {
     key = "zsf_helicopter_partner_restriction",
     path = "/Script/Pal.PalPartnerSkillParameterComponent:IsRestrictedByItems",
 }
--- 스톡 지도 아이콘은 로컬 플레이어일 때 플레이어 폰의 ActorRotation.Yaw 를
--- Arrow 각도로 쓴다 (BreakTransform/SelectRotator/SetRenderTransformAngle,
--- 2026-08-18 바이트코드 해석). 탑승 중에는 네이티브 Ride 가 소유한 폰
--- 회전과 기체의 시각적 방향(VisualProxy)이 갈라져 지도 방향이 틀린다.
--- 스톡 위젯 패키지는 교체 금지(부팅 크래시 전례)이므로, 이 post 훅이
--- 갱신 직후 로컬 위젯 인스턴스의 Arrow 각도만 프록시 yaw 로 덮는다.
+-- 스톡 지도 아이콘의 UpdateMapInfo 는 SelectRotator(폰 ActorRotation,
+-- MapInfo 회전, Is Local)의 Yaw 를 자식 Arrow 각도에 쓴다 (2026-08-19
+-- 바이트코드 전수 해독). 탑승 중 폰 회전은 기체의 시각적 방향과 갈라져
+-- 지도 방향이 틀린다. 이 BP 스크립트 훅은 post 콜백이 이 UE4SS 빌드에서
+-- 발화하지 않으므로(run11 계측: before_bridge N회·after 0회 — 과거의
+-- "미발화 = 갱신 경로 아님" 판정은 그 오독) pre 훅으로 잡고, 탑승 중이면
+-- 아이콘의 Is Local 을 잠깐 꺼서 본문이 원격 분기 — 즉 native map_info
+-- 훅이 이미 기체 방향으로 교정한 MapInfo 회전 — 를 그리게 한다. 위젯
+-- 각도를 Lua 가 직접 쓰지 않으므로 쓰기 경합·인스턴스 캐시·유지 루프가
+-- 구조적으로 불필요하다 (아이콘은 지도를 열 때마다 파괴·재생성되어
+-- 어떤 인스턴스 캐시도 고아를 향하게 된다 — Setup Player Icon 해독).
 local MAP_ICON_PLAYER_PACKAGE =
     "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_IconPlayer"
 local MAP_ICON_PLAYER_HOOK = {
@@ -67,25 +72,11 @@ local MAP_ICON_PLAYER_HOOK = {
     path = MAP_ICON_PLAYER_PACKAGE
         .. ".WBP_Map_IconPlayer_C:UpdateMapInfo",
 }
--- 지도 화면의 실제 갱신자. WBP_Map_Body 의 Tick 이 매 프레임
--- "Update Player Icon" 으로 GetPlayerInfoForMap 트랜스폼(탑승 중에는
--- 폰 회전이라 기체 방향과 다름)을 아이콘에 다시 쓴다. 0.25초 직접
--- 쓰기는 이 갱신자와 싸워 맞는 방향↔틀린 방향 왕복으로 보였다
--- (2026-08-18 23:06 실게임). 그 함수의 post 훅에서 같은 프레임에
--- 덮어써 항상 우리 값이 남게 한다. 지도가 열려 있을 때만 발화한다.
-local MAP_BODY_PACKAGE =
-    "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_Body"
-local MAP_BODY_PLAYER_ICON_HOOK = {
-    key = "zsf_helicopter_map_body_player_icon",
-    path = MAP_BODY_PACKAGE .. ".WBP_Map_Body_C:Update Player Icon",
-}
--- 지도 데이터의 진짜 소스. 지도 화면의 프레임 갱신자(Update Player Icon)는
--- PalPlayerState:GetPlayerInfoForMap 이 돌려주는 PalPlayerInfoForMap 의
--- Transform 을 분해해 아이콘을 그린다. 탑승 중 그 회전은 폰 회전이라
--- 기체 방향과 다르고, 아이콘 각도를 나중에 덮어써도 스톡 기록과 경합해
--- 왕복(깜빡임)이 남는다 (2026-08-18 실게임 2회). BP 가 VM 으로 부르는
--- 네이티브 함수이므로 post 훅이 확실히 발화하고, 반환 구조체의 회전만
--- 기체 방향으로 바꾸면 스톡 파이프라인이 스스로 우리 값을 그린다.
+-- 지도 데이터 소스. 지도 화면의 Update Player Icon 이 매 갱신마다
+-- PalPlayerState:GetPlayerInfoForMap 반환 Transform 을 아이콘 위치에,
+-- 그 회전을 (Is Local 이 꺼진 아이콘의) Arrow 각도에 쓴다. 네이티브
+-- 함수라 post 훅이 확실히 발화하며, 반환 구조체의 회전만 기체 방향으로
+-- 바꾸면 스톡 파이프라인이 스스로 우리 값을 그린다.
 local PLAYER_MAP_INFO_HOOK = {
     key = "zsf_helicopter_player_map_info",
     path = "/Script/Pal.PalPlayerState:GetPlayerInfoForMap",
@@ -4822,11 +4813,31 @@ function HelicopterService:action_gate_state()
     return mounted, launcher, actor
 end
 
+-- 브리지가 pull 마다 전달하는 누적 큐 제거 카운터. 값이 오를 때만 한 줄
+-- 남겨 게이트가 실제로 액션을 제거하고 있음을 수치로 증명한다 (2026-08-19
+-- 체크포인트: 게이트가 켜져도 제거 0 이던 결함의 가시화 장치).
+function HelicopterService:note_action_gate_removals(removals)
+    local count = tonumber(removals)
+    if count == nil or count <= 0 then
+        return
+    end
+    local last = self.action_gate_removals_reported or 0
+    if count <= last then
+        return
+    end
+    self.action_gate_removals_reported = count
+    self.logger:emit("INFO", "helicopter_action_gate_removals", {
+        delta = count - last,
+        removals = count,
+    })
+end
+
 -- 브리지 pull (ABI v2). 8값을 돌려준다: active, 조이 캐릭터 액션 컴포넌트
 -- 주소, mounted, launcher, 차단 클래스 주소 4개(스텝L·스텝R·근접 2종,
 -- 미해결 슬롯은 0). 훅은 이 캐시된 정수만 비교하고 Lua 를 재진입하지
 -- 않는다 — 재진입이 크래시의 원인이었다 (2026-08-18).
-function HelicopterService:action_gate_context()
+function HelicopterService:action_gate_context(removals)
+    self:note_action_gate_removals(removals)
     local mounted, launcher, actor = self:action_gate_state()
     if (not mounted and not launcher) or not self:is_valid(actor) then
         return false, 0, false, false, 0, 0, 0, 0
@@ -4849,22 +4860,6 @@ function HelicopterService:action_gate_context()
         ordered[2] or 0,
         ordered[3] or 0,
         ordered[4] or 0
-end
-
--- 브리지 decision(class_addr 정수). 현재 컨텍스트의 차단 집합에 있으면 true.
-function HelicopterService:action_gate_blocks(class_address)
-    local classes = self.action_gate_classes
-    if type(classes) ~= "table" or classes.ready ~= true then
-        return false
-    end
-    local mounted, launcher = self:action_gate_state()
-    if mounted and classes.mounted[class_address] == true then
-        return true
-    end
-    if launcher and classes.launcher[class_address] == true then
-        return true
-    end
-    return false
 end
 
 function HelicopterService:zoe_action_component()
@@ -7884,63 +7879,64 @@ function HelicopterService:record_map_icon_probe(outcome, detail)
     })
 end
 
-function HelicopterService:on_map_icon_updated(widget_parameter)
+-- UpdateMapInfo pre 훅. 탑승 중 로컬 아이콘의 Is Local 을 본문 실행
+-- 동안만 끈다: 본문 SelectRotator 가 원격 분기를 타며, native map_info
+-- 훅이 이미 기체 방향으로 교정한 MapInfo 회전을 스톡 코드가 직접 Arrow
+-- 에 그린다. 0ms 예약이 플래그를 복원한다. 비-PvP 에서 Is Local 의
+-- 소비자는 회전 소스 선택뿐이라(2026-08-19 아이콘 바이트코드 전수 확인:
+-- 나머지는 생성 시 코스메틱과 PvP 전용 가시성) 복원 전 창은 무해하고,
+-- 복원이 유실돼도 원격 분기의 회전은 비탑승에서 폰 회전과 같은 값이라
+-- 퇴화가 없다. 위젯 각도·인스턴스 캐시는 일절 만지지 않는다.
+function HelicopterService:on_map_icon_update_begin(widget_parameter)
     if not self.active
         or self.state ~= HelicopterService.STATES.MOUNTED
     then
         self:record_map_icon_probe("not_mounted")
         return nil
     end
-    local proxy = self.controller_actor
-    if not self:is_valid(proxy) then
-        self:record_map_icon_probe("proxy_missing")
-        return nil
-    end
     local widget = unwrap(widget_parameter)
-    if widget == nil then
+    if widget == nil or not self:is_valid(widget) then
         self:record_map_icon_probe("widget_missing")
         return nil
     end
-    -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로 false 면 손대지
-    -- 않는다. 플래그가 안 읽히면 단일 플레이어 세션으로 간주하고 진행.
-    local local_ok, is_local = pcall(function()
-        return unwrap(widget["Is Local"])
+    local flipped = pcall(function()
+        if unwrap(widget["Is Local"]) ~= true then
+            error("not the local icon")
+        end
+        widget["Is Local"] = false
     end)
-    if local_ok and is_local == false then
+    if not flipped then
         self:record_map_icon_probe("remote_icon")
         return nil
     end
-    local applied, apply_error = pcall(function()
-        local rotation = proxy:K2_GetActorRotation()
-        local yaw = tonumber(rotation.Yaw)
-        if yaw == nil then
-            error("proxy yaw unreadable")
-        end
-        local arrow = unwrap(widget.Arrow)
-        arrow:SetRenderTransformAngle(yaw)
-    end)
     local helicopter = self.root.helicopter
-    if applied then
-        helicopter.map_icon_heading_overrides =
-            (helicopter.map_icon_heading_overrides or 0) + 1
-        self:record_map_icon_probe("applied", "visual_proxy_yaw")
-    else
-        helicopter.map_icon_heading_failures =
-            (helicopter.map_icon_heading_failures or 0) + 1
-        self:record_map_icon_probe(
-            "apply_failed",
-            reflected_value_text(apply_error)
-        )
-    end
+    helicopter.map_icon_local_flips =
+        (helicopter.map_icon_local_flips or 0) + 1
+    self:record_map_icon_probe("local_flip_applied")
+    local service = self
+    self.root.actions:schedule_unique(
+        "zsf_map_icon_local_restore",
+        0,
+        self.root:make_actor_token(self.root:next_action_id()),
+        function()
+            local restored = pcall(function()
+                if service:is_valid(widget) then
+                    widget["Is Local"] = true
+                end
+            end)
+            if not restored then
+                service:record_map_icon_probe("local_restore_failed")
+            end
+            return Result.ok(
+                restored,
+                "map_icon_local_restored",
+                "map_icon_local_flip"
+            )
+        end
+    )
     return nil
 end
 
--- 지도 화살표 직접 정렬. UpdateMapInfo post 훅은 실게임에서 한 번도
--- 발화하지 않았다 (2026-08-18 크래시 런 프로브 0회 — 스톡 화살표의 실제
--- 갱신 경로가 아님). 탑승 중에만 로컬 아이콘 위젯 인스턴스를 캐시해 두고
--- 0.25초마다 Arrow 각도를 프록시 yaw 로 직접 쓴다. 인스턴스가 없으면
--- (지도 미개방) 1초에 한 번만 찾는다. 훅과 프로브는 발화 여부 증거용으로
--- 남긴다.
 -- 탑승 중 지도 화살표가 가리켜야 할 yaw. 플레이어 ControlRotation 이
 -- 소스다(기체 시각 방향과 같은 입력, 로그 실측으로 프록시 yaw 와 일치).
 -- probe 테이블이 오면 세 후보 각도를 채워 진단에 쓴다.
@@ -7983,55 +7979,6 @@ function HelicopterService:mounted_map_heading(probe)
         heading_yaw = tonumber(probe.proxy_actor_yaw)
     end
     return heading_yaw
-end
-
--- 캐시된 로컬 아이콘 인스턴스 전부에 방향을 적용한다. 화살표(자식)의
--- 각도는 스톡이 어떤 경로로든(직접 쓰기·바인딩·페인트) 계속 폰 yaw 로
--- 되쓰기 때문에 그 값과 싸우면 항상 진다 (2026-08-18 실게임 3회: 직접
--- 쓰기·프레임 훅·소스 편집 전부 왕복/불변). 대신 자식 각도를 그대로 두고
--- **아이콘 위젯(부모)의 회전을 (목표 − 현재 자식각)으로** 맞춘다. 렌더
--- 회전은 부모+자식이 합성되므로 스톡이 자식을 언제 몇 번 갱신하든 화면의
--- 합은 목표 방향이 된다.
-function HelicopterService:write_map_icon_heading(widgets, heading_yaw)
-    local applied_count = 0
-    local failed_count = 0
-    for _, instance in ipairs(widgets) do
-        if self:is_valid(instance) then
-            local applied = pcall(function()
-                local arrow = unwrap(instance.Arrow)
-                local child_angle = 0.0
-                local transform = unwrap(arrow.RenderTransform)
-                if transform ~= nil then
-                    child_angle = tonumber(unwrap(transform.Angle)) or 0.0
-                end
-                instance:SetRenderTransformAngle(heading_yaw - child_angle)
-            end)
-            if applied then
-                applied_count = applied_count + 1
-            else
-                failed_count = failed_count + 1
-            end
-        else
-            failed_count = failed_count + 1
-        end
-    end
-    return applied_count, failed_count
-end
-
--- 탑승 밖에서는 부모 회전을 원상(0)으로 되돌린다.
-function HelicopterService:reset_map_icon_heading()
-    local widgets = self.map_icon_widgets
-    if type(widgets) ~= "table" then
-        return
-    end
-    for _, instance in ipairs(widgets) do
-        if self:is_valid(instance) then
-            pcall(function()
-                instance:SetRenderTransformAngle(0.0)
-            end)
-        end
-    end
-    self.map_icon_widgets = nil
 end
 
 -- 지도 데이터 소스 교정. 탑승 중 GetPlayerInfoForMap 의 반환 Transform
@@ -8117,156 +8064,18 @@ function HelicopterService:on_player_map_info(
     return nil
 end
 
--- 지도 화면의 프레임 갱신 직후 실행되는 post 훅. 스톡이 폰 회전으로
--- 아이콘을 다시 쓴 그 프레임에 우리 값을 다시 얹어 왕복(깜빡임)을
--- 없앤다. 지도가 닫혀 있으면 발화 자체가 없다.
-function HelicopterService:on_map_body_player_icon_updated()
-    if not self.active
-        or self.state ~= HelicopterService.STATES.MOUNTED
-    then
-        return nil
-    end
-    local widgets = self.map_icon_widgets
-    if type(widgets) ~= "table" or #widgets == 0 then
-        return nil
-    end
-    local heading_yaw = self:mounted_map_heading(nil)
-    if heading_yaw == nil then
-        return nil
-    end
-    local applied = self:write_map_icon_heading(widgets, heading_yaw)
-    if applied > 0 then
-        self.root.helicopter.map_icon_frame_overrides =
-            (self.root.helicopter.map_icon_frame_overrides or 0) + applied
-    end
-    return nil
-end
-
-function HelicopterService:maintain_map_icon_heading(now)
-    if now < (self.next_map_icon_update_at or 0.0) then
-        return
-    end
-    self.next_map_icon_update_at = now + 0.1
-    -- 아이콘 위젯은 나침반·월드맵 등 복수 인스턴스가 존재할 수 있다.
-    -- FindFirstOf 단일 캐시는 실게임에서 값을 썼는데도(applied 로그)
-    -- 월드맵 화살표가 그대로였다 (2026-08-18 — 다른 인스턴스에 쓴 것).
-    -- 전 인스턴스를 1초 간격으로 수집해 로컬 인스턴스 전부에 쓴다.
-    local widgets = self.map_icon_widgets
-    local have_valid = false
-    if type(widgets) == "table" then
-        for _, candidate in ipairs(widgets) do
-            if self:is_valid(candidate) then
-                have_valid = true
-                break
-            end
-        end
-    end
-    if not have_valid then
-        self.map_icon_widgets = nil
-        widgets = nil
-        if now < (self.next_map_icon_find_at or 0.0) then
-            return
-        end
-        self.next_map_icon_find_at = now + 1.0
-        if type(self.ue.find_all) ~= "function" then
-            return
-        end
-        local found = self.ue:find_all("WBP_Map_IconPlayer_C")
-        if not found.ok or found.value == nil then
-            return
-        end
-        local collected = {}
-        local skipped_remote = 0
-        pcall(function()
-            found.value:ForEach(function(_, element)
-                local instance = unwrap(element)
-                if instance == nil or not self:is_valid(instance) then
-                    return
-                end
-                -- 원격 플레이어 아이콘 보호: 로컬 플래그가 명시적으로
-                -- false 인 인스턴스는 제외한다.
-                local local_ok, is_local = pcall(function()
-                    return unwrap(instance["Is Local"])
-                end)
-                if local_ok and is_local == false then
-                    skipped_remote = skipped_remote + 1
-                    return
-                end
-                collected[#collected + 1] = instance
-            end)
-        end)
-        if #collected == 0 and type(found.value.ForEach) ~= "function" then
-            -- 배열형 반환(빌드에 따라 다름)도 지원한다.
-            for _, element in ipairs(found.value) do
-                local instance = unwrap(element)
-                if instance ~= nil and self:is_valid(instance) then
-                    local local_ok, is_local = pcall(function()
-                        return unwrap(instance["Is Local"])
-                    end)
-                    if not (local_ok and is_local == false) then
-                        collected[#collected + 1] = instance
-                    end
-                end
-            end
-        end
-        if #collected == 0 then
-            return
-        end
-        widgets = collected
-        self.map_icon_widgets = widgets
-        self:record_map_icon_probe(
-            "instances_collected",
-            tostring(#collected) .. "+skip" .. tostring(skipped_remote)
-        )
-    end
-    -- 방향 소스는 mounted_map_heading 이 소유한다 (ControlRotation yaw —
-    -- 기체 시각 방향과 같은 입력, 실측으로 프록시 yaw 와 일치 확인).
-    local probe = {}
-    local heading_yaw = self:mounted_map_heading(probe)
-    if heading_yaw == nil then
-        return
-    end
-    local applied_count, failed_count =
-        self:write_map_icon_heading(widgets, heading_yaw)
-    local helicopter = self.root.helicopter
-    if applied_count > 0 then
-        helicopter.map_icon_heading_overrides =
-            (helicopter.map_icon_heading_overrides or 0) + applied_count
-        if helicopter.map_icon_probe_logged_generation
-            ~= self.root.actor_generation
-        then
-            helicopter.map_icon_probe_logged_generation =
-                self.root.actor_generation
-            self.logger:emit("INFO", "helicopter_map_icon_heading_applied", {
-                applied_count = applied_count,
-                applied_yaw = math.floor((heading_yaw or 0) + 0.5),
-                control_yaw = probe.control_yaw or "unavailable",
-                instance_count = #widgets,
-                player_actor_yaw = probe.player_actor_yaw or "unavailable",
-                proxy_actor_yaw = probe.proxy_actor_yaw or "unavailable",
-                source = "player_control_rotation_yaw",
-            })
-        end
-    end
-    if failed_count > 0 then
-        -- 죽은 인스턴스가 섞여 있다. 캐시를 버리고 다음 주기에 다시 찾는다.
-        self.map_icon_widgets = nil
-        helicopter.map_icon_heading_failures =
-            (helicopter.map_icon_heading_failures or 0) + failed_count
-    end
-end
-
 function HelicopterService:ensure_map_icon_hook()
     if self.map_icon_hook_installed == true then
         return Result.ok(false, "map_icon_hook_current", "helicopter_hooks")
     end
     local function register()
+        -- pre 훅이다. BP 스크립트 훅의 post 콜백은 이 UE4SS 빌드에서
+        -- 발화하지 않는다 (2026-08-19 run11 계측).
         return self.hooks:register_hook(
             MAP_ICON_PLAYER_HOOK.key,
             MAP_ICON_PLAYER_HOOK.path,
-            nil,
             function(...)
-                return self:on_map_icon_updated(...)
+                return self:on_map_icon_update_begin(...)
             end
         )
     end
@@ -8277,7 +8086,6 @@ function HelicopterService:ensure_map_icon_hook()
         self.ue:load_asset(
             MAP_ICON_PLAYER_PACKAGE .. ".WBP_Map_IconPlayer"
         )
-        self.ue:load_asset(MAP_BODY_PACKAGE .. ".WBP_Map_Body")
     end
     -- 소스 교정 훅. 지도 데이터의 회전 자체를 바꿔 스톡이 우리 값을
     -- 그리게 한다 — 이게 핵심 승부처다.
@@ -8294,23 +8102,6 @@ function HelicopterService:ensure_map_icon_hook()
             "WARN",
             "helicopter_player_map_info_hook_unavailable",
             info_hook,
-            { gameplay_continues = true }
-        )
-    end
-    -- 지도 화면 프레임 갱신 직후에 덮어쓰는 post 훅(2차 방어).
-    local frame_hook = self.hooks:register_hook(
-        MAP_BODY_PLAYER_ICON_HOOK.key,
-        MAP_BODY_PLAYER_ICON_HOOK.path,
-        nil,
-        function(...)
-            return self:on_map_body_player_icon_updated(...)
-        end
-    )
-    if not frame_hook.ok then
-        self.logger:result(
-            "WARN",
-            "helicopter_map_body_hook_unavailable",
-            frame_hook,
             { gameplay_continues = true }
         )
     end
@@ -11315,9 +11106,6 @@ end
 
 function HelicopterService:finish_session(reason)
     self.actions:cancel(DESTROY_FINISH_KEY, reason or "session_finish")
-    -- 지도 아이콘의 부모 합성 회전을 원상 복구한다. 탑승 밖에서는 스톡
-    -- 화살표가 그대로 보여야 한다.
-    self:reset_map_icon_heading()
     self:set_partner_toggle_ui_state(false, reason or "session_finish")
     self:restore_mounted_ai_action_component_tick(reason or "session_finish")
     self:restore_mounted_zoe_mesh_tick(reason or "session_finish")
@@ -12123,7 +11911,6 @@ function HelicopterService:tick()
             self:enforce_mounted_ai_action_component_tick(
                 "mounted_fast_guard"
             )
-            self:maintain_map_icon_heading(now)
             if now >= (
                 self.next_mounted_ai_action_context_check_at or 0.0
             ) then

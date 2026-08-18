@@ -44,8 +44,6 @@ local MISSILE_SALVO_TIMEOUT_KEY =
     "weapon_director:missile_salvo_timeout"
 local MISSILE_COOLDOWN_WAKE_KEY =
     "weapon_director:missile_cooldown_wake"
-local MELEE_SWING_PREEMPT_KEY =
-    "weapon_director:melee_swing_preempt"
 -- 자동 미사일의 최대 교전 거리(미터). 라이드 사격이 남긴 원거리 어그로
 -- (예: 멀리 두고 온 적 캠프)에 살보가 고착되는 것을 막는다. 지원사격
 -- 컨셉을 위해 넉넉히 두되, 화면 밖 킬로미터급 표적은 거부한다.
@@ -189,68 +187,6 @@ local function valid_bullet_count(value)
         "expected a non-negative integer bullet count"
 end
 
--- 훅 파라미터와 일부 네이티브 반환 경로는 RemoteUnrealParam 래퍼로 온다.
--- 래퍼의 GetAddress() 는 파라미터 저장소 주소라서 담긴 UObject 를 구분하지
--- 못한다 (2026-08-17 로그: handle_address=-4097 로 모든 NPC 가 같은 값).
--- get() 으로 한 번 벗겨 실제 객체 주소를 읽고, 힙 포인터로 볼 수 없는 값은
--- 아예 거부해 "모두 일치"하는 식별자가 만들어지지 않게 한다.
-local MINIMUM_OBJECT_ADDRESS = 0x10000
-
--- 훅 콜백에서 쓰므로 pcall 마다 클로저를 새로 만들지 않는다.
-local function unwrap_parameter(value)
-    return value:get()
-end
-
-local function read_object_address(value)
-    local unwrapped, inner = pcall(unwrap_parameter, value)
-    local candidate = value
-    if unwrapped and inner ~= nil then
-        candidate = inner
-    end
-    return candidate:GetAddress()
-end
-
-local function set_false(parameter)
-    parameter:set(false)
-end
-
-local function identity_address(value)
-    if value == nil then
-        return nil
-    end
-    local read, address = pcall(read_object_address, value)
-    if not read then
-        return nil
-    end
-    local numeric = tonumber(address)
-    if numeric == nil or numeric < MINIMUM_OBJECT_ADDRESS then
-        return nil
-    end
-    return tostring(address)
-end
-
--- 무기 핸들 자체의 GetAddress 는 이 빌드에서 못 믿는다 (래퍼를 벗겨도
--- -4097 이 관찰됨, 2026-08-17 19:42 로그). 대신 핸들이 가리키는 소유
--- NPC(ShooterHuman)의 주소를 읽는다. 조이 판별은 이 값을 조이 관찰자가
--- 유지하는 actor_address 와 비교하는 것으로 충분하다.
-local function melee_handle_owner_address(handle_value)
-    if handle_value == nil then
-        return nil
-    end
-    local handle = handle_value
-    local unwrapped, inner = pcall(unwrap_parameter, handle_value)
-    if unwrapped and inner ~= nil then
-        handle = inner
-    end
-    local read, owner = pcall(function()
-        return handle.ShooterHuman
-    end)
-    if not read or owner == nil then
-        return nil
-    end
-    return identity_address(owner)
-end
-
 local function weapon_name(status, generator_status)
     if status == ID.ASSAULT_RIFLE then
         return W.ASSAULT_RIFLE
@@ -310,16 +246,6 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         -- 관찰된 현재 무기가 미사일 런처인지의 캐시. 헬기 접근 중 무기
         -- 서비스 유예 여부를 런타임이 리플렉션 없이 판단하는 데 쓴다.
         launcher_equipped = false,
-        -- MeleeAttackWithGun 억제. 훅은 질의마다 핸들의 ShooterHuman 을
-        -- 조이 actor_address 와 비교한다. 세대 필드는 세대당 1회 로그용.
-        melee_override_applied = 0,
-        melee_override_failures = 0,
-        melee_override_logged_generation = nil,
-        melee_patch_actor_generation = nil,
-        melee_query_observations = 0,
-        melee_swing_begins = 0,
-        melee_swing_logged_generation = nil,
-        melee_swing_preempts = 0,
         missile_completed_target_address = nil,
         missile_completed_target_presence_epoch = nil,
         missile_distance_blocked_address = nil,
@@ -1273,37 +1199,14 @@ function WeaponDirector:quiesce_for_helicopter(reason)
         "director_quiesce")
 end
 
--- GrassBoss 무기 핸들의 전투 정보에는 근접 거리에서 "총 든 채 근접
--- 공격"(MeleeAttackWithGun)이 켜져 있어, 근접전마다 런처를 휘두르며
--- 살보·소총 복원과 충돌한다 (2026-08-17 보고). 결정 지점인
--- GetIsMeleeAttackWithGun 은 조이의 네이티브 전투 액션
--- (PalAIActionCombat_Standard)이 C++ 에서 직접 호출해 UFunction 훅이
--- 발화하지 않는다 (20:32 세션: 등록됐지만 질의 관찰 0회). 그래서 결정
--- 대신 실행을 잡는다: 휘두르기 액션(BP_Action_NPC_MeleeAttackWithGun)의
--- OnBeginAction 은 BP 구현이라 훅이 확실히 발화하고, 조이 소유 + 런처
--- 단계면 다음 틱에 그 액션을 취소한다. 질의 훅도 무해하므로 함께 남긴다
--- (BP 경유 호출 경로가 있다면 결정 자체를 덮는다). 어떤 단계가 실패해도
--- 게임 진행에는 영향이 없고 로그만 남는다.
-function WeaponDirector:suppress_melee_with_gun(_context)
-    local director = self.root.weapon_director
-    local query_hook = self:ensure_melee_query_hook()
-    local swing_hook = self:ensure_melee_swing_hook()
-    if director.melee_patch_actor_generation == self.root.actor_generation then
-        return swing_hook
-    end
-    director.melee_patch_actor_generation = self.root.actor_generation
-    self.logger:emit("INFO", "melee_with_gun_patch", {
-        patch_ok = swing_hook.ok,
-        query_hook_ok = query_hook.ok,
-        scope = "ZOE_SWING_PREEMPT_DURING_LAUNCHER_PHASE",
-        swing_hook_ok = swing_hook.ok,
-        swing_outcome = swing_hook.code,
-        zoe_actor_address = tostring(
-            self.root.zoe and self.root.zoe.actor_address or "unavailable"
-        ),
-    })
-    return swing_hook
-end
+-- 런처 단계의 근접 억제는 네이티브 액션 게이트가 큐 수준에서 수행한다
+-- (helicopter_service:action_gate_context — 브리지가 차단 클래스로 큐된
+-- 액션을 시작 전에 제거). 과거의 Lua 3중 방어는 전부 죽은 코드였음이
+-- 2026-08-19 run11 계측으로 확정되어 제거했다: GetIsMeleeAttackWithGun
+-- 질의 훅은 조이의 네이티브 전투 액션이 C++ 직호출로 우회했고(다른 총기
+-- NPC 질의마다 Lua 왕복 비용만 지불), OnBeginAction 선점 훅 2종은 BP
+-- 스크립트 훅의 post 콜백이 이 UE4SS 빌드에서 발화하지 않아 등록만 된
+-- 채였다 (before_bridge N회·after 0회).
 
 -- 억제 창. 런처를 꺼내는 순간부터 소총이 돌아올 때까지만 사수로 고정한다.
 -- 이 창 밖(소총을 들고 대기·교전 중)에서는 원래 AI 그대로 두어야 한다.
@@ -1315,227 +1218,6 @@ function WeaponDirector:launcher_phase_active()
         or director.action_id ~= nil
         or director.state == S.MISSILE_LAUNCHER_READY
         or director.launcher_equipped == true
-end
-
--- GetIsMeleeAttackWithGun 은 근접 거리에서 "총 든 채 근접"을 택할지 AI 가
--- 묻는 지점이다. 반환값은 호출이 끝난 뒤에만 존재하므로 after 훅으로 받는다
--- (before 자리에서는 반환 파라미터가 오지 않아 덮어쓸 대상이 없었다).
--- 조이 핸들이면서 런처 단계일 때만 false 로 덮는다. 다른 NPC 는 주소가
--- 다르고, 조이도 소총을 들고 있으면 원본 동작 그대로다.
-function WeaponDirector:ensure_melee_query_hook()
-    if self.melee_query_hook_registered == true then
-        return Result.ok(false, "melee_query_hook_current",
-            "melee_with_gun_patch")
-    end
-    local hooks = self.root.hooks
-    if type(hooks) ~= "table" or type(hooks.register_hook) ~= "function" then
-        return Result.err("hook_registry_unavailable",
-            "runtime hook registry is required", "melee_with_gun_patch")
-    end
-    local director = self.root.weapon_director
-    local service = self
-    local registered = hooks:register_hook(
-        "zsf_zoe_melee_with_gun",
-        "/Script/Pal.PalNPCAIWeaponHandle:GetIsMeleeAttackWithGun",
-        nil,
-        function(handle_parameter, return_value_parameter)
-            director.melee_query_observations =
-                (director.melee_query_observations or 0) + 1
-            -- 이 훅은 모든 총기 NPC 의 근접 거리 질의마다 발화한다. 창이
-            -- 닫혀 있으면 필드 몇 개만 읽고 빠진다. 소유 NPC 를 읽는
-            -- 리플렉션은 창 안이거나 세대마다 한 번인 진단 발화에서만 한다.
-            local in_phase = service:launcher_phase_active()
-            local probe = director.melee_override_logged_generation
-                ~= service.root.actor_generation
-            if not in_phase and not probe then
-                return nil
-            end
-            local zoe = service.root.zoe
-            local expected = zoe ~= nil and zoe.actor_address ~= nil
-                and tostring(zoe.actor_address) or nil
-            local observed = melee_handle_owner_address(handle_parameter)
-            local zoe_handle = expected ~= nil and observed == expected
-            local overridden = false
-            if zoe_handle and in_phase and return_value_parameter ~= nil then
-                overridden = pcall(set_false, return_value_parameter)
-                if overridden then
-                    director.melee_override_applied =
-                        (director.melee_override_applied or 0) + 1
-                else
-                    director.melee_override_failures =
-                        (director.melee_override_failures or 0) + 1
-                end
-            end
-            -- 세대마다 첫 발화 한 줄. "훅이 살아 있는가 / 조이만 골라내는가
-            -- / 창 안이었는가"를 다음 로그에서 바로 읽을 수 있게 한다.
-            if probe then
-                director.melee_override_logged_generation =
-                    service.root.actor_generation
-                service.logger:emit("INFO", "melee_with_gun_query_observed", {
-                    director_state = director.state,
-                    expected_zoe_address = expected or "unavailable",
-                    launcher_phase = in_phase,
-                    observed_owner_address = observed or "unreadable",
-                    overridden = overridden,
-                    zoe_handle = zoe_handle,
-                })
-            end
-            return nil
-        end
-    )
-    if registered.ok then
-        self.melee_query_hook_registered = true
-    end
-    return registered
-end
-
--- 휘두르기 액션의 시작을 잡는다. OnBeginAction 은 BP 구현 이벤트라 VM 을
--- 거치므로 UE4SS 훅이 확실히 발화한다. 콜백 안에서는 게임플레이 함수를
--- 부르지 않고(네이티브 훅 내 재진입 금지 규칙), 0ms 예약으로 취소를
--- 넘긴다. BP 클래스는 지연 로드되므로 등록 실패 시 에셋을 로드해 한 번
--- 재시도하고, 그래도 실패하면 다음 소환이 다시 시도한다.
-function WeaponDirector:ensure_melee_swing_hook()
-    if self.melee_swing_hook_registered == true then
-        return Result.ok(false, "melee_swing_hook_current",
-            "melee_with_gun_patch")
-    end
-    local hooks = self.root.hooks
-    if type(hooks) ~= "table" or type(hooks.register_hook) ~= "function" then
-        return Result.err("hook_registry_unavailable",
-            "runtime hook registry is required", "melee_with_gun_patch")
-    end
-    local director = self.root.weapon_director
-    local service = self
-    local function on_swing_begin(action_parameter)
-        director.melee_swing_begins =
-            (director.melee_swing_begins or 0) + 1
-        if not service:launcher_phase_active() then
-            return nil
-        end
-        local zoe = service.root.zoe
-        local expected = zoe ~= nil and zoe.actor_address ~= nil
-            and tostring(zoe.actor_address) or nil
-        if expected == nil then
-            return nil
-        end
-        local owner_address = nil
-        pcall(function()
-            local action = action_parameter
-            local unwrapped, inner = pcall(unwrap_parameter, action_parameter)
-            if unwrapped and inner ~= nil then
-                action = inner
-            end
-            owner_address = identity_address(action:GetActionCharacter())
-        end)
-        if owner_address ~= expected then
-            return nil
-        end
-        service:schedule_melee_swing_preempt()
-        return nil
-    end
-    -- 두 근접 액션을 모두 잡는다. 발사 불능 런처를 든 AI 는 총 든 근접
-    -- (MeleeAttackWithGun)만이 아니라 맨손 근접(MeleeAttack)으로도 폴백하며
-    -- (2026-08-17 21:30 확인), 실게임에서 사용자가 본 "런처를 주먹질하듯
-    -- 휘두르며 발사"는 후자였다 (2026-08-18: WithGun 훅 발화 0 인데 휘두름
-    -- 재현). 같은 창(런처 단계)·같은 선점 경로를 쓴다.
-    local function register(key, package_path, class_name)
-        local hook = hooks:register_hook(
-            key,
-            package_path .. "." .. class_name .. ":OnBeginAction",
-            nil,
-            on_swing_begin
-        )
-        if not hook.ok then
-            self.ue:load_asset(package_path .. "." .. class_name)
-            hook = hooks:register_hook(
-                key,
-                package_path .. "." .. class_name .. ":OnBeginAction",
-                nil,
-                on_swing_begin
-            )
-        end
-        return hook
-    end
-    local registered = register(
-        "zsf_zoe_melee_swing_begin",
-        "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttackWithGun",
-        "BP_Action_NPC_MeleeAttackWithGun_C"
-    )
-    local bare_registered = register(
-        "zsf_zoe_bare_melee_begin",
-        "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttack",
-        "BP_Action_NPC_MeleeAttack_C"
-    )
-    if not bare_registered.ok then
-        self.logger:result(
-            "WARN",
-            "melee_bare_swing_hook_unavailable",
-            bare_registered,
-            { gameplay_continues = true }
-        )
-    end
-    if registered.ok then
-        self.melee_swing_hook_registered = true
-    end
-    return registered
-end
-
--- 훅 밖에서 도는 실제 취소. 조이의 캐릭터 ActionComponent 에서 현재
--- 액션(휘두르기)을 끊는다. 헬기 pre-ride 선점과 같은 CancelAllAction
--- 경로다. 세대마다 첫 발화 한 줄만 남긴다.
-function WeaponDirector:schedule_melee_swing_preempt()
-    local root = self.root
-    if root.actions == nil
-        or type(root.actions.schedule_unique) ~= "function"
-        or type(root.make_actor_token) ~= "function"
-    then
-        return
-    end
-    local director = root.weapon_director
-    local service = self
-    root.actions:schedule_unique(
-        MELEE_SWING_PREEMPT_KEY,
-        0,
-        root:make_actor_token(root:next_action_id()),
-        function()
-            if not service:launcher_phase_active() then
-                return Result.ok(false, "melee_swing_phase_closed",
-                    "melee_swing_preempt")
-            end
-            local actor = root.weapon_director_actor
-            if actor == nil then
-                return Result.ok(false, "melee_swing_actor_missing",
-                    "melee_swing_preempt")
-            end
-            local cancelled = false
-            pcall(function()
-                local component = actor:GetActionComponent()
-                if component == nil then
-                    component = actor.ActionComponent
-                end
-                component:CancelAllAction()
-                cancelled = true
-            end)
-            if cancelled then
-                director.melee_swing_preempts =
-                    (director.melee_swing_preempts or 0) + 1
-                if director.melee_swing_logged_generation
-                    ~= root.actor_generation
-                then
-                    director.melee_swing_logged_generation =
-                        root.actor_generation
-                    service.logger:emit("INFO", "melee_swing_preempted", {
-                        director_state = director.state,
-                        launcher_equipped =
-                            director.launcher_equipped == true,
-                        swing_begins = director.melee_swing_begins or 0,
-                    })
-                end
-            end
-            return Result.ok(cancelled, "melee_swing_preempt",
-                "melee_swing_preempt")
-        end
-    )
 end
 
 function WeaponDirector:update_cooldowns(now)
@@ -3492,7 +3174,6 @@ function WeaponDirector:observe(context)
     end
     local now = clock.value
     if deployment_started then
-        self:suppress_melee_with_gun(context)
         -- 소환 플랩(1초 주기 재소환)마다 초기 쿨다운을 다시 걸면 미사일이
         -- 계속 굶는다. 아직 만료되지 않은 쿨다운은 플랩을 넘어 유지하고,
         -- 만료되었거나 최초 소환일 때만 초기 쿨다운을 건다.

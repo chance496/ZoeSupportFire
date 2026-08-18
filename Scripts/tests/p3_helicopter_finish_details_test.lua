@@ -161,20 +161,31 @@ for _, retired in ipairs({
     "helicopter_ride_weapon_owner_conflict",
     "marker.WeaponActor",
     'owner = "zoe_actor_lifetime"',
+    -- 2026-08-19 지도 근본판이 퇴역시킨 위젯-쓰기 경로. 전부 고아
+    -- 인스턴스나 쓰기 경합으로 실패했고, Is Local 플립이 대체했다.
+    "maintain_map_icon_heading",
+    "write_map_icon_heading",
+    "reset_map_icon_heading",
+    "map_icon_widgets",
+    "zsf_helicopter_map_body_player_icon",
+    "on_map_icon_updated",
 }) do
     assert_equal(service_source:find(retired, 1, true), nil,
         "retired helicopter path returned: " .. retired)
 end
 
--- 지도 방향 정렬은 원장이 허용한 유일한 형태여야 한다: 스톡 위젯의
--- UpdateMapInfo post 훅에서 로컬 위젯 인스턴스의 렌더 각도만 쓴다.
--- 금지 형태(스톡 패키지 PAK 교체, 액터 회전 읽기·쓰기 보정)로의 회귀를
--- 여기서 잡는다.
+-- 지도 방향 정렬은 원장이 허용한 유일한 형태여야 한다 (2026-08-19 근본판):
+-- UpdateMapInfo pre 훅이 탑승 중 로컬 아이콘의 Is Local 만 잠깐 꺼서,
+-- 스톡 본문이 native map_info 훅으로 교정된 MapInfo 회전을 스스로 Arrow
+-- 에 그리게 한다. Lua 는 위젯 각도를 일절 쓰지 않는다 — 위젯 각도 쓰기
+-- (직접·합성·프레임 덮어쓰기)는 전부 고아 인스턴스·쓰기 경합으로 실패한
+-- 퇴역 경로다. 금지 형태(스톡 패키지 PAK 교체, 액터 회전 쓰기)로의
+-- 회귀도 여기서 잡는다.
 local map_icon_start = assert(service_source:find(
-    "function HelicopterService:on_map_icon_updated(",
+    "function HelicopterService:on_map_icon_update_begin(",
     1,
     true
-), "map icon alignment hook is missing")
+), "map icon pre-hook is missing")
 local map_icon_finish = assert(service_source:find(
     "function HelicopterService:ensure_map_icon_hook()",
     map_icon_start,
@@ -182,12 +193,15 @@ local map_icon_finish = assert(service_source:find(
 ))
 local map_icon_source = service_source:sub(map_icon_start, map_icon_finish - 1)
 assert_true(
-    map_icon_source:find("SetRenderTransformAngle", 1, true) ~= nil,
-    "map icon alignment must write the widget render angle only"
+    map_icon_source:find('widget["Is Local"] = false', 1, true) ~= nil,
+    "the pre-hook must flip the icon to the remote rotation branch"
+)
+assert_true(
+    map_icon_source:find('widget["Is Local"] = true', 1, true) ~= nil,
+    "the flip must be restored by the scheduled follow-up"
 )
 -- 적용 소스는 플레이어 ControlRotation yaw(카메라·조준 방향)여야 한다.
--- 이것은 원장 계획 B 가 VisualProxy 에도 쓰는 소스이며 폰 ActorRotation
--- 이 아니다. 프록시/플레이어 ActorRotation 은 진단·폴백으로만 읽는다.
+-- 이것은 VisualProxy 에도 쓰는 소스이며 폰 ActorRotation 이 아니다.
 assert_true(
     map_icon_source:find("GetControlRotation", 1, true) ~= nil,
     "map icon heading must come from the player control rotation"
@@ -196,8 +210,8 @@ assert_true(
     map_icon_source:find("player_control_rotation_yaw", 1, true) ~= nil,
     "the applied heading source must be recorded as control rotation"
 )
--- 금지: 폰 회전을 쓰거나(SetActorRotation/SetControlRotation) 스톡 위젯
--- 패키지를 교체하는 것. 회전을 읽는 것은 보정이 아니라 방향 질의다.
+-- 금지: 폰 회전을 쓰거나(SetActorRotation/SetControlRotation) Lua 가
+-- 위젯 각도를 직접 쓰는 것(SetRenderTransformAngle — 서비스 전체 금지).
 for _, forbidden in ipairs({
     "SetActorRotation",
     "SetControlRotation",
@@ -205,6 +219,11 @@ for _, forbidden in ipairs({
     assert_equal(map_icon_source:find(forbidden, 1, true), nil,
         "map icon alignment must not write pawn rotation: " .. forbidden)
 end
+assert_equal(
+    service_source:find("SetRenderTransformAngle", 1, true),
+    nil,
+    "lua must never write widget render angles - the stock pipeline draws"
+)
 assert_true(
     service_source:find(
         "WBP_Map_IconPlayer_C:UpdateMapInfo",
@@ -398,9 +417,9 @@ assert_true(startup.ok,
     "summon UI service starts without touching a map widget package")
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
-assert_equal(mandatory_hook_calls, 8,
+assert_equal(mandatory_hook_calls, 7,
     "four helicopter hooks plus the scoped mounted reaction hook, the map"
-        .. " icon alignment hook, the map-info source override and the"
-        .. " map-body frame override were registered")
+        .. " icon Is-Local pre-hook and the map-info source override were"
+        .. " registered (the dead map-body frame post-hook is retired)")
 
 print("PASS p3_helicopter_finish_details_test")

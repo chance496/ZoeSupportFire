@@ -58,6 +58,10 @@ namespace
     constexpr std::size_t kCurrentActionOffset = 0x170;
     constexpr std::size_t kActionQueueDataOffset = 0x178;
     constexpr std::size_t kActionQueueCountOffset = 0x180;
+    // Upper bound for the pending-queue search. The stock component queues a
+    // handful of actions at most; a count outside [1, 8] means a torn or
+    // foreign layout and the gate removes nothing.
+    constexpr std::int32_t kActionQueueMaxScan = 8;
 
     constexpr char kLuaModName[] = "ZoeSupportFire";
     constexpr char kLuaRouteCallback[] = "ZSF_NativeDamageRouteV2";
@@ -1118,7 +1122,8 @@ namespace
     }
 
     // Pull the complete gate context from Lua on a slow cadence: {active,
-    // component, mounted, launcher, step_l, step_r, melee_bare, melee_gun}.
+    // component, mounted, launcher, step_l, step_r, melee_bare, melee_gun},
+    // passing the cumulative removal counter so Lua can surface it in logs.
     // A missing callback (older Lua) clears the gate. Called only from
     // on_update, never from inside the hook path - the hooks work purely on
     // these cached integers.
@@ -1151,7 +1156,14 @@ namespace
         try
         {
             g_lua.prepare_function_call(lua, kLuaActionGateContextCallback);
-            g_lua.call_function(lua, 0, 8);
+            // The cumulative queue-removal count rides along as the only
+            // argument so Lua can log gate firings numerically. Lua ignores
+            // extra arguments, so an older script stays compatible.
+            g_lua.set_integer(
+                lua,
+                static_cast<std::int64_t>(
+                    g_action_gate_removals.load(std::memory_order_relaxed)));
+            g_lua.call_function(lua, 1, 8);
             // Returns land in call order: the first value is deepest.
             if (g_lua.is_bool(lua, -8) && g_lua.is_integer(lua, -7)
                 && g_lua.is_bool(lua, -6) && g_lua.is_bool(lua, -5)
@@ -1240,19 +1252,22 @@ namespace
     // crash in the live gate) degrades to "removed nothing" instead of an
     // access violation. No C++ objects live here, so SEH and unwinding do not
     // mix. Returns 1 on removal, 0 on no-op, -1 on a caught fault.
+    //
+    // Unlike the dodge promotion, this runs while Zoe usually has a live
+    // current action (combat), so the running action is never a precondition
+    // and never touched: only the pending queue is searched for the exact
+    // object PlayAction just appended, within a small bounded count. The
+    // 2026-08-19 checkpoint identified the old current==nullptr requirement
+    // as the reason the gate never removed anything in real combat - and the
+    // queued backlog it left behind kept replaying melee after combat ended.
     int seh_remove_queued_action(
         unsigned char* component_bytes,
         void* queued_action)
     {
         __try
         {
-            void* current_action{};
             void** queue_data{};
             std::int32_t queue_count{};
-            std::memcpy(
-                &current_action,
-                component_bytes + kCurrentActionOffset,
-                sizeof(current_action));
             std::memcpy(
                 &queue_data,
                 component_bytes + kActionQueueDataOffset,
@@ -1261,19 +1276,39 @@ namespace
                 &queue_count,
                 component_bytes + kActionQueueCountOffset,
                 sizeof(queue_count));
-            if (current_action != nullptr
-                || queue_data == nullptr
-                || queue_count != 1
-                || !is_readable_region(queue_data, sizeof(void*))
-                || queue_data[0] != queued_action)
+            if (queue_data == nullptr
+                || queue_count < 1
+                || queue_count > kActionQueueMaxScan
+                || !is_readable_region(
+                    queue_data,
+                    static_cast<std::size_t>(queue_count) * sizeof(void*)))
             {
                 return 0;
             }
-            const std::int32_t empty = 0;
+            // PlayAction appends, so the target is almost always the tail.
+            std::int32_t found = -1;
+            for (std::int32_t index = queue_count - 1; index >= 0; --index)
+            {
+                if (queue_data[index] == queued_action)
+                {
+                    found = index;
+                    break;
+                }
+            }
+            if (found < 0)
+            {
+                return 0;
+            }
+            for (std::int32_t index = found; index + 1 < queue_count; ++index)
+            {
+                queue_data[index] = queue_data[index + 1];
+            }
+            queue_data[queue_count - 1] = nullptr;
+            const std::int32_t shrunk = queue_count - 1;
             std::memcpy(
                 component_bytes + kActionQueueCountOffset,
-                &empty,
-                sizeof(empty));
+                &shrunk,
+                sizeof(shrunk));
             return 1;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)

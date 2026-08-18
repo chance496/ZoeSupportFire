@@ -573,8 +573,9 @@ function DodgeCounter:install_native_bridge_callback()
     end
     -- 액션 게이트 위임 콜백(ABI v2, 8값). 정책은 헬리콥터 서비스가
     -- 소유한다. 서비스가 아직 없거나 오류면 게이트를 닫은 것으로 답해
-    -- 스톡 동작을 유지한다.
-    self.native_action_gate_context_callback = function()
+    -- 스톡 동작을 유지한다. 브리지는 pull 마다 누적 큐 제거 카운터를
+    -- 인자로 전달한다(구 브리지는 인자 없이 불러도 무해).
+    self.native_action_gate_context_callback = function(removals)
         local helicopter = self.root.helicopter_service
         if type(helicopter) ~= "table"
             or type(helicopter.action_gate_context) ~= "function"
@@ -584,7 +585,8 @@ function DodgeCounter:install_native_bridge_callback()
         local ok, active, component, mounted, launcher,
             class_a, class_b, class_c, class_d = pcall(
                 helicopter.action_gate_context,
-                helicopter
+                helicopter,
+                removals
             )
         if not ok then
             return false, 0, false, false, 0, 0, 0, 0

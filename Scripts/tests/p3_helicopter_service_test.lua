@@ -3181,12 +3181,33 @@ do
         "an originally-true dice switch is left untouched")
 end
 
--- The native action gate policy: mounted blocks side-steps, the grounded
--- launcher phase blocks the with-gun melee swing, and each context only
--- blocks its own classes. The bridge asks for {active, component} and a
--- per-class decision; the policy owns which class is blocked when.
+-- The native action gate policy (ABI v2): the bridge pulls the whole
+-- context - flags plus the four blocked-class addresses - and decides with
+-- cached integers only. The pull also carries the bridge's cumulative
+-- queue-removal counter, which the service must surface as a log whenever
+-- it grows (the 2026-08-19 checkpoint's numeric proof that the gate fires).
 do
     local service, root = new_fixture()
+    local emitted = {}
+    service.logger = {
+        emit = function(_, level, event, fields)
+            emitted[#emitted + 1] = {
+                level = level,
+                event = event,
+                fields = fields or {},
+            }
+        end,
+        result = function() end,
+    }
+    local function removal_logs()
+        local found = {}
+        for _, record in ipairs(emitted) do
+            if record.event == "helicopter_action_gate_removals" then
+                found[#found + 1] = record
+            end
+        end
+        return found
+    end
     local step_addr = 111
     local melee_addr = 222
     local mounted_actor = { component = { addr = 999 } }
@@ -3257,12 +3278,6 @@ do
     assert_equal(slot_d, melee_addr, "bare melee fills slot four")
     assert_true(service.action_gate_classes.ready,
         "the gate resolved at least one blocked class")
-    assert_equal(service:action_gate_blocks(step_addr), true,
-        "a side-step is blocked while mounted")
-    assert_equal(service:action_gate_blocks(melee_addr), false,
-        "the with-gun melee is not a mounted block")
-    assert_equal(service:action_gate_blocks(999), false,
-        "an unrelated class is never blocked")
 
     -- Grounded launcher context.
     service.state = HelicopterService.STATES.ABSENT
@@ -3274,16 +3289,31 @@ do
         "the launcher context reports the deployed Zoe component")
     assert_equal(mounted, false, "the mounted flag stays off on the ground")
     assert_equal(launcher, true, "the launcher flag is carried")
-    assert_equal(service:action_gate_blocks(melee_addr), true,
-        "the with-gun melee swing is blocked during the launcher phase")
-    assert_equal(service:action_gate_blocks(step_addr), false,
-        "a side-step is not a launcher-phase block")
 
     -- Neither context: the gate is closed.
     launcher_flag = false
     active, component = service:action_gate_context()
     assert_equal(active, false, "idle rifle combat leaves the gate closed")
     assert_equal(component, 0, "a closed gate reports no component")
+
+    -- The removal counter surfaces as a log only when it grows, with the
+    -- delta since the last report; a closed gate still reports (the count
+    -- is the bridge's, not the context's).
+    assert_equal(#removal_logs(), 0, "no removals means no removal log")
+    service:action_gate_context(0)
+    assert_equal(#removal_logs(), 0, "a zero counter stays silent")
+    service:action_gate_context(5)
+    local first = removal_logs()
+    assert_equal(#first, 1, "a grown counter is reported once")
+    assert_equal(first[1].fields.removals, 5, "the total rides along")
+    assert_equal(first[1].fields.delta, 5, "the first delta is the total")
+    service:action_gate_context(5)
+    assert_equal(#removal_logs(), 1, "an unchanged counter is not repeated")
+    service:action_gate_context(9)
+    local second = removal_logs()
+    assert_equal(#second, 2, "further growth is reported again")
+    assert_equal(second[2].fields.removals, 9, "the new total is carried")
+    assert_equal(second[2].fields.delta, 4, "the delta is since last report")
 end
 
 -- A reaction action that lands in the tick-suspended ActionsComp during a
