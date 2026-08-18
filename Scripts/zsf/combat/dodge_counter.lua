@@ -31,6 +31,15 @@ local NATIVE_POPUP_EVENT_CALLBACK = "ZSF_NativeDamagePopupEvent"
 -- 액션 게이트(옵셔널, ABI v1). 브리지가 250ms 마다 context 를, 조이
 -- 컴포넌트의 PlayAction 마다 decision 을 묻는다. 정책은 헬리콥터 서비스가
 -- 소유하고 이 콜백은 위임만 한다.
+--
+-- 2026-08-18 22:xx 비활성: 게이트 활성 세션에서 브리지 프레임 크래시
+-- (0xffffffffffffffff 읽기 AV)가 재현됐다. 큐 접근을 is_readable_region +
+-- SEH 로 감쌌는데도 같은 크래시가 나 원인이 감싼 두 지점(큐 제거·클래스
+-- 읽기)이 아님이 확정됐다. 크래시부터 멈추기 위해 콜백 등록을 끈다. 브리지
+-- pull 은 콜백을 못 찾으면 게이트를 무동작으로 두므로(하위 호환) DLL 재빌드
+-- 없이 완전 비활성이다. 큐를 건드리지 않는 안전한 차단 방식으로 재설계 후
+-- 되살린다. 그때까지 스텝/근접은 mounted_hit 0ms 선점(미봉)으로 대응한다.
+local ACTION_GATE_ENABLED = false
 local NATIVE_ACTION_GATE_CONTEXT_CALLBACK = "ZSF_NativeActionGateContextV1"
 local NATIVE_ACTION_GATE_DECISION_CALLBACK = "ZSF_NativeActionGateDecisionV1"
 -- The native DLL lives for the process, while world transitions restart the Lua
@@ -605,16 +614,20 @@ function DodgeCounter:install_native_bridge_callback()
     end
     rawset(_G, NATIVE_ROUTE_CALLBACK, self.native_route_callback)
     rawset(_G, NATIVE_DECISION_CALLBACK, self.native_bridge_callback)
-    rawset(
-        _G,
-        NATIVE_ACTION_GATE_CONTEXT_CALLBACK,
-        self.native_action_gate_context_callback
-    )
-    rawset(
-        _G,
-        NATIVE_ACTION_GATE_DECISION_CALLBACK,
-        self.native_action_gate_decision_callback
-    )
+    -- 게이트가 비활성이면 콜백을 전역에 등록하지 않는다. 브리지는 콜백을
+    -- 못 찾아 게이트를 무동작으로 유지한다(스톡 액션 흐름).
+    if ACTION_GATE_ENABLED then
+        rawset(
+            _G,
+            NATIVE_ACTION_GATE_CONTEXT_CALLBACK,
+            self.native_action_gate_context_callback
+        )
+        rawset(
+            _G,
+            NATIVE_ACTION_GATE_DECISION_CALLBACK,
+            self.native_action_gate_decision_callback
+        )
+    end
     rawset(
         _G,
         NATIVE_BRIDGE_READY_CALLBACK,
