@@ -155,8 +155,12 @@ $diagnostics = if ($Configuration -eq 'Debug') {
 $object = Join-Path $objectDirectory 'zoe_damage_bridge.obj'
 $pdb = Join-Path $buildDirectory 'zoe_damage_bridge.pdb'
 $importLibrary = Join-Path $buildDirectory 'zoe_damage_bridge.lib'
+$vsInstallerDirectory = Split-Path -Parent $vswhere
 $command = @(
-    'set', '"PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"', '&&',
+    'set',
+    ('"PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;{0}"' -f
+        $vsInstallerDirectory),
+    '&&',
     'set', '"INCLUDE="', '&&',
     'set', '"LIB="', '&&',
     'set', '"VSCMD_VER="', '&&',

@@ -185,18 +185,25 @@ assert_true(
     map_icon_source:find("SetRenderTransformAngle", 1, true) ~= nil,
     "map icon alignment must write the widget render angle only"
 )
+-- 적용 소스는 플레이어 ControlRotation yaw(카메라·조준 방향)여야 한다.
+-- 이것은 원장 계획 B 가 VisualProxy 에도 쓰는 소스이며 폰 ActorRotation
+-- 이 아니다. 프록시/플레이어 ActorRotation 은 진단·폴백으로만 읽는다.
 assert_true(
-    map_icon_source:find("controller_actor", 1, true) ~= nil,
-    "map icon heading must come from the mod-owned visual proxy"
+    map_icon_source:find("GetControlRotation", 1, true) ~= nil,
+    "map icon heading must come from the player control rotation"
 )
+assert_true(
+    map_icon_source:find("player_control_rotation_yaw", 1, true) ~= nil,
+    "the applied heading source must be recorded as control rotation"
+)
+-- 금지: 폰 회전을 쓰거나(SetActorRotation/SetControlRotation) 스톡 위젯
+-- 패키지를 교체하는 것. 회전을 읽는 것은 보정이 아니라 방향 질의다.
 for _, forbidden in ipairs({
     "SetActorRotation",
     "SetControlRotation",
-    "self.player",
-    "self.zoe",
 }) do
     assert_equal(map_icon_source:find(forbidden, 1, true), nil,
-        "map icon alignment must not touch pawn state: " .. forbidden)
+        "map icon alignment must not write pawn rotation: " .. forbidden)
 end
 assert_true(
     service_source:find(

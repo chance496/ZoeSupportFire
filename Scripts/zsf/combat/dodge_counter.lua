@@ -28,6 +28,11 @@ local NATIVE_ROUTE_CALLBACK = "ZSF_NativeDamageRouteV2"
 local NATIVE_DECISION_CALLBACK = "ZSF_NativeDamageDecisionV2"
 local NATIVE_BRIDGE_READY_CALLBACK = "ZSF_NativeBridgeOnReady"
 local NATIVE_POPUP_EVENT_CALLBACK = "ZSF_NativeDamagePopupEvent"
+-- 액션 게이트(옵셔널, ABI v1). 브리지가 250ms 마다 context 를, 조이
+-- 컴포넌트의 PlayAction 마다 decision 을 묻는다. 정책은 헬리콥터 서비스가
+-- 소유하고 이 콜백은 위임만 한다.
+local NATIVE_ACTION_GATE_CONTEXT_CALLBACK = "ZSF_NativeActionGateContextV1"
+local NATIVE_ACTION_GATE_DECISION_CALLBACK = "ZSF_NativeActionGateDecisionV1"
 -- The native DLL lives for the process, while world transitions restart the Lua
 -- services.  Keep its readiness proof outside world-scoped state so a map load
 -- cannot install the global fallback alongside an already-active native bridge.
@@ -461,6 +466,10 @@ function DodgeCounter:install_native_bridge_callback()
         rawget(_G, NATIVE_BRIDGE_READY_CALLBACK)
     self.previous_native_popup_event_callback =
         rawget(_G, NATIVE_POPUP_EVENT_CALLBACK)
+    self.previous_native_action_gate_context_callback =
+        rawget(_G, NATIVE_ACTION_GATE_CONTEXT_CALLBACK)
+    self.previous_native_action_gate_decision_callback =
+        rawget(_G, NATIVE_ACTION_GATE_DECISION_CALLBACK)
     self.native_route_callback = function(defender_address)
         return self:native_damage_route_v2(defender_address)
     end
@@ -561,8 +570,51 @@ function DodgeCounter:install_native_bridge_callback()
         })
         return true
     end
+    -- 액션 게이트 위임 콜백. 정책은 헬리콥터 서비스가 소유한다. 서비스가
+    -- 아직 없거나 오류면 게이트를 닫은 것으로(active=false / 미차단) 답해
+    -- 스톡 동작을 유지한다.
+    self.native_action_gate_context_callback = function()
+        local helicopter = self.root.helicopter_service
+        if type(helicopter) ~= "table"
+            or type(helicopter.action_gate_context) ~= "function"
+        then
+            return false, 0
+        end
+        local ok, active, component = pcall(
+            helicopter.action_gate_context,
+            helicopter
+        )
+        if not ok then
+            return false, 0
+        end
+        return active == true, component or 0
+    end
+    self.native_action_gate_decision_callback = function(class_address)
+        local helicopter = self.root.helicopter_service
+        if type(helicopter) ~= "table"
+            or type(helicopter.action_gate_blocks) ~= "function"
+        then
+            return false
+        end
+        local ok, blocks = pcall(
+            helicopter.action_gate_blocks,
+            helicopter,
+            class_address
+        )
+        return ok and blocks == true
+    end
     rawset(_G, NATIVE_ROUTE_CALLBACK, self.native_route_callback)
     rawset(_G, NATIVE_DECISION_CALLBACK, self.native_bridge_callback)
+    rawset(
+        _G,
+        NATIVE_ACTION_GATE_CONTEXT_CALLBACK,
+        self.native_action_gate_context_callback
+    )
+    rawset(
+        _G,
+        NATIVE_ACTION_GATE_DECISION_CALLBACK,
+        self.native_action_gate_decision_callback
+    )
     rawset(
         _G,
         NATIVE_BRIDGE_READY_CALLBACK,
@@ -644,14 +696,36 @@ function DodgeCounter:remove_native_bridge_callback()
             self.previous_native_popup_event_callback
         )
     end
+    if rawget(_G, NATIVE_ACTION_GATE_CONTEXT_CALLBACK)
+        == self.native_action_gate_context_callback
+    then
+        rawset(
+            _G,
+            NATIVE_ACTION_GATE_CONTEXT_CALLBACK,
+            self.previous_native_action_gate_context_callback
+        )
+    end
+    if rawget(_G, NATIVE_ACTION_GATE_DECISION_CALLBACK)
+        == self.native_action_gate_decision_callback
+    then
+        rawset(
+            _G,
+            NATIVE_ACTION_GATE_DECISION_CALLBACK,
+            self.previous_native_action_gate_decision_callback
+        )
+    end
     self.native_bridge_callback = nil
     self.native_route_callback = nil
     self.native_bridge_ready_callback = nil
     self.native_popup_event_callback = nil
+    self.native_action_gate_context_callback = nil
+    self.native_action_gate_decision_callback = nil
     self.previous_native_bridge_callback = nil
     self.previous_native_route_callback = nil
     self.previous_native_bridge_ready_callback = nil
     self.previous_native_popup_event_callback = nil
+    self.previous_native_action_gate_context_callback = nil
+    self.previous_native_action_gate_decision_callback = nil
     return Result.ok(
         true,
         "native_dodge_bridge_callback_removed",

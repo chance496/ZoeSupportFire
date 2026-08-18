@@ -63,6 +63,17 @@ namespace
     constexpr char kLuaRouteCallback[] = "ZSF_NativeDamageRouteV2";
     constexpr char kLuaDecisionCallback[] = "ZSF_NativeDamageDecisionV2";
     constexpr char kLuaReadyCallback[] = "ZSF_NativeBridgeOnReady";
+    // Optional action gate (ABI v1). Absent callbacks leave the gate inert,
+    // so an older Lua runtime keeps the exact prior bridge behaviour.
+    constexpr char kLuaActionGateContextCallback[] =
+        "ZSF_NativeActionGateContextV1";
+    constexpr char kLuaActionGateDecisionCallback[] =
+        "ZSF_NativeActionGateDecisionV1";
+    // Standard UObjectBase::ClassPrivate offset. PlayActionByType creates the
+    // action from an enum, so the concrete class is read from the returned
+    // object here rather than from an argument.
+    constexpr std::size_t kObjectClassPrivateOffset = 0x10;
+    constexpr std::uint64_t kActionGatePullIntervalMs = 250;
 #if ZSF_NATIVE_DIAGNOSTICS
     constexpr char kLuaPopupEventCallback[] = "ZSF_NativeDamagePopupEvent";
 #endif
@@ -344,6 +355,13 @@ namespace
 #endif
     std::atomic<std::uint64_t> g_lua_unavailable{};
     std::atomic<std::uint64_t> g_lua_failures{};
+    // Action gate state. g_action_gate_active is refreshed from Lua on a slow
+    // cadence; the PlayAction hooks only consult Lua when the exact cached Zoe
+    // action component is the target, so ordinary combat pays no Lua round trip.
+    std::atomic<bool> g_action_gate_active{};
+    std::atomic<std::uintptr_t> g_action_gate_component{};
+    std::atomic<std::uint64_t> g_action_gate_next_pull_ms{};
+    std::atomic<std::uint64_t> g_action_gate_removals{};
     std::atomic<bool> g_bridge_operational{};
     std::atomic<bool> g_popup_hook_operational{};
     std::atomic<bool> g_ready_notified{};
@@ -1081,8 +1099,176 @@ namespace
         return promoted;
     }
 
+    // Pull {active, zoe_action_component} from Lua on a slow cadence. A missing
+    // callback (older Lua) clears the gate. Called only from on_update, never
+    // from inside the hook path.
+    void pull_action_gate_context()
+    {
+        const void* lua = g_lua_instance.load(std::memory_order_acquire);
+        if (lua == nullptr || g_inside_lua_callback
+            || !g_lua.is_global_function(lua, kLuaActionGateContextCallback))
+        {
+            g_action_gate_active.store(false, std::memory_order_release);
+            g_action_gate_component.store(0, std::memory_order_release);
+            return;
+        }
+        const std::int32_t baseline = g_lua.get_stack_size(lua);
+        g_inside_lua_callback = true;
+        bool active = false;
+        std::uintptr_t component{};
+        try
+        {
+            g_lua.prepare_function_call(lua, kLuaActionGateContextCallback);
+            g_lua.call_function(lua, 0, 2);
+            if (g_lua.is_bool(lua, -2))
+            {
+                active = g_lua.get_bool(lua, -2);
+            }
+            if (g_lua.is_integer(lua, -1))
+            {
+                component = static_cast<std::uintptr_t>(
+                    g_lua.get_integer(lua, -1));
+            }
+            restore_lua_stack(lua, baseline);
+        }
+        catch (...)
+        {
+            restore_lua_stack(lua, baseline);
+            g_lua_failures.fetch_add(1, std::memory_order_relaxed);
+            active = false;
+            component = 0;
+        }
+        g_inside_lua_callback = false;
+        g_action_gate_active.store(active, std::memory_order_release);
+        g_action_gate_component.store(component, std::memory_order_release);
+    }
+
+    // Ask Lua whether this exact action class is blocked in the current gate
+    // context. Only reached for the cached Zoe component, so the round trip is
+    // rare. Any failure defaults to "do not block".
+    bool lua_action_gate_blocks(void* action_class)
+    {
+        if (g_inside_lua_callback || action_class == nullptr)
+        {
+            return false;
+        }
+        const void* lua = g_lua_instance.load(std::memory_order_acquire);
+        if (lua == nullptr
+            || !g_lua.is_global_function(lua, kLuaActionGateDecisionCallback))
+        {
+            return false;
+        }
+        const std::int32_t baseline = g_lua.get_stack_size(lua);
+        g_inside_lua_callback = true;
+        bool blocks = false;
+        try
+        {
+            g_lua.prepare_function_call(lua, kLuaActionGateDecisionCallback);
+            g_lua.set_integer(
+                lua,
+                static_cast<std::int64_t>(
+                    reinterpret_cast<std::uintptr_t>(action_class)));
+            g_lua.call_function(lua, 1, 1);
+            if (g_lua.is_bool(lua, -1))
+            {
+                blocks = g_lua.get_bool(lua, -1);
+            }
+            restore_lua_stack(lua, baseline);
+        }
+        catch (...)
+        {
+            restore_lua_stack(lua, baseline);
+            g_lua_failures.fetch_add(1, std::memory_order_relaxed);
+            blocks = false;
+        }
+        g_inside_lua_callback = false;
+        return blocks;
+    }
+
+    // Remove the exact action PlayAction just queued, without touching the
+    // running current action. Reuses the same validated layout as the dodge
+    // promotion: current==null, queue holds exactly this one object. A mismatch
+    // (unexpected layout or path) removes nothing, so the action simply runs -
+    // never a crash.
+    bool try_remove_queued_action(void* component, void* queued_action)
+    {
+        if (g_inside_action_promotion
+            || component == nullptr
+            || queued_action == nullptr
+            || !is_valid_game_object(component)
+            || !is_valid_game_object(queued_action))
+        {
+            return false;
+        }
+        auto* component_bytes = static_cast<unsigned char*>(component);
+        void* current_action{};
+        void** queue_data{};
+        std::int32_t queue_count{};
+        std::memcpy(
+            &current_action,
+            component_bytes + kCurrentActionOffset,
+            sizeof(current_action));
+        std::memcpy(
+            &queue_data,
+            component_bytes + kActionQueueDataOffset,
+            sizeof(queue_data));
+        std::memcpy(
+            &queue_count,
+            component_bytes + kActionQueueCountOffset,
+            sizeof(queue_count));
+        if (current_action != nullptr
+            || queue_data == nullptr
+            || queue_count != 1
+            || queue_data[0] != queued_action)
+        {
+            return false;
+        }
+        // Lower only the logical count. The allocation and its slot pointer are
+        // left intact for the next Add; the action object is reclaimed by GC.
+        const std::int32_t empty = 0;
+        std::memcpy(
+            component_bytes + kActionQueueCountOffset,
+            &empty,
+            sizeof(empty));
+        g_action_gate_removals.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool component_is_gated(void* component)
+    {
+        if (!g_action_gate_active.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        const auto cached =
+            g_action_gate_component.load(std::memory_order_acquire);
+        return cached != 0
+            && reinterpret_cast<std::uintptr_t>(component) == cached;
+    }
+
+    void* action_object_class(void* action)
+    {
+        if (!is_valid_game_object(action))
+        {
+            return nullptr;
+        }
+        void* cls{};
+        std::memcpy(
+            &cls,
+            static_cast<unsigned char*>(action) + kObjectClassPrivateOffset,
+            sizeof(cls));
+        return cls;
+    }
+
     void* __fastcall play_action_hook(void* component, void* action_class)
     {
+        if (component_is_gated(component)
+            && lua_action_gate_blocks(action_class))
+        {
+            void* action = g_play_action_original(component, action_class);
+            try_remove_queued_action(component, action);
+            return action;
+        }
         void* action = g_play_action_original(component, action_class);
         try_promote_queued_dodge(component, action);
         return action;
@@ -1097,6 +1283,12 @@ namespace
             component,
             action_target,
             action_type);
+        if (component_is_gated(component)
+            && lua_action_gate_blocks(action_object_class(action)))
+        {
+            try_remove_queued_action(component, action);
+            return action;
+        }
         try_promote_queued_dodge(component, action);
         return action;
     }
@@ -1724,8 +1916,27 @@ namespace
         virtual ~ZoeNativeDodgeBridgeMod() = default;
         virtual void on_update()
         {
+            if (!g_bridge_operational.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            // Refresh the action gate on a slow cadence once Lua is attached.
+            // This runs after the ready handshake too, so it stays live for
+            // the whole session rather than only during attachment.
             if (g_ready_notified.load(std::memory_order_acquire)
-                || !g_bridge_operational.load(std::memory_order_acquire))
+                && g_lua_instance.load(std::memory_order_acquire) != nullptr)
+            {
+                const auto tick = GetTickCount64();
+                if (tick >= g_action_gate_next_pull_ms.load(
+                        std::memory_order_acquire))
+                {
+                    g_action_gate_next_pull_ms.store(
+                        tick + kActionGatePullIntervalMs,
+                        std::memory_order_release);
+                    pull_action_gate_context();
+                }
+            }
+            if (g_ready_notified.load(std::memory_order_acquire))
             {
                 return;
             }
@@ -1779,6 +1990,10 @@ namespace
             g_lua_instance.store(nullptr, std::memory_order_release);
             reset_lua_attach_window();
             clear_damage_tokens();
+            // A detached Lua runtime can no longer answer gate queries. Close
+            // the gate so the hooks fall straight through to stock behaviour.
+            g_action_gate_active.store(false, std::memory_order_release);
+            g_action_gate_component.store(0, std::memory_order_release);
             log_event("LUA_STATE_DETACHED");
         }
         virtual void on_cpp_mods_loaded() {}

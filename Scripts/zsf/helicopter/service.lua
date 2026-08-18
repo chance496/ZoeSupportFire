@@ -107,6 +107,23 @@ local DAMAGE_REACTION_COMPONENT_CLASS =
 local AI_DAMAGE_REACTION_COMPONENT_CLASS =
     "/Script/Pal.PalAIDamageReactionComponent"
 local MOUNTED_DAMAGE_REACTION_FLAG = "ZSFHelicopterMounted"
+-- 네이티브 액션 게이트(DLL 브리지)가 조이 캐릭터 ActionComponent 로의
+-- PlayAction 을 컨텍스트별로 거부하는 대상. 탑승 중에는 전투 AI 의 사이드
+-- 스텝(피격 시 옆으로 미끄러지는 루트모션 = '지멋대로 이동'·경직)을,
+-- 지상 런처 단계에는 총 든 채 근접(휘두르며 발사)을 원천 차단한다. 큐에
+-- 막 들어간 그 액션만 제거하며 실행 중 액션은 건드리지 않는다.
+local ACTION_GATE_MOUNTED_CLASS_PATHS = {
+    "/Game/Pal/Blueprint/Action/NPC/BP_NPCActionStep_Left."
+        .. "BP_NPCActionStep_Left_C",
+    "/Game/Pal/Blueprint/Action/NPC/BP_NPCActionStep_Right."
+        .. "BP_NPCActionStep_Right_C",
+}
+local ACTION_GATE_LAUNCHER_CLASS_PATHS = {
+    "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttackWithGun."
+        .. "BP_Action_NPC_MeleeAttackWithGun_C",
+    "/Game/Pal/Blueprint/Action/NPC/BP_Action_NPC_MeleeAttack."
+        .. "BP_Action_NPC_MeleeAttack_C",
+}
 local SHOOTER_SPRING_ARM_COMPONENT_CLASS =
     "/Script/Pal.PalShooterSpringArmComponent"
 local GAMEPLAY_STATICS_DEFAULT =
@@ -4688,6 +4705,127 @@ function HelicopterService:is_zoe_available_for_session(sampled_ride_active)
     return self:has_post_dismount_reboard_lease(nil)
 end
 
+-- 네이티브 액션 게이트 정책. DLL 브리지가 250ms 마다 context 를, 조이
+-- 컴포넌트의 PlayAction 마다 blocks 를 묻는다. 정책(어느 클래스를 언제
+-- 막을지)은 Lua 가 소유하고 브리지는 집행만 한다. 콜백이 없으면(구
+-- 브리지) 게이트는 무동작이라 하위 호환이다.
+function HelicopterService:resolve_action_gate_class_address(path)
+    if type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(path)
+    end
+    local found = self.ue:static_find(path)
+    if not found.ok or not self:is_valid(found.value) then
+        return nil
+    end
+    local address = self.ue:address(found.value)
+    if not address.ok then
+        return nil
+    end
+    return address.value
+end
+
+function HelicopterService:ensure_action_gate_classes()
+    if type(self.action_gate_classes) == "table" then
+        return self.action_gate_classes
+    end
+    local mounted = {}
+    local launcher = {}
+    local ready = false
+    for _, path in ipairs(ACTION_GATE_MOUNTED_CLASS_PATHS) do
+        local address = self:resolve_action_gate_class_address(path)
+        if address ~= nil then
+            mounted[address] = true
+            ready = true
+        end
+    end
+    for _, path in ipairs(ACTION_GATE_LAUNCHER_CLASS_PATHS) do
+        local address = self:resolve_action_gate_class_address(path)
+        if address ~= nil then
+            launcher[address] = true
+            ready = true
+        end
+    end
+    self.action_gate_classes = {
+        mounted = mounted,
+        launcher = launcher,
+        ready = ready,
+    }
+    if ready and self.action_gate_classes_logged ~= true then
+        self.action_gate_classes_logged = true
+        self.logger:emit("INFO", "helicopter_action_gate_classes_resolved", {
+            launcher_count = self:count_keys(launcher),
+            mounted_count = self:count_keys(mounted),
+        })
+    end
+    return self.action_gate_classes
+end
+
+function HelicopterService:count_keys(map)
+    local count = 0
+    for _ in pairs(map) do
+        count = count + 1
+    end
+    return count
+end
+
+-- 게이트가 관장하는 두 컨텍스트. 탑승(MOUNTED)이면 조이는 self.zoe,
+-- 런처 단계(지상 살보)면 조이는 weapon_director_actor 다.
+function HelicopterService:action_gate_state()
+    local mounted = self.active == true
+        and self.state == HelicopterService.STATES.MOUNTED
+    local launcher = false
+    local director = self.root.weapon_director_service
+    if type(director) == "table"
+        and type(director.launcher_phase_active) == "function"
+    then
+        local ok, active = pcall(function()
+            return director:launcher_phase_active()
+        end)
+        launcher = ok and active == true
+    end
+    local actor = nil
+    if mounted and self:is_valid(self.zoe) then
+        actor = self.zoe
+    elseif launcher then
+        actor = self.root.weapon_director_actor
+    end
+    return mounted, launcher, actor
+end
+
+-- 브리지 pull. active(bool), 조이 캐릭터 액션 컴포넌트 주소(정수, 없으면 0).
+function HelicopterService:action_gate_context()
+    local mounted, launcher, actor = self:action_gate_state()
+    if (not mounted and not launcher) or not self:is_valid(actor) then
+        return false, 0
+    end
+    local component = self.ue:method_object(actor, "GetActionComponent")
+    if not component.ok or not self:is_valid(component.value) then
+        return false, 0
+    end
+    local address = self.ue:address(component.value)
+    if not address.ok then
+        return false, 0
+    end
+    self:ensure_action_gate_classes()
+    return true, address.value
+end
+
+-- 브리지 decision(class_addr 정수). 현재 컨텍스트의 차단 집합에 있으면 true.
+function HelicopterService:action_gate_blocks(class_address)
+    local classes = self.action_gate_classes
+    if type(classes) ~= "table" or classes.ready ~= true then
+        return false
+    end
+    local mounted, launcher = self:action_gate_state()
+    if mounted and classes.mounted[class_address] == true then
+        return true
+    end
+    if launcher and classes.launcher[class_address] == true then
+        return true
+    end
+    return false
+end
+
 function HelicopterService:zoe_action_component()
     if not self:is_valid(self.zoe) then
         return nil
@@ -7794,20 +7932,63 @@ function HelicopterService:maintain_map_icon_heading(now)
     if not self:is_valid(proxy) then
         return
     end
-    local applied = pcall(function()
+    -- 화면상 기체 방향의 소스. 프록시 Actor yaw(applied_direct)는 실게임에서
+    -- 방향이 틀렸다 (2026-08-18 사용자 확인) — VisualProxy 는 Actor 회전이
+    -- 아니라 내부 메시/속도·ControlRotation 으로 방향을 만들어 Actor yaw 가
+    -- 시각 방향과 다르다. 원장 계획 B: "VisualProxy 가 수평 속도와 플레이어
+    -- ControlRotation 을 읽어 방향 계산". 가장 가까운 단일 소스인 플레이어
+    -- ControlRotation yaw 로 바꾸고, 세 후보를 모두 진단 로그로 남겨 다음
+    -- 실행이 올바른 소스를 확정하게 한다.
+    local heading_yaw = nil
+    local probe = {}
+    pcall(function()
         local rotation = proxy:K2_GetActorRotation()
-        local yaw = tonumber(rotation.Yaw)
-        if yaw == nil then
-            error("proxy yaw unreadable")
+        probe.proxy_actor_yaw = math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+    end)
+    pcall(function()
+        if self:is_valid(self.player_controller) then
+            local called, control = reflected_call(
+                self.player_controller,
+                "GetControlRotation"
+            )
+            control = unwrap(control)
+            if called and control ~= nil then
+                heading_yaw = tonumber(control.Yaw)
+                probe.control_yaw = math.floor((heading_yaw or 0) + 0.5)
+            end
         end
+    end)
+    pcall(function()
+        if self:is_valid(self.player) then
+            local rotation = self.player:K2_GetActorRotation()
+            probe.player_actor_yaw =
+                math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+        end
+    end)
+    if heading_yaw == nil then
+        heading_yaw = tonumber(probe.proxy_actor_yaw)
+    end
+    local applied = heading_yaw ~= nil and pcall(function()
         local arrow = unwrap(widget.Arrow)
-        arrow:SetRenderTransformAngle(yaw)
+        arrow:SetRenderTransformAngle(heading_yaw)
     end)
     local helicopter = self.root.helicopter
     if applied then
         helicopter.map_icon_heading_overrides =
             (helicopter.map_icon_heading_overrides or 0) + 1
-        self:record_map_icon_probe("applied_direct", "visual_proxy_yaw")
+        if helicopter.map_icon_probe_logged_generation
+            ~= self.root.actor_generation
+        then
+            helicopter.map_icon_probe_logged_generation =
+                self.root.actor_generation
+            self.logger:emit("INFO", "helicopter_map_icon_heading_applied", {
+                applied_yaw = math.floor((heading_yaw or 0) + 0.5),
+                control_yaw = probe.control_yaw or "unavailable",
+                player_actor_yaw = probe.player_actor_yaw or "unavailable",
+                proxy_actor_yaw = probe.proxy_actor_yaw or "unavailable",
+                source = "player_control_rotation_yaw",
+            })
+        end
     else
         -- 죽은 위젯일 수 있으니 캐시를 버리고 다음 주기에 다시 찾는다.
         self.map_icon_widget = nil

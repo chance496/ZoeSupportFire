@@ -3181,6 +3181,101 @@ do
         "an originally-true dice switch is left untouched")
 end
 
+-- The native action gate policy: mounted blocks side-steps, the grounded
+-- launcher phase blocks the with-gun melee swing, and each context only
+-- blocks its own classes. The bridge asks for {active, component} and a
+-- per-class decision; the policy owns which class is blocked when.
+do
+    local service, root = new_fixture()
+    local step_addr = 111
+    local melee_addr = 222
+    local mounted_actor = { component = { addr = 999 } }
+    local launcher_actor = { component = { addr = 888 } }
+    local launcher_flag = false
+    root.weapon_director_service = {
+        launcher_phase_active = function()
+            return launcher_flag
+        end,
+    }
+    root.weapon_director_actor = launcher_actor
+    service.ue = {
+        load_asset = function()
+            return Result.ok(true, "loaded", "test")
+        end,
+        static_find = function(_, path)
+            if path:find("Step_Left", 1, true)
+                or path:find("Step_Right", 1, true)
+            then
+                return Result.ok({ addr = step_addr }, "step", "test")
+            end
+            if path:find("MeleeAttack", 1, true) then
+                return Result.ok({ addr = melee_addr }, "melee", "test")
+            end
+            return Result.err("missing", path, "test")
+        end,
+        address = function(_, obj)
+            if type(obj) == "table" and obj.addr ~= nil then
+                return Result.ok(obj.addr, "addr", "test")
+            end
+            return Result.err("missing", "addr", "test")
+        end,
+        method_object = function(_, actor, name)
+            if name == "GetActionComponent"
+                and type(actor) == "table"
+                and actor.component ~= nil
+            then
+                return Result.ok(actor.component, name, "test")
+            end
+            return Result.err("missing", name, "test")
+        end,
+        is_valid = function(_, value)
+            if value ~= nil then
+                return Result.ok(true, "valid", "test")
+            end
+            return Result.err("invalid", "invalid", "test")
+        end,
+    }
+    service.is_valid = function(_, value)
+        return value ~= nil
+    end
+
+    -- Mounted context.
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.zoe = mounted_actor
+    local active, component = service:action_gate_context()
+    assert_equal(active, true, "mounted context is gate-active")
+    assert_equal(component, 999,
+        "mounted context reports Zoe's action component address")
+    assert_true(service.action_gate_classes.ready,
+        "the gate resolved at least one blocked class")
+    assert_equal(service:action_gate_blocks(step_addr), true,
+        "a side-step is blocked while mounted")
+    assert_equal(service:action_gate_blocks(melee_addr), false,
+        "the with-gun melee is not a mounted block")
+    assert_equal(service:action_gate_blocks(999), false,
+        "an unrelated class is never blocked")
+
+    -- Grounded launcher context.
+    service.state = HelicopterService.STATES.ABSENT
+    service.zoe = nil
+    launcher_flag = true
+    active, component = service:action_gate_context()
+    assert_equal(active, true, "the launcher phase is gate-active")
+    assert_equal(component, 888,
+        "the launcher context reports the deployed Zoe component")
+    assert_equal(service:action_gate_blocks(melee_addr), true,
+        "the with-gun melee swing is blocked during the launcher phase")
+    assert_equal(service:action_gate_blocks(step_addr), false,
+        "a side-step is not a launcher-phase block")
+
+    -- Neither context: the gate is closed.
+    launcher_flag = false
+    active, component = service:action_gate_context()
+    assert_equal(active, false, "idle rifle combat leaves the gate closed")
+    assert_equal(component, 0, "a closed gate reports no component")
+end
+
 -- A reaction action that lands in the tick-suspended ActionsComp during a
 -- mounted hit is recognized by its class tail and cancelled; the frozen
 -- combat brain action is left alone. Character-action intruders are
