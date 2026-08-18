@@ -308,9 +308,106 @@ do
         "dismount leaves in-range engagements untouched")
 end
 
+-- 5. 살보 창의 AI 전투 정지. 근접(주먹질)은 컨트롤러 PalAIActionComponent
+--    트리의 자식 액션이라(2026-08-19 run13 카운터 실측) 캐릭터 컴포넌트
+--    게이트로는 잡히지 않는다. 예약 직후 현재 자식을 종료(이동 요청
+--    청소)한 뒤 컴포넌트 틱을 정지하고, 복원·유예·워치독이 정확히 한
+--    번만 되살린다.
+local function new_ai_tree_actor()
+    local record = {
+        terminated_classes = {},
+        tick_writes = {},
+    }
+    local function uobject(name, address)
+        local object = { name = name, address = address }
+        function object:IsValid()
+            return true
+        end
+        function object:GetAddress()
+            return address
+        end
+        function object:GetFullName()
+            return name
+        end
+        return object
+    end
+    local child_class = uobject("Class /Test.MeleeChild_C", 5100)
+    local top = uobject("PalAIActionCombat_Standard /Test.Top", 5001)
+    local child = uobject("BP_Action_NPC_MeleeAttack_C /Test.Child", 5002)
+    function top:GetClass()
+        return uobject("Class /Test.Combat_C", 5090)
+    end
+    function child:GetClass()
+        return child_class
+    end
+    local component = uobject("ActionsComp /Test.Comp", 5200)
+    function component:GetCurrentTopParentAction_BP()
+        return top
+    end
+    function component:GetCurrentAction_BP()
+        return child
+    end
+    function component:TerminateCurrentActionByClass(cls)
+        record.terminated_classes[#record.terminated_classes + 1] = cls
+        return true
+    end
+    function component:SetComponentTickEnabled(enabled)
+        record.tick_writes[#record.tick_writes + 1] = enabled
+        return true
+    end
+    local controller = uobject("Controller /Test.Controller", 5300)
+    function controller:GetAIActionComponent()
+        return component
+    end
+    local actor = uobject("Zoe /Test.Zoe", 5400)
+    function actor:GetController()
+        return controller
+    end
+    record.component = component
+    record.child_class = child_class
+    record.actor = actor
+    return record
+end
+
+do
+    local logger = new_logger()
+    local director, root = new_director(logger, new_hooks())
+    local state = root.weapon_director
+    local tree = new_ai_tree_actor()
+    local context = { zoe_actor = tree.actor }
+
+    director:suspend_native_combat_for_salvo(context)
+    assert_equal(state.native_combat_suspended, true,
+        "the salvo window owns native combat")
+    assert_equal(#tree.terminated_classes, 1,
+        "the running melee child action is terminated before the freeze")
+    assert_equal(tree.terminated_classes[1], tree.child_class,
+        "termination targets the current child's class")
+    assert_equal(#tree.tick_writes, 1, "the component tick is written once")
+    assert_equal(tree.tick_writes[1], false, "the tick is disabled")
+    assert_true(logger:find("native_combat_suspended_for_salvo") ~= nil,
+        "the suspension is logged")
+
+    director:suspend_native_combat_for_salvo(context)
+    assert_equal(#tree.tick_writes, 1,
+        "a second suspend inside the window is a no-op")
+
+    director:resume_native_combat_after_salvo("assault_combat_restart")
+    assert_equal(state.native_combat_suspended, false,
+        "the restore hands combat back to the native AI")
+    assert_equal(#tree.tick_writes, 2, "the resume writes the tick once")
+    assert_equal(tree.tick_writes[2], true, "the tick is re-enabled")
+    assert_true(logger:find("native_combat_resumed_after_salvo") ~= nil,
+        "the resume is logged")
+
+    director:resume_native_combat_after_salvo("phase_closed_watchdog")
+    assert_equal(#tree.tick_writes, 2,
+        "a resume without a live suspension is a no-op")
+end
+
 io.write(
     "P2_HELICOPTER_QUIESCE_MELEE_SCOPE_TEST PASS ",
     "quiesce_arms_assault_restore=true launcher_phase_window=true ",
-    "melee_suppression=native_action_gate_queue_removal ",
+    "melee_suppression=salvo_native_combat_suspension ",
     "ranged_aggro_cut=stock_battle_apis_once_per_generation\n"
 )

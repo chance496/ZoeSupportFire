@@ -7901,15 +7901,21 @@ function HelicopterService:record_map_icon_probe(outcome, detail)
     })
 end
 
--- UpdateMapInfo pre 훅. 탑승 중 로컬 아이콘의 Is Local 을 본문 실행
--- 동안만 끈다: 본문 SelectRotator 가 원격 분기를 타며, native map_info
--- 훅이 이미 기체 방향으로 교정한 MapInfo 회전을 스톡 코드가 직접 Arrow
--- 에 그린다. 0ms 예약이 플래그를 복원한다. 비-PvP 에서 Is Local 의
--- 소비자는 회전 소스 선택뿐이라(2026-08-19 아이콘 바이트코드 전수 확인:
--- 나머지는 생성 시 코스메틱과 PvP 전용 가시성) 복원 전 창은 무해하고,
--- 복원이 유실돼도 원격 분기의 회전은 비탑승에서 폰 회전과 같은 값이라
--- 퇴화가 없다. 위젯 각도·인스턴스 캐시는 일절 만지지 않는다.
-function HelicopterService:on_map_icon_update_begin(widget_parameter)
+-- UpdateMapInfo pre 훅. 탑승 중 로컬 아이콘에 두 가지를 함께 한다.
+-- (1) MapInfo 파라미터의 Transform 회전을 기체 방향으로 직접 편집 —
+-- 본문이 읽는 바로 그 프레임 메모리라, 전파가 실증되지 않은 네이티브
+-- 반환 편집(run13: overridden 발화에도 화살표 불변)과 달리 소비가
+-- 구조적으로 보장된다. (2) Is Local 을 본문 실행 동안만 꺼서
+-- SelectRotator 가 그 (교정된) 파라미터 회전 분기를 타게 한다. 두 쓰기
+-- 모두 직후 재독으로 실제 반영을 검증해 결과별 프로브로 남긴다 —
+-- run13 은 "적용 로그는 찍히는데 화면 불변"이었으므로, 쓰기 유효성
+-- 자체를 로그가 증명해야 한다. 0ms 예약이 플래그를 복원하고, 비-PvP
+-- 에서 Is Local 의 다른 소비자는 없다(바이트코드 전수 확인). 위젯
+-- 각도·인스턴스 캐시는 일절 만지지 않는다.
+function HelicopterService:on_map_icon_update_begin(
+    widget_parameter,
+    map_info_parameter
+)
     if not self.active
         or self.state ~= HelicopterService.STATES.MOUNTED
     then
@@ -7921,14 +7927,56 @@ function HelicopterService:on_map_icon_update_begin(widget_parameter)
         self:record_map_icon_probe("widget_missing")
         return nil
     end
-    local flipped = pcall(function()
-        if unwrap(widget["Is Local"]) ~= true then
-            error("not the local icon")
-        end
-        widget["Is Local"] = false
+    local is_local = nil
+    pcall(function()
+        is_local = unwrap(widget["Is Local"])
     end)
-    if not flipped then
+    if is_local ~= true then
         self:record_map_icon_probe("remote_icon")
+        return nil
+    end
+    local heading_yaw = self:mounted_map_heading(nil)
+    if heading_yaw == nil then
+        self:record_map_icon_probe("heading_unavailable")
+        return nil
+    end
+    local half = math.rad(heading_yaw) * 0.5
+    local sin_half = math.sin(half)
+    local cos_half = math.cos(half)
+    local param_verified = false
+    pcall(function()
+        local info = unwrap(map_info_parameter)
+        if info == nil then
+            return
+        end
+        local transform = unwrap(info.Transform)
+        local rotation = transform ~= nil and unwrap(transform.Rotation)
+            or nil
+        if rotation == nil then
+            return
+        end
+        rotation.X = 0.0
+        rotation.Y = 0.0
+        rotation.Z = sin_half
+        rotation.W = cos_half
+        -- 새 래퍼 체인으로 재독해 캐시가 아닌 실제 메모리를 확인한다.
+        local reread = unwrap(unwrap(info.Transform).Rotation)
+        local observed = reread ~= nil and tonumber(reread.Z) or nil
+        param_verified = observed ~= nil
+            and math.abs(observed - sin_half) < 0.01
+    end)
+    self:record_map_icon_probe(
+        param_verified
+            and "param_rotation_verified"
+            or "param_rotation_ineffective"
+    )
+    local flip_verified = false
+    pcall(function()
+        widget["Is Local"] = false
+        flip_verified = unwrap(widget["Is Local"]) == false
+    end)
+    if not flip_verified then
+        self:record_map_icon_probe("local_flip_write_ineffective")
         return nil
     end
     local helicopter = self.root.helicopter

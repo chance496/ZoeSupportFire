@@ -246,6 +246,10 @@ function WeaponDirector.new(root, ue, logger, preparation, weapon_action, clock)
         -- 관찰된 현재 무기가 미사일 런처인지의 캐시. 헬기 접근 중 무기
         -- 서비스 유예 여부를 런타임이 리플렉션 없이 판단하는 데 쓴다.
         launcher_equipped = false,
+        -- 런처 단계 동안 컨트롤러 PalAIActionComponent 틱을 정지해 네이티브
+        -- 전투(근접 자식 액션 포함)를 통째로 쉬게 하는 소유권 플래그.
+        native_combat_suspended = false,
+        suspended_ai_action_component = nil,
         missile_completed_target_address = nil,
         missile_completed_target_presence_epoch = nil,
         missile_distance_blocked_address = nil,
@@ -1120,6 +1124,9 @@ end
 function WeaponDirector:quiesce_for_helicopter(reason)
     local operation = reason or "helicopter_session_started"
     local director = self.root.weapon_director
+    -- 헬기 세션이 살보 창을 끊으면 AI 전투 정지도 함께 푼다. 탑승 리스가
+    -- 곧 자체 틱 유예를 걸므로 순차 소유권 이전이다.
+    self:resume_native_combat_after_salvo(operation)
     -- 세션 시작 시점의 상태를 취소 전에 붙잡는다. cancel_action 이 상태와
     -- requested_weapon 을 지우고 나면, 아래 인계 무장 판정이 "런처 사이클
     -- 도중이었다"는 사실을 알 수 없다.
@@ -1593,10 +1600,133 @@ function WeaponDirector:reserve_automatic_missile(context)
         target = target.target,
         weapon_mutation_in_pre_hook = false,
     })
+    -- 표적을 붙잡은 직후, 살보 창의 네이티브 전투 소유권을 모드로 넘긴다.
+    self:suspend_native_combat_for_salvo(context)
     return Result.ok(
         director.action_id,
         "automatic_missile_reserved",
         "director_reserve_missile"
+    )
+end
+
+-- 런처 단계의 근접(주먹질) 근본 차단. 근접은 캐릭터 ActionComponent 가
+-- 아니라 **컨트롤러 PalAIActionComponent 트리의 자식 액션**으로 실행된다
+-- (2026-08-19 run12/13: 캐릭터 쪽 PlayAction·큐 승격 RVA 3곳의 게이트
+-- 카운터 전원 0 — 그 경로를 지나지 않음이 수치로 확정). 그래서 살보
+-- 동안 그 트리 자체를 쉬게 한다: 현재 자식 액션을 종료해 이동 요청을
+-- 청소한 뒤(동결 전 취소 규칙 — 2026-08-18 06:45 교훈) 컴포넌트 틱을
+-- 정지한다. 세 프리미티브(TerminateCurrentActionByClass·틱 정지·전투
+-- 재개)는 전부 기존 경로에서 실게임 검증됐다. 복원은 소총 복원 진입부가
+-- 무조건 풀고, observe 워치독이 창 밖 잔존을 회수한다. 살보 발사는
+-- 모드 소유(무기 BP + 트리거)라 AI 정지와 무관하다(탑승 기관총 선례).
+function WeaponDirector:suspend_native_combat_for_salvo(context)
+    local director = self.root.weapon_director
+    if director.native_combat_suspended == true then
+        return
+    end
+    if context == nil or context.zoe_actor == nil then
+        return
+    end
+    local controller = self.ue:method_object(
+        context.zoe_actor,
+        "GetController"
+    )
+    if not controller.ok then
+        return
+    end
+    local component = self.ue:method_object(
+        controller.value,
+        "GetAIActionComponent"
+    )
+    if not component.ok then
+        return
+    end
+    local terminated_child = "none"
+    local top_action = self.ue:method_object(
+        component.value,
+        "GetCurrentTopParentAction_BP"
+    )
+    local current_action = self.ue:method_object(
+        component.value,
+        "GetCurrentAction_BP"
+    )
+    if top_action.ok and current_action.ok then
+        local top_description = self.ue:describe_object(top_action.value)
+        local current_description =
+            self.ue:describe_object(current_action.value)
+        if top_description ~= nil
+            and current_description ~= nil
+            and current_description.address ~= top_description.address
+        then
+            local current_class = self.ue:method_object(
+                current_action.value,
+                "GetClass"
+            )
+            if current_class.ok then
+                local ended = self.ue:method(
+                    component.value,
+                    "TerminateCurrentActionByClass",
+                    nil,
+                    current_class.value
+                )
+                if ended.ok then
+                    terminated_child = current_description.full_name
+                end
+            end
+        end
+    end
+    local frozen = self.ue:method(
+        component.value,
+        "SetComponentTickEnabled",
+        nil,
+        false
+    )
+    if not frozen.ok then
+        self.logger:result(
+            "WARN",
+            "native_combat_suspend_failed",
+            frozen,
+            { gameplay_continues = true }
+        )
+        return
+    end
+    director.native_combat_suspended = true
+    director.suspended_ai_action_component = component.value
+    self.logger:emit("INFO", "native_combat_suspended_for_salvo", {
+        terminated_child = terminated_child,
+    })
+end
+
+-- 정지 해제. 어느 경로로 창이 닫히든(정상 복원·살보 실패·헬기 유예·
+-- 워치독) 한 번만 풀리고, 컴포넌트가 이미 죽었으면(소환 플랩) 조용히
+-- 넘어간다 — 새 액터의 컴포넌트는 처음부터 틱이 살아 있다.
+function WeaponDirector:resume_native_combat_after_salvo(reason)
+    local director = self.root.weapon_director
+    if director.native_combat_suspended ~= true then
+        return
+    end
+    director.native_combat_suspended = false
+    local component = director.suspended_ai_action_component
+    director.suspended_ai_action_component = nil
+    if component == nil or not self.ue:is_valid(component).ok then
+        self.logger:emit("INFO", "native_combat_resume_component_missing", {
+            reason = reason or "unspecified",
+        })
+        return
+    end
+    local resumed = self.ue:method(
+        component,
+        "SetComponentTickEnabled",
+        nil,
+        true
+    )
+    self.logger:emit(
+        resumed.ok and "INFO" or "WARN",
+        "native_combat_resumed_after_salvo",
+        {
+            reason = reason or "unspecified",
+            tick_restored = resumed.ok == true,
+        }
     )
 end
 
@@ -2461,6 +2591,9 @@ function WeaponDirector:restart_native_assault_combat(
     shooter_component,
     options
 )
+    -- 살보 창이 어떤 이유로 끝났든(정상 소진·실패) 소총 복원은 반드시
+    -- 이 경로를 지나므로, AI 전투 정지를 여기서 무조건 푼다.
+    self:resume_native_combat_after_salvo("assault_combat_restart")
     local settings = options or {}
     local event_prefix = settings.event_prefix or "assault_rifle"
     local reload_empty_weapon = settings.reload_empty_weapon ~= false
@@ -3193,6 +3326,14 @@ function WeaponDirector:observe(context)
         end
     else
         self:update_cooldowns(now)
+    end
+
+    -- 워치독: 살보 창이 닫혔는데 AI 전투 정지가 남아 있으면 회수한다.
+    -- 정상 경로(소총 복원·헬기 유예)가 이미 풀었으면 무비용 no-op.
+    if director.native_combat_suspended == true
+        and not self:launcher_phase_active()
+    then
+        self:resume_native_combat_after_salvo("phase_closed_watchdog")
     end
 
     if self.root.weapon_action.owner_count == 1 then
