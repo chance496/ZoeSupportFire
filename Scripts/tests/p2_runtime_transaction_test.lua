@@ -140,7 +140,7 @@ do
     assert_true(root:configure_features({
         voice_enabled = true,
         voice_event_only = true,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     }, "unused").ok, "event-only runtime configures")
 
     local scheduled_keys = {}
@@ -296,7 +296,7 @@ end
 do
     local default_profile = assert((Runtime.acquire({}, logger)))
     assert_true(default_profile:configure_features({
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     }, "unused").ok, "default party watchdog profile configures")
     assert_equal(default_profile.party_watchdog_profile,
         Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
@@ -305,7 +305,7 @@ do
     local invalid = assert((Runtime.acquire({}, logger)))
     local invalid_result = invalid:configure_features({
         party_watchdog_profile = "NOT_A_PROFILE",
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     }, "unused")
     assert_equal(invalid_result.ok, false,
         "unknown party watchdog profiles fail closed")
@@ -317,7 +317,7 @@ do
         assert_true(root:configure_features({
             party_watchdog_profile = profile,
             performance_metrics_enabled = true,
-            weapon_preparation_enabled = false,
+            missile_salvo_enabled = false,
         }, "unused").ok, "party watchdog profile configures")
 
         local scheduled = {}
@@ -403,10 +403,8 @@ do
         helicopter_enabled = true,
         party_watchdog_profile =
             Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
-        weapon_director_enabled = true,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = true,
     }, "unused").ok, "context-dispatch runtime configures")
-    root.features.weapon_director_enabled = true
     root:set_party_lifecycle_hook_ready(true, "test")
 
     local scheduled = {}
@@ -438,13 +436,16 @@ do
         calls.target = calls.target + 1
         return Result.ok(false, "idle", "test")
     end
-    local director = { native_salvo = nil }
-    function director:decorate_callback_token() end
-    function director:validate_callback_token()
+    local salvo_service = {}
+    function salvo_service:decorate_callback_token() end
+    function salvo_service:validate_callback_token()
         return Result.ok(true, "current", "test")
     end
-    function director:observe()
+    function salvo_service:observe()
         return Result.ok(false, "idle", "test")
+    end
+    function salvo_service:has_active_salvo()
+        return false
     end
     root.zoe.actor_address = "0x1"
     root.zoe.deployment_active = true
@@ -457,7 +458,7 @@ do
         native_target_observer = target,
         observer = observer,
         party_recovery_limit = 10,
-        weapon_director = director,
+        missile_salvo = salvo_service,
     })
 
     assert_true(root:observe_tick({}).ok, "first recovery sample succeeds")
@@ -472,97 +473,61 @@ do
         "only one party context fan-out is published")
 end
 
--- Helicopter approach may advance only an already-owned missile/rifle
--- handoff. An idle director stays suspended so arrival cannot reserve a new
--- missile, while the 100 ms transition owner can finish an in-flight action.
+-- E1' 이후 헬기 세션은 무기 인계를 기다리지 않는다. 세션 내내 살보
+-- 관찰은 통째로 유예되고, 100 ms 전이 관찰자는 살보 기록이 살아 있을
+-- 때만 유지된다.
 do
     local root = assert((Runtime.acquire({}, logger)))
     local helicopter = { state = "APPROACHING" }
     local observations = 0
-    local director_service = { native_salvo = nil }
-    function director_service:decorate_callback_token() end
-    function director_service:validate_callback_token()
+    local salvo_active = false
+    local salvo_service = {}
+    function salvo_service:decorate_callback_token() end
+    function salvo_service:validate_callback_token()
         return Result.ok(true, "current", "test")
     end
-    function director_service:observe()
+    function salvo_service:observe()
         observations = observations + 1
         return Result.ok(true, "observed", "test")
     end
-    root.features.weapon_director_enabled = true
-    root.weapon_director = {
-        action_id = nil,
-        requested_weapon = nil,
-        state = "EVALUATING",
-    }
+    function salvo_service:has_active_salvo()
+        return salvo_active
+    end
+    root.features.missile_salvo_enabled = true
     root:bind({
         helicopter = helicopter,
-        weapon_director = director_service,
+        missile_salvo = salvo_service,
     })
 
     assert_equal(root:is_helicopter_weapon_handoff_active(), false,
-        "idle approach owns no weapon handoff")
+        "no weapon handoff exists after E1-prime")
     local idle = root:observe_weapon_service({}, "test_idle_approach")
     assert_equal(idle.code, "weapon_service_suspended_for_helicopter",
-        "idle approach cannot start a new automatic missile")
+        "approach suspends salvo observation entirely")
     assert_equal(observations, 0,
-        "idle approach never reaches the weapon director")
-
-    root.weapon_director.action_id = 41
-    root.weapon_director.requested_weapon = "MISSILE_LAUNCHER"
-    root.weapon_director.state = "WAITING_FOR_MISSILE_LAUNCHER_READY"
-    assert_true(root:is_helicopter_weapon_handoff_active(),
-        "an existing missile request survives approach")
-    assert_true(root:observe_weapon_service({}, "test_missile_handoff").ok,
-        "the existing missile transition can advance")
-    assert_equal(observations, 1,
-        "only the owned missile transition is observed")
-    assert_true(root:is_transition_active(),
-        "the fast transition owner remains active during the handoff")
-
-    root.weapon_director.action_id = nil
-    root.weapon_director.requested_weapon = nil
-    root.weapon_director.state = "MISSILE_LAUNCHER_READY"
-    director_service.native_salvo = {
-        completed = false,
-        failed = false,
-    }
-    assert_true(root:is_helicopter_weapon_handoff_active(),
-        "the authored four-shot salvo remains an approach handoff")
+        "approach never reaches the missile salvo service")
     assert_equal(root:is_transition_active(), false,
-        "an active salvo waits for its exact terminal event wake")
-    director_service.native_salvo.completed = true
+        "an idle salvo keeps no 100 ms observer")
+
+    salvo_active = true
     assert_true(root:is_transition_active(),
-        "the terminal salvo immediately owns assault restoration")
-
-    -- 헬기 세션 시작이 살보를 정리하면 활성 액션도 살보 기록도 남지 않고
-    -- 런처만 장착된 상태가 된다. 이 구간에도 100 ms 관찰자가 살아 있어야
-    -- 소총 복원이 시작된다. 없으면 탑승이 런처를 무한정 기다린다.
-    director_service.native_salvo = nil
-    root.weapon_director.state = "EVALUATING"
-    root.weapon_director.launcher_equipped = true
-    assert_true(root:is_helicopter_weapon_handoff_active(),
-        "a quiesced launcher still owns the approach handoff")
-    assert_true(root:is_transition_active(),
-        "the quiesced launcher keeps the 100 ms assault restore observer")
-
-    root.weapon_director.launcher_equipped = false
-    assert_equal(root:is_transition_active(), false,
-        "the restored rifle releases the 100 ms observer")
-
-    root.weapon_director.action_id = 42
-    root.weapon_director.requested_weapon = "ASSAULT_RIFLE"
-    root.weapon_director.state = "ACTION_ACTIVE"
-    assert_true(root:is_helicopter_weapon_handoff_active(),
-        "the exact assault restore continues during approach")
+        "an active salvo record keeps the 100 ms observer")
+    salvo_active = false
 
     helicopter.state = "MOUNTED"
     assert_equal(root:is_helicopter_weapon_handoff_active(), false,
-        "weapon handoff closes before native Ride gameplay")
+        "mounted gameplay owns no weapon handoff either")
     local mounted = root:observe_weapon_service({}, "test_mounted")
     assert_equal(mounted.code, "weapon_service_suspended_for_helicopter",
         "ordinary mounted weapon observation stays suspended")
+    assert_equal(observations, 0,
+        "mounted state performs no salvo observation")
+
+    helicopter.state = "ABSENT"
+    assert_true(root:observe_weapon_service({}, "test_ground").ok,
+        "ground observation reaches the salvo service")
     assert_equal(observations, 1,
-        "mounted state performs no director observation")
+        "one ground observation is dispatched")
 end
 
 -- Production voice work has three independent owners.  The 1 s ambient owner
@@ -572,7 +537,7 @@ do
     local root = assert((Runtime.acquire({}, logger)))
     assert_true(root:configure_features({
         voice_enabled = true,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     }, "unused").ok, "split voice runtime configures")
 
     local scheduled = {}

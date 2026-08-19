@@ -101,12 +101,11 @@ assert_equal(
 )
 
 assert_true(root:teardown("redeploy_target_wake_test").ok, "teardown")
-assert_equal(mock:count(mock.hooks), 1,
-    "only the inert process-lifetime shot bridge remains")
-assert_true(mock.hooks[Mock.SHOT_PATH] ~= nil, "inert shot bridge")
+assert_equal(mock:count(mock.hooks), 0,
+    "no hook survives teardown; the shot boundary is helicopter-only now")
 assert_equal(mock:count(mock.delayed), 0, "all timers removed")
 
 io.write(
     "P2_REDEPLOY_TARGET_WAKE_TEST PASS dormant_target_wake=true ",
-    "second_zoe_generation=true final_hooks=1_inert_shot_bridge final_timers=0\n"
+    "second_zoe_generation=true final_hooks=0 final_timers=0\n"
 )

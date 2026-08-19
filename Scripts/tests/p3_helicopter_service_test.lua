@@ -3211,14 +3211,6 @@ do
     local step_addr = 111
     local melee_addr = 222
     local mounted_actor = { component = { addr = 999 } }
-    local launcher_actor = { component = { addr = 888 } }
-    local launcher_flag = false
-    root.weapon_director_service = {
-        launcher_phase_active = function()
-            return launcher_flag
-        end,
-    }
-    root.weapon_director_actor = launcher_actor
     service.ue = {
         load_asset = function()
             return Result.ok(true, "loaded", "test")
@@ -3279,19 +3271,16 @@ do
     assert_true(service.action_gate_classes.ready,
         "the gate resolved at least one blocked class")
 
-    -- Grounded launcher context.
+    -- E1' 이후 지상 런처 컨텍스트는 존재하지 않는다. 지상에서는 어떤
+    -- 상태에서도 게이트가 닫혀 있어야 한다.
     service.state = HelicopterService.STATES.ABSENT
     service.zoe = nil
-    launcher_flag = true
     active, component, mounted, launcher = service:action_gate_context()
-    assert_equal(active, true, "the launcher phase is gate-active")
-    assert_equal(component, 888,
-        "the launcher context reports the deployed Zoe component")
-    assert_equal(mounted, false, "the mounted flag stays off on the ground")
-    assert_equal(launcher, true, "the launcher flag is carried")
+    assert_equal(active, false,
+        "ground combat never activates the action gate after E1-prime")
+    assert_equal(launcher, false, "the launcher flag is permanently off")
 
     -- Neither context: the gate is closed.
-    launcher_flag = false
     active, component = service:action_gate_context()
     assert_equal(active, false, "idle rifle combat leaves the gate closed")
     assert_equal(component, 0, "a closed gate reports no component")

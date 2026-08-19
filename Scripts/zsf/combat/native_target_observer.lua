@@ -112,7 +112,7 @@ function NativeTargetObserver.new(
     logger,
     hooks,
     combat_observer,
-    weapon_director
+    missile_salvo
 )
     return setmetatable({
         root = root,
@@ -120,7 +120,7 @@ function NativeTargetObserver.new(
         logger = logger,
         hooks = hooks,
         combat_observer = combat_observer,
-        weapon_director = weapon_director,
+        missile_salvo = missile_salvo,
         active = false,
         registered = {},
         context = nil,
@@ -453,10 +453,10 @@ function NativeTargetObserver:on_native_target(
     -- transition win before ordinary assault-rifle fire without replacing
     -- vanilla target selection, aiming, or the native attack command body.
     if boundary.direct_reservation == true
-        and self.weapon_director ~= nil
+        and self.missile_salvo ~= nil
     then
         local reserved =
-            self.weapon_director:reserve_automatic_missile(context)
+            self.missile_salvo:reserve_automatic_missile(context)
         if not reserved.ok then
             self.logger:result(
                 "ERROR",
@@ -469,7 +469,7 @@ function NativeTargetObserver:on_native_target(
                 phase = boundary.phase,
                 route = boundary.route,
                 target_address = accepted.value.target_address,
-                weapon_director_state = self.root.weapon_director.state,
+                missile_salvo_state = self.root.missile_salvo.state,
             })
         else
             self.logger:emit("DEBUG", "native_target_missile_reservation_skipped", {
@@ -502,31 +502,27 @@ function NativeTargetObserver:start()
 end
 
 function NativeTargetObserver:probe_current_action_target(context)
-    local director = self.root.weapon_director
-    local weapon_action = self.root.weapon_action
+    local salvo = self.root.missile_salvo
     local dodge = self.root.dodge_counter
     if not has_deployed_zoe(self.root, context)
-        or type(director) ~= "table"
-        or director.action_id ~= nil
-        or director.owner_count ~= 0
-        or (type(weapon_action) == "table"
-            and weapon_action.owner_count ~= 0)
+        or type(salvo) ~= "table"
+        or salvo.action_id ~= nil
         or (type(dodge) == "table" and dodge.owner_count ~= 0)
     then
         return Result.ok(false, "current_action_probe_not_ready",
             "native_target_current_action_probe")
     end
 
-    local clock = self.weapon_director:current_time()
+    local clock = self.missile_salvo:current_time()
     if not clock.ok then
         return clock
     end
-    self.weapon_director:update_cooldowns(clock.value)
-    if director.missile_cooldown_remaining_seconds > 0 then
+    self.missile_salvo:update_cooldowns(clock.value)
+    if salvo.missile_cooldown_remaining_seconds > 0 then
         return Result.ok(false, "missile_cooldown_active",
             "native_target_current_action_probe")
     end
-    if director.missile_retry_backoff_remaining_seconds > 0 then
+    if salvo.missile_retry_backoff_remaining_seconds > 0 then
         return Result.ok(false, "missile_retry_backoff_active",
             "native_target_current_action_probe")
     end
@@ -592,12 +588,12 @@ function NativeTargetObserver:probe_current_action_target(context)
             "native_target_current_action_probe"
         )
     end
-    local reserved = self.weapon_director:reserve_automatic_missile(context)
+    local reserved = self.missile_salvo:reserve_automatic_missile(context)
     if reserved.ok and reserved.value ~= false then
         self.logger:emit("INFO", "current_action_target_missile_reservation", {
             route = "current_action.TargetActor",
             target_address = accepted.value.target_address,
-            weapon_director_state = director.state,
+            missile_salvo_state = salvo.state,
         })
     end
     return reserved

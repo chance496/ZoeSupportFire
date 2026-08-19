@@ -511,10 +511,8 @@ assert_equal(count_event(logs, "dodge_grenade_scheduled_after_hit_rejection"), 1
     "one grenade schedule event")
 
 assert_true(root:teardown("dodge_counter_test").ok, "dodge teardown")
-assert_equal(mock:count(mock.hooks), 1,
-    "only the inert process-lifetime shot bridge remains")
-assert_true(mock.hooks[Mock.SHOT_PATH] ~= nil,
-    "the inert shot bridge remains installed")
+assert_equal(mock:count(mock.hooks), 0,
+    "no hook survives teardown; the shot boundary is helicopter-only now")
 assert_equal(mock:count(mock.delayed), 0, "all delayed actions removed")
 
 local source_now = 40.0
@@ -944,21 +942,39 @@ assert_equal(native_sample_index, 1,
     "the same native damage path is never sampled again by a fallback")
 
 native_now = 60.1
-local native_director = native_root.weapon_director_service
-native_root.weapon_director.native_missile_salvo_serial =
-    native_root.weapon_director.native_missile_salvo_serial + 1
-native_director.native_salvo = {
-    actor_generation = native_root.actor_generation,
-    awaiting_shot = true,
-    completed = false,
-    failed = false,
-    runtime_generation = native_root.runtime_generation,
-    serial = native_root.weapon_director.native_missile_salvo_serial,
+-- E1' 이후 회피와 미사일 살보는 소유권을 다투지 않는다. 살보가 활성인
+-- 상태에서도 선택된 회피는 즉시 구른다 (살보 쪽이 구르기 동안 발사를
+-- 미루는 검증은 p2_actual_missile_salvo_test 가 담당한다).
+local native_salvo_service = native_root.missile_salvo_service
+native_root.missile_salvo.salvo_serial =
+    native_root.missile_salvo.salvo_serial + 1
+native_root.missile_salvo.action_id = 9901
+native_salvo_service.record = {
+    action_id = 9901,
+    serial = native_root.missile_salvo.salvo_serial,
     shots_fired = 3,
-    trigger_held = true,
+    token = {
+        action_id = 9901,
+        actor_generation = native_root.actor_generation,
+        runtime_generation = native_root.runtime_generation,
+    },
+    zoe_actor = native_mock.objects.actor,
 }
-assert_equal(native_director:has_active_native_missile_salvo(), true,
+assert_equal(native_salvo_service:has_active_salvo(), true,
     "the concrete fourth-shot window is an active missile salvo")
+local post_dodge_transition_wakes = 0
+local original_is_transition_active = native_root.is_transition_active
+local original_schedule_service_observation =
+    native_root.schedule_service_observation
+native_root.is_transition_active = function()
+    return true
+end
+native_root.schedule_service_observation = function(_, delay_ms)
+    assert_equal(delay_ms, 0,
+        "dodge terminal requests an immediate cached transition wake")
+    post_dodge_transition_wakes = post_dodge_transition_wakes + 1
+    return Result.ok(true, "transition_wake_scheduled", "test")
+end
 assert_equal(native_callback(
     native_mock.objects.actor,
     native_mock.objects.target,
@@ -978,43 +994,12 @@ assert_equal(native_popup_event_callback(3, 2), true,
     "expired popup tokens are recorded")
 assert_equal(native_sample_index, 2,
     "selected native direct hit samples exactly once")
-assert_equal(native_mock.roll_active, false,
-    "an active missile burst defers the visible roll")
-assert_equal(native_root:status().dodge_counter_grenades_scheduled, 0,
-    "an active missile burst defers its one grenade")
-assert_equal(native_root:status().dodge_counter_deferred_dodge_pending, true,
-    "selected missile-burst dodge is pending")
-assert_equal(native_root.dodge_counter_service.reload_end_hook_active, true,
-    "deferred missile dodge activates the reload-end observer")
-assert_equal(native_root:status().dodge_counter_reload_end_hook_activations, 1,
-    "reload-end observer activates exactly once for the pending dodge")
-native_director.native_salvo.completed = true
-local post_dodge_transition_wakes = 0
-local original_is_transition_active = native_root.is_transition_active
-local original_schedule_service_observation =
-    native_root.schedule_service_observation
-native_root.is_transition_active = function()
-    return true
-end
-native_root.schedule_service_observation = function(_, delay_ms)
-    assert_equal(delay_ms, 0,
-        "dodge terminal requests an immediate cached transition wake")
-    post_dodge_transition_wakes = post_dodge_transition_wakes + 1
-    return Result.ok(true, "transition_wake_scheduled", "test")
-end
-assert_true(native_root.dodge_counter_service:flush_deferred_dodge(
-    "FOUR_ACTUAL_SHOTS_CONFIRMED"
-).ok, "missile completion flushes the deferred dodge")
 assert_equal(native_mock.roll_active, true,
-    "deferred native rejection rolls after missile completion")
+    "the selected dodge rolls immediately even during a missile salvo")
 assert_equal(native_root:status().dodge_counter_grenades_scheduled, 1,
-    "deferred native rejection schedules exactly one grenade")
-assert_equal(native_root:status().dodge_counter_deferred_dodge_pending, false,
-    "deferred dodge is cleared after its one flush")
-assert_equal(native_root.dodge_counter_service.reload_end_hook_active, false,
-    "deferred dodge completion removes the reload-end observer")
-assert_equal(native_root:status().dodge_counter_reload_end_hook_deactivations, 1,
-    "reload-end observer deactivates exactly once after the flush")
+    "the immediate roll schedules exactly one grenade")
+native_salvo_service.record = nil
+native_root.missile_salvo.action_id = nil
 assert_equal(native_callback(
     native_mock.objects.actor,
     native_mock.objects.target,

@@ -108,14 +108,10 @@ local function new_root(generation, logger)
             voice_enabled = false,
             voice_event_only = false,
             weapon_control_enabled = false,
-            weapon_equip_enabled = false,
             weapon_fire_enabled = false,
-            weapon_generation_enabled = false,
-            weapon_director_enabled = false,
-            weapon_action_enabled = false,
+            missile_salvo_enabled = false,
+            shot_observer_enabled = false,
             dodge_counter_enabled = false,
-            weapon_preparation_enabled = false,
-            weapon_preparation_policy = "DISABLED",
         },
         zoe = {
             state = "WAITING_FOR_WORLD",
@@ -212,7 +208,7 @@ local function new_root(generation, logger)
         return Result.ok(true, "token_current", "validate_token")
     end
 
-    function root:configure_features(settings, preparation_policy)
+    function root:configure_features(settings)
         local options = settings or {}
         local watchdog_profile = options.party_watchdog_profile
             or Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
@@ -231,71 +227,46 @@ local function new_root(generation, logger)
         local voice_enabled = options.voice_enabled == true
         local voice_event_only = voice_enabled
             and options.voice_event_only == true
-        local preparation_enabled = options.weapon_preparation_enabled
-        if preparation_enabled == nil then
-            preparation_enabled = true
+        local missile_enabled = options.missile_salvo_enabled
+        if missile_enabled == nil then
+            missile_enabled = true
         end
-        local director_enabled = options.weapon_director_enabled
-        if director_enabled == nil then
-            director_enabled = options.weapon_preparation_enabled == nil
-                and preparation_enabled
-        end
-        director_enabled = director_enabled == true
-            and preparation_enabled == true
+        missile_enabled = missile_enabled == true
         local dodge_enabled = options.dodge_counter_enabled
         if dodge_enabled == nil then
-            dodge_enabled = director_enabled
+            dodge_enabled = missile_enabled
         end
 
         self.features.gameplay_enabled = helicopter_enabled
-            or preparation_enabled or dodge_enabled == true
-        self.features.gameplay_scope = director_enabled
+            or missile_enabled or dodge_enabled == true
+        self.features.gameplay_scope = missile_enabled
             and "P2_AUTOMATIC_ASSAULT_MISSILE"
-            or (preparation_enabled
-                and "WEAPON_PREPARATION_ONLY" or "OBSERVATION_ONLY")
-        self.features.runtime_mode = director_enabled
+            or "OBSERVATION_ONLY"
+        self.features.runtime_mode = missile_enabled
             and "P2_AUTOMATIC_ASSAULT_MISSILE"
-            or (preparation_enabled
-                and "P1B_WEAPON_PREPARATION_ONLY"
-                or "P1A_TARGET_OBSERVATION_ONLY")
-        self.features.combat_control_enabled = director_enabled
+            or "P1A_TARGET_OBSERVATION_ONLY"
+        self.features.combat_control_enabled = missile_enabled
         self.features.combat_observation_enabled = true
-        self.features.firing_enabled = director_enabled or helicopter_enabled
+        self.features.firing_enabled = missile_enabled or helicopter_enabled
         self.features.helicopter_enabled = helicopter_enabled
         self.features.mounting_enabled = helicopter_enabled
         self.features.movement_control_enabled = helicopter_enabled
         self.features.voice_enabled = voice_enabled
         self.features.voice_event_only = voice_event_only
-        self.features.weapon_control_enabled = director_enabled
-        self.features.weapon_director_enabled = director_enabled
-        -- The helicopter uses the same confirmed OnShootBullet boundary as
-        -- the combat director for its independent 10% rocket roll.
-        self.features.weapon_action_enabled = director_enabled
-            or helicopter_enabled
+        self.features.weapon_control_enabled = false
+        self.features.missile_salvo_enabled = missile_enabled
+        -- 헬기 보너스 로켓 판정만 OnShootBullet 경계를 소비한다. 미사일
+        -- 살보는 직접 생성이라 탄환 관측이 필요 없다.
+        self.features.shot_observer_enabled = helicopter_enabled
         self.features.dodge_counter_enabled = dodge_enabled == true
-        self.features.weapon_equip_enabled = preparation_enabled
-        self.features.weapon_generation_enabled = preparation_enabled
-        self.features.weapon_fire_enabled = director_enabled
-        self.features.weapon_preparation_enabled = preparation_enabled
-        if preparation_enabled == true
-            and type(preparation_policy) ~= "string"
-        then
-            return Result.err(
-                "weapon_preparation_policy_missing",
-                "enabled preparation requires an explicit policy",
-                "runtime_features"
-            )
-        end
-        self.features.weapon_preparation_policy = preparation_enabled
-            and preparation_policy or "DISABLED"
+        self.features.weapon_fire_enabled = missile_enabled
         self.party_watchdog_profile = watchdog_profile
         self.performance_metrics_enabled =
             options.performance_metrics_enabled == true
         return Result.ok({
-            director_enabled = director_enabled,
+            missile_enabled = missile_enabled,
             dodge_enabled = dodge_enabled == true,
             helicopter_enabled = helicopter_enabled,
-            preparation_enabled = preparation_enabled,
             party_watchdog_profile = watchdog_profile,
             voice_enabled = voice_enabled,
             voice_event_only = voice_event_only,
@@ -312,9 +283,8 @@ local function new_root(generation, logger)
         self.observer = bound.observer
         self.combat_observer = bound.combat_observer
         self.native_target_observer = bound.native_target_observer
-        self.weapon_preparation = bound.weapon_preparation
-        self.weapon_director_service = bound.weapon_director
-        self.weapon_action_service = bound.weapon_action
+        self.missile_salvo_service = bound.missile_salvo
+        self.shot_observer_service = bound.shot_observer
         self.dodge_counter_service = bound.dodge_counter
         self.voice_director_service = bound.voice_director
         self.combat_action_interval_ms =
@@ -432,7 +402,7 @@ local function new_root(generation, logger)
         then
             results[#results + 1] = self.helicopter_service:observe(context)
         end
-        if self.features.weapon_director_enabled == true
+        if self.features.missile_salvo_enabled == true
             and self.native_target_observer ~= nil
         then
             results[#results + 1] = self.native_target_observer:observe(context)
@@ -512,14 +482,8 @@ local function new_root(generation, logger)
             },
             {
                 name = "native_target_observer",
-                enabled = self.features.weapon_director_enabled == true,
+                enabled = self.features.missile_salvo_enabled == true,
                 service = self.native_target_observer,
-                stop = "clear",
-            },
-            {
-                name = "weapon_preparation",
-                enabled = self.features.weapon_preparation_enabled == true,
-                service = self.weapon_preparation,
                 stop = "clear",
             },
             {
@@ -529,15 +493,15 @@ local function new_root(generation, logger)
                 stop = "clear",
             },
             {
-                name = "weapon_action",
-                enabled = self.features.weapon_action_enabled == true,
-                service = self.weapon_action_service,
+                name = "shot_observer",
+                enabled = self.features.shot_observer_enabled == true,
+                service = self.shot_observer_service,
                 stop = "clear",
             },
             {
-                name = "weapon_director",
-                enabled = self.features.weapon_director_enabled == true,
-                service = self.weapon_director_service,
+                name = "missile_salvo",
+                enabled = self.features.missile_salvo_enabled == true,
+                service = self.missile_salvo_service,
                 stop = "clear",
             },
             {
@@ -632,77 +596,21 @@ local function new_root(generation, logger)
         return type(state) == "string" and state ~= "ABSENT"
     end
 
-    -- A summon may begin while Zoe is already finishing the authored
-    -- four-rocket action. During APPROACHING/BOARDING only, keep that existing
-    -- weapon transaction alive until it hands the exact assault rifle back.
-    -- This is deliberately narrower than resuming the ordinary weapon
-    -- director: an idle/evaluating Zoe cannot reserve a new missile while the
-    -- helicopter is inbound.
-    -- BOARDING 포함이 필수다. 접근이 짧으면 소총 복원이 끝나기 전에 탑승
-    -- 게이트(런처 대기)로 넘어가는데, BOARDING 에서 이 인계가 닫히면 게이트가
-    -- 무기 서비스를 깨워도 유예 응답만 받아 런처를 영원히 기다린다
-    -- (2026-08-17 21:00 로그: BOARDING 대기 + 복원 무진행 교착).
+    -- E1' 이후 무기 인계는 존재하지 않는다. 소총과 CurrentWeapon 은 AI 가
+    -- 영구 소유하고, 미사일은 비장착 직접 생성이라 헬기 소환이 기다릴 무기
+    -- 트랜잭션 자체가 없다. 탑승 게이트·접근 유예의 소비자를 위해 계약만
+    -- 남기고 항상 false 를 돌려준다.
     function root:is_helicopter_weapon_handoff_active()
-        local state = type(self.helicopter_service) == "table"
-            and self.helicopter_service.state or nil
-        if type(state) ~= "string" and type(self.helicopter) == "table" then
-            state = self.helicopter.state
-        end
-        if state ~= "APPROACHING" and state ~= "BOARDING" then
-            return false
-        end
-
-        local director = self.weapon_director
-        if type(director) ~= "table" then
-            return false
-        end
-        local requested = director.requested_weapon
-        local exact_request_active = director.action_id ~= nil
-            and (requested == "MISSILE_LAUNCHER"
-                or requested == "ASSAULT_RIFLE")
-        -- launcher_equipped: 소환 플랩이 복원 타이밍을 끊어 상태 기계는
-        -- 이미 EVALUATING/DORMANT 인데 런처만 장착된 채 남은 경우까지
-        -- "돌격소총을 돌려줄 때까지"라는 이 함수의 계약에 포함시킨다.
-        -- 이게 빠지면 무기 서비스가 유예된 채 탑승이 소총을 기다리는
-        -- 교착으로 접근 타임아웃이 난다.
-        return exact_request_active
-            or director.state == "MISSILE_LAUNCHER_READY"
-            or director.launcher_equipped == true
+        return false
     end
 
+    -- 100 ms 관찰 루프의 유지 조건. 살보 기록이 살아 있는 동안만 세대
+    -- 검증 회수(observe)를 굴린다. 발사 자체는 one-shot 콜백이 굴린다.
     function root:is_transition_active()
-        local helicopter_handoff = false
-        if self:is_helicopter_session_active() then
-            helicopter_handoff = self:is_helicopter_weapon_handoff_active()
-            if not helicopter_handoff then
-                return false
-            end
-        end
-        local director = self.weapon_director
-        local weapon_action = self.weapon_action
-        local weapon = self.weapon
-        local native_salvo = self.weapon_director_service
-            and self.weapon_director_service.native_salvo or nil
-        local missile_terminal = type(native_salvo) ~= "table"
-            or native_salvo.completed == true
-            or native_salvo.failed == true
-        return (type(director) == "table"
-                and (director.action_id ~= nil
-                    or (director.state == "MISSILE_LAUNCHER_READY"
-                        and missile_terminal)
-                    -- 헬기 인계 중 살보를 정리하고 런처만 남은 구간. 활성
-                    -- 액션도 살보 기록도 없어 위의 조건이 모두 거짓이라,
-                    -- 이게 없으면 소총 복원을 굴릴 100 ms 관찰자가 사라지고
-                    -- 헬기가 머리 위에 도착한 뒤의 탑승 게이트만 남는다.
-                    or (helicopter_handoff
-                        and missile_terminal
-                        and director.launcher_equipped == true)))
-            or (type(weapon_action) == "table"
-                and weapon_action.owner_count == 1)
-            or (type(weapon) == "table"
-                and weapon.weapon_action_id ~= nil
-                and weapon.state ~= "READY"
-                and weapon.state ~= "FAILED")
+        local service = self.missile_salvo_service
+        return type(service) == "table"
+            and type(service.has_active_salvo) == "function"
+            and service:has_active_salvo() == true
     end
 
     function root:is_zoe_deployed(context)
@@ -728,11 +636,11 @@ local function new_root(generation, logger)
 
     -- Service callbacks get their owner token at execution time. This keeps a
     -- coalesced wake valid when a same-frame native target event changes the
-    -- director action after the delayed callback was registered.
+    -- salvo action after the delayed callback was registered.
     function root:observe_weapon_service(context, stage)
-        if self:is_helicopter_session_active()
-            and not self:is_helicopter_weapon_handoff_active()
-        then
+        -- 헬기 세션 중에는 살보 관찰을 통째로 유예한다. E1' 이후 세션이
+        -- 완료를 기다릴 무기 트랜잭션이 없으므로 예외 경로도 없다.
+        if self:is_helicopter_session_active() then
             return Result.ok(
                 false,
                 "weapon_service_suspended_for_helicopter",
@@ -750,38 +658,27 @@ local function new_root(generation, logger)
                 stage or "weapon_service"
             )
         end
-        local callback_token = self:make_actor_token(self:next_action_id())
         local weapon_result = Result.ok(
             false,
-            "weapon_preparation_disabled",
+            "missile_salvo_disabled",
             stage or "weapon_service"
         )
-        if self.features.weapon_director_enabled == true then
-            self.weapon_director_service:decorate_callback_token(
+        if self.features.missile_salvo_enabled == true
+            and self.missile_salvo_service ~= nil
+        then
+            local callback_token = self:make_actor_token(self:next_action_id())
+            self.missile_salvo_service:decorate_callback_token(callback_token)
+            local current = self.missile_salvo_service:validate_callback_token(
                 callback_token
             )
-            local current =
-                self.weapon_director_service:validate_callback_token(
-                    callback_token
-                )
             if current.ok then
-                weapon_result = self.weapon_director_service:observe(context)
+                weapon_result = self.missile_salvo_service:observe(context)
             else
                 weapon_result = Result.ok(
                     false,
-                    "stale_director_callback_noop",
+                    "stale_missile_salvo_callback_noop",
                     stage or "weapon_service"
                 )
-            end
-        elseif self.features.weapon_preparation_enabled == true then
-            self.weapon_preparation:decorate_callback_token(callback_token)
-            local current = self.weapon_preparation:validate_callback_token(
-                callback_token
-            )
-            if current.ok then
-                weapon_result = self.weapon_preparation:observe(context)
-            else
-                weapon_result = self.weapon_preparation:callback_noop(current)
             end
         end
         if not weapon_result.ok then
@@ -1131,7 +1028,7 @@ local function new_root(generation, logger)
     end
 
     function root:wake_target_probe(reason)
-        if self.features.weapon_director_enabled ~= true
+        if self.features.missile_salvo_enabled ~= true
             or self.native_target_observer == nil
         then
             return Result.ok(
@@ -1394,19 +1291,9 @@ local function new_root(generation, logger)
             results[#results + 1] =
                 self.native_target_observer:clear(reason or "world_clear")
         end
-        if self.weapon_director_service then
+        if self.missile_salvo_service then
             results[#results + 1] =
-                self.weapon_director_service:clear(reason or "world_clear")
-        end
-        if self.weapon_action_service then
-            results[#results + 1] = self.weapon_action_service:suspend(
-                reason or "world_clear"
-            )
-        end
-        if self.weapon_preparation then
-            results[#results + 1] = self.weapon_preparation:clear(
-                reason or "world_clear"
-            )
+                self.missile_salvo_service:clear(reason or "world_clear")
         end
         results[#results + 1] = self.combat_observer:clear(
             reason or "world_clear"
@@ -1674,8 +1561,6 @@ local function new_root(generation, logger)
                 and self.lifecycle.zoe_identity_checks or 0,
             aim_control_enabled = self.features.aim_control_enabled,
             aiming_enabled = self.features.aiming_enabled,
-            approved_weapon_mutation_count = self.weapon
-                and self.weapon.approved_weapon_mutation_count or 0,
             automatic_revive_enabled = self.features.automatic_revive_enabled,
             combat_control_enabled = self.features.combat_control_enabled,
             combat_observation_enabled = self.features.combat_observation_enabled,
@@ -1734,10 +1619,6 @@ local function new_root(generation, logger)
             voice_wake_count = self.voice_wake_count or 0,
             voice_last_wake_reason = self.voice_last_wake_reason,
             gameplay_enabled = self.features.gameplay_enabled,
-            gameplay_mutation_count = (self.weapon
-                and self.weapon.approved_weapon_mutation_count or 0)
-                + (self.weapon
-                    and self.weapon.unexpected_gameplay_mutation_count or 0),
             gameplay_scope = self.features.gameplay_scope,
             firing_enabled = self.features.firing_enabled,
             dodge_counter_enabled = self.features.dodge_counter_enabled,
@@ -1790,18 +1671,6 @@ local function new_root(generation, logger)
                 and self.dodge_counter.owner_count or 0,
             dodge_counter_rolls_started = self.dodge_counter
                 and self.dodge_counter.rolls_started or 0,
-            dodge_counter_deferred_dodge_count = self.dodge_counter
-                and self.dodge_counter.deferred_dodge_count or 0,
-            dodge_counter_deferred_dodge_flushes = self.dodge_counter
-                and self.dodge_counter.deferred_dodge_flushes or 0,
-            dodge_counter_deferred_dodge_pending = self.dodge_counter
-                and self.dodge_counter.deferred_dodge_pending == true,
-            dodge_counter_reload_end_hook_activations = self.dodge_counter
-                and self.dodge_counter.reload_end_hook_activations or 0,
-            dodge_counter_reload_end_hook_deactivations = self.dodge_counter
-                and self.dodge_counter.reload_end_hook_deactivations or 0,
-            dodge_counter_deferred_hit_rejections = self.dodge_counter
-                and self.dodge_counter.deferred_hit_rejections or 0,
             dodge_counter_state = self.dodge_counter
                 and self.dodge_counter.state or "UNAVAILABLE",
             applicability_callbacks = self.dodge_counter
@@ -2038,184 +1907,41 @@ local function new_root(generation, logger)
                 and self.combat.target_runtime_generation or "none",
             verdict_reason = self.combat
                 and self.combat.verdict_reason or "NOT_OBSERVED",
-            unexpected_gameplay_mutation_count = self.weapon
-                and self.weapon.unexpected_gameplay_mutation_count or 0,
-            weapon_action_id = self.weapon
-                and self.weapon.weapon_action_id or "none",
-            weapon_action_pending_count = self.weapon
-                and self.weapon.weapon_action_id ~= nil
-                and self.weapon.state ~= "DORMANT"
-                and self.weapon.state ~= "READY"
-                and self.weapon.state ~= "FAILED" and 1 or 0,
-            discharge_action_id = self.weapon_action
-                and self.weapon_action.action_id or "none",
-            discharge_action_owner = self.weapon_action
-                and self.weapon_action.owner or "none",
-            discharge_action_owner_count = self.weapon_action
-                and self.weapon_action.owner_count or 0,
-            discharge_action_state = self.weapon_action
-                and self.weapon_action.state or "UNAVAILABLE",
-            discharge_action_last_terminal = self.weapon_action
-                and self.weapon_action.last_terminal or "UNAVAILABLE",
-            discharge_aim_last_dot = self.weapon_action
-                and self.weapon_action.aim_last_dot or "none",
-            discharge_aim_ready_count = self.weapon_action
-                and self.weapon_action.aim_ready_count or 0,
-            discharge_can_shoot_ready_observations = self.weapon_action
-                and self.weapon_action.can_shoot_ready_observations or 0,
-            discharge_can_shoot_wait_samples = self.weapon_action
-                and self.weapon_action.can_shoot_wait_samples or 0,
-            discharge_pull_requests = self.weapon_action
-                and self.weapon_action.pull_requests or 0,
-            discharge_fire_animation_completions = self.weapon_action
-                and self.weapon_action.fire_animation_completions or 0,
-            discharge_pulse_requests = self.weapon_action
-                and self.weapon_action.pulse_requests or 0,
-            discharge_release_completions = self.weapon_action
-                and self.weapon_action.release_completions or 0,
-            discharge_release_requests = self.weapon_action
-                and self.weapon_action.release_requests or 0,
-            discharge_same_weapon_reload_completions = self.weapon_action
-                and self.weapon_action.same_weapon_reload_completions or 0,
-            discharge_same_weapon_reload_dispatch_attempts = self.weapon_action
-                and self.weapon_action.same_weapon_reload_dispatch_attempts or 0,
-            discharge_same_weapon_reload_requests = self.weapon_action
-                and self.weapon_action.same_weapon_reload_requests or 0,
-            discharge_same_weapon_reload_retry_requests = self.weapon_action
-                and self.weapon_action.same_weapon_reload_retry_requests or 0,
-            discharge_shot_events = self.weapon_action
-                and self.weapon_action.shot_events or 0,
-            discharge_shot_hook_entries = self.weapon_action
-                and self.weapon_action.shot_hook_entries or 0,
-            discharge_shot_hot_path_skips = self.weapon_action
-                and self.weapon_action.shot_hot_path_skips or 0,
-            discharge_shot_observer_dispatches = self.weapon_action
-                and self.weapon_action.shot_observer_dispatches or 0,
-            discharge_shots_observed = self.weapon_action
-                and self.weapon_action.shots_observed or 0,
-            discharge_shots_required = self.weapon_action
-                and self.weapon_action.shots_required or 0,
-            discharge_last_terminal_shots_observed = self.weapon_action
-                and self.weapon_action.last_terminal_shots_observed or 0,
-            discharge_last_terminal_shots_required = self.weapon_action
-                and self.weapon_action.last_terminal_shots_required or 0,
-            discharge_weapon_change_last_elapsed = self.weapon_action
-                and self.weapon_action.weapon_change_last_elapsed or "none",
-            discharge_weapon_change_last_interp = self.weapon_action
-                and self.weapon_action.weapon_change_last_interp or "none",
-            discharge_weapon_change_last_weight = self.weapon_action
-                and self.weapon_action.weapon_change_last_weight or "none",
-            discharge_weapon_change_ready_count = self.weapon_action
-                and self.weapon_action.weapon_change_ready_count or 0,
-            weapon_address = self.weapon
-                and self.weapon.weapon_address or "none",
-            weapon_change_requests = self.weapon
-                and self.weapon.change_requests or 0,
             weapon_control_enabled = self.features.weapon_control_enabled,
-            weapon_director_action_id = self.weapon_director
-                and self.weapon_director.action_id or "none",
-            weapon_director_assault_restore_animation_completions =
-                self.weapon_director
-                and self.weapon_director.assault_restore_animation_completions
-                or 0,
-            weapon_director_assault_restore_last_elapsed = self.weapon_director
-                and self.weapon_director.assault_restore_last_elapsed or "none",
-            weapon_director_assault_restore_last_interp = self.weapon_director
-                and self.weapon_director.assault_restore_last_interp or "none",
-            weapon_director_assault_restore_last_weight = self.weapon_director
-                and self.weapon_director.assault_restore_last_weight or "none",
-            weapon_director_enabled = self.features.weapon_director_enabled,
-            weapon_director_last_terminal = self.weapon_director
-                and self.weapon_director.last_terminal or "UNAVAILABLE",
-            weapon_director_grenade_cooldown_seconds = self.weapon_director
-                and self.weapon_director.grenade_cooldown_remaining_seconds
-                or 0,
-            weapon_director_missile_cooldown_seconds = self.weapon_director
-                and self.weapon_director.missile_cooldown_remaining_seconds
-                or 0,
-            weapon_director_missile_cooldown_wake_count = self.weapon_director
-                and self.weapon_director.missile_cooldown_wake_count or 0,
-            weapon_director_missile_cooldown_wake_reschedules =
-                self.weapon_director
-                    and self.weapon_director.missile_cooldown_wake_reschedules
-                    or 0,
-            weapon_director_missile_completed_target_address =
-                self.weapon_director
-                and self.weapon_director.missile_completed_target_address
-                or "none",
-            weapon_director_missile_completed_target_presence_epoch =
-                self.weapon_director
-                and self.weapon_director
-                    .missile_completed_target_presence_epoch
-                or "none",
-            weapon_director_missile_failed_target_address =
-                self.weapon_director
-                and self.weapon_director.missile_failed_target_address
-                or "none",
-            weapon_director_missile_failed_target_epoch =
-                self.weapon_director
-                and self.weapon_director.missile_failed_target_epoch
-                or "none",
-            weapon_director_missile_failed_target_presence_epoch =
-                self.weapon_director
-                and self.weapon_director
-                    .missile_failed_target_presence_epoch
-                or "none",
-            weapon_director_missile_retry_backoff_seconds =
-                self.weapon_director
-                and self.weapon_director
-                    .missile_retry_backoff_remaining_seconds
-                or 0,
-            weapon_director_native_quiet_completions = self.weapon_director
-                and self.weapon_director.native_quiet_completions or 0,
-            weapon_director_native_quiet_release_requests =
-                self.weapon_director
-                and self.weapon_director.native_quiet_release_requests or 0,
-            weapon_director_native_quiet_samples = self.weapon_director
-                and self.weapon_director.native_quiet_samples or 0,
-            weapon_director_native_missile_failure_reason =
-                self.weapon_director
-                and self.weapon_director.native_missile_failure_reason
-                or "none",
-            weapon_director_native_missile_dodge_pauses = self.weapon_director
-                and self.weapon_director.native_missile_dodge_pauses or 0,
-            weapon_director_native_missile_dodge_resumes = self.weapon_director
-                and self.weapon_director.native_missile_dodge_resumes or 0,
-            weapon_director_native_missile_retry_count = self.weapon_director
-                and self.weapon_director.native_missile_retry_count or 0,
-            weapon_director_native_missile_salvo_failed = self.weapon_director
-                and self.weapon_director.native_missile_salvo_failed == true,
-            weapon_director_native_missile_shots_fired = self.weapon_director
-                and self.weapon_director.native_missile_shots_fired or 0,
-            weapon_director_native_missile_watchdog_reads =
-                self.weapon_director
-                and self.weapon_director.native_missile_watchdog_reads or 0,
-            weapon_director_owner = self.weapon_director
-                and self.weapon_director.owner or "none",
-            weapon_director_owner_count = self.weapon_director
-                and self.weapon_director.owner_count or 0,
-            weapon_director_requested_weapon = self.weapon_director
-                and self.weapon_director.requested_weapon or "none",
-            weapon_director_state = self.weapon_director
-                and self.weapon_director.state or "UNAVAILABLE",
-            weapon_equip_enabled = self.features.weapon_equip_enabled,
-            weapon_equip_requests = self.weapon
-                and self.weapon.equip_requests or 0,
             weapon_fire_enabled = self.features.weapon_fire_enabled,
-            weapon_action_enabled = self.features.weapon_action_enabled,
-            weapon_generation_enabled = self.features.weapon_generation_enabled,
-            weapon_generation_requests = self.weapon
-                and self.weapon.generation_requests or 0,
-            weapon_missile_visual_asset_blocked = self.weapon
-                and self.weapon.missile_visual_asset_blocked == true,
-            weapon_missile_visual_asset_failures = self.weapon
-                and self.weapon.missile_visual_asset_failures or 0,
-            weapon_core_asset_blocked = self.weapon
-                and self.weapon.core_asset_blocked == true,
-            weapon_core_asset_failures = self.weapon
-                and self.weapon.core_asset_failures or 0,
-            weapon_preparation_enabled = self.features.weapon_preparation_enabled,
-            weapon_preparation_policy = self.features.weapon_preparation_policy,
+            missile_salvo_enabled = self.features.missile_salvo_enabled,
+            missile_salvo_action_id = self.missile_salvo
+                and self.missile_salvo.action_id or "none",
+            missile_salvo_state = self.missile_salvo
+                and self.missile_salvo.state or "UNAVAILABLE",
+            missile_salvo_serial = self.missile_salvo
+                and self.missile_salvo.salvo_serial or 0,
+            missile_salvo_shots_fired_total = self.missile_salvo
+                and self.missile_salvo.shots_fired_total or 0,
+            missile_salvo_completed = self.missile_salvo
+                and self.missile_salvo.salvos_completed or 0,
+            missile_salvo_cancelled = self.missile_salvo
+                and self.missile_salvo.salvos_cancelled or 0,
+            missile_salvo_spawn_failures = self.missile_salvo
+                and self.missile_salvo.spawn_failures or 0,
+            missile_salvo_dodge_defers = self.missile_salvo
+                and self.missile_salvo.dodge_defers or 0,
+            missile_salvo_last_terminal = self.missile_salvo
+                and self.missile_salvo.last_terminal or "NONE",
+            missile_salvo_last_failure_reason = self.missile_salvo
+                and self.missile_salvo.last_failure_reason or "none",
+            missile_salvo_cooldown_seconds = self.missile_salvo
+                and self.missile_salvo.missile_cooldown_remaining_seconds
+                or 0,
+            missile_salvo_cooldown_wake_count = self.missile_salvo
+                and self.missile_salvo.missile_cooldown_wake_count or 0,
+            shot_observer_enabled = self.features.shot_observer_enabled,
+            shot_observer_count = self.shot_observer
+                and self.shot_observer.shot_observer_count or 0,
+            shot_observer_dispatches = self.shot_observer
+                and self.shot_observer.shot_observer_dispatches or 0,
+            shot_observer_hook_entries = self.shot_observer
+                and self.shot_observer.shot_hook_entries or 0,
             voice_asset_failures = self.voice
                 and self.voice.asset_failures or 0,
             voice_asset_not_ready_skips = self.voice
@@ -2253,9 +1979,6 @@ local function new_root(generation, logger)
             voice_region_plays = self.voice and self.voice.region_plays or 0,
             voice_state = self.voice and self.voice.state or "UNAVAILABLE",
             voice_zone_entries = self.voice and self.voice.zone_entries or 0,
-            weapon_readiness_path = self.weapon
-                and self.weapon.readiness_path or "none",
-            weapon_state = self.weapon and self.weapon.state or "UNAVAILABLE",
             zoe_deployment_active = deployment_active,
             zoe_deployment_baseline_committed = self.zoe
                 and self.zoe.deployment_baseline_committed == true,
@@ -2298,17 +2021,12 @@ local function new_root(generation, logger)
         if self.actions then
             results[#results + 1] = self.actions:clear(reason or "teardown")
         end
-        if self.weapon_director_service then
+        if self.missile_salvo_service then
             results[#results + 1] =
-                self.weapon_director_service:clear(reason or "teardown")
+                self.missile_salvo_service:clear(reason or "teardown")
         end
-        if self.weapon_action_service then
-            results[#results + 1] = self.weapon_action_service:clear(
-                reason or "teardown"
-            )
-        end
-        if self.weapon_preparation then
-            results[#results + 1] = self.weapon_preparation:clear(
+        if self.shot_observer_service then
+            results[#results + 1] = self.shot_observer_service:clear(
                 reason or "teardown"
             )
         end

@@ -32,7 +32,7 @@ local function new_runtime(options)
     local started = Bootstrap.start({
         api = api,
         environment = environment,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
         sink = function(line)
             logs[#logs + 1] = line
         end,
@@ -294,7 +294,7 @@ function tests.commands_require_both_console_apis()
     local started = Bootstrap.start({
         api = api,
         environment = environment,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
         sink = function(line)
             logs[#logs + 1] = line
         end,
@@ -960,7 +960,7 @@ function tests.reload_registration_counts_are_stable()
         local started = Bootstrap.start({
             api = api,
             environment = environment,
-            weapon_preparation_enabled = false,
+            missile_salvo_enabled = false,
             sink = function(line)
                 logs[#logs + 1] = line
             end,
@@ -1049,7 +1049,7 @@ function tests.stale_callbacks_are_noops()
     local started = Bootstrap.start({
         api = api,
         environment = environment,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
         sink = function()
         end,
     })

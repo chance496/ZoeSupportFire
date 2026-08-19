@@ -166,7 +166,7 @@ local root = {
     actor_generation = 1,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
-    weapon_director = { native_missile_salvo_serial = 0 },
+    missile_salvo = { salvo_serial = 0 },
     zoe = { deployment_active = false },
 }
 local registered_hooks = {}
@@ -249,7 +249,7 @@ assert_equal(facial.stop_calls, 1, "completed audio closes Zoe's mouth")
 assert_equal(facial.start_calls, 2, "next line restarts Zoe's talk mouth")
 
 now = 13.0
-root.weapon_director.native_missile_salvo_serial = 1
+root.missile_salvo.salvo_serial = 1
 assert_true(director:observe(context).ok, "missile observation")
 assert_equal(#spawn_calls, 3, "missile salvo speaks")
 assert_equal(
@@ -373,7 +373,7 @@ local silent_face_root = {
     actor_generation = 1,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
-    weapon_director = { native_missile_salvo_serial = 0 },
+    missile_salvo = { salvo_serial = 0 },
     zoe = { deployment_active = false },
 }
 local no_facial_zoe = valid_object({ RootComponent = root_component })
@@ -507,7 +507,7 @@ local function fresh_timing_director(timestamp)
         actor_generation = 7,
         combat = { selected_target_address = nil },
         dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
-        weapon_director = { native_missile_salvo_serial = 0 },
+        missile_salvo = { salvo_serial = 0 },
         zoe = { deployment_active = true },
     }
     local timing_director = VoiceDirector.new(
@@ -534,7 +534,7 @@ local event_root = {
     actor_generation = 12,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
-    weapon_director = { native_missile_salvo_serial = 0 },
+    missile_salvo = { salvo_serial = 0 },
     zoe = { deployment_active = true },
 }
 local event_director = VoiceDirector.new(event_root, UE.new(api), logger, {
@@ -786,7 +786,7 @@ local event_only_root = {
     actor_generation = 20,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
-    weapon_director = { native_missile_salvo_serial = 0 },
+    missile_salvo = { salvo_serial = 0 },
     zoe = { deployment_active = true },
 }
 local event_only_hooks = {}
@@ -873,7 +873,7 @@ local split_root = {
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
     performance_metrics_enabled = true,
-    weapon_director = { native_missile_salvo_serial = 0 },
+    missile_salvo = { salvo_serial = 0 },
     zoe = { deployment_active = true },
 }
 local split_wakes = {}

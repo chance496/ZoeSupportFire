@@ -63,6 +63,11 @@ local CUSTOM_MISSILE_TEXTURE_ASSET =
 local CUSTOM_MISSILE_TEXTURE_OBJECT = CUSTOM_MISSILE_TEXTURE_ASSET
     .. ".T_ZoeMultiGuidedMissileLauncher_B"
 local SKELETAL_MESH_COMPONENT_CLASS = "/Script/Engine.SkeletalMeshComponent"
+local MISSILE_PROJECTILE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/"
+    .. "Blueprints/BP_ZoeMultiGuidedMissileProjectile"
+local MISSILE_PROJECTILE_CLASS = MISSILE_PROJECTILE_ASSET
+    .. ".BP_ZoeMultiGuidedMissileProjectile_C"
 
 local function object(fields)
     local value = fields or {}
@@ -153,6 +158,21 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.objects.custom_missile_material = custom_missile_material
     state.objects.custom_missile_texture = custom_missile_texture
     state.objects.skeletal_mesh_component_class = skeletal_mesh_component_class
+    -- E1' 비장착 직접 생성 경로의 표면: 투사체 클래스와, 피해 스칼라만
+    -- 읽히는 살보 런처 CDO. 장착·무기 시스템 시뮬레이션과 무관하다.
+    local missile_projectile_class = object({ address = 9931 })
+    local custom_missile_cdo = object({ address = 9932 })
+    state.missile_defaults_damage_reads = 0
+    function custom_missile_cdo:GetWeaponDamage()
+        state.missile_defaults_damage_reads =
+            state.missile_defaults_damage_reads + 1
+        return settings.missile_damage or 780
+    end
+    function custom_missile_class:GetCDO()
+        return custom_missile_cdo
+    end
+    state.objects.missile_projectile_class = missile_projectile_class
+    state.objects.custom_missile_cdo = custom_missile_cdo
     function grenade_weapon_class:GetCDO()
         return grenade_weapon_cdo
     end
@@ -328,6 +348,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         then
             return custom_missile_class
         end
+        if path == MISSILE_PROJECTILE_CLASS
+            and state.custom_missile_asset_loaded == true
+        then
+            return missile_projectile_class
+        end
         if path == CUSTOM_MISSILE_MATERIAL_OBJECT
             and state.custom_missile_visual_assets_loaded == true
         then
@@ -359,7 +384,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         then
             state.grenade_visual_assets_loaded = true
         end
-        if path == CUSTOM_MISSILE_ASSET then
+        if path == CUSTOM_MISSILE_ASSET
+            or path == MISSILE_PROJECTILE_ASSET
+        then
             state.custom_missile_asset_loaded = true
         end
         if path == CUSTOM_MISSILE_MATERIAL_ASSET
@@ -583,6 +610,23 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function zoe:K2_GetActorLocation()
         return { X = 100.0, Y = 200.0, Z = 300.0 }
     end
+    local zoe_main_mesh = object({ address = 9933 })
+    state.socket_transform_reads = 0
+    function zoe_main_mesh:GetSocketTransform(_socket_name, _space)
+        state.socket_transform_reads = state.socket_transform_reads + 1
+        return {
+            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+            Translation = { X = 110.0, Y = 210.0, Z = 350.0 },
+        }
+    end
+    function zoe:GetMainMesh()
+        return zoe_main_mesh
+    end
+    function zoe:GetActorForwardVector()
+        return { X = 1.0, Y = 0.0, Z = 0.0 }
+    end
+    state.objects.zoe_main_mesh = zoe_main_mesh
     function zoe:K2_SetActorRotation(rotation)
         state.last_actor_rotation = rotation
         return true
@@ -620,8 +664,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         instigator
     )
         assert(
-            bullet_class_value == grenade_projectile_class,
-            "unexpected grenade projectile class"
+            bullet_class_value == grenade_projectile_class
+                or bullet_class_value == missile_projectile_class,
+            "unexpected projectile class"
         )
         state.next_bullet_address = state.next_bullet_address + 1
         local movement = object({
@@ -743,6 +788,8 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         function bullet:RegisterIgnoreActor(actor)
             self.ignored_actor = actor
+            self.ignored_actors = self.ignored_actors or {}
+            self.ignored_actors[#self.ignored_actors + 1] = actor
         end
         function bullet:SetWeaponDamage(value)
             self.weapon_damage = value

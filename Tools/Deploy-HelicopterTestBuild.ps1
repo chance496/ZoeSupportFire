@@ -159,8 +159,8 @@ $runtimeRelatives = @(
 foreach ($requiredRuntime in @(
     'Scripts\main.lua',
     'Scripts\zsf\helicopter\service.lua',
-    'Scripts\zsf\combat\weapon_action.lua',
-    'Scripts\zsf\combat\weapon_director.lua',
+    'Scripts\zsf\combat\missile_salvo.lua',
+    'Scripts\zsf\combat\shot_observer.lua',
     'Scripts\zsf\voice\director.lua',
     'Scripts\zsf\runtime.lua'
 )) {

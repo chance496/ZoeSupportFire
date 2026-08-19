@@ -20,6 +20,5 @@ DeferredBootstrap.start({
     performance_profiler_gc_probe = false,
     performance_profiler_report_seconds = 15,
     voice_enabled = true,
-    weapon_director_enabled = true,
-    weapon_preparation_enabled = true,
+    missile_salvo_enabled = true,
 })

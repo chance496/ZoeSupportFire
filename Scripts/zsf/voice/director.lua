@@ -1731,8 +1731,8 @@ end
 
 function VoiceDirector:snapshot_counters()
     self.last_missile_serial = counter(
-        self.root.weapon_director,
-        "native_missile_salvo_serial"
+        self.root.missile_salvo,
+        "salvo_serial"
     )
     self.last_rolls_started = counter(
         self.root.dodge_counter,
@@ -1779,8 +1779,8 @@ end
 
 function VoiceDirector:observe_combat_counters(now)
     local missile_serial = counter(
-        self.root.weapon_director,
-        "native_missile_salvo_serial"
+        self.root.missile_salvo,
+        "salvo_serial"
     )
     local rolls_started = counter(
         self.root.dodge_counter,

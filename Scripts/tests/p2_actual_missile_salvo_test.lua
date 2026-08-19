@@ -1,9 +1,12 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
+-- E1' 검증: 미사일 4발이 비장착 직접 생성(BULLET_CREATOR_SPAWN_UNEQUIPPED)
+-- 으로 발사되고, 살보 전 구간에서 무기 시스템 변이가 정확히 0회임을
+-- 전체 스택(부트스트랩 + 네이티브 표적 이벤트 + 비동기 콜백)으로 증명한다.
 local Bootstrap = require("zsf.bootstrap")
 local Mock = require("tests.mocks.native_target_runtime_mock")
 
-local NEXT_TRIGGER_KEY = "weapon_director:missile_next_trigger"
+local SHOT_KEY = "missile_salvo:next_shot"
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -26,9 +29,6 @@ local api, mock = Mock.new({
         target_present = false,
     },
     distance_m = 250,
-    weapon = {
-        missile_shot_sequence = { true, true, true, true },
-    },
 })
 local started = Bootstrap.start({
     api = api,
@@ -39,16 +39,19 @@ local started = Bootstrap.start({
 assert_true(started.ok, "runtime starts")
 local root = started.value
 
+local function contains_log(needle)
+    for _, line in ipairs(logs) do
+        if line:find(needle, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function invoke(key)
     local entry = root.actions.entries[key]
     assert_true(entry ~= nil, "missing action: " .. tostring(key))
     assert_true(mock:invoke(entry.handle).ok, "action failed: " .. tostring(key))
-end
-
-local function invoke_next()
-    local handle = mock:current_action()
-    assert_true(handle ~= nil, "missing event-driven action")
-    assert_true(mock:invoke(handle).ok, "event-driven action failed")
 end
 
 for _ = 1, 6 do
@@ -59,71 +62,102 @@ for _ = 1, 6 do
 end
 assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
-now = now + 15
+-- 첫 적대 관측은 초기 쿨다운만 시작해야 한다 (소환 직후 즉발 방지).
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
-for _ = 1, 45 do
-    invoke_next()
-    if root:status().weapon_director_state == "MISSILE_LAUNCHER_READY"
-        and root.weapon_director_service.native_salvo ~= nil
-    then
-        break
-    end
+assert_equal(root.missile_salvo.state, "IDLE",
+    "first hostile observation must only arm the initial cooldown")
+assert_true(root.missile_salvo.missile_ready_at > now,
+    "initial cooldown was not started")
+assert_equal(root.actions.entries[SHOT_KEY], nil,
+    "no shot may be scheduled during the initial cooldown")
+
+-- 쿨다운 경과 후의 관찰(쿨다운 wake -> observe 연쇄와 동일 경로)이
+-- 살보를 예약한다. 같은 표적과의 지속 교전에서는 네이티브 이벤트가
+-- 병합되므로 observe 가 자동 재예약의 소유자다.
+now = now + 16
+local reserved = root:observe_weapon_service(
+    root.observation_context,
+    "test_cooldown_elapsed"
+)
+assert_true(reserved.ok, "salvo reservation observation")
+assert_true(root.missile_salvo.action_id ~= nil, "salvo reservation")
+assert_true(contains_log("event=missile_salvo_start"),
+    "salvo_start invariant log missing")
+
+-- 4발이 전부 직접 생성으로 나가야 한다. 각 발사는 one-shot 콜백이다.
+for shot = 1, 4 do
+    invoke(SHOT_KEY)
+    assert_equal(mock.spawn_bullet_requests, shot,
+        "SpawnBullet was not called for shot " .. tostring(shot))
+end
+assert_equal(#mock.spawned_bullets, 4, "four missiles spawned")
+assert_equal(root.missile_salvo.state, "IDLE", "salvo returned to IDLE")
+assert_equal(root.missile_salvo.last_terminal, "COMPLETED",
+    "salvo completion terminal")
+assert_equal(root.missile_salvo.shots_fired_total, 4,
+    "salvo shot counter")
+assert_true(contains_log("event=missile_salvo_finish"),
+    "salvo_finish invariant log missing")
+assert_true(contains_log("rifle_stable=true"),
+    "rifle stability invariant did not hold")
+
+-- 피해 스칼라는 장착하던 런처 클래스의 CDO 에서 복사된다.
+for index, bullet in ipairs(mock.spawned_bullets) do
+    assert_equal(bullet.weapon_damage, 780,
+        "missile damage defaults were not applied to bullet "
+            .. tostring(index))
+    assert_true(bullet.ignored_actors ~= nil
+            and #bullet.ignored_actors >= 1,
+        "missile did not register self-collision exclusions")
 end
 
-assert_equal(mock.missile_pull_requests, 1,
-    "one external PullTrigger starts the Blueprint-owned salvo")
-assert_equal(mock.missile_actual_shots, 4,
-    "the child Blueprint emits four actual OnShootBullet events")
-assert_equal(root:status().weapon_director_native_missile_shots_fired, 4,
-    "completion is counted from four actual shot events")
-assert_equal(root:status().weapon_director_native_missile_salvo_failed, false,
-    "four observed shots complete without a failure latch")
-assert_equal(root.actions.entries[NEXT_TRIGGER_KEY], nil,
-    "Lua never schedules an inter-shot trigger loop")
-assert_equal(mock.weapon_reload_requests, 0,
-    "the Blueprint-owned salvo never enters the retired reload loop")
+-- 핵심 불변조건: 무기 시스템 변이 0회. 소총은 단 한 프레임도 흔들리지
+-- 않는다. 이 단언들이 무기 인계 세대의 결함군 전체를 재발 방지한다.
+assert_equal(mock.weapon_generation_requests, 0,
+    "weapon generation must never run")
+assert_equal(mock.weapon_change_requests, 0,
+    "ChangeWeapon must never run")
+assert_equal(mock.weapon_equip_requests, 0,
+    "EquipWeapon must never run")
+assert_equal(mock.missile_pull_requests, 0,
+    "the launcher OnPullTrigger path is retired")
+assert_equal(mock.weapon_map_add_calls, 0,
+    "WeaponIDMap must never be patched")
+assert_equal(mock.weapon_reload_requests or 0, 0,
+    "no reload request may originate from the salvo")
 
-for _ = 1, 40 do
-    invoke_next()
-    if #mock.generated_weapon_types >= 2
-        and mock.generated_weapon_types[2] == 3
-        and root:status().weapon_director_state == "EVALUATING"
-    then
-        break
-    end
-end
-assert_equal(mock.generated_weapon_types[1], 14,
-    "the exact Zoe salvo launcher is generated once")
-assert_equal(mock.generated_weapon_types[2], 3,
-    "the assault rifle returns after the four-shot terminal")
+-- 완료 후 쿨다운이 다시 걸리고, 쿨다운 중의 관찰은 예약하지 않는다.
+assert_true(root.missile_salvo.missile_ready_at > now,
+    "post-salvo cooldown was not started")
+root:observe_weapon_service(root.observation_context, "test_cooldown_active")
+assert_equal(root.missile_salvo.action_id, nil,
+    "cooldown must reject a new reservation")
 
-local director_source = assert(io.open(
-    "zsf/combat/weapon_director.lua",
-    "rb"
-)):read("*a")
-local action_source = assert(io.open(
-    "zsf/combat/weapon_action.lua",
-    "rb"
-)):read("*a")
-for _, retired in ipairs({
-    "BP_AssaultRifleBase_C:ShootBullet",
-    "BP_AssaultRifleBase_C:GetTargetPosition",
-    "capture_native_missile_target",
-    "target_position_parameter:set",
-}) do
-    assert_equal(director_source:find(retired, 1, true), nil,
-        "retired direct missile hook returned: " .. retired)
-end
-assert_true(action_source:find(
-    "record.shooter_state_lease:restore",
-    1,
-    true
-) ~= nil, "missile terminal restores only shooter-owned aim state")
+-- 쿨다운 경과 후에는 두 번째 살보가 정상 예약된다.
+now = now + 16
+root:observe_weapon_service(root.observation_context, "test_second_salvo")
+assert_true(root.missile_salvo.action_id ~= nil,
+    "second salvo reservation after cooldown")
+assert_equal(root.missile_salvo.salvo_serial, 2, "salvo serial advanced")
+
+-- 헬기 세션 정리는 남은 발사를 폐기하지만 무기에는 손대지 않는다.
+local quiesced = root.missile_salvo_service:quiesce_for_helicopter(
+    "test_helicopter_session"
+)
+assert_true(quiesced.ok, "helicopter quiesce")
+assert_equal(root.missile_salvo.action_id, nil, "salvo retired by quiesce")
+assert_equal(root.missile_salvo.last_terminal, "CANCELLED",
+    "quiesce cancellation terminal")
+assert_equal(mock.weapon_generation_requests, 0,
+    "quiesce must not generate weapons")
+assert_equal(mock.weapon_change_requests, 0,
+    "quiesce must not change weapons")
+
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")
 
 print(
     "P2_ACTUAL_MISSILE_SALVO_TEST PASS "
-        .. "actual_shots=4 external_triggers=1 direct_target_hooks=0"
+        .. "spawned_shots=4 weapon_mutations=0 firing_route=unequipped"
 )

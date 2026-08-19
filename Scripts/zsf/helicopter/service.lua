@@ -743,7 +743,6 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_weapon_recovery_failures = 0,
         mounted_weapon_wrong_type_rejections = 0,
         boarding_weapon_waits = 0,
-        boarding_weapon_handoffs = 0,
         mounted_player_damage_observations = 0,
         mounted_zoe_damage_observations = 0,
         propeller_starts = 0,
@@ -3975,13 +3974,13 @@ function HelicopterService:normalize_zoe_dismount_physics(reason)
     -- 밖이면 배틀 매니저·hate 에서 즉시 끊는다. 나머지 원거리 표적은
     -- 디렉터의 거리 게이트 경로가 재표적 시마다 이어서 끊는다.
     pcall(function()
-        local director = self.root.weapon_director_service
-        if type(director) == "table"
-            and type(director.cut_far_target_aggro_after_dismount)
+        local salvo = self.root.missile_salvo_service
+        if type(salvo) == "table"
+            and type(salvo.cut_far_target_aggro_after_dismount)
                 == "function"
         then
             report.ranged_aggro_cut =
-                director:cut_far_target_aggro_after_dismount(
+                salvo:cut_far_target_aggro_after_dismount(
                     "helicopter_dismount"
                 ) == true
         end
@@ -4537,22 +4536,6 @@ function HelicopterService:spawn_session()
         HelicopterService.STATES.APPROACHING,
         "partner_skill_start"
     )
-    if type(self.root.is_helicopter_weapon_handoff_active) == "function"
-        and self.root:is_helicopter_weapon_handoff_active()
-        and type(self.root.schedule_service_observation) == "function"
-    then
-        root_state.boarding_weapon_handoffs =
-            root_state.boarding_weapon_handoffs + 1
-        local handoff = self.root:schedule_service_observation(0)
-        if not handoff.ok then
-            self.logger:result(
-                "WARN",
-                "helicopter_approach_weapon_handoff_wake_failed",
-                handoff,
-                { gameplay_continues = true }
-            )
-        end
-    end
     self:bind_post_dismount_reboard_lease(self.session_token)
     return Result.ok(true, "helicopter_summoned", "helicopter_summon")
 end
@@ -4789,28 +4772,17 @@ function HelicopterService:count_keys(map)
     return count
 end
 
--- 게이트가 관장하는 두 컨텍스트. 탑승(MOUNTED)이면 조이는 self.zoe,
--- 런처 단계(지상 살보)면 조이는 weapon_director_actor 다.
+-- 게이트가 관장하는 컨텍스트는 탑승(MOUNTED) 하나다. E1' 이후 런처
+-- 장착 단계가 존재하지 않으므로 지상 살보 중 게이트를 켤 이유도 없다.
+-- 브리지 ABI 의 launcher 슬롯은 유지하되 항상 false 를 보낸다.
 function HelicopterService:action_gate_state()
     local mounted = self.active == true
         and self.state == HelicopterService.STATES.MOUNTED
-    local launcher = false
-    local director = self.root.weapon_director_service
-    if type(director) == "table"
-        and type(director.launcher_phase_active) == "function"
-    then
-        local ok, active = pcall(function()
-            return director:launcher_phase_active()
-        end)
-        launcher = ok and active == true
-    end
     local actor = nil
     if mounted and self:is_valid(self.zoe) then
         actor = self.zoe
-    elseif launcher then
-        actor = self.root.weapon_director_actor
     end
-    return mounted, launcher, actor
+    return mounted, false, actor
 end
 
 -- 브리지가 pull 마다 전달하는 누적 게이트 텔레메트리. 제거·퍼지·클래스
@@ -4882,70 +4854,6 @@ function HelicopterService:action_gate_context(removals, purges, hits, matches)
         ordered[2] or 0,
         ordered[3] or 0,
         ordered[4] or 0
-end
-
--- 런처 단계 근접 워치독. 근접 액션의 진입로는 여러 갈래임이 실측으로
--- 확정됐다 (2026-08-19 run12~14: 캐릭터 RVA 3곳 훅·컨트롤러 AI 틱 정지를
--- 각각 우회하는 개체가 존재, 승격 퍼지는 일부만 포착). 마지막 보장선은
--- 규칙 자체의 집행이다 — "런처 창에서는 근접 클래스가 캐릭터의 현재
--- 액션으로 150ms 이상 살아남을 수 없다". 취소는 실증된
--- CancelAllAction 경로(탑승 선점·quiesce 와 동일)를 쓰고, 구르기(회피)
--- 등 다른 클래스는 건드리지 않는다. 창 밖 비용은 150ms 당 boolean 하나.
-function HelicopterService:maintain_launcher_melee_watchdog(now)
-    if now < (self.next_melee_watchdog_at or 0.0) then
-        return
-    end
-    self.next_melee_watchdog_at = now + 0.15
-    local director = self.root.weapon_director_service
-    if type(director) ~= "table"
-        or type(director.launcher_phase_active) ~= "function"
-    then
-        return
-    end
-    local phase_ok, phase_active = pcall(function()
-        return director:launcher_phase_active()
-    end)
-    if not phase_ok or phase_active ~= true then
-        return
-    end
-    local actor = self.root.weapon_director_actor
-    if not self:is_valid(actor) then
-        return
-    end
-    local component = self.ue:method_object(actor, "GetActionComponent")
-    if not component.ok then
-        return
-    end
-    local current = self.ue:method_object(component.value, "GetCurrentAction")
-    if not current.ok then
-        return
-    end
-    local class_name = nil
-    pcall(function()
-        local action_class = current.value:GetClass()
-        if action_class ~= nil then
-            class_name = tostring(action_class:GetFullName())
-        end
-    end)
-    if type(class_name) ~= "string"
-        or class_name:find("BP_Action_NPC_MeleeAttack", 1, true) == nil
-    then
-        return
-    end
-    local cancelled = self.ue:method(component.value, "CancelAllAction", nil)
-    local helicopter = self.root.helicopter
-    helicopter.launcher_melee_preempts =
-        (helicopter.launcher_melee_preempts or 0) + 1
-    if helicopter.launcher_melee_logged_generation
-        ~= self.root.actor_generation
-    then
-        helicopter.launcher_melee_logged_generation =
-            self.root.actor_generation
-        self.logger:emit("INFO", "helicopter_launcher_melee_preempted", {
-            action = class_name,
-            cancelled = cancelled.ok == true,
-        })
-    end
 end
 
 function HelicopterService:zoe_action_component()
@@ -6460,15 +6368,13 @@ function HelicopterService:on_skill_start()
             )
         end
     end
-    -- 미사일 사이클(교체·살보)은 세션 시작 시 즉시 정리한다. "접근 중
-    -- 살보 완주" 설계는 탑승 무기 복구가 살보 무기를 강제 교체하는 경합
-    -- (NATIVE_MISSILE_WEAPON_REFERENCE_CHANGED)을 막지 못했다. 정리 후의
-    -- 소총 복원은 탑승 무기 게이트와 무기 인계가 굴린다.
-    local director_service = self.root.weapon_director_service
-    if type(director_service) == "table"
-        and type(director_service.quiesce_for_helicopter) == "function"
+    -- 진행 중이던 미사일 살보는 세션 시작 시 즉시 취소한다. E1' 이후
+    -- 살보는 비장착 직접 생성이라 무기·AI 상태에 되돌릴 것이 없다.
+    local salvo_service = self.root.missile_salvo_service
+    if type(salvo_service) == "table"
+        and type(salvo_service.quiesce_for_helicopter) == "function"
     then
-        director_service:quiesce_for_helicopter("helicopter_session_started")
+        salvo_service:quiesce_for_helicopter("helicopter_session_started")
     end
     local summoned = self:spawn_session()
     if not summoned.ok then
@@ -8363,10 +8269,10 @@ function HelicopterService:bind_shot_observer()
             "helicopter_shot_observer"
         )
     end
-    local action = self.root.weapon_action_service
+    local action = self.root.shot_observer_service
     if action == nil or type(action.add_shot_observer) ~= "function" then
         return Result.err(
-            "weapon_action_shot_observer_unavailable",
+            "shot_observer_unavailable",
             "the actual-shot boundary is unavailable",
             "helicopter_shot_observer"
         )
@@ -8387,7 +8293,7 @@ function HelicopterService:bind_shot_observer()
 end
 
 function HelicopterService:unbind_shot_observer()
-    local action = self.root.weapon_action_service
+    local action = self.root.shot_observer_service
     local was_bound = self.shot_observer_bound
     self.shot_observer_bound = false
     if action == nil or type(action.remove_shot_observer) ~= "function" then
@@ -11927,16 +11833,9 @@ function HelicopterService:update_approach(now)
                         and identity.status or "unavailable",
                 })
         end
-        -- 기다리기만 하면 복원 주체가 없다. 무기 인계가 활성인 동안
-        -- (런처 장착 포함) 무기 서비스를 직접 깨워 소총 복원을 굴린다.
-        -- 인계가 비활성이면 observe_weapon_service 가 스스로 유예하므로
-        -- 이 호출은 안전하다. 헬기 tick(100 ms)이 호출 주기를 이끈다.
-        if type(self.root.observe_weapon_service) == "function" then
-            self.root:observe_weapon_service(
-                self.root.observation_context,
-                "helicopter_boarding_weapon_restore"
-            )
-        end
+        -- E1' 이후 장착 무기는 항상 소총이므로 복원을 굴릴 무기 서비스가
+        -- 없다. 빈 Shooter 슬롯은 boarding_machinegun_ready 경로가 스스로
+        -- 수리한다.
         return
     end
     if self.boarding_weapon_wait_signature ~= nil then
@@ -11992,7 +11891,6 @@ function HelicopterService:tick()
     if self.proxy_cleanup_pending == true then
         self:update_proxy_cleanup(now)
     end
-    self:maintain_launcher_melee_watchdog(now)
     local context = self.root.observation_context
     if type(context) == "table" and self:is_valid(context.zoe_actor) then
         local deployed = self:is_zoe_available_for_session(ride_active)

@@ -778,16 +778,13 @@ function CombatObserver:observe(context, callback_token)
         end
     end
     if type(self.root.features) ~= "table"
-        or self.root.features.weapon_director_enabled ~= true
+        or self.root.features.missile_salvo_enabled ~= true
     then
         return self:observe_legacy(context, callback_token)
     end
-    local director = self.root.weapon_director
-    local action = self.root.weapon_action
+    local salvo = self.root.missile_salvo
     if self.native_candidate ~= nil
-        and (type(director) ~= "table"
-            or (director.action_id == nil and director.owner_count == 0))
-        and (type(action) ~= "table" or action.owner_count == 0)
+        and (type(salvo) ~= "table" or salvo.action_id == nil)
     then
         local current = self:validate_cached_native_target(context)
         if not current.ok then

@@ -1,7 +1,9 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
+-- 자동 살보 간격: 쿨다운이 남아 있으면 observe 는 예약하지 않고,
+-- 만료 시점의 observe 가 즉시 예약한다 (지속 교전의 15초 주기).
+local MissileSalvo = require("zsf.combat.missile_salvo")
 local Result = require("zsf.result")
-local WeaponDirector = require("zsf.combat.weapon_director")
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -11,79 +13,69 @@ local function assert_equal(actual, expected, message)
 end
 
 local now = 1014
+local next_action = 0
 local root = {
     active = true,
-    weapon_action = { owner_count = 0 },
+    actor_generation = 1,
+    runtime_generation = 1,
     zoe = {
         deployment_active = true,
         deployment_baseline_committed = true,
         state = "PARTY_ZOE_DEPLOYED",
     },
 }
-local preparation = {}
-function preparation:inspect_context()
-    return Result.ok({
-        current_identity = "ASSAULT_RIFLE",
-        shooter = { status = "PRESENT" },
-        shooting = false,
-    }, "weapon_context", "test")
+function root:next_action_id()
+    next_action = next_action + 1
+    return next_action
+end
+function root:make_actor_token(action_id)
+    return {
+        action_id = action_id,
+        actor_generation = self.actor_generation,
+        runtime_generation = self.runtime_generation,
+    }
 end
 local logger = {}
 function logger:emit() end
 function logger:result() end
 
-local director = WeaponDirector.new(
-    root,
-    {},
-    logger,
-    preparation,
-    nil,
-    function()
-        return now
-    end
-)
-director.active = true
-root.weapon_director.state = WeaponDirector.STATES.EVALUATING
-root.weapon_director.missile_ready_at = 1015
+local salvo = MissileSalvo.new(root, {}, logger, function()
+    return now
+end)
+salvo.active = true
+root.missile_salvo.missile_ready_at = 1015
 
-function director:target_context()
+function salvo:target_context()
     return Result.ok({
-        alive = true,
-        friendly = false,
+        distance_m = 40,
         hostile = true,
-        neutral = false,
-        stable = true,
         target = {},
         target_address = "9101",
-        target_epoch = 1,
         target_presence_epoch = 1,
         target_present = true,
         target_verdict = "ALLOW",
-        unknown = false,
     }, "valid_target", "test")
 end
 
 local reservations = 0
-function director:reserve_automatic_missile()
-    if root.weapon_director.missile_cooldown_remaining_seconds == 0 then
-        reservations = reservations + 1
-    end
-    return Result.ok(false, "automatic_reservation_probe", "test")
+function salvo:arm_salvo()
+    reservations = reservations + 1
+    return Result.ok(true, "test_reserved", "test")
 end
 
 local context = { zoe_actor = {} }
-local before = director:observe(context)
+local before = salvo:observe(context)
 assert_equal(before.ok, true, "pre-interval observation")
-assert_equal(root.weapon_director.missile_cooldown_remaining_seconds, 1,
-    "one second remains before automatic swap")
-assert_equal(reservations, 0, "launcher reserved before interval")
+assert_equal(root.missile_salvo.missile_cooldown_remaining_seconds, 1,
+    "one second remains before the automatic salvo")
+assert_equal(reservations, 0, "salvo reserved before the interval expired")
 
 now = 1015
-local ready = director:observe(context)
+local ready = salvo:observe(context)
 assert_equal(ready.ok, true, "interval observation")
-assert_equal(root.weapon_director.missile_cooldown_remaining_seconds, 0,
+assert_equal(root.missile_salvo.missile_cooldown_remaining_seconds, 0,
     "automatic interval did not expire")
 assert_equal(reservations, 1,
-    "expired interval did not reserve the missile launcher")
+    "expired interval did not reserve the missile salvo")
 
 io.write("P2_AUTOMATIC_MISSILE_INTERVAL_TEST PASS interval_seconds=15\n")

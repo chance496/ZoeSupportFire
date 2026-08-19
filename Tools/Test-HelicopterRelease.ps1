@@ -19,8 +19,8 @@ $sourceNativePak = Join-Path $projectRoot 'Paks\ZoeSupportFire_Native_P.pak'
 $mainLuaPath = Join-Path $projectRoot 'Scripts\main.lua'
 $bootstrapPath = Join-Path $projectRoot 'Scripts\zsf\bootstrap.lua'
 $runtimePath = Join-Path $projectRoot 'Scripts\zsf\runtime.lua'
-$weaponDirectorPath = Join-Path $projectRoot `
-    'Scripts\zsf\combat\weapon_director.lua'
+$missileSalvoPath = Join-Path $projectRoot `
+    'Scripts\zsf\combat\missile_salvo.lua'
 $voiceCatalogPath = Join-Path $projectRoot 'Scripts\zsf\voice\catalog.lua'
 $voiceDirectorPath = Join-Path $projectRoot 'Scripts\zsf\voice\director.lua'
 $assetWarmupSourcePath = Join-Path $projectRoot `
@@ -133,7 +133,7 @@ foreach ($required in @(
     $mainLuaPath,
     $bootstrapPath,
     $runtimePath,
-    $weaponDirectorPath,
+    $missileSalvoPath,
     $voiceCatalogPath,
     $voiceDirectorPath,
     $assetWarmupSourcePath,
@@ -477,7 +477,7 @@ $apiText = Get-Content -Raw -Encoding UTF8 $apiPath
 $mainLuaText = Get-Content -Raw -Encoding UTF8 $mainLuaPath
 $bootstrapText = Get-Content -Raw -Encoding UTF8 $bootstrapPath
 $runtimeText = Get-Content -Raw -Encoding UTF8 $runtimePath
-$weaponDirectorText = Get-Content -Raw -Encoding UTF8 $weaponDirectorPath
+$missileSalvoText = Get-Content -Raw -Encoding UTF8 $missileSalvoPath
 $voiceCatalogText = Get-Content -Raw -Encoding UTF8 $voiceCatalogPath
 $voiceDirectorText = Get-Content -Raw -Encoding UTF8 $voiceDirectorPath
 $voiceProductionText = $voiceCatalogText + "`n" + $voiceDirectorText +
@@ -523,8 +523,7 @@ foreach ($enabledFlag in @(
     'dodge_counter_enabled',
     'helicopter_enabled',
     'voice_enabled',
-    'weapon_director_enabled',
-    'weapon_preparation_enabled'
+    'missile_salvo_enabled'
 )) {
     if ($mainLuaText -notmatch (
         '(?m)^\s*' + [regex]::Escape($enabledFlag) + '\s*=\s*true,\s*$'
@@ -541,7 +540,7 @@ if ($mainLuaText -notmatch
     Add-Failure 'unsafe_dodge_lua_fallback_not_disabled'
 }
 $productionRuntimeText = $mainLuaText + "`n" + $bootstrapText + "`n" +
-    $runtimeText + "`n" + $weaponDirectorText
+    $runtimeText + "`n" + $missileSalvoText
 foreach ($retiredMissileToken in @(
     'zsf.combat.missile_action',
     'missile_action_service',
@@ -549,16 +548,30 @@ foreach ($retiredMissileToken in @(
     'missile_auto_enabled',
     'missile_manual_enabled',
     'ZOE_MANUAL_MISSILE_SWAP',
-    'ZOE_AUTOMATIC_15S_MISSILE_SWAP'
+    'ZOE_AUTOMATIC_15S_MISSILE_SWAP',
+    'zsf.combat.weapon_director',
+    'zsf.combat.weapon_preparation',
+    'zsf.combat.weapon_action',
+    'weapon_director_service',
+    'weapon_preparation_enabled',
+    'weapon_director_enabled'
 )) {
     if ($productionRuntimeText -match [regex]::Escape($retiredMissileToken)) {
         Add-Failure "retired_missile_route_present token=$retiredMissileToken"
     }
 }
-if (Test-Path -LiteralPath (
-    Join-Path $projectRoot 'Scripts\zsf\combat\missile_action.lua'
-) -PathType Leaf) {
-    Add-Failure 'retired_missile_action_script_present'
+foreach ($retiredScriptRelative in @(
+    'Scripts\zsf\combat\missile_action.lua',
+    'Scripts\zsf\combat\weapon_director.lua',
+    'Scripts\zsf\combat\weapon_preparation.lua',
+    'Scripts\zsf\combat\weapon_state.lua',
+    'Scripts\zsf\combat\weapon_action.lua'
+)) {
+    if (Test-Path -LiteralPath (
+        Join-Path $projectRoot $retiredScriptRelative
+    ) -PathType Leaf) {
+        Add-Failure "retired_weapon_cycle_script_present path=$retiredScriptRelative"
+    }
 }
 if ($luaText -notmatch [regex]::Escape('self.ue:fname("ZoeSupportFire")')) {
     Add-Failure 'lua_partner_row_name_mismatch expected=ZoeSupportFire'
@@ -781,23 +794,39 @@ if ($runtimeText -notmatch [regex]::Escape(
         'weapon_service_suspended_for_helicopter')) {
     Add-Failure 'runtime_helicopter_weapon_service_gate_missing'
 }
-foreach ($requiredMissileTargetToken in @(
-    'PalShooterComponent.OnShootBullet',
-    'native_missile_shots_fired',
-    'weapon_blueprint_salvo_ready'
+# E1' 미사일 살보의 핵심 계약. 발사 경로는 비장착 직접 생성이어야 하고,
+# 살보 경계 불변조건 로그가 존재해야 한다.
+foreach ($requiredMissileSalvoToken in @(
+    'BULLET_CREATOR_SPAWN_UNEQUIPPED',
+    'BP_ZoeMultiGuidedMissileProjectile_C',
+    'BP_PalBulletCreator',
+    'SpawnBullet',
+    'missile_salvo_start',
+    'missile_salvo_finish',
+    'RegisterIgnoreActor'
 )) {
-    if ($weaponDirectorText -notmatch [regex]::Escape($requiredMissileTargetToken)) {
-        Add-Failure "lua_native_missile_target_boundary_missing token=$requiredMissileTargetToken"
+    if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
+        Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
     }
 }
-foreach ($retiredMissileTargetToken in @(
-    'BP_AssaultRifleBase_C:ShootBullet',
-    'BP_AssaultRifleBase_C:GetTargetPosition',
-    'capture_native_missile_target',
-    'target_position_parameter:set'
+# 무기 변이 0회 불변조건. 미사일 모듈은 CurrentWeapon/Shooter/Action 상태에
+# 단 한 줄도 쓰지 않는다. 이 게이트가 무기 인계 재도입을 구조적으로 막는다.
+foreach ($forbiddenMissileSalvoToken in @(
+    'OnPullTrigger',
+    'ReleaseTrigger',
+    'ChangeWeapon',
+    'EquipWeapon',
+    'GenerateWeapn',
+    'ReloadWeapon',
+    'ReloadWeaponImmediate_ToServer',
+    'CancelAllAction',
+    'SetComponentTickEnabled',
+    'TerminateCurrentActionByClass',
+    'WeaponIDMap',
+    'ChangeIsShooting'
 )) {
-    if ($weaponDirectorText -match [regex]::Escape($retiredMissileTargetToken)) {
-        Add-Failure "lua_retired_missile_target_boundary_present token=$retiredMissileTargetToken"
+    if ($missileSalvoText -match [regex]::Escape($forbiddenMissileSalvoToken)) {
+        Add-Failure "lua_missile_salvo_weapon_mutation_present token=$forbiddenMissileSalvoToken"
     }
 }
 foreach ($retiredTogglePath in @(

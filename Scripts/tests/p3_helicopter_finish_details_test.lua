@@ -24,7 +24,7 @@ local function read(path)
 end
 
 local service_source = read("zsf/helicopter/service.lua")
-local weapon_source = read("zsf/combat/weapon_action.lua")
+local missile_source = read("zsf/combat/missile_salvo.lua")
 local lease_source = read("zsf/combat/shooter_state_lease.lua")
 local runtime_source = read("zsf/runtime.lua")
 local hook_source = read("zsf/hook_registry.lua")
@@ -267,16 +267,10 @@ assert_true(get_off < clear_context,
 assert_true(clear_context < marker_released,
     "combat references clear before the cached marker wrapper is released")
 
-assert_true(weapon_source:find(
-    "ShooterStateLease.capture",
-    1,
-    true
-) ~= nil, "missile action captures shooter state")
-assert_true(weapon_source:find(
-    "record.shooter_state_lease:restore",
-    1,
-    true
-) ~= nil, "missile action restores shooter state on every terminal path")
+-- E1' 이후 미사일 모듈은 Shooter 상태를 빌리지 않으므로 lease 를 아예
+-- 참조하지 않아야 한다. lease 는 탑승 기관총 전용으로 남는다.
+assert_equal(missile_source:find("ShooterStateLease", 1, true), nil,
+    "the missile salvo never borrows shooter state")
 for _, state_call in ipairs({
     '"GetTargetDirection"',
     '"IsRequestAiming"',
@@ -294,8 +288,8 @@ for _, rotation_call in ipairs({
 }) do
     assert_equal(lease_source:find(rotation_call, 1, true), nil,
         "state lease cannot write actor/controller rotation: " .. rotation_call)
-    assert_equal(weapon_source:find(rotation_call, 1, true), nil,
-        "missile action cannot write actor/controller rotation: " .. rotation_call)
+    assert_equal(missile_source:find(rotation_call, 1, true), nil,
+        "missile salvo cannot write actor/controller rotation: " .. rotation_call)
 end
 
 assert_true(runtime_source:find(

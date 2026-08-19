@@ -14,9 +14,8 @@ local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
 local VoiceDirector = require("zsf.voice.director")
-local WeaponDirector = require("zsf.combat.weapon_director")
-local WeaponAction = require("zsf.combat.weapon_action")
-local WeaponPreparation = require("zsf.combat.weapon_preparation")
+local MissileSalvo = require("zsf.combat.missile_salvo")
+local ShotObserver = require("zsf.combat.shot_observer")
 local ZoeObserver = require("zsf.zoe_observer")
 
 local Bootstrap = {}
@@ -56,10 +55,7 @@ function Bootstrap.start(options)
         logger:result("ERROR", "previous_runtime_teardown_failed", previous)
         return previous
     end
-    local configured = root:configure_features(
-        settings,
-        WeaponPreparation.POLICIES.ALLOW_PREPARATION_MUTATIONS
-    )
+    local configured = root:configure_features(settings)
     if not configured.ok then
         root:teardown("feature_configuration_failed")
         return configured
@@ -92,9 +88,6 @@ function Bootstrap.start(options)
         asset_warmup = AssetWarmup.new(root, ue, logger, actions)
     end
     local combat = CombatObserver.new(root, ue, logger)
-    local preparation = WeaponPreparation.new(root, ue, logger, {
-        policy = root.features.weapon_preparation_policy,
-    })
     local dodge_counter = DodgeCounter.new(
         root,
         ue,
@@ -111,34 +104,21 @@ function Bootstrap.start(options)
             safety = combat.safety,
         }
     )
-    local weapon_action = WeaponAction.new(
+    local shot_observer = ShotObserver.new(
         root,
         ue,
         logger,
         hooks,
-        actions,
         { bridge_scope = environment }
     )
-    local director = WeaponDirector.new(
-        root,
-        ue,
-        logger,
-        preparation,
-        weapon_action,
-        settings.clock
-    )
-    dodge_counter:bind_combat_owners(
-        director,
-        weapon_action,
-        preparation
-    )
+    local missile_salvo = MissileSalvo.new(root, ue, logger, settings.clock)
     local native_target = NativeTargetObserver.new(
         root,
         ue,
         logger,
         hooks,
         combat,
-        director
+        missile_salvo
     )
     local voice = VoiceDirector.new(root, ue, logger, {
         clock = settings.voice_clock or settings.clock,
@@ -194,9 +174,8 @@ function Bootstrap.start(options)
         observation_key = OBSERVATION_KEY,
         observer = observer,
         voice_director = voice,
-        weapon_director = director,
-        weapon_action = weapon_action,
-        weapon_preparation = preparation,
+        missile_salvo = missile_salvo,
+        shot_observer = shot_observer,
     })
 
     local map_hooks = root:install_map_lifecycle_hooks(api, environment)
@@ -251,13 +230,10 @@ function Bootstrap.start(options)
         runtime_mode = root.features.runtime_mode,
         voice_enabled = root.features.voice_enabled,
         weapon_control_enabled = root.features.weapon_control_enabled,
-        weapon_director_enabled = root.features.weapon_director_enabled,
+        missile_salvo_enabled = root.features.missile_salvo_enabled,
+        shot_observer_enabled = root.features.shot_observer_enabled,
         weapon_fire_enabled = root.features.weapon_fire_enabled,
-        weapon_preparation_enabled =
-            root.features.weapon_preparation_enabled,
         party_watchdog_profile = root.party_watchdog_profile,
-        weapon_preparation_policy =
-            root.features.weapon_preparation_policy,
     })
     return Result.ok(root, "runtime_started", "bootstrap")
 end

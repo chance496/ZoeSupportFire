@@ -68,7 +68,7 @@ for iteration = 1, 100 do
         environment = environment,
         sink = function()
         end,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     })
     assert_true(started.ok, "startup failed at cycle " .. tostring(iteration))
     local root = started.value
@@ -109,7 +109,7 @@ for iteration = 1, 100 do
         environment = environment,
         sink = function()
         end,
-        weapon_preparation_enabled = false,
+        missile_salvo_enabled = false,
     })
     assert_true(reloaded.ok, label .. " reload failed")
     root = reloaded.value

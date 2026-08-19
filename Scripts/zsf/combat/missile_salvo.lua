@@ -1,0 +1,1241 @@
+local Result = require("zsf.result")
+local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
+
+-- 조이 전용 4연장 미사일의 단독 소유자 (E1' 보조 살보 방출기).
+--
+-- 이전 세대(무기 디렉터 + 준비 상태 기계)는 하나뿐인 무기 슬롯을 바닐라
+-- AI 와 번갈아 소유했다: 런처 생성 -> 장착 교체 -> 장착 런처 트리거 ->
+-- 소총 재생성·복원·강제 재장전. 인계 창마다 "발사 가능한 무기 없음"
+-- 상태가 생겨 맨손 근접 폴백이 발생했고, 그것을 덮는 차단기(워치독·
+-- 게이트·퍼지·AI 정지)가 누적됐다 (run11~run14, docs/01 원장).
+--
+-- 이 모듈은 그 상태공간 자체를 제거한다. 소총과 현재 무기 슬롯은 AI 가
+-- 영구 단독 소유하고, 미사일은 검증된 비장착 발사 경로(헬기 보너스 로켓·
+-- 회피 수류탄과 동일한 BP_PalBulletCreator.SpawnBullet)로 조이 어깨
+-- 소켓에서 직접 생성된다. 투사체 BP_ZoeMultiGuidedMissileProjectile 는
+-- 스톡 유도 미사일 클론이라 소유 캐릭터 기준으로 표적을 스스로 획득한다.
+--
+-- 불변조건: 이 모듈은 무기·슈터·액션 상태를 단 한 번도 쓰지 않는다.
+-- 장착 교체·무기 생성·재장전·트리거·액션 취소·AI 틱 정지 계열 호출은
+-- 전부 금지이며, 정확한 금지 토큰 목록은 릴리스 검사와 run_p1b 퇴역
+-- 감시가 기계적으로 강제한다. 읽기는 살보 경계의 불변조건 로그
+-- (missile_salvo_start/finish)에만 쓴다.
+local MissileSalvo = {}
+MissileSalvo.__index = MissileSalvo
+
+MissileSalvo.STATES = {
+    IDLE = "IDLE",
+    ARMED = "ARMED",
+    FIRING = "FIRING",
+}
+local S = MissileSalvo.STATES
+
+local OWNER = "MISSILE_SALVO"
+MissileSalvo.OWNER = OWNER
+
+local SHOTS_REQUIRED = 4
+local SHOT_INTERVAL_MS = 500
+-- 구르기(회피) 중에는 발사를 미룬다. 150ms 간격 유계 재시도.
+local DODGE_DEFER_MS = 150
+local MAX_DODGE_DEFERS = 40
+local SHOT_KEY = "missile_salvo:next_shot"
+local COOLDOWN_WAKE_KEY = "missile_salvo:cooldown_wake"
+-- 자동 미사일의 최대 교전 거리(미터). 라이드 사격이 남긴 원거리 어그로에
+-- 살보가 고착되는 것을 막는다 (기존 디렉터 게이트 계승).
+local MAX_TARGET_DISTANCE_M = 300
+-- 원거리 어그로 절단에 쓰는 스톡 배틀 종료 유형 (EPalPlayerBattleFinishType).
+local BATTLE_FINISH_ESCAPE = 1
+local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
+local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
+
+-- 어깨 발사 위치. spine_03 은 헬기 파트너 컴포넌트 부착으로 실증된 소켓.
+local MUZZLE_SOCKET = "spine_03"
+local MUZZLE_UP_OFFSET = 55.0
+local MUZZLE_CLEARANCE = 35.0
+-- 발사 방향: 위 주도 + 전방 소량. 유도 투사체라 초기 방향은 연출이다.
+local LAUNCH_FORWARD_BLEND = 0.35
+
+local PROJECTILE_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
+    .. "/Blueprints/BP_ZoeMultiGuidedMissileProjectile"
+local PROJECTILE_CLASS_NAME = "BP_ZoeMultiGuidedMissileProjectile_C"
+local PROJECTILE_CLASS = PROJECTILE_PACKAGE .. "." .. PROJECTILE_CLASS_NAME
+-- 피해 스칼라의 출처. 장착하던 시절의 런처와 같은 클래스 기본값을 복사해
+-- 피해 동등성을 유지한다. CDO 는 읽기 전용으로만 쓴다.
+local DEFAULTS_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
+    .. "/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+local DEFAULTS_CLASS_NAME = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
+local DEFAULTS_CLASS = DEFAULTS_PACKAGE .. "." .. DEFAULTS_CLASS_NAME
+local BULLET_CREATOR_PACKAGE =
+    "/Game/Pal/Blueprint/System/BP_PalBulletCreator"
+local BULLET_CREATOR_CLASS_NAME = "BP_PalBulletCreator_C"
+local BULLET_CREATOR_CLASS = BULLET_CREATOR_PACKAGE
+    .. "." .. BULLET_CREATOR_CLASS_NAME
+
+local function nonnegative_number(value)
+    return type(value) == "number" and value >= 0,
+        "expected a nonnegative number"
+end
+
+local function non_nil(value)
+    return value ~= nil, "value is nil"
+end
+
+local function unwrap(value)
+    if type(value) == "table" and type(value.get) == "function" then
+        local ok, inner = pcall(value.get, value)
+        if ok then
+            return inner
+        end
+    end
+    return value
+end
+
+local function copy_vector(value)
+    return { X = value.X, Y = value.Y, Z = value.Z }
+end
+
+local function normalized(value)
+    local length = math.sqrt(
+        value.X * value.X + value.Y * value.Y + value.Z * value.Z
+    )
+    if length <= 0.0001 then
+        return nil
+    end
+    return { X = value.X / length, Y = value.Y / length, Z = value.Z / length }
+end
+
+local function direction_transform(location, direction)
+    local horizontal = math.sqrt(
+        direction.X * direction.X + direction.Y * direction.Y
+    )
+    local pitch = math.atan(direction.Z, horizontal)
+    local yaw = math.atan(direction.Y, direction.X)
+    local half_pitch = pitch * 0.5
+    local half_yaw = yaw * 0.5
+    local sp = math.sin(half_pitch)
+    local cp = math.cos(half_pitch)
+    local sy = math.sin(half_yaw)
+    local cy = math.cos(half_yaw)
+    return {
+        Rotation = {
+            X = sp * sy,
+            Y = -sp * cy,
+            Z = cp * sy,
+            W = cp * cy,
+        },
+        Translation = copy_vector(location),
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+end
+
+local function rounded_integer(value)
+    return math.floor(value + 0.5)
+end
+
+function MissileSalvo.new(root, ue, logger, clock)
+    root.missile_salvo = {
+        action_id = nil,
+        dodge_defers = 0,
+        last_failure_reason = nil,
+        last_terminal = "NONE",
+        missile_cooldown_remaining_seconds = 0,
+        missile_cooldown_wake_count = 0,
+        missile_cooldown_wake_reschedules = 0,
+        missile_ready_at = 0,
+        missile_retry_backoff_remaining_seconds = 0,
+        missile_retry_ready_at = 0,
+        salvo_serial = 0,
+        salvos_cancelled = 0,
+        salvos_completed = 0,
+        shots_fired_total = 0,
+        spawn_failures = 0,
+        state = S.IDLE,
+    }
+    return setmetatable({
+        active = false,
+        bullet_creator = nil,
+        clock = clock or os.time,
+        defaults_cache = nil,
+        launcher_defaults_cdo = nil,
+        logger = logger,
+        projectile_class = nil,
+        record = nil,
+        root = root,
+        ue = ue,
+        aggro_cut_generation = nil,
+        aggro_cut_addresses = {},
+    }, MissileSalvo)
+end
+
+function MissileSalvo:current_time()
+    return Result.call(
+        "missile_salvo_clock",
+        self.clock,
+        nonnegative_number
+    )
+end
+
+function MissileSalvo:start()
+    if self.active == true then
+        return Result.ok(
+            false,
+            "missile_salvo_already_started",
+            "missile_salvo_start"
+        )
+    end
+    self.active = true
+    self.logger:emit("INFO", "missile_salvo_started", {
+        cooldown_seconds =
+            TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds,
+        firing_route = "BULLET_CREATOR_SPAWN_UNEQUIPPED",
+        max_target_distance_m = MAX_TARGET_DISTANCE_M,
+        muzzle_socket = MUZZLE_SOCKET,
+        owner = OWNER,
+        projectile_class = PROJECTILE_CLASS_NAME,
+        shot_interval_ms = SHOT_INTERVAL_MS,
+        shots_required = SHOTS_REQUIRED,
+        weapon_mutation_paths = "none",
+    })
+    return Result.ok(true, "missile_salvo_started", "missile_salvo_start")
+end
+
+function MissileSalvo:is_dodge_rolling()
+    local service = self.root.dodge_counter_service
+    if service == nil or type(service.is_rolling) ~= "function" then
+        return false
+    end
+    local ok, rolling = pcall(service.is_rolling, service)
+    return ok == true and rolling == true
+end
+
+function MissileSalvo:has_active_salvo()
+    return self.record ~= nil
+end
+
+-- 런타임 observe_weapon_service 계약. 살보 진행은 자체 one-shot 콜백이
+-- 굴리므로 여기서는 세대 검증과 쿨다운 표시 갱신만 한다.
+function MissileSalvo:decorate_callback_token(token)
+    token.missile_salvo_action_id = self.root.missile_salvo.action_id
+    token.missile_salvo_owner = OWNER
+    return token
+end
+
+function MissileSalvo:validate_callback_token(token)
+    if type(token) ~= "table" then
+        return Result.err(
+            "invalid_callback_token",
+            "callback token is not a table",
+            "validate_missile_salvo_callback"
+        )
+    end
+    if token.runtime_generation ~= self.root.runtime_generation then
+        return Result.err(
+            "stale_runtime_generation",
+            "runtime generation differs",
+            "validate_missile_salvo_callback"
+        )
+    end
+    if token.actor_generation ~= self.root.actor_generation then
+        return Result.err(
+            "stale_actor_generation",
+            "actor generation differs",
+            "validate_missile_salvo_callback"
+        )
+    end
+    if token.missile_salvo_action_id ~= self.root.missile_salvo.action_id then
+        return Result.err(
+            "stale_missile_salvo_action",
+            "missile salvo action id differs",
+            "validate_missile_salvo_callback"
+        )
+    end
+    return Result.ok(
+        true,
+        "missile_salvo_callback_current",
+        "validate_missile_salvo_callback"
+    )
+end
+
+function MissileSalvo:update_cooldowns(now)
+    local state = self.root.missile_salvo
+    state.missile_cooldown_remaining_seconds = math.max(
+        0,
+        state.missile_ready_at - now
+    )
+    state.missile_retry_backoff_remaining_seconds = math.max(
+        0,
+        state.missile_retry_ready_at - now
+    )
+end
+
+function MissileSalvo:schedule_cooldown_wake(ready_at)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+    then
+        return Result.ok(
+            false,
+            "missile_cooldown_wake_unavailable",
+            "missile_cooldown_wake"
+        )
+    end
+    local clock = self:current_time()
+    if not clock.ok then
+        return clock
+    end
+    local delay_ms = math.max(
+        1,
+        math.ceil(math.max(0, ready_at - clock.value) * 1000)
+    )
+    -- 이 wake 는 항상 최신 missile_ready_at 을 따라간다. 낡은 wake 가
+    -- schedule_unique 중복 제거에 걸리지 않도록 교체 의미론으로 해제한다.
+    if type(self.root.actions.cancel) == "function" then
+        self.root.actions:cancel(
+            COOLDOWN_WAKE_KEY,
+            "missile_cooldown_rearmed"
+        )
+    end
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    return self.root.actions:schedule_unique(
+        COOLDOWN_WAKE_KEY,
+        delay_ms,
+        token,
+        function()
+            if self.active ~= true or self.root.active ~= true then
+                return Result.ok(
+                    false,
+                    "missile_cooldown_wake_inactive",
+                    "missile_cooldown_wake"
+                )
+            end
+            local current = self:current_time()
+            if not current.ok then
+                return current
+            end
+            self:update_cooldowns(current.value)
+            if current.value < ready_at then
+                self.root.missile_salvo.missile_cooldown_wake_reschedules =
+                    self.root.missile_salvo.missile_cooldown_wake_reschedules
+                        + 1
+                return self:schedule_cooldown_wake(ready_at)
+            end
+            self.root.missile_salvo.missile_cooldown_wake_count =
+                self.root.missile_salvo.missile_cooldown_wake_count + 1
+            if type(self.root.schedule_service_observation) ~= "function" then
+                return Result.ok(
+                    false,
+                    "missile_cooldown_wake_observation_unavailable",
+                    "missile_cooldown_wake"
+                )
+            end
+            return self.root:schedule_service_observation(0)
+        end
+    )
+end
+
+function MissileSalvo:start_cooldown(now, reason, seconds_override)
+    local state = self.root.missile_salvo
+    local seconds = tonumber(seconds_override)
+        or TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds
+    state.missile_ready_at = now + seconds
+    state.missile_retry_ready_at = 0
+    self:update_cooldowns(now)
+    local wake = self:schedule_cooldown_wake(state.missile_ready_at)
+    if not wake.ok then
+        return wake
+    end
+    self.logger:emit("INFO", "missile_cooldown_started", {
+        cooldown_seconds = seconds,
+        reason = reason or "salvo_terminal",
+    })
+    return Result.ok(seconds, "missile_cooldown_started", "missile_cooldown")
+end
+
+-- 원거리 어그로 절단 (근본판 (2), 디렉터에서 이식). 라이드 기관총이
+-- 어그로시킨 원거리 적 캠프가 하차 후에도 hate 와 배틀 매니저 충돌
+-- 목록에 남아 네이티브 AI 를 그쪽으로 질주시키는 문제를 스톡 종료 API
+-- 두 개로 닫는다. 표적당 세대별 1회만 시도한다.
+function MissileSalvo:cut_far_target_aggro(target, trigger)
+    local enemy = target and target.target
+    if enemy == nil or target.target_address == nil then
+        return false
+    end
+    if self.aggro_cut_generation ~= self.root.actor_generation then
+        self.aggro_cut_generation = self.root.actor_generation
+        self.aggro_cut_addresses = {}
+    end
+    if self.aggro_cut_addresses[target.target_address] == true then
+        return false
+    end
+    self.aggro_cut_addresses[target.target_address] = true
+
+    local actor = self.root.missile_salvo_actor
+    local battle_removed = false
+    if actor ~= nil then
+        local utility = self.ue:static_find(PAL_UTILITY_CDO)
+        if utility.ok then
+            local manager = self.ue:method_object(
+                utility.value,
+                "GetBattleManager",
+                actor
+            )
+            if manager.ok then
+                local removed = self.ue:method(
+                    manager.value,
+                    "RemoveEnemyActor_AllPlayer",
+                    nil,
+                    enemy,
+                    BATTLE_FINISH_ESCAPE
+                )
+                battle_removed = removed.ok == true
+            end
+        end
+    end
+
+    local hate_cut = false
+    if actor ~= nil then
+        local controller = self.ue:method_object(actor, "GetController")
+        if controller.ok then
+            local hate = self.ue:method_object(
+                controller.value,
+                "GetHateSystem"
+            )
+            if hate.ok then
+                local changed = self.ue:method(
+                    hate.value,
+                    "ChangeHate",
+                    nil,
+                    enemy,
+                    -1000000.0
+                )
+                hate_cut = changed.ok == true
+            end
+        end
+    end
+
+    self.logger:emit("INFO", "ranged_aggro_cut", {
+        battle_removed = battle_removed,
+        distance_m = target.distance_m == nil and "unreadable"
+            or math.floor(target.distance_m + 0.5),
+        hate_cut = hate_cut,
+        target_address = target.target_address,
+        trigger = trigger or "unspecified",
+    })
+    return battle_removed or hate_cut
+end
+
+-- 하차 시점 진입점. 헬기 서비스가 하차 정규화에서 호출한다.
+function MissileSalvo:cut_far_target_aggro_after_dismount(trigger)
+    local context = self:target_context()
+    if not context.ok or context.value == nil then
+        return false
+    end
+    local target = context.value
+    if target.target_present ~= true
+        or target.distance_m == nil
+        or target.distance_m <= MAX_TARGET_DISTANCE_M
+    then
+        return false
+    end
+    return self:cut_far_target_aggro(target, trigger or "dismount")
+end
+
+function MissileSalvo:target_context()
+    local combat = self.root.combat
+    if type(combat) ~= "table"
+        or combat.selected_target_address == nil
+        or combat.selected_target_object == nil
+    then
+        return Result.ok({
+            hostile = false,
+            target_present = false,
+            target_verdict = combat and combat.target_verdict or "UNKNOWN",
+        }, "missile_salvo_no_target", "missile_salvo_target_context")
+    end
+    if combat.target_runtime_generation ~= self.root.runtime_generation
+        or combat.target_actor_generation ~= self.root.actor_generation
+    then
+        return Result.err(
+            "stale_target_generation",
+            "selected target generation differs",
+            "missile_salvo_target_context"
+        )
+    end
+    local target = combat.selected_target_object
+    local valid = self.ue:is_valid(target)
+    if not valid.ok then
+        return Result.err(
+            "missile_salvo_target_invalid",
+            valid.message or valid.code,
+            "missile_salvo_target_context"
+        )
+    end
+    local first = self.ue:address(target)
+    local second = self.ue:address(target)
+    if not first.ok or not second.ok
+        or tostring(first.value) ~= tostring(second.value)
+        or tostring(first.value) ~= tostring(combat.selected_target_address)
+    then
+        return Result.err(
+            "missile_salvo_target_changed",
+            "selected target address is unstable",
+            "missile_salvo_target_context"
+        )
+    end
+    local allowed = combat.target_verdict == "ALLOW"
+    local distance_m = nil
+    local actor = self.root.missile_salvo_actor
+    if actor ~= nil then
+        local distance = self.ue:method(
+            actor,
+            "GetDistanceTo",
+            nonnegative_number,
+            target
+        )
+        if distance.ok then
+            distance_m = distance.value / 100.0
+        end
+    end
+    return Result.ok({
+        distance_m = distance_m,
+        hostile = allowed,
+        target = target,
+        target_address = tostring(first.value),
+        target_presence_epoch = combat.selected_target_presence_epoch,
+        target_present = true,
+        target_verdict = combat.target_verdict,
+    }, "missile_salvo_target_observed", "missile_salvo_target_context")
+end
+
+-- 살보 경계의 불변조건 스냅샷. 읽기 전용이며, 실패해도 살보는 계속된다.
+-- salvo_start 와 salvo_finish 의 쌍이 "소총이 단 한 프레임도 바뀌지
+-- 않았다"의 실게임 증거가 된다.
+function MissileSalvo:weapon_invariant_snapshot(zoe_actor)
+    local snapshot = {
+        current_weapon_address = "unreadable",
+        current_weapon_class = "unreadable",
+        current_weapon_magazine = "unreadable",
+    }
+    if zoe_actor == nil then
+        return snapshot
+    end
+    local component_class = self.ue:static_find(SHOOTER_COMPONENT_CLASS)
+    if not component_class.ok then
+        return snapshot
+    end
+    local shooter = self.ue:method_object(
+        zoe_actor,
+        "GetComponentByClass",
+        component_class.value
+    )
+    if not shooter.ok then
+        return snapshot
+    end
+    local weapon = self.ue:method_object(shooter.value, "GetHasWeapon")
+    if not weapon.ok then
+        return snapshot
+    end
+    local address = self.ue:address(weapon.value)
+    if address.ok then
+        snapshot.current_weapon_address = tostring(address.value)
+    end
+    local class = self.ue:method_object(weapon.value, "GetClass")
+    if class.ok then
+        local name = self.ue:method(class.value, "GetFullName", nil)
+        if name.ok then
+            snapshot.current_weapon_class = tostring(unwrap(name.value))
+        end
+    end
+    local magazine = self.ue:method(weapon.value, "GetRemainBulletCount", nil)
+    if magazine.ok then
+        local count = tonumber(unwrap(magazine.value))
+        if count ~= nil then
+            snapshot.current_weapon_magazine = count
+        end
+    end
+    return snapshot
+end
+
+-- 네이티브 표적 이벤트가 호출하는 살보 예약 진입점. 기존 디렉터의
+-- 진입 계약을 계승한다: 스킵은 Result.ok(false, reason), 예약 성공은
+-- Result.ok(true, ...) 다.
+function MissileSalvo:reserve_automatic_missile(context)
+    local state = self.root.missile_salvo
+    if self.active ~= true or self.root.active ~= true then
+        return Result.err(
+            "missile_salvo_inactive",
+            "missile salvo service is inactive",
+            "missile_salvo_reserve"
+        )
+    end
+    if self.record ~= nil then
+        return Result.ok(
+            false,
+            "missile_salvo_in_flight",
+            "missile_salvo_reserve"
+        )
+    end
+    -- 헬기 세션(접근~복귀) 동안에는 새 살보를 시작하지 않는다.
+    if type(self.root.is_helicopter_session_active) == "function"
+        and self.root:is_helicopter_session_active()
+    then
+        return Result.ok(
+            false,
+            "helicopter_session_active",
+            "missile_salvo_reserve"
+        )
+    end
+    if type(context) ~= "table" or context.zoe_actor == nil then
+        return Result.err(
+            "missile_salvo_actor_missing",
+            "deployed Zoe context is unavailable",
+            "missile_salvo_reserve"
+        )
+    end
+    self.root.missile_salvo_actor = context.zoe_actor
+
+    local target_result = self:target_context()
+    if not target_result.ok then
+        return target_result
+    end
+    local target = target_result.value
+    if target.target_present ~= true or target.hostile ~= true then
+        return Result.ok(
+            false,
+            "missile_salvo_no_hostile_target",
+            "missile_salvo_reserve"
+        )
+    end
+    if target.distance_m ~= nil
+        and target.distance_m > MAX_TARGET_DISTANCE_M
+    then
+        self:cut_far_target_aggro(target, "distance_gate")
+        return Result.ok(
+            false,
+            "missile_salvo_target_beyond_range",
+            "missile_salvo_reserve"
+        )
+    end
+    local clock = self:current_time()
+    if not clock.ok then
+        return clock
+    end
+    self:update_cooldowns(clock.value)
+    -- 첫 적대 관측은 살보 대신 초기 쿨다운을 시작한다. 소환 직후 즉발을
+    -- 막는 기존 페이싱을 그대로 계승한다.
+    if state.missile_ready_at == 0 then
+        local initial = self:start_cooldown(
+            clock.value,
+            "FIRST_HOSTILE_OBSERVED"
+        )
+        if not initial.ok then
+            return initial
+        end
+        return Result.ok(
+            false,
+            "initial_missile_cooldown_active",
+            "missile_salvo_reserve"
+        )
+    end
+    if state.missile_cooldown_remaining_seconds > 0 then
+        return Result.ok(
+            false,
+            "missile_cooldown_active",
+            "missile_salvo_reserve"
+        )
+    end
+    if state.missile_retry_backoff_remaining_seconds > 0 then
+        return Result.ok(
+            false,
+            "missile_retry_backoff_active",
+            "missile_salvo_reserve"
+        )
+    end
+    if self:is_dodge_rolling() then
+        return Result.ok(
+            false,
+            "missile_salvo_deferred_for_dodge",
+            "missile_salvo_reserve"
+        )
+    end
+
+    return self:arm_salvo(context, target, clock.value)
+end
+
+function MissileSalvo:arm_salvo(context, target, now)
+    local state = self.root.missile_salvo
+    state.salvo_serial = state.salvo_serial + 1
+    state.action_id = self.root:next_action_id()
+    state.state = S.ARMED
+    state.last_terminal = "NONE"
+    state.last_failure_reason = nil
+    local record = {
+        action_id = state.action_id,
+        defer_count = 0,
+        serial = state.salvo_serial,
+        shots_fired = 0,
+        started_at = now,
+        start_snapshot = self:weapon_invariant_snapshot(context.zoe_actor),
+        target_address = target.target_address,
+        target_presence_epoch = target.target_presence_epoch,
+        token = self.root:make_actor_token(state.action_id),
+        trainer = context.trainer,
+        zoe_actor = context.zoe_actor,
+    }
+    self.record = record
+    if type(self.root.queue_voice_event) == "function" then
+        local voice = self.root:queue_voice_event(
+            "missile_salvo",
+            { serial = record.serial },
+            "missile_salvo_started"
+        )
+        if not voice.ok then
+            self.logger:result("WARN", "voice_missile_event_failed", voice)
+        end
+    end
+    self.logger:emit("INFO", "missile_salvo_start", {
+        action_id = record.action_id,
+        current_weapon_address = record.start_snapshot.current_weapon_address,
+        current_weapon_class = record.start_snapshot.current_weapon_class,
+        current_weapon_magazine =
+            record.start_snapshot.current_weapon_magazine,
+        serial = record.serial,
+        shots_required = SHOTS_REQUIRED,
+        target_address = record.target_address,
+        target_distance_m = target.distance_m == nil and "unreadable"
+            or math.floor(target.distance_m + 0.5),
+    })
+    local scheduled = self:schedule_next_shot(record, 1)
+    if not scheduled.ok then
+        return self:finish_salvo(record, "CANCELLED", scheduled.code)
+    end
+    return Result.ok(true, "missile_salvo_reserved", "missile_salvo_reserve")
+end
+
+function MissileSalvo:schedule_next_shot(record, delay_ms)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return Result.err(
+            "missile_salvo_scheduler_unavailable",
+            "async registry is unavailable",
+            "missile_salvo_schedule"
+        )
+    end
+    self.root.actions:cancel(SHOT_KEY, "missile_salvo_reschedule")
+    return self.root.actions:schedule(
+        SHOT_KEY,
+        delay_ms,
+        record.token,
+        function()
+            return self:fire_next_shot(record)
+        end
+    )
+end
+
+function MissileSalvo:fire_next_shot(record)
+    if self.record ~= record
+        or self.active ~= true
+        or self.root.active ~= true
+    then
+        return Result.ok(
+            false,
+            "missile_salvo_shot_stale",
+            "missile_salvo_shot"
+        )
+    end
+    local zoe_valid = self.ue:is_valid(record.zoe_actor)
+    if not zoe_valid.ok then
+        return self:finish_salvo(record, "CANCELLED", "zoe_actor_invalid")
+    end
+    -- 구르기 중에는 발사를 미룬다. 회피와 살보는 소유권을 다투지 않는다.
+    if self:is_dodge_rolling() then
+        record.defer_count = record.defer_count + 1
+        self.root.missile_salvo.dodge_defers =
+            self.root.missile_salvo.dodge_defers + 1
+        if record.defer_count > MAX_DODGE_DEFERS then
+            return self:finish_salvo(
+                record,
+                "CANCELLED",
+                "dodge_defer_exhausted"
+            )
+        end
+        return self:schedule_next_shot(record, DODGE_DEFER_MS)
+    end
+    -- 적대 표적이 하나도 없으면 남은 발사를 폐기한다. 표적 교체는
+    -- 허용한다 - 투사체가 소유 캐릭터 기준으로 재획득하기 때문이다.
+    local target_result = self:target_context()
+    if not target_result.ok
+        or target_result.value.target_present ~= true
+        or target_result.value.hostile ~= true
+    then
+        return self:finish_salvo(record, "CANCELLED", "target_lost")
+    end
+    local spawned = self:spawn_one_missile(record)
+    if not spawned.ok then
+        self.root.missile_salvo.spawn_failures =
+            self.root.missile_salvo.spawn_failures + 1
+        return self:finish_salvo(record, "CANCELLED", spawned.code)
+    end
+    record.shots_fired = record.shots_fired + 1
+    record.defer_count = 0
+    self.root.missile_salvo.shots_fired_total =
+        self.root.missile_salvo.shots_fired_total + 1
+    if self.root.missile_salvo.state ~= S.FIRING then
+        self.root.missile_salvo.state = S.FIRING
+    end
+    self.logger:emit("INFO", "missile_salvo_shot", {
+        action_id = record.action_id,
+        bullet_address = spawned.value,
+        serial = record.serial,
+        shot = record.shots_fired,
+        shots_required = SHOTS_REQUIRED,
+    })
+    if record.shots_fired >= SHOTS_REQUIRED then
+        return self:finish_salvo(record, "COMPLETED", "all_shots_fired")
+    end
+    return self:schedule_next_shot(record, SHOT_INTERVAL_MS)
+end
+
+function MissileSalvo:ensure_projectile_class()
+    local valid = self.projectile_class ~= nil
+        and self.ue:is_valid(self.projectile_class)
+    if valid and valid.ok then
+        return self.projectile_class
+    end
+    local found = self.ue:static_find(PROJECTILE_CLASS)
+    if found.ok then
+        self.projectile_class = found.value
+        return found.value
+    end
+    if type(self.ue.load_asset) == "function" then
+        local loaded = self.ue:load_asset(PROJECTILE_CLASS)
+        if loaded.ok and loaded.value ~= nil then
+            self.projectile_class = loaded.value
+            return loaded.value
+        end
+    end
+    return nil
+end
+
+function MissileSalvo:ensure_bullet_creator()
+    local valid = self.bullet_creator ~= nil
+        and self.ue:is_valid(self.bullet_creator)
+    if valid and valid.ok then
+        return self.bullet_creator
+    end
+    local class = self.ue:static_find(BULLET_CREATOR_CLASS)
+    if not class.ok and type(self.ue.load_asset) == "function" then
+        class = self.ue:load_asset(BULLET_CREATOR_CLASS)
+    end
+    if not class.ok or class.value == nil then
+        return nil
+    end
+    local creator = self.ue:method_object(class.value, "GetCDO")
+    self.bullet_creator = creator.ok and creator.value or nil
+    return self.bullet_creator
+end
+
+function MissileSalvo:ensure_launcher_defaults()
+    if self.defaults_cache ~= nil then
+        return self.defaults_cache
+    end
+    local class = self.ue:static_find(DEFAULTS_CLASS)
+    if not class.ok and type(self.ue.load_asset) == "function" then
+        class = self.ue:load_asset(DEFAULTS_CLASS)
+    end
+    if not class.ok or class.value == nil then
+        return nil
+    end
+    local cdo = self.ue:method_object(class.value, "GetCDO")
+    if not cdo.ok then
+        return nil
+    end
+    self.launcher_defaults_cdo = cdo.value
+    local weapon = cdo.value
+    local cache = {}
+    local damage = self.ue:method(weapon, "GetWeaponDamage", nil)
+    cache.damage = damage.ok and tonumber(unwrap(damage.value)) or nil
+    if cache.damage == nil then
+        return nil
+    end
+    local pvp = self.ue:member(weapon, "PvPDamageRate", non_nil)
+    cache.pvp_damage_rate = pvp.ok and tonumber(unwrap(pvp.value)) or nil
+    local function read_numeric(getter)
+        local read = self.ue:method(weapon, getter, nil)
+        return read.ok and tonumber(unwrap(read.value)) or nil
+    end
+    cache.pvp_building_rate = read_numeric("GetPvPBuildingDamageRate")
+    cache.pvp_guild_pal_rate = read_numeric("GetPvPPlayerToGuildPalDamageRate")
+    cache.sneak_attack_rate = read_numeric("GetSneakAttackRate")
+    local reaction = self.ue:member(
+        weapon,
+        "weaponBulletDamageReactionType",
+        non_nil
+    )
+    cache.damage_reaction = reaction.ok and unwrap(reaction.value) or nil
+    self.defaults_cache = cache
+    return cache
+end
+
+function MissileSalvo:muzzle_transform(record)
+    local zoe = record.zoe_actor
+    local location = nil
+    local mesh = self.ue:method_object(zoe, "GetMainMesh")
+    if mesh.ok then
+        local socket_name = self.ue:fname(MUZZLE_SOCKET)
+        if socket_name.ok then
+            local socket = self.ue:method(
+                mesh.value,
+                "GetSocketTransform",
+                non_nil,
+                socket_name.value,
+                0
+            )
+            if socket.ok and socket.value ~= nil then
+                local ok, translation = pcall(function()
+                    return copy_vector(socket.value.Translation)
+                end)
+                if ok then
+                    location = translation
+                end
+            end
+        end
+    end
+    if location == nil then
+        local actor_location = self.ue:method(
+            zoe,
+            "K2_GetActorLocation",
+            non_nil
+        )
+        if not actor_location.ok or actor_location.value == nil then
+            return nil
+        end
+        local ok, translation = pcall(function()
+            return copy_vector(actor_location.value)
+        end)
+        if not ok then
+            return nil
+        end
+        location = translation
+    end
+    local forward = { X = 0.0, Y = 0.0, Z = 0.0 }
+    local forward_read = self.ue:method(
+        zoe,
+        "GetActorForwardVector",
+        non_nil
+    )
+    if forward_read.ok and forward_read.value ~= nil then
+        local ok, vector = pcall(function()
+            return copy_vector(forward_read.value)
+        end)
+        if ok then
+            forward = vector
+        end
+    end
+    local direction = normalized({
+        X = forward.X * LAUNCH_FORWARD_BLEND,
+        Y = forward.Y * LAUNCH_FORWARD_BLEND,
+        Z = 1.0,
+    }) or { X = 0.0, Y = 0.0, Z = 1.0 }
+    local launch_location = {
+        X = location.X + direction.X * MUZZLE_CLEARANCE,
+        Y = location.Y + direction.Y * MUZZLE_CLEARANCE,
+        Z = location.Z + MUZZLE_UP_OFFSET
+            + direction.Z * MUZZLE_CLEARANCE,
+    }
+    return direction_transform(launch_location, direction)
+end
+
+-- 비장착 직접 생성 경로. 헬기 보너스 로켓(service.lua spawn_bonus_rocket)과
+-- 같은 프리미티브를 쓴다: BP_PalBulletCreator CDO 의 native SpawnBullet 로
+-- 투사체를 만들고, 장착하던 런처 클래스의 CDO 에서 피해 스칼라만 복사한다.
+function MissileSalvo:spawn_one_missile(record)
+    local projectile = self:ensure_projectile_class()
+    local creator = self:ensure_bullet_creator()
+    local defaults = self:ensure_launcher_defaults()
+    local transform = self:muzzle_transform(record)
+    if projectile == nil or creator == nil or defaults == nil
+        or transform == nil
+    then
+        self.logger:emit("WARN", "missile_salvo_dependency_unavailable", {
+            creator = creator ~= nil,
+            defaults = defaults ~= nil,
+            muzzle = transform ~= nil,
+            projectile = projectile ~= nil,
+        })
+        return Result.err(
+            "missile_salvo_dependency_unavailable",
+            "projectile class, bullet creator, damage defaults,"
+                .. " or muzzle transform is unavailable",
+            "missile_salvo_spawn"
+        )
+    end
+    local bullet = self.ue:method_object(
+        creator,
+        "SpawnBullet",
+        record.zoe_actor,
+        projectile,
+        transform,
+        1,
+        record.zoe_actor,
+        record.zoe_actor
+    )
+    if not bullet.ok then
+        return bullet
+    end
+    local damage_set = self.ue:method(
+        bullet.value,
+        "SetWeaponDamage",
+        nil,
+        rounded_integer(defaults.damage)
+    )
+    if not damage_set.ok then
+        self.ue:method(bullet.value, "K2_DestroyActor", nil)
+        return Result.err(
+            "missile_salvo_damage_apply_failed",
+            damage_set.message or damage_set.code,
+            "missile_salvo_spawn"
+        )
+    end
+    if defaults.pvp_damage_rate ~= nil then
+        self.ue:method(
+            bullet.value,
+            "SetPvPWeaponDamageRate",
+            nil,
+            defaults.pvp_damage_rate
+        )
+    end
+    if defaults.pvp_building_rate ~= nil then
+        self.ue:method(
+            bullet.value,
+            "SetPvPBuildingDamageRate",
+            nil,
+            defaults.pvp_building_rate
+        )
+    end
+    if defaults.pvp_guild_pal_rate ~= nil then
+        self.ue:method(
+            bullet.value,
+            "SetPvPPlayerToGuildPalDamageRate",
+            nil,
+            defaults.pvp_guild_pal_rate
+        )
+    end
+    if defaults.sneak_attack_rate ~= nil then
+        self.ue:method(
+            bullet.value,
+            "SetSneakAttackRate",
+            nil,
+            defaults.sneak_attack_rate
+        )
+    end
+    if defaults.damage_reaction ~= nil then
+        pcall(function()
+            bullet.value.weaponBulletDamageReactionType =
+                defaults.damage_reaction
+        end)
+    end
+    for _, actor in ipairs({ record.zoe_actor, record.trainer }) do
+        if actor ~= nil then
+            local valid = self.ue:is_valid(actor)
+            if valid.ok then
+                local ignored = self.ue:method(
+                    bullet.value,
+                    "RegisterIgnoreActor",
+                    nil,
+                    actor
+                )
+                if not ignored.ok then
+                    self.ue:method(bullet.value, "K2_DestroyActor", nil)
+                    return Result.err(
+                        "missile_salvo_self_collision_exclusion_failed",
+                        ignored.message or ignored.code,
+                        "missile_salvo_spawn"
+                    )
+                end
+            end
+        end
+    end
+    local address = self.ue:address(bullet.value)
+    return Result.ok(
+        address.ok and tostring(address.value) or "unreadable",
+        "missile_salvo_shot_spawned",
+        "missile_salvo_spawn"
+    )
+end
+
+function MissileSalvo:finish_salvo(record, status, reason)
+    if self.record ~= record then
+        return Result.ok(
+            false,
+            "missile_salvo_finish_stale",
+            "missile_salvo_finish"
+        )
+    end
+    local state = self.root.missile_salvo
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(SHOT_KEY, "missile_salvo_finished")
+    end
+    self.record = nil
+    state.action_id = nil
+    state.state = S.IDLE
+    state.last_terminal = status
+    state.last_failure_reason = status == "COMPLETED" and nil or reason
+    if status == "COMPLETED" then
+        state.salvos_completed = state.salvos_completed + 1
+    else
+        state.salvos_cancelled = state.salvos_cancelled + 1
+    end
+    local finish_snapshot = self:weapon_invariant_snapshot(record.zoe_actor)
+    local start_snapshot = record.start_snapshot or {}
+    self.logger:emit("INFO", "missile_salvo_finish", {
+        action_id = record.action_id,
+        current_weapon_address = finish_snapshot.current_weapon_address,
+        current_weapon_class = finish_snapshot.current_weapon_class,
+        current_weapon_magazine = finish_snapshot.current_weapon_magazine,
+        reason = reason or "unspecified",
+        rifle_stable = start_snapshot.current_weapon_address ~= nil
+            and start_snapshot.current_weapon_address
+                == finish_snapshot.current_weapon_address,
+        serial = record.serial,
+        shots_fired = record.shots_fired,
+        start_weapon_address = start_snapshot.current_weapon_address,
+        start_weapon_class = start_snapshot.current_weapon_class,
+        start_weapon_magazine = start_snapshot.current_weapon_magazine,
+        status = status,
+    })
+    local clock = self:current_time()
+    if clock.ok and self.root.active == true and self.active == true then
+        local cooldown = self:start_cooldown(
+            clock.value,
+            "salvo_" .. string.lower(status)
+        )
+        if not cooldown.ok then
+            self.logger:result(
+                "WARN",
+                "missile_cooldown_start_failed",
+                cooldown
+            )
+        end
+    end
+    return Result.ok(
+        status == "COMPLETED",
+        "missile_salvo_finished",
+        "missile_salvo_finish"
+    )
+end
+
+-- 헬기 세션 시작 시의 정리. 진행 중이던 살보만 취소한다. 무기·AI 상태에는
+-- 손댈 것이 없다 - 그게 이 설계의 목적이다.
+function MissileSalvo:quiesce_for_helicopter(reason)
+    local record = self.record
+    if record == nil then
+        return Result.ok(
+            false,
+            "missile_salvo_already_idle",
+            "missile_salvo_quiesce"
+        )
+    end
+    local finished = self:finish_salvo(
+        record,
+        "CANCELLED",
+        reason or "helicopter_session_started"
+    )
+    self.logger:emit("INFO", "missile_salvo_quiesced_for_helicopter", {
+        reason = reason or "helicopter_session_started",
+        salvo_retired = true,
+    })
+    return finished
+end
+
+-- 런타임 관찰 경로. 살보 진행은 one-shot 콜백이 굴리므로 여기서는
+-- 세대가 낡은 기록의 회수, 쿨다운 표시 갱신, 그리고 지속 전투 중의
+-- 자동 재예약(쿨다운 wake -> 관찰 -> 예약 연쇄)을 담당한다. 네이티브
+-- 표적 이벤트는 표적이 바뀔 때만 도착하므로, 같은 표적과의 장기 교전은
+-- 이 경로가 쿨다운 만료 시점의 다음 살보를 연다.
+function MissileSalvo:observe(context)
+    if self.active ~= true then
+        return Result.err(
+            "missile_salvo_inactive",
+            "missile salvo service is inactive",
+            "missile_salvo_observe"
+        )
+    end
+    local record = self.record
+    if record ~= nil then
+        if record.token.actor_generation ~= self.root.actor_generation
+            or record.token.runtime_generation ~= self.root.runtime_generation
+        then
+            return self:finish_salvo(record, "CANCELLED", "stale_generation")
+        end
+        local zoe_valid = self.ue:is_valid(record.zoe_actor)
+        if not zoe_valid.ok then
+            return self:finish_salvo(record, "CANCELLED", "zoe_actor_invalid")
+        end
+        return Result.ok(
+            false,
+            "missile_salvo_active",
+            "missile_salvo_observe"
+        )
+    end
+    local clock = self:current_time()
+    if clock.ok then
+        self:update_cooldowns(clock.value)
+    end
+    if type(context) == "table" and context.zoe_actor ~= nil then
+        self.root.missile_salvo_actor = context.zoe_actor
+        return self:reserve_automatic_missile(context)
+    end
+    return Result.ok(false, "missile_salvo_idle", "missile_salvo_observe")
+end
+
+function MissileSalvo:clear(reason)
+    local record = self.record
+    if record ~= nil then
+        if self.root.actions ~= nil
+            and type(self.root.actions.cancel) == "function"
+        then
+            self.root.actions:cancel(SHOT_KEY, reason or "missile_salvo_clear")
+        end
+        self.record = nil
+    end
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(
+            COOLDOWN_WAKE_KEY,
+            reason or "missile_salvo_clear"
+        )
+    end
+    local state = self.root.missile_salvo
+    state.action_id = nil
+    state.state = S.IDLE
+    if record ~= nil then
+        state.salvos_cancelled = state.salvos_cancelled + 1
+        state.last_terminal = "CANCELLED"
+        state.last_failure_reason = reason or "missile_salvo_clear"
+    end
+    state.missile_ready_at = 0
+    state.missile_retry_ready_at = 0
+    state.missile_cooldown_remaining_seconds = 0
+    state.missile_retry_backoff_remaining_seconds = 0
+    self.root.missile_salvo_actor = nil
+    self.projectile_class = nil
+    self.bullet_creator = nil
+    self.launcher_defaults_cdo = nil
+    self.defaults_cache = nil
+    self.aggro_cut_generation = nil
+    self.aggro_cut_addresses = {}
+    self.active = false
+    self.logger:emit("INFO", "missile_salvo_cleared", {
+        reason = reason or "unspecified",
+        salvo_retired = record ~= nil,
+    })
+    return Result.ok(true, "missile_salvo_cleared", "missile_salvo_clear")
+end
+
+return MissileSalvo

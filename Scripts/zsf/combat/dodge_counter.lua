@@ -20,10 +20,6 @@ local APPLICABILITY_HOOK = {
     path = "/Script/Pal.PalUtility:IsApplicableDamage",
     route = "PAL_UTILITY_IS_APPLICABLE_DAMAGE",
 }
-local RELOAD_END_HOOK = {
-    key = "p2_dodge_counter_reload_end",
-    path = "/Script/Pal.PalShooterComponent:OnEndReloadAnimation",
-}
 local NATIVE_ROUTE_CALLBACK = "ZSF_NativeDamageRouteV2"
 local NATIVE_DECISION_CALLBACK = "ZSF_NativeDamageDecisionV2"
 local NATIVE_BRIDGE_READY_CALLBACK = "ZSF_NativeBridgeOnReady"
@@ -64,7 +60,6 @@ local DIRECT_ATTACK_TYPES = {
     [4] = "MINE",
 }
 local DODGE_WINDOW_KEY = "p2_dodge_counter_window"
-local DODGE_DEFERRED_KEY = "p2_dodge_counter_deferred_for_missile"
 local GRENADE_KEY_PREFIX = "p2_dodge_counter_grenade:"
 local GRENADE_DETONATION_KEY_PREFIX =
     "p2_dodge_counter_grenade_detonation:"
@@ -267,12 +262,6 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         owner = nil,
         owner_count = 0,
         rolls_started = 0,
-        deferred_dodge_count = 0,
-        deferred_dodge_flushes = 0,
-        deferred_dodge_pending = false,
-        reload_end_hook_activations = 0,
-        reload_end_hook_deactivations = 0,
-        deferred_hit_rejections = 0,
         state = DodgeCounter.STATES.DORMANT,
         applicability_callbacks = 0,
         applicability_original_false = 0,
@@ -337,8 +326,6 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         core_asset_failure = nil,
         clock = settings.clock or os.clock,
         decision_cache = {},
-        deferred_dodge = nil,
-        director = nil,
         hooks = hooks,
         logger = logger,
         applicability_observation_counts = {},
@@ -366,25 +353,12 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         previous_native_bridge_ready_callback = nil,
         previous_native_popup_event_callback = nil,
         primitive_component_class = nil,
-        preparation = nil,
         random = settings.random or math.random,
         record = nil,
-        reload_end_hook_active = false,
         root = root,
         safety = settings.safety,
         ue = ue,
-        weapon_action = nil,
     }, DodgeCounter)
-end
-
-function DodgeCounter:bind_combat_owners(
-    director,
-    weapon_action,
-    preparation
-)
-    self.director = director
-    self.weapon_action = weapon_action
-    self.preparation = preparation
 end
 
 function DodgeCounter:block_core_asset_service(path, operation, failure)
@@ -776,87 +750,6 @@ function DodgeCounter:register_applicability_fallback()
     return registered
 end
 
-function DodgeCounter:on_reload_end(shooter_param)
-    if not self:has_deferred_dodge()
-        or self:is_missile_salvo_active()
-    then
-        return nil
-    end
-    local shooter = self.ue:unwrap_once(shooter_param)
-    if not shooter.ok then
-        return nil
-    end
-    local address = self:stable_address(
-        shooter.value,
-        "dodge_reload_end_shooter"
-    )
-    local context = self.deferred_dodge
-    local expected = type(context) == "table"
-        and context.shooter_address or nil
-    if not address.ok
-        or expected == nil
-        or tostring(address.value) ~= tostring(expected)
-    then
-        return nil
-    end
-    local flushed = self:flush_deferred_dodge(
-        "ASSAULT_RIFLE_RELOAD_ANIMATION_ENDED_AFTER_MISSILE_SALVO"
-    )
-    if flushed.ok then
-        self.logger:emit(
-            "INFO",
-            "dodge_deferred_flush_on_reload_end",
-            { shooter_address = address.value }
-        )
-    end
-    return nil
-end
-
-function DodgeCounter:deactivate_reload_end_observer(reason)
-    if self.reload_end_hook_active ~= true then
-        return Result.ok(
-            false,
-            "dodge_reload_end_observer_inactive",
-            "dodge_reload_end_observer"
-        )
-    end
-    local removed = self.hooks:unregister(
-        RELOAD_END_HOOK.key,
-        reason or "deferred_dodge_complete"
-    )
-    if removed.ok then
-        self.reload_end_hook_active = false
-        self.root.dodge_counter.reload_end_hook_deactivations =
-            self.root.dodge_counter.reload_end_hook_deactivations + 1
-    end
-    return removed
-end
-
-function DodgeCounter:register_reload_end_observer()
-    if self.reload_end_hook_active == true then
-        return Result.ok(
-            false,
-            "dodge_reload_end_observer_already_active",
-            "dodge_reload_end_observer"
-        )
-    end
-    local registered = self.hooks:register_hook(
-        RELOAD_END_HOOK.key,
-        RELOAD_END_HOOK.path,
-        nil,
-        function(shooter_param)
-            self:on_reload_end(shooter_param)
-            return nil
-        end
-    )
-    self.reload_end_hook_active = registered.ok == true
-    if registered.ok and registered.value ~= false then
-        self.root.dodge_counter.reload_end_hook_activations =
-            self.root.dodge_counter.reload_end_hook_activations + 1
-    end
-    return registered
-end
-
 function DodgeCounter:start()
     local state = self.root.dodge_counter
     if state.active == true then
@@ -868,11 +761,6 @@ function DodgeCounter:start()
         state.active = false
         return native_callback
     end
-    local reload_end = Result.ok(
-        false,
-        "dodge_reload_end_observer_dormant",
-        "dodge_reload_end_observer"
-    )
     local fallback = Result.ok(
         false,
         "native_bridge_ready_no_fallback_timer",
@@ -905,11 +793,6 @@ function DodgeCounter:start()
     end
     if not fallback.ok then
         self:remove_native_bridge_callback()
-        self.hooks:unregister(
-            RELOAD_END_HOOK.key,
-            "dodge_start_failed"
-        )
-        self.reload_end_hook_active = false
         state.active = false
         return fallback
     end
@@ -942,7 +825,6 @@ function DodgeCounter:start()
         native_bridge_fallback_ms = NATIVE_BRIDGE_FALLBACK_MS,
         native_bridge_ready_callback = NATIVE_BRIDGE_READY_CALLBACK,
         native_damage_route = NATIVE_DAMAGE_ROUTE,
-        reload_end_observer = reload_end.ok == true,
         dodge_action_left = DODGE_ACTION_LEFT,
         dodge_action_right = DODGE_ACTION_RIGHT,
         dodge_window_ms = DODGE_WINDOW_MS,
@@ -1196,23 +1078,6 @@ function DodgeCounter:is_rolling()
         and self.root.dodge_counter.state == DodgeCounter.STATES.ROLLING
         and self.root.dodge_counter.owner_count == 1
         and self.record ~= nil
-end
-
-function DodgeCounter:is_missile_salvo_active()
-    local service = self.root.weapon_director_service
-    if service == nil
-        or type(service.has_active_native_missile_salvo) ~= "function"
-    then
-        return false
-    end
-    local observed = Result.call(
-        "dodge_missile_salvo_active",
-        function()
-            return service:has_active_native_missile_salvo()
-        end,
-        exact_boolean
-    )
-    return observed.ok == true and observed.value == true
 end
 
 function DodgeCounter:get_primitive_component_class()
@@ -3768,10 +3633,9 @@ function DodgeCounter:finish(terminal, reason)
         dodge_window_ms = DODGE_WINDOW_MS,
         terminal = terminal,
     })
-    -- Weapon restoration may be deliberately waiting for the fixed dodge
-    -- window to end. Wake that cached transition from this terminal edge so
-    -- the director never needs a dodge-state poll and cannot be stranded by a
-    -- fourth-shot/dodge race.
+    -- A missile salvo defers its next shot while the roll is active. Wake the
+    -- cached transition from this terminal edge so the salvo observer never
+    -- needs a dodge-state poll and cannot be stranded by a shot/dodge race.
     local transition_wake = Result.ok(
         false,
         "no_post_dodge_weapon_transition",
@@ -3803,15 +3667,12 @@ end
 
 -- Helicopter approach and boarding must not inherit a character roll selected
 -- on the preceding damage boundary. This keeps the dodge service installed;
--- it only closes the current/deferred action and its exact temporary leases.
+-- it only closes the current action and its exact temporary leases.
 function DodgeCounter:cancel_for_helicopter(reason)
     local operation = reason or "helicopter_session_started"
     local state = self.root.dodge_counter
     self.pending_start_context = nil
     self.last_start_result = nil
-    self.deferred_dodge = nil
-    state.deferred_dodge_pending = false
-    self:deactivate_reload_end_observer(operation)
     self.decision_cache = {}
 
     local results = {}
@@ -3996,10 +3857,8 @@ function DodgeCounter:start_selected_dodge(
     sample,
     key,
     now,
-    boundary,
-    options
+    boundary
 )
-    local settings = options or {}
     local state = self.root.dodge_counter
     local rolled = self:begin_roll(receiver, source.actor, sample)
     if not rolled.ok then
@@ -4070,13 +3929,9 @@ function DodgeCounter:start_selected_dodge(
         return scheduled_roll
     end
 
-    if settings.already_rejected ~= true then
-        state.damage_ignored = state.damage_ignored + 1
-    end
+    state.damage_ignored = state.damage_ignored + 1
     state.last_reason = "DODGE_HIT_REJECTED"
-    local cache_now = settings.already_rejected == true
-        and self:clock_now() or now
-    self:cache_decision(key, "REJECT", cache_now, attempt)
+    self:cache_decision(key, "REJECT", now, attempt)
     local grenade = self:schedule_counter_grenade(record, attempt, sample)
     if type(self.root.queue_voice_event) == "function" then
         local voice = self.root:queue_voice_event(
@@ -4108,8 +3963,6 @@ function DodgeCounter:start_selected_dodge(
         dodge_action = record.action_type,
         dodge_direction = record.direction,
         dodge_window_ms = DODGE_WINDOW_MS,
-        deferred_for_missile_salvo = settings.already_rejected == true,
-        deferred_reason = settings.deferred_reason or "none",
         route = boundary and boundary.route or APPLICABILITY_HOOK.route,
         transport = boundary and boundary.transport
             or "APPLICABLE_DAMAGE_BOOL",
@@ -4120,162 +3973,6 @@ function DodgeCounter:start_selected_dodge(
         "dodge_start_selected",
         { dodge_window = scheduled_roll, grenade = grenade }
     )
-end
-
-function DodgeCounter:defer_selected_dodge(context)
-    local state = self.root.dodge_counter
-    if self.deferred_dodge ~= nil then
-        return Result.ok(
-            false,
-            "dodge_missile_defer_already_pending",
-            DODGE_DEFERRED_KEY
-        )
-    end
-    local director = self.root.weapon_director_service
-    local salvo = director and director.native_salvo or nil
-    context.shooter_address = type(salvo) == "table"
-        and salvo.shooter_address or nil
-    self.deferred_dodge = context
-    state.deferred_dodge_count = state.deferred_dodge_count + 1
-    state.deferred_dodge_pending = true
-    state.damage_ignored = state.damage_ignored + 1
-    state.last_reason = "DODGE_DEFERRED_FOR_MISSILE_SALVO"
-    local reload_end = self:register_reload_end_observer()
-    if not reload_end.ok then
-        self.logger:result(
-            "WARN",
-            "dodge_reload_end_observer_unavailable",
-            reload_end,
-            { next_damage_event_fallback = true }
-        )
-    end
-    self:cache_decision(
-        context.key,
-        "REJECT",
-        context.now,
-        context.attempt
-    )
-    self.logger:emit("INFO", "dodge_roll_deferred_for_missile_salvo", {
-        attacker_address = context.source.address,
-        attempt = context.attempt,
-        receiver_address = context.receiver_address,
-        rejection_immediate = true,
-        roll_deferred = true,
-    })
-    return Result.ok(
-        false,
-        "dodge_deferred_for_missile_salvo",
-        DODGE_DEFERRED_KEY
-    )
-end
-
-function DodgeCounter:has_deferred_dodge()
-    return type(self.deferred_dodge) == "table"
-        and self.root.dodge_counter ~= nil
-        and self.root.dodge_counter.deferred_dodge_pending == true
-end
-
-function DodgeCounter:flush_deferred_dodge(reason)
-    local context = self.deferred_dodge
-    if type(context) ~= "table" then
-        return Result.ok(
-            false,
-            "no_deferred_missile_dodge",
-            DODGE_DEFERRED_KEY
-        )
-    end
-    self.deferred_dodge = nil
-    local state = self.root.dodge_counter
-    state.deferred_dodge_pending = false
-    self:deactivate_reload_end_observer(reason or "deferred_dodge_flushed")
-    if self.root.active ~= true
-        or state.active ~= true
-        or context.runtime_generation ~= self.root.runtime_generation
-        or context.actor_generation ~= self.root.actor_generation
-    then
-        return Result.ok(
-            false,
-            "stale_deferred_missile_dodge",
-            DODGE_DEFERRED_KEY
-        )
-    end
-    local started = self:start_selected_dodge(
-        context.receiver,
-        context.receiver_address,
-        context.source,
-        context.attempt,
-        context.sample,
-        context.key,
-        context.now,
-        context.boundary,
-        {
-            already_rejected = true,
-            deferred_reason = reason or "MISSILE_SALVO_TERMINAL",
-        }
-    )
-    if started.ok then
-        state.deferred_dodge_flushes = state.deferred_dodge_flushes + 1
-        self.logger:emit("INFO", "dodge_roll_flushed_after_missile_salvo", {
-            attempt = context.attempt,
-            reason = reason or "MISSILE_SALVO_TERMINAL",
-            receiver_address = context.receiver_address,
-        })
-    elseif self.root.active == true
-        and state.active == true
-        and context.runtime_generation == self.root.runtime_generation
-        and context.actor_generation == self.root.actor_generation
-        and self.deferred_dodge == nil
-    then
-        -- The rifle/action owner can cross a transient empty slot while its
-        -- native combat action is being rebuilt. Preserve the already-selected
-        -- rejection so the one bounded safety edge can retry it; no new random
-        -- decision, grenade, or polling monitor is introduced.
-        self.deferred_dodge = context
-        state.deferred_dodge_pending = true
-        self:register_reload_end_observer()
-    end
-    return started
-end
-
-function DodgeCounter:reject_hit_during_deferred_dodge(
-    receiver_address,
-    key,
-    now,
-    cached,
-    boundary
-)
-    local context = self.deferred_dodge
-    if type(context) ~= "table" then
-        return nil
-    end
-    if context.receiver_address ~= receiver_address
-        or context.runtime_generation ~= self.root.runtime_generation
-        or context.actor_generation ~= self.root.actor_generation
-    then
-        self.deferred_dodge = nil
-        self.root.dodge_counter.deferred_dodge_pending = false
-        self:deactivate_reload_end_observer("deferred_dodge_stale")
-        return nil
-    end
-    if not self:is_missile_salvo_active() then
-        -- A real damage boundary is a proven action-dispatch context. If the
-        -- restored rifle did not reload (or its reload event was unavailable),
-        -- replay the one selected dodge here without sampling this hit again.
-        self:flush_deferred_dodge(
-            "NEXT_DAMAGE_BOUNDARY_AFTER_MISSILE_SALVO"
-        )
-    end
-    local state = self.root.dodge_counter
-    if cached == nil or cached.decision ~= "REJECT" then
-        state.damage_ignored = state.damage_ignored + 1
-        state.deferred_hit_rejections = state.deferred_hit_rejections + 1
-        self:cache_decision(key, "REJECT", now, state.attempts)
-    else
-        self:bump_boundary_metric(boundary, "duplicate_checks")
-    end
-    self:bump_boundary_metric(boundary, "overrides")
-    state.last_reason = "DEFERRED_MISSILE_DODGE_HIT_REJECTED"
-    return false
 end
 
 -- Stable internal bridge contract. The hit context is prepared by
@@ -4412,16 +4109,6 @@ function DodgeCounter:handle_direct_hit(
     if active_override == false then
         return true
     end
-    local deferred_override = self:reject_hit_during_deferred_dodge(
-        receiver_address,
-        key,
-        now,
-        cached,
-        boundary
-    )
-    if deferred_override == false then
-        return true
-    end
     cached = self.decision_cache[key]
     if cached ~= nil then
         self:bump_boundary_metric(boundary, "duplicate_checks")
@@ -4487,9 +4174,9 @@ function DodgeCounter:handle_direct_hit(
         source = source,
         runtime_generation = self.root.runtime_generation,
     }
-    local started = self:is_missile_salvo_active()
-        and self:defer_selected_dodge(start_context)
-        or self:dispatch_start_dodge(start_context)
+    -- E1' 이후 미사일 살보와 회피는 소유권을 다투지 않는다. 살보 중에도
+    -- 회피는 즉시 실행되고, 살보 쪽이 구르기 동안 발사만 미룬다.
+    local started = self:dispatch_start_dodge(start_context)
     if not started.ok then
         self:bump_boundary_metric(boundary, "pass_through")
         state.last_reason = started.code
@@ -4893,7 +4580,6 @@ function DodgeCounter:clear(reason)
     self.decision_cache = {}
     self.pending_start_context = nil
     self.last_start_result = nil
-    self.deferred_dodge = nil
     self.pending_grenade_keys = {}
     if self.grenade_diagnostics ~= nil then
         results[#results + 1] = self.grenade_diagnostics:clear(
@@ -4912,12 +4598,8 @@ function DodgeCounter:clear(reason)
     self.root.dodge_counter.native_bridge_ready = false
     self.root.dodge_counter.damage_popup_hook_active = false
     self.root.dodge_counter.applicability_fallback_active = false
-    self.root.dodge_counter.deferred_dodge_pending = false
     results[#results + 1] = self.hooks:unregister(
         APPLICABILITY_HOOK.key,
-        reason or "dodge_clear"
-    )
-    results[#results + 1] = self:deactivate_reload_end_observer(
         reason or "dodge_clear"
     )
     return Result.combine("dodge_counter_clear", results)
@@ -4928,7 +4610,6 @@ DodgeCounter.GRENADE_PROJECTILE_CLASS = GRENADE_PROJECTILE_CLASS
 DodgeCounter.GRENADE_EXPLOSION_CLASS = GRENADE_EXPLOSION_CLASS
 DodgeCounter.BULLET_CREATOR_CLASS = BULLET_CREATOR_CLASS
 DodgeCounter.HOOK_PATH = APPLICABILITY_HOOK.path
-DodgeCounter.RELOAD_END_HOOK_PATH = RELOAD_END_HOOK.path
 DodgeCounter.NATIVE_BRIDGE_CALLBACK = NATIVE_DECISION_CALLBACK
 DodgeCounter.NATIVE_ROUTE_CALLBACK = NATIVE_ROUTE_CALLBACK
 DodgeCounter.NATIVE_BRIDGE_READY_CALLBACK = NATIVE_BRIDGE_READY_CALLBACK
