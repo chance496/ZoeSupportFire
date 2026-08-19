@@ -98,14 +98,14 @@ local MISSILE_LAUNCH_SPEED = 1000.0
 -- 명시적 폭발 스폰(BP_ZoeWazaExplosion + SetPower + Instigator)으로
 -- 우리가 기폭한다. 미사일 자체 폭발 클래스도 원래 같은 클래스다
 -- (GetExplosionClass 바이트코드 해독으로 확인).
--- 신관 2모드: 네이티브 착탄 무장에 성공한 발은 안전망 모드(0.5초 간격,
--- 시한 자폭만 - 착탄·지형 폭발은 네이티브가 처리), 무장 실패한 발만
--- 근접 모드(0.12초 간격, 근접+시한)로 돈다.
+-- 근접 신관: 표적 반경 진입, 최근접 통과(표적을 스치고 멀어지기 시작한
+-- 순간 - 빗나간 발이 지형까지 날아가 땅속 자폭하는 것을 막는다), 시한
+-- 중 먼저 오는 조건으로 기폭한다.
 local FUSE_TICK_MS = 120
 local FUSE_RADIUS = 220.0
 local FUSE_MAX_TICKS = 38
-local FUSE_NET_TICK_MS = 500
-local FUSE_NET_MAX_TICKS = 9
+local FUSE_APPROACH_WINDOW = 600.0
+local FUSE_RECEDE_MARGIN = 60.0
 local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
 -- 발사 반동: 발사 순간 런처를 발사 반대 방향으로 차고 한 박자 뒤 복귀.
 local RECOIL_DISTANCE = 12.0
@@ -203,6 +203,17 @@ end
 
 local function rounded_integer(value)
     return math.floor(value + 0.5)
+end
+
+local function direction_rotator(direction)
+    local horizontal = math.sqrt(
+        direction.X * direction.X + direction.Y * direction.Y
+    )
+    return {
+        Pitch = math.deg(math.atan(direction.Z, horizontal)),
+        Roll = 0.0,
+        Yaw = math.deg(math.atan(direction.Y, direction.X)),
+    }
 end
 
 
@@ -884,7 +895,6 @@ function MissileSalvo:fire_next_shot(record)
         bullet_address = spawned.value.bullet_address,
         fuse_armed = spawned.value.fuse_armed,
         launch_speed = spawned.value.launch_speed,
-        native_armed = spawned.value.native_armed,
         serial = record.serial,
         shot = record.shots_fired,
         shots_required = SHOTS_REQUIRED,
@@ -1205,6 +1215,27 @@ function MissileSalvo:draw_launcher(record)
     return launcher
 end
 
+-- 들려 있는 런처를 발사 방향으로 돌린다. 부착 컴포넌트의 월드 회전
+-- 쓰기는 그 순간의 상대 회전으로 환산되므로 이후에는 몸을 따라 돈다.
+-- 등짐 빌드(2026-08-19 22:22 세션)에서 실증된 호출이다.
+function MissileSalvo:aim_launcher(direction)
+    local launcher = self.launcher_actor
+    if direction == nil or launcher == nil
+        or not self.ue:is_valid(launcher).ok
+    then
+        return false
+    end
+    local aimed = pcall(function()
+        launcher:K2_SetWorldRotation(
+            direction_rotator(direction),
+            false,
+            {},
+            true
+        )
+    end)
+    return aimed
+end
+
 -- 발사 반동: 런처를 발사 반대 방향으로 차고 한 박자 뒤 되돌린다.
 -- "들고만 있는데 미사일이 나간다"는 정적 연출을 깨는 최소 동작이다.
 function MissileSalvo:kick_launcher_recoil(direction, record)
@@ -1464,6 +1495,9 @@ function MissileSalvo:muzzle_transform(record, target)
             Z = 0.35,
         }) or { X = 0.0, Y = 0.0, Z = 1.0 }
     end
+    -- 조준 연출: 발사구가 실제 발사 방향을 향하도록 런처를 돌린다.
+    -- "앞으로 들고만 있다"는 지적의 해소 - 매 발마다 표적을 추적한다.
+    self:aim_launcher(direction)
     if not self.launch_probe_logged then
         self.launch_probe_logged = true
         self.logger:emit("INFO", "missile_launch_probe", {
@@ -1524,62 +1558,14 @@ function MissileSalvo:prepare_missile_flight(bullet)
     end
 end
 
--- 네이티브 착탄 무장. 23:45 크래시의 원인은 "충돌은 켰는데 착탄
--- 핸들러가 읽는 상속 포인터·폭발 상태는 못 쓴" 반쪽 무장이었다(한 pcall
--- 묶음이 첫 실패에서 전부 중단 - exploded_reset=false). 이번에는 쓰기를
--- 각각 검증하고, 세 가지가 전부 확인된 발만 충돌을 켠다. 하나라도
--- 실패하면 그 발은 충돌 비활성(실증된 안전 상태)으로 두고 근접 신관이
--- 기폭을 맡는다.
-function MissileSalvo:arm_native_impact(bullet, movement_object)
-    local armed = {
-        collision = false,
-        exploded = false,
-        pointers = false,
-    }
-    local sphere = self:missile_component(
-        bullet,
-        { "SphereComp", "CollisionComp" }
-    )
-    if sphere == nil or movement_object == nil then
-        return false, armed
-    end
-    pcall(function()
-        bullet.IsExploded = false
-        local readback = bullet.IsExploded
-        armed.exploded = readback == false or unwrap(readback) == false
-    end)
-    pcall(function()
-        bullet.CollisionComp = sphere
-        bullet.ProjectileMovement = movement_object
-        local collision_read = bullet.CollisionComp
-        local movement_read = bullet.ProjectileMovement
-        armed.pointers = (collision_read == sphere
-                or unwrap(collision_read) == sphere)
-            and (movement_read == movement_object
-                or unwrap(movement_read) == movement_object)
-    end)
-    if not armed.exploded or not armed.pointers then
-        return false, armed
-    end
-    local mode = self.ue:method(sphere, "SetCollisionEnabled", nil, 1)
-    self.ue:method(sphere, "SetGenerateOverlapEvents", nil, true)
-    self.ue:method(sphere, "Activate", nil, true)
-    local actor_collision = self.ue:method(
-        bullet,
-        "SetActorEnableCollision",
-        nil,
-        true
-    )
-    armed.collision = mode.ok and actor_collision.ok
-    return armed.collision, armed
-end
-
+-- 네이티브 착탄 무장은 시도하지 않는다. 이 투사체 계열의 상속
+-- 프로퍼티(IsExploded/CollisionComp/ProjectileMovement)는 UE4SS 리플렉션
+-- 경유 접근이 세 번 연속 AV 크래시를 냈다: 유도 쓰기(2026-08-19 23:14),
+-- 복원 번들(23:45), 무장 읽기확인(2026-08-20 00:11 - launch_probe 직후
+-- 사망). SCS 멤버(ProjectileComp/SphereComp/Niagara)의 메서드 호출과
+-- Velocity 계열 필드만 안전하다. 기폭은 신관이 전담한다.
 function MissileSalvo:apply_missile_launch(bullet, direction)
-    local launch = {
-        launch_speed = 0,
-        native_armed = false,
-        velocity_set = false,
-    }
+    local launch = { launch_speed = 0, velocity_set = false }
     self:prepare_missile_flight(bullet)
     if direction == nil then
         return launch
@@ -1606,7 +1592,6 @@ function MissileSalvo:apply_missile_launch(bullet, direction)
         -- 로켓과 동일하게 속도 기록 후 재활성화한다.
         self.ue:method(movement_object, "Activate", nil, true)
     end
-    launch.native_armed = self:arm_native_impact(bullet, movement_object)
     return launch
 end
 
@@ -1735,10 +1720,8 @@ function MissileSalvo:fuse_tick(key)
     end
     flight.ticks = flight.ticks + 1
     local proximity = false
-    if flight.proximity_enabled == true
-        and flight.target ~= nil
-        and self.ue:is_valid(flight.target).ok
-    then
+    local closest_approach = false
+    if flight.target ~= nil and self.ue:is_valid(flight.target).ok then
         local bullet_location = self.ue:method(
             flight.bullet,
             "K2_GetActorLocation",
@@ -1750,22 +1733,43 @@ function MissileSalvo:fuse_tick(key)
             non_nil
         )
         if bullet_location.ok and target_location.ok then
-            local ok, within = pcall(function()
+            local ok, distance = pcall(function()
                 local b = bullet_location.value
                 local t = target_location.value
                 local dx = b.X - t.X
                 local dy = b.Y - t.Y
                 local dz = b.Z - t.Z
-                return (dx * dx + dy * dy + dz * dz)
-                    <= FUSE_RADIUS * FUSE_RADIUS
+                return math.sqrt(dx * dx + dy * dy + dz * dz)
             end)
-            proximity = ok and within == true
+            if ok and type(distance) == "number" then
+                proximity = distance <= FUSE_RADIUS
+                if flight.best_distance == nil
+                    or distance < flight.best_distance
+                then
+                    flight.best_distance = distance
+                end
+                -- 표적 근처(600u 이내)까지 접근했다가 다시 멀어지기
+                -- 시작하면 최근접 통과 - 그 자리에서 터뜨린다.
+                closest_approach = flight.best_distance ~= nil
+                    and flight.best_distance <= FUSE_APPROACH_WINDOW
+                    and distance
+                        >= flight.best_distance + FUSE_RECEDE_MARGIN
+            end
         end
     end
     if proximity then
         self:detonate_missile(flight, "proximity")
         self:drop_flight(key)
         return Result.ok(true, "missile_fuse_proximity", "missile_fuse")
+    end
+    if closest_approach then
+        self:detonate_missile(flight, "closest_approach")
+        self:drop_flight(key)
+        return Result.ok(
+            true,
+            "missile_fuse_closest_approach",
+            "missile_fuse"
+        )
     end
     if flight.ticks >= flight.max_ticks then
         self:detonate_missile(flight, "timeout")
@@ -1787,13 +1791,7 @@ function MissileSalvo:fuse_tick(key)
     return Result.ok(false, "missile_fuse_armed", "missile_fuse")
 end
 
-function MissileSalvo:register_missile_fuse(
-    record,
-    bullet,
-    target,
-    address,
-    native_armed
-)
+function MissileSalvo:register_missile_fuse(record, bullet, target, address)
     if self.root.actions == nil
         or type(self.root.actions.schedule) ~= "function"
     then
@@ -1801,24 +1799,21 @@ function MissileSalvo:register_missile_fuse(
     end
     local key = FUSE_KEY_PREFIX
         .. tostring(record.serial) .. ":" .. tostring(record.shots_fired + 1)
-    -- 네이티브 착탄이 무장된 발은 접촉·지형 폭발을 엔진이 처리하므로
-    -- 신관은 느린 시한 안전망으로만 돈다. 무장 실패한 발은 근접 신관이
-    -- 기폭을 소유한다.
     self.flights[key] = {
         address = address,
+        best_distance = nil,
         bullet = bullet,
-        max_ticks = native_armed and FUSE_NET_MAX_TICKS or FUSE_MAX_TICKS,
-        proximity_enabled = native_armed ~= true,
+        max_ticks = FUSE_MAX_TICKS,
         serial = record.serial,
         shot = record.shots_fired + 1,
         target = target,
-        tick_ms = native_armed and FUSE_NET_TICK_MS or FUSE_TICK_MS,
+        tick_ms = FUSE_TICK_MS,
         ticks = 0,
         token = record.token,
     }
     local scheduled = self.root.actions:schedule(
         key,
-        self.flights[key].tick_ms,
+        FUSE_TICK_MS,
         record.token,
         function()
             return self:fuse_tick(key)
@@ -1949,8 +1944,7 @@ function MissileSalvo:spawn_one_missile(record, target)
         record,
         bullet.value,
         target,
-        address_text,
-        launch.native_armed
+        address_text
     )
     return Result.ok(
         {
@@ -1958,7 +1952,6 @@ function MissileSalvo:spawn_one_missile(record, target)
             fuse_armed = fuse_armed,
             launch_direction = launch_direction,
             launch_speed = launch.launch_speed,
-            native_armed = launch.native_armed,
             velocity_set = launch.velocity_set,
         },
         "missile_salvo_shot_spawned",

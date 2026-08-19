@@ -816,7 +816,8 @@ foreach ($requiredMissileSalvoToken in @(
     'SetPower',
     'missile_detonated',
     'SetDisableShootFlag',
-    'arm_native_impact'
+    'K2_SetWorldRotation',
+    'closest_approach'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
