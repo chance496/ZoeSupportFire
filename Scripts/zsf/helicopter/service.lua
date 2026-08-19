@@ -4884,6 +4884,70 @@ function HelicopterService:action_gate_context(removals, purges, hits, matches)
         ordered[4] or 0
 end
 
+-- 런처 단계 근접 워치독. 근접 액션의 진입로는 여러 갈래임이 실측으로
+-- 확정됐다 (2026-08-19 run12~14: 캐릭터 RVA 3곳 훅·컨트롤러 AI 틱 정지를
+-- 각각 우회하는 개체가 존재, 승격 퍼지는 일부만 포착). 마지막 보장선은
+-- 규칙 자체의 집행이다 — "런처 창에서는 근접 클래스가 캐릭터의 현재
+-- 액션으로 150ms 이상 살아남을 수 없다". 취소는 실증된
+-- CancelAllAction 경로(탑승 선점·quiesce 와 동일)를 쓰고, 구르기(회피)
+-- 등 다른 클래스는 건드리지 않는다. 창 밖 비용은 150ms 당 boolean 하나.
+function HelicopterService:maintain_launcher_melee_watchdog(now)
+    if now < (self.next_melee_watchdog_at or 0.0) then
+        return
+    end
+    self.next_melee_watchdog_at = now + 0.15
+    local director = self.root.weapon_director_service
+    if type(director) ~= "table"
+        or type(director.launcher_phase_active) ~= "function"
+    then
+        return
+    end
+    local phase_ok, phase_active = pcall(function()
+        return director:launcher_phase_active()
+    end)
+    if not phase_ok or phase_active ~= true then
+        return
+    end
+    local actor = self.root.weapon_director_actor
+    if not self:is_valid(actor) then
+        return
+    end
+    local component = self.ue:method_object(actor, "GetActionComponent")
+    if not component.ok then
+        return
+    end
+    local current = self.ue:method_object(component.value, "GetCurrentAction")
+    if not current.ok then
+        return
+    end
+    local class_name = nil
+    pcall(function()
+        local action_class = current.value:GetClass()
+        if action_class ~= nil then
+            class_name = tostring(action_class:GetFullName())
+        end
+    end)
+    if type(class_name) ~= "string"
+        or class_name:find("BP_Action_NPC_MeleeAttack", 1, true) == nil
+    then
+        return
+    end
+    local cancelled = self.ue:method(component.value, "CancelAllAction", nil)
+    local helicopter = self.root.helicopter
+    helicopter.launcher_melee_preempts =
+        (helicopter.launcher_melee_preempts or 0) + 1
+    if helicopter.launcher_melee_logged_generation
+        ~= self.root.actor_generation
+    then
+        helicopter.launcher_melee_logged_generation =
+            self.root.actor_generation
+        self.logger:emit("INFO", "helicopter_launcher_melee_preempted", {
+            action = class_name,
+            cancelled = cancelled.ok == true,
+        })
+    end
+end
+
 function HelicopterService:zoe_action_component()
     if not self:is_valid(self.zoe) then
         return nil
@@ -7935,10 +7999,24 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("remote_icon")
         return nil
     end
-    local heading_yaw = self:mounted_map_heading(nil)
+    local heading_probe = {}
+    local heading_yaw = self:mounted_map_heading(heading_probe)
     if heading_yaw == nil then
         self:record_map_icon_probe("heading_unavailable")
         return nil
+    end
+    -- 보정 프로브: 다섯 번째 갱신마다(지도 열림 중 ~5초 간격) 후보 각도를
+    -- 함께 남긴다. 화살표가 상수만큼 어긋나면 이 줄과 사용자 관찰의
+    -- 대조가 그 상수를 즉시 특정한다.
+    local helicopter = self.root.helicopter
+    local flips = (helicopter.map_icon_local_flips or 0) + 1
+    if flips % 5 == 1 then
+        self.logger:emit("INFO", "helicopter_map_heading_probe", {
+            control_yaw = heading_probe.control_yaw or "unavailable",
+            visual_component_yaw =
+                heading_probe.visual_component_yaw or "unavailable",
+            written_yaw = math.floor(heading_yaw + 0.5),
+        })
     end
     local half = math.rad(heading_yaw) * 0.5
     local sin_half = math.sin(half)
@@ -7979,9 +8057,7 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("local_flip_write_ineffective")
         return nil
     end
-    local helicopter = self.root.helicopter
-    helicopter.map_icon_local_flips =
-        (helicopter.map_icon_local_flips or 0) + 1
+    helicopter.map_icon_local_flips = flips
     self:record_map_icon_probe("local_flip_applied")
     local service = self
     self.root.actions:schedule_unique(
@@ -8007,11 +8083,27 @@ function HelicopterService:on_map_icon_update_begin(
     return nil
 end
 
--- 탑승 중 지도 화살표가 가리켜야 할 yaw. 플레이어 ControlRotation 이
--- 소스다(기체 시각 방향과 같은 입력, 로그 실측으로 프록시 yaw 와 일치).
--- probe 테이블이 오면 세 후보 각도를 채워 진단에 쓴다.
+-- 탑승 중 지도 화살표가 가리켜야 할 yaw. 1순위 소스는 화면에 실제로
+-- 보이는 기체 — 시각 프록시의 메시 컴포넌트(helicopter_visual) 월드
+-- 회전이다. run14 실측: 파라미터 편집·플립이 재독 검증까지 통과해
+-- 쓰기는 소비되는데, 카메라 ControlRotation 소스는 이동 상태에 따라
+-- 기체 시각 방향과 어긋났다(사용자: 우측 이동 시에만 유사). 컴포넌트가
+-- 없으면 종전 소스(ControlRotation)로 폴백한다. probe 테이블이 오면
+-- 후보 각도들을 채워 진단에 쓴다.
 function HelicopterService:mounted_map_heading(probe)
     local heading_yaw = nil
+    pcall(function()
+        if self:is_valid(self.helicopter_visual) then
+            local rotation = self.helicopter_visual:K2_GetComponentRotation()
+            local yaw = tonumber(rotation.Yaw)
+            if yaw ~= nil then
+                heading_yaw = yaw
+                if probe ~= nil then
+                    probe.visual_component_yaw = math.floor(yaw + 0.5)
+                end
+            end
+        end
+    end)
     pcall(function()
         if self:is_valid(self.player_controller) then
             local called, control = reflected_call(
@@ -8020,10 +8112,12 @@ function HelicopterService:mounted_map_heading(probe)
             )
             control = unwrap(control)
             if called and control ~= nil then
-                heading_yaw = tonumber(control.Yaw)
-                if probe ~= nil then
-                    probe.control_yaw =
-                        math.floor((heading_yaw or 0) + 0.5)
+                local control_yaw = tonumber(control.Yaw)
+                if probe ~= nil and control_yaw ~= nil then
+                    probe.control_yaw = math.floor(control_yaw + 0.5)
+                end
+                if heading_yaw == nil then
+                    heading_yaw = control_yaw
                 end
             end
         end
@@ -11898,6 +11992,7 @@ function HelicopterService:tick()
     if self.proxy_cleanup_pending == true then
         self:update_proxy_cleanup(now)
     end
+    self:maintain_launcher_melee_watchdog(now)
     local context = self.root.observation_context
     if type(context) == "table" and self:is_valid(context.zoe_actor) then
         local deployed = self:is_zoe_available_for_session(ride_active)
