@@ -90,6 +90,27 @@ local MUZZLE_CLEARANCE = 35.0
 local LAUNCH_UP_BLEND = 0.05
 local TARGET_AIM_HEIGHT = 60.0
 local MISSILE_LAUNCH_SPEED = 1000.0
+-- 기폭 소유권: 스톡 충돌은 SpawnBullet 이 준 상태(비활성) 그대로 둔다.
+-- 2026-08-19 23:45 크래시가 증명했듯 충돌만 켜면 준비되지 않은 네이티브
+-- 착탄 경로가 실행된다(헬기 로켓의 복원 계약은 BP_HomingMissile 계열로
+-- 이식되지 않음 - exploded_reset=false 로 프로퍼티 번들 실패 확인).
+-- 대신 미사일마다 근접/시한 신관을 달아, 회피 수류탄이 실전 검증한
+-- 명시적 폭발 스폰(BP_ZoeWazaExplosion + SetPower + Instigator)으로
+-- 우리가 기폭한다. 미사일 자체 폭발 클래스도 원래 같은 클래스다
+-- (GetExplosionClass 바이트코드 해독으로 확인).
+local FUSE_TICK_MS = 120
+local FUSE_RADIUS = 220.0
+local FUSE_MAX_TICKS = 38
+local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
+local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
+local MISSILE_EXPLOSION_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/"
+    .. "BP_ZoeWazaExplosion"
+local MISSILE_EXPLOSION_CLASS = MISSILE_EXPLOSION_ASSET
+    .. ".BP_ZoeWazaExplosion_C"
+local MISSILE_PVP_WEAPON_DAMAGE = 0.1
+local MISSILE_PVP_BUILDING_DAMAGE = 1.0
+local MISSILE_PVP_GUILD_PAL_DAMAGE = 0.5
 
 local PROJECTILE_PACKAGE =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
@@ -195,6 +216,8 @@ function MissileSalvo.new(root, ue, logger, clock)
         bullet_creator = nil,
         clock = clock or os.time,
         defaults_cache = nil,
+        explosion_class = nil,
+        flights = {},
         hidden_rifle = nil,
         launcher_actor = nil,
         launcher_defaults_cdo = nil,
@@ -844,8 +867,7 @@ function MissileSalvo:fire_next_shot(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
-        collision_restored = spawned.value.collision_restored,
-        exploded_reset = spawned.value.exploded_reset,
+        fuse_armed = spawned.value.fuse_armed,
         launch_speed = spawned.value.launch_speed,
         serial = record.serial,
         shot = record.shots_fired,
@@ -1358,43 +1380,9 @@ function MissileSalvo:missile_component(bullet, names)
     return nil
 end
 
--- SpawnBullet 은 이전에 폭발한 풀링 객체를 되돌려줄 수 있다(헬기 보너스
--- 로켓에서 실증된 동작). 그 객체는 IsExploded=true, 충돌 비활성 상태라
--- 지형·표적을 전부 통과한다. 스톡 무기의 네이티브 발사 경로가 하던
--- 복원을 그대로 수행한다 - 시퀀스는 service.lua 의
--- initialize_bonus_rocket 과 동일하고, 전부 우리 미사일 객체에만 쓴다.
-function MissileSalvo:restore_missile_pool_state(bullet, movement_object)
-    local restore = { collision_restored = false, exploded_reset = false }
-    local sphere = self:missile_component(
-        bullet,
-        { "SphereComp", "CollisionComp" }
-    )
-    pcall(function()
-        if sphere ~= nil then
-            bullet.CollisionComp = sphere
-        end
-        if movement_object ~= nil then
-            bullet.ProjectileMovement = movement_object
-        end
-        bullet.IsExploded = false
-        restore.exploded_reset = bullet.IsExploded == false
-    end)
-    self.ue:method(bullet, "ResetLifeTimer", nil)
-    if sphere ~= nil then
-        local mode = self.ue:method(sphere, "SetCollisionEnabled", nil, 1)
-        self.ue:method(sphere, "SetGenerateOverlapEvents", nil, true)
-        self.ue:method(sphere, "Activate", nil, true)
-        if movement_object ~= nil then
-            self.ue:method(
-                movement_object,
-                "SetUpdatedComponent",
-                nil,
-                sphere
-            )
-        end
-        restore.collision_restored = mode.ok
-    end
-    self.ue:method(bullet, "SetActorEnableCollision", nil, true)
+-- 풀에서 재사용된 미사일은 이전 은퇴 처리로 숨겨져 있을 수 있다.
+-- 표시와 트레일만 되살린다. 충돌·폭발 상태에는 손대지 않는다.
+function MissileSalvo:prepare_missile_flight(bullet)
     self.ue:method(bullet, "SetActorHiddenInGame", nil, false)
     local trail = self:missile_component(
         bullet,
@@ -1406,33 +1394,16 @@ function MissileSalvo:restore_missile_pool_state(bullet, movement_object)
             trail:Activate(true)
         end)
     end
-    local mesh = self:missile_component(
-        bullet,
-        { "StaticMesh", "StaticMesh_GEN_VARIABLE" }
-    )
-    if mesh ~= nil then
-        pcall(function()
-            mesh:SetHiddenInGame(false, false)
-        end)
-    end
-    return restore
 end
 
 function MissileSalvo:apply_missile_launch(bullet, direction)
-    local launch = {
-        collision_restored = false,
-        exploded_reset = false,
-        launch_speed = 0,
-        velocity_set = false,
-    }
-    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
-    local movement_object = movement.ok and unwrap(movement.value) or nil
-    local restore = self:restore_missile_pool_state(bullet, movement_object)
-    launch.collision_restored = restore.collision_restored
-    launch.exploded_reset = restore.exploded_reset
+    local launch = { launch_speed = 0, velocity_set = false }
+    self:prepare_missile_flight(bullet)
     if direction == nil then
         return launch
     end
+    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
+    local movement_object = movement.ok and unwrap(movement.value) or nil
     if movement_object ~= nil then
         pcall(function()
             local speed = MISSILE_LAUNCH_SPEED
@@ -1454,6 +1425,212 @@ function MissileSalvo:apply_missile_launch(bullet, direction)
         self.ue:method(movement_object, "Activate", nil, true)
     end
     return launch
+end
+
+function MissileSalvo:ensure_explosion_class()
+    if self.explosion_class ~= nil
+        and self.ue:is_valid(self.explosion_class).ok
+    then
+        return self.explosion_class
+    end
+    self.explosion_class = nil
+    local found = self.ue:static_find(MISSILE_EXPLOSION_CLASS)
+    if not found.ok and type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(MISSILE_EXPLOSION_ASSET)
+        found = self.ue:static_find(MISSILE_EXPLOSION_CLASS)
+    end
+    if found.ok then
+        self.explosion_class = found.value
+    end
+    return self.explosion_class
+end
+
+function MissileSalvo:retire_missile(bullet)
+    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
+    local movement_object = movement.ok and unwrap(movement.value) or nil
+    if movement_object ~= nil then
+        self.ue:method(movement_object, "StopMovementImmediately", nil)
+        self.ue:method(movement_object, "Deactivate", nil)
+    end
+    self.ue:method(bullet, "SetActorHiddenInGame", nil, true)
+    self.ue:method(bullet, "SetActorEnableCollision", nil, false)
+    self.ue:method(bullet, "K2_DestroyActor", nil)
+end
+
+-- 회피 수류탄의 실증 기폭 경로 그대로: 미사일 위치에 폭발을 지연
+-- 스폰하고, 위력을 런처 CDO 피해로 초기화한 뒤, 미사일을 은퇴시킨다.
+function MissileSalvo:detonate_missile(flight, reason)
+    local bullet = flight.bullet
+    local zoe = self.root.missile_salvo_actor
+    local exploded = false
+    local transform = self.ue:method(bullet, "GetTransform", non_nil)
+    local explosion_class = self:ensure_explosion_class()
+    local statics = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
+    local defaults = self:ensure_launcher_defaults()
+    local zoe_valid = zoe ~= nil and self.ue:is_valid(zoe).ok
+    if transform.ok and explosion_class ~= nil and statics.ok
+        and defaults ~= nil and zoe_valid
+    then
+        local deferred = self.ue:method_object(
+            statics.value,
+            "BeginDeferredActorSpawnFromClass",
+            bullet,
+            explosion_class,
+            transform.value,
+            1,
+            zoe
+        )
+        if deferred.ok then
+            pcall(function()
+                deferred.value.Instigator = zoe
+            end)
+            local power = self.ue:method(
+                deferred.value,
+                "SetPower",
+                nil,
+                defaults.damage,
+                1.0,
+                MISSILE_PVP_WEAPON_DAMAGE,
+                MISSILE_PVP_BUILDING_DAMAGE,
+                MISSILE_PVP_GUILD_PAL_DAMAGE,
+                false
+            )
+            if power.ok then
+                local finished = self.ue:method_object(
+                    statics.value,
+                    "FinishSpawningActor",
+                    deferred.value,
+                    transform.value
+                )
+                exploded = finished.ok
+                if not finished.ok then
+                    self.ue:method(deferred.value, "K2_DestroyActor", nil)
+                end
+            else
+                self.ue:method(deferred.value, "K2_DestroyActor", nil)
+            end
+        end
+    end
+    self:retire_missile(bullet)
+    self.logger:emit("INFO", "missile_detonated", {
+        exploded = exploded,
+        power = defaults ~= nil and defaults.damage or "unavailable",
+        reason = reason,
+        serial = flight.serial,
+        shot = flight.shot,
+        ticks = flight.ticks,
+    })
+    return exploded
+end
+
+function MissileSalvo:drop_flight(key)
+    local flight = self.flights[key]
+    self.flights[key] = nil
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(key, "missile_fuse_done")
+    end
+    return flight
+end
+
+-- 근접/시한 신관 tick. 살보 기록보다 오래 살 수 있으므로(마지막 발이
+-- 나간 뒤에도 비행 중) 기록이 아니라 세대 토큰과 미사일 자신에게만
+-- 묶인다. 조이 회수(actor_generation 변경) 시 토큰이 만료돼 자연 소멸.
+function MissileSalvo:fuse_tick(key)
+    local flight = self.flights[key]
+    if flight == nil then
+        return Result.ok(false, "missile_fuse_orphan", "missile_fuse")
+    end
+    local bullet_valid = self.ue:is_valid(flight.bullet)
+    local address = bullet_valid.ok and self.ue:address(flight.bullet) or nil
+    if not bullet_valid.ok or address == nil or not address.ok
+        or tostring(address.value) ~= flight.address
+    then
+        self:drop_flight(key)
+        return Result.ok(false, "missile_fuse_bullet_gone", "missile_fuse")
+    end
+    flight.ticks = flight.ticks + 1
+    local proximity = false
+    if flight.target ~= nil and self.ue:is_valid(flight.target).ok then
+        local bullet_location = self.ue:method(
+            flight.bullet,
+            "K2_GetActorLocation",
+            non_nil
+        )
+        local target_location = self.ue:method(
+            flight.target,
+            "K2_GetActorLocation",
+            non_nil
+        )
+        if bullet_location.ok and target_location.ok then
+            local ok, within = pcall(function()
+                local b = bullet_location.value
+                local t = target_location.value
+                local dx = b.X - t.X
+                local dy = b.Y - t.Y
+                local dz = b.Z - t.Z
+                return (dx * dx + dy * dy + dz * dz)
+                    <= FUSE_RADIUS * FUSE_RADIUS
+            end)
+            proximity = ok and within == true
+        end
+    end
+    if proximity then
+        self:detonate_missile(flight, "proximity")
+        self:drop_flight(key)
+        return Result.ok(true, "missile_fuse_proximity", "missile_fuse")
+    end
+    if flight.ticks >= FUSE_MAX_TICKS then
+        self:detonate_missile(flight, "timeout")
+        self:drop_flight(key)
+        return Result.ok(true, "missile_fuse_timeout", "missile_fuse")
+    end
+    if self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        self.root.actions:schedule(
+            key,
+            FUSE_TICK_MS,
+            flight.token,
+            function()
+                return self:fuse_tick(key)
+            end
+        )
+    end
+    return Result.ok(false, "missile_fuse_armed", "missile_fuse")
+end
+
+function MissileSalvo:register_missile_fuse(record, bullet, target, address)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return false
+    end
+    local key = FUSE_KEY_PREFIX
+        .. tostring(record.serial) .. ":" .. tostring(record.shots_fired + 1)
+    self.flights[key] = {
+        address = address,
+        bullet = bullet,
+        serial = record.serial,
+        shot = record.shots_fired + 1,
+        target = target,
+        ticks = 0,
+        token = record.token,
+    }
+    local scheduled = self.root.actions:schedule(
+        key,
+        FUSE_TICK_MS,
+        record.token,
+        function()
+            return self:fuse_tick(key)
+        end
+    )
+    if not scheduled.ok then
+        self.flights[key] = nil
+        return false
+    end
+    return true
 end
 
 -- 비장착 직접 생성 경로. 헬기 보너스 로켓(service.lua spawn_bonus_rocket)과
@@ -1568,12 +1745,18 @@ function MissileSalvo:spawn_one_missile(record, target)
     end
     local launch = self:apply_missile_launch(bullet.value, launch_direction)
     local address = self.ue:address(bullet.value)
+    local address_text = address.ok and tostring(address.value)
+        or "unreadable"
+    local fuse_armed = self:register_missile_fuse(
+        record,
+        bullet.value,
+        target,
+        address_text
+    )
     return Result.ok(
         {
-            bullet_address = address.ok and tostring(address.value)
-                or "unreadable",
-            collision_restored = launch.collision_restored,
-            exploded_reset = launch.exploded_reset,
+            bullet_address = address_text,
+            fuse_armed = fuse_armed,
             launch_speed = launch.launch_speed,
             velocity_set = launch.velocity_set,
         },
@@ -1746,10 +1929,23 @@ function MissileSalvo:clear(reason)
     state.missile_cooldown_remaining_seconds = 0
     state.missile_retry_backoff_remaining_seconds = 0
     self:stow_launcher(reason or "missile_salvo_clear")
+    -- 비행 중인 미사일과 신관을 함께 회수한다. 폭발 없이 조용히 은퇴.
+    for key, flight in pairs(self.flights) do
+        if self.root.actions ~= nil
+            and type(self.root.actions.cancel) == "function"
+        then
+            self.root.actions:cancel(key, "missile_salvo_clear")
+        end
+        if self.ue:is_valid(flight.bullet).ok then
+            self:retire_missile(flight.bullet)
+        end
+    end
+    self.flights = {}
     self.root.missile_salvo_actor = nil
     self.projectile_class = nil
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
+    self.explosion_class = nil
     self.defaults_cache = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}
