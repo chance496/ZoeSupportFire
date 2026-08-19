@@ -211,6 +211,17 @@ function MockUE4SS.new(options)
             return nil
         end
         weapon.bHidden = false
+        local weapon_root = object({ address = address + 200000 })
+        function weapon_root:GetAttachSocketName()
+            local socket = object({ text = "Socket_Weapon_R" })
+            function socket:ToString()
+                return self.text
+            end
+            return socket
+        end
+        function weapon:K2_GetRootComponent()
+            return weapon_root
+        end
         function weapon:SetActorHiddenInGame(hidden)
             self.bHidden = hidden == true
             state.missile_visual_visibility[#state.missile_visual_visibility + 1] =

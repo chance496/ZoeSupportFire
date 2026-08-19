@@ -84,6 +84,12 @@ assert_true(reserved.ok, "salvo reservation observation")
 assert_true(root.missile_salvo.action_id ~= nil, "salvo reservation")
 assert_true(contains_log("event=missile_salvo_start"),
     "salvo_start invariant log missing")
+assert_equal(#mock.spawned_launcher_actors, 1,
+    "the launcher prop is drawn at salvo start")
+assert_equal(mock.spawned_launcher_actors[1].hidden, false,
+    "the drawn launcher is visible")
+assert_equal(mock.shooter_weapon.bHidden, true,
+    "the rifle hides only while the launcher is held")
 
 -- 4발이 전부 직접 생성으로 나가야 한다. 각 발사는 one-shot 콜백이다.
 for shot = 1, 4 do
@@ -112,29 +118,24 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile did not register self-collision exclusions")
 end
 
--- 연출 요구: 런처가 조이 몸(spine_03)에 실제로 보이고, 미사일은 그
--- 발사구 소켓에서 표적 방향으로 나간다.
-assert_equal(#mock.launcher_visual_components, 1,
-    "exactly one launcher visual component is worn")
-local visual = mock.launcher_visual_components[1]
-assert_equal(visual.skeletal_mesh, mock.objects.launcher_mesh_asset,
-    "the stock launcher body mesh is applied to the worn component")
-assert_equal(visual.materials[1], mock.objects.custom_missile_material,
-    "the pink launcher material fills slot zero")
-assert_equal(visual.attached_socket, "spine_03",
-    "the launcher is attached to the proven spine socket")
-assert_equal(visual.hidden, false, "the worn launcher is not hidden")
-assert_equal(visual.visible, true, "the worn launcher is visible")
-assert_true(visual.world_rotation ~= nil,
-    "the launcher was aimed at the target during the salvo")
-assert_true(visual.world_rotation.Yaw > 0,
-    "the launcher yaw points toward the target quadrant")
-
--- 유도 요구: 각 미사일은 발사구에서 표적을 향해 출발하고, 표적이 우리
--- 미사일에 직접 심어진다 (무기·사수 상태는 여전히 무접촉).
+-- 연출 요구: 살보 동안 진짜 런처 BP 액터가 소총 손 소켓에 들려 있고,
+-- 소총은 시각적으로만 숨는다. 미사일은 런처 발사구에서 표적 방향으로
+-- 나가며, 초기 속도는 월드 공간에 직접 기록된다.
+assert_equal(#mock.spawned_launcher_actors, 1,
+    "exactly one launcher prop actor is drawn for the salvo")
+local launcher = mock.spawned_launcher_actors[1]
+assert_equal(launcher.attached_socket, "Socket_Weapon_R",
+    "the launcher is held at the rifle's own hand socket")
+assert_equal(launcher.collision_enabled, false,
+    "the launcher prop never collides")
+assert_equal(launcher.destroyed, true,
+    "the launcher prop is destroyed when the salvo completes")
+local rifle = mock.shooter_weapon
+assert_equal(rifle.bHidden, false,
+    "the rifle is visible again after the salvo")
 for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
-    assert_true(translation.X > 120.0,
+    assert_true(translation.X > 130.0,
         "missile " .. tostring(index) .. " does not launch toward the target")
     assert_equal(bullet.PalCharacter, mock.objects.target,
         "missile " .. tostring(index) .. " target property was not seeded")
@@ -145,6 +146,10 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         mock.objects.target_root_component,
         "missile " .. tostring(index) .. " homing component is not the target"
     )
+    assert_equal(bullet.ProjectileComp.bInitialVelocityInLocalSpace, false,
+        "missile " .. tostring(index) .. " velocity must be world-space")
+    assert_true(bullet.ProjectileComp.Velocity.X > 0.0,
+        "missile " .. tostring(index) .. " does not fly toward the target")
 end
 
 -- 핵심 불변조건: 무기 시스템 변이 0회. 소총은 단 한 프레임도 흔들리지
@@ -204,6 +209,12 @@ assert_equal(mock.weapon_generation_requests, 0,
     "quiesce must not generate weapons")
 assert_equal(mock.weapon_change_requests, 0,
     "quiesce must not change weapons")
+assert_equal(#mock.spawned_launcher_actors, 2,
+    "the second salvo drew its own launcher prop")
+assert_equal(mock.spawned_launcher_actors[2].destroyed, true,
+    "quiesce destroys the drawn launcher prop")
+assert_equal(mock.shooter_weapon.bHidden, false,
+    "quiesce restores rifle visibility")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")

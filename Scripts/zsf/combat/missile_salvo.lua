@@ -35,6 +35,8 @@ MissileSalvo.OWNER = OWNER
 
 local SHOTS_REQUIRED = 4
 local SHOT_INTERVAL_MS = 500
+-- 런처를 꺼내 드는 순간이 첫 발보다 먼저 보이도록 두는 간격.
+local FIRST_SHOT_DELAY_MS = 350
 -- 구르기(회피) 중에는 발사를 미룬다. 150ms 간격 유계 재시도.
 local DODGE_DEFER_MS = 150
 local MAX_DODGE_DEFERS = 40
@@ -48,31 +50,26 @@ local BATTLE_FINISH_ESCAPE = 1
 local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 
--- 런처 시각 부착. 스톡 다연장 런처 몸체 메시에 모드의 핑크 재질을 입혀
--- 조이 spine_03 소켓(탑승 마커 부착으로 실증)에 등짐 형태로 단다.
--- 살보 동안 컴포넌트 월드 회전을 표적으로 돌려 발사구가 실제 발사
--- 방향과 일치하게 만든다.
-local LAUNCHER_MESH_ASSET =
-    "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003"
-    .. "/SK_Weapon_RocketLauncher_003.SK_Weapon_RocketLauncher_003"
-local LAUNCHER_MATERIAL_ASSET =
-    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
-    .. "/Materials/MI_ZoeMultiGuidedMissileLauncher"
-    .. ".MI_ZoeMultiGuidedMissileLauncher"
+-- 런처 연출: 살보가 시작되면 진짜 살보 런처 BP 액터를 스폰해 조이가
+-- 소총을 들던 바로 그 손 소켓(소총 액터의 부착 소켓을 그대로 읽어옴)에
+-- 부착하고, 소총은 살보 동안 시각적으로만 숨긴다. 살보가 끝나면 런처를
+-- 파괴하고 소총을 되보인다. CurrentWeapon/장착 상태는 단 한 순간도
+-- 바뀌지 않는다 - 이것은 스폰된 소품 액터이지 장착 무기가 아니다.
 local SKELETAL_MESH_COMPONENT_CLASS = "/Script/Engine.SkeletalMeshComponent"
-local LAUNCHER_ATTACH_SOCKET = "spine_03"
+local GAMEPLAY_STATICS_CLASS = "/Script/Engine.GameplayStatics"
+local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
 local LAUNCHER_MUZZLE_SOCKET = "Muzzle"
--- 등짐 기본 자세(부모 소켓 기준). 축이 어긋나면 프로브 로그로 보정한다.
-local LAUNCHER_RELATIVE_LOCATION = { X = -22.0, Y = 0.0, Z = 16.0 }
-local LAUNCHER_RELATIVE_ROTATION = { Pitch = 65.0, Yaw = 0.0, Roll = 0.0 }
--- 폴백 발사 위치(시각 부착 실패 시): spine_03 위쪽.
+-- 소총 부착 소켓을 읽지 못했을 때의 폴백.
+local FALLBACK_HAND_SOCKET = "Socket_Weapon_R"
 local FALLBACK_MUZZLE_SOCKET = "spine_03"
 local MUZZLE_UP_OFFSET = 55.0
 local MUZZLE_CLEARANCE = 35.0
--- 발사 방향: 표적 지향 + 위쪽 소량 혼합. 유도가 개입하지 못해도 볼리는
--- 표적으로 날아간다.
+-- 발사 방향: 표적 지향 + 위쪽 소량 혼합. 초기 속도는 월드 공간에 직접
+-- 기록하므로(헬기 보너스 로켓과 동일 패턴) 스폰 회전 규약과 무관하게
+-- 표적으로 출발한다.
 local LAUNCH_UP_BLEND = 0.18
 local TARGET_AIM_HEIGHT = 60.0
+local MISSILE_INITIAL_SPEED = 1600.0
 -- 네이티브 ProjectileMovement 호밍 가속. BP 내부 유도와 무관하게 엔진이
 -- 표적 루트 컴포넌트를 향해 가속한다. 우리 미사일에만 쓴다.
 local HOMING_ACCELERATION = 9000.0
@@ -156,31 +153,6 @@ local function rounded_integer(value)
     return math.floor(value + 0.5)
 end
 
-local function direction_rotator(direction)
-    local horizontal = math.sqrt(
-        direction.X * direction.X + direction.Y * direction.Y
-    )
-    return {
-        Pitch = math.deg(math.atan(direction.Z, horizontal)),
-        Roll = 0.0,
-        Yaw = math.deg(math.atan(direction.Y, direction.X)),
-    }
-end
-
-local function rotator_quaternion(rotator)
-    local half_pitch = math.rad(rotator.Pitch or 0.0) * 0.5
-    local half_yaw = math.rad(rotator.Yaw or 0.0) * 0.5
-    local half_roll = math.rad(rotator.Roll or 0.0) * 0.5
-    local sp, cp = math.sin(half_pitch), math.cos(half_pitch)
-    local sy, cy = math.sin(half_yaw), math.cos(half_yaw)
-    local sr, cr = math.sin(half_roll), math.cos(half_roll)
-    return {
-        X = cr * sp * sy - sr * cp * cy,
-        Y = -cr * sp * cy - sr * cp * sy,
-        Z = cr * cp * sy - sr * sp * cy,
-        W = cr * cp * cy + sr * sp * sy,
-    }
-end
 
 function MissileSalvo.new(root, ue, logger, clock)
     root.missile_salvo = {
@@ -206,12 +178,12 @@ function MissileSalvo.new(root, ue, logger, clock)
         bullet_creator = nil,
         clock = clock or os.time,
         defaults_cache = nil,
+        gameplay_statics = nil,
+        hidden_rifle = nil,
+        launcher_actor = nil,
+        launcher_class = nil,
         launcher_defaults_cdo = nil,
-        launcher_material = nil,
-        launcher_mesh = nil,
-        launcher_visual = nil,
-        launcher_visual_generation = nil,
-        launcher_visual_probe_logged = false,
+        launch_probe_logged = false,
         logger = logger,
         projectile_class = nil,
         record = nil,
@@ -759,7 +731,10 @@ function MissileSalvo:arm_salvo(context, target, now)
         target_distance_m = target.distance_m == nil and "unreadable"
             or math.floor(target.distance_m + 0.5),
     })
-    local scheduled = self:schedule_next_shot(record, 1)
+    -- 런처를 먼저 꺼내 들어 "소총 대신 꺼내는" 순간이 화면에 보이게 한다.
+    -- 실패해도 발사는 폴백 위치에서 계속된다 (소총은 숨기지 않은 상태).
+    self:draw_launcher(record)
+    local scheduled = self:schedule_next_shot(record, FIRST_SHOT_DELAY_MS)
     if not scheduled.ok then
         return self:finish_salvo(record, "CANCELLED", scheduled.code)
     end
@@ -935,174 +910,207 @@ function MissileSalvo:ensure_launcher_defaults()
     return cache
 end
 
-function MissileSalvo:load_render_asset(object_path)
-    local found = self.ue:static_find(object_path)
-    if found.ok then
-        return found.value
+function MissileSalvo:ensure_gameplay_statics()
+    local valid = self.gameplay_statics ~= nil
+        and self.ue:is_valid(self.gameplay_statics)
+    if valid and valid.ok then
+        return self.gameplay_statics
     end
-    if type(self.ue.load_asset) == "function" then
-        local loaded = self.ue:load_asset(object_path)
-        if loaded.ok and loaded.value ~= nil then
-            return loaded.value
-        end
-        found = self.ue:static_find(object_path)
-        if found.ok then
-            return found.value
+    local default_object = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
+    if default_object.ok then
+        self.gameplay_statics = default_object.value
+        return self.gameplay_statics
+    end
+    local class = self.ue:static_find(GAMEPLAY_STATICS_CLASS)
+    if class.ok then
+        local cdo = self.ue:method_object(class.value, "GetCDO")
+        if cdo.ok then
+            self.gameplay_statics = cdo.value
+            return self.gameplay_statics
         end
     end
     return nil
 end
 
--- 조이 등에 붙는 런처 시각 컴포넌트. 배치 세대당 한 번 만들고 회수 시
--- 파괴한다. 순수 렌더링 컴포넌트라 무기 시스템에는 등록되지 않는다.
-function MissileSalvo:ensure_launcher_visual(zoe_actor)
-    if self.launcher_visual ~= nil
-        and self.launcher_visual_generation == self.root.actor_generation
-    then
-        local still_valid = self.ue:is_valid(self.launcher_visual)
-        if still_valid.ok then
-            return self.launcher_visual
+function MissileSalvo:ensure_launcher_class()
+    local valid = self.launcher_class ~= nil
+        and self.ue:is_valid(self.launcher_class)
+    if valid and valid.ok then
+        return self.launcher_class
+    end
+    local class = self.ue:static_find(DEFAULTS_CLASS)
+    if not class.ok and type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(DEFAULTS_CLASS)
+        class = self.ue:static_find(DEFAULTS_CLASS)
+    end
+    if class.ok then
+        self.launcher_class = class.value
+        return self.launcher_class
+    end
+    return nil
+end
+
+-- 조이가 현재 소총을 들고 있는 손 소켓을 소총 액터에서 직접 읽는다.
+-- 읽기 전용이며, 소켓을 읽지 못하면 폴백 소켓 이름을 쓴다.
+function MissileSalvo:read_rifle_and_socket(zoe_actor)
+    local rifle = nil
+    local socket_name = nil
+    local component_class = self.ue:static_find(SHOOTER_COMPONENT_CLASS)
+    if component_class.ok then
+        local shooter = self.ue:method_object(
+            zoe_actor,
+            "GetComponentByClass",
+            component_class.value
+        )
+        if shooter.ok then
+            local weapon = self.ue:method_object(shooter.value, "GetHasWeapon")
+            if weapon.ok and self.ue:is_valid(weapon.value).ok then
+                rifle = weapon.value
+                local rifle_root = self.ue:method_object(
+                    rifle,
+                    "K2_GetRootComponent"
+                )
+                if rifle_root.ok then
+                    local read = self.ue:method(
+                        rifle_root.value,
+                        "GetAttachSocketName",
+                        nil
+                    )
+                    if read.ok then
+                        socket_name = unwrap(read.value)
+                    end
+                end
+            end
         end
-        self.launcher_visual = nil
     end
-    if zoe_actor == nil then
-        return nil
+    if socket_name == nil then
+        local fallback = self.ue:fname(FALLBACK_HAND_SOCKET)
+        socket_name = fallback.ok and fallback.value or nil
     end
-    if self.launcher_mesh == nil
-        or not self.ue:is_valid(self.launcher_mesh).ok
+    return rifle, socket_name
+end
+
+-- 살보 시작: 진짜 런처 BP 액터를 스폰해 소총 손 소켓에 부착하고, 소총은
+-- 시각적으로만 숨긴다. 런처가 완전히 준비되기 전에는 소총을 절대 숨기지
+-- 않는다 (빈손 방지 fail-closed). 이 액터는 장착 무기가 아니므로 무기
+-- 시스템·AI 어디에도 등록되지 않는다.
+function MissileSalvo:draw_launcher(record)
+    if self.launcher_actor ~= nil
+        and self.ue:is_valid(self.launcher_actor).ok
     then
-        self.launcher_mesh = self:load_render_asset(LAUNCHER_MESH_ASSET)
+        return self.launcher_actor
     end
-    if self.launcher_material == nil
-        or not self.ue:is_valid(self.launcher_material).ok
-    then
-        self.launcher_material =
-            self:load_render_asset(LAUNCHER_MATERIAL_ASSET)
-    end
-    local component_class = self.ue:static_find(
-        SKELETAL_MESH_COMPONENT_CLASS
-    )
-    if self.launcher_mesh == nil or not component_class.ok then
-        self.logger:emit("WARN", "missile_launcher_visual_unavailable", {
-            component_class = component_class.ok,
-            mesh_asset = self.launcher_mesh ~= nil,
+    self.launcher_actor = nil
+    local zoe = record.zoe_actor
+    local statics = self:ensure_gameplay_statics()
+    local launcher_class = self:ensure_launcher_class()
+    if statics == nil or launcher_class == nil then
+        self.logger:emit("WARN", "missile_launcher_draw_unavailable", {
+            gameplay_statics = statics ~= nil,
+            launcher_class = launcher_class ~= nil,
         })
         return nil
     end
-    local created = self.ue:method_object(
-        zoe_actor,
-        "AddComponentByClass",
-        component_class.value,
-        false,
-        {
-            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-            Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
-            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-        },
-        false
-    )
-    if not created.ok then
-        self.logger:result(
-            "WARN",
-            "missile_launcher_visual_create_failed",
-            created
-        )
-        return nil
-    end
-    local visual = created.value
-    local configured = pcall(function()
-        visual:SetSkeletalMeshAsset(self.launcher_mesh)
-        visual:SetCollisionEnabled(0)
-        visual:SetGenerateOverlapEvents(false)
-    end)
-    if not configured then
-        pcall(function() visual:K2_DestroyComponent(visual) end)
-        self.logger:emit("WARN", "missile_launcher_visual_configure_failed", {})
-        return nil
-    end
-    if self.launcher_material ~= nil then
+    local zoe_location = { X = 0.0, Y = 0.0, Z = 0.0 }
+    local location_read = self.ue:method(zoe, "K2_GetActorLocation", non_nil)
+    if location_read.ok and location_read.value ~= nil then
         pcall(function()
-            visual:SetMaterial(0, self.launcher_material)
+            zoe_location = copy_vector(location_read.value)
         end)
     end
+    local spawn_pose = {
+        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+        Translation = zoe_location,
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+    local deferred = self.ue:method_object(
+        statics,
+        "BeginDeferredActorSpawnFromClass",
+        zoe,
+        launcher_class,
+        spawn_pose,
+        1,
+        zoe
+    )
+    if not deferred.ok or not self.ue:is_valid(deferred.value).ok then
+        self.logger:result("WARN", "missile_launcher_spawn_failed", deferred)
+        return nil
+    end
+    local launcher = deferred.value
+    local finished = self.ue:method_object(
+        statics,
+        "FinishSpawningActor",
+        launcher,
+        spawn_pose
+    )
+    if not finished.ok then
+        pcall(function() launcher:K2_DestroyActor() end)
+        self.logger:result("WARN", "missile_launcher_finish_failed", finished)
+        return nil
+    end
+    launcher = finished.value
+    self.ue:method(launcher, "SetActorEnableCollision", nil, false)
+
+    local rifle, socket_name = self:read_rifle_and_socket(zoe)
     local attached = false
-    local main_mesh = self.ue:method_object(zoe_actor, "GetMainMesh")
-    if main_mesh.ok then
-        local socket = self.ue:fname(LAUNCHER_ATTACH_SOCKET)
-        if socket.ok then
-            pcall(function()
-                attached = visual:K2_AttachToComponent(
-                    main_mesh.value,
-                    socket.value,
-                    2,
-                    2,
-                    2,
-                    false
-                ) ~= false
-            end)
+    local main_mesh = self.ue:method_object(zoe, "GetMainMesh")
+    local launcher_root = self.ue:method_object(
+        launcher,
+        "K2_GetRootComponent"
+    )
+    if main_mesh.ok and launcher_root.ok and socket_name ~= nil then
+        pcall(function()
+            attached = launcher_root.value:K2_AttachToComponent(
+                main_mesh.value,
+                socket_name,
+                2,
+                2,
+                2,
+                false
+            ) ~= false
+        end)
+    end
+    if not attached then
+        pcall(function() launcher:K2_DestroyActor() end)
+        self.logger:emit("WARN", "missile_launcher_attach_failed", {
+            socket_available = socket_name ~= nil,
+        })
+        return nil
+    end
+    self.ue:method(launcher, "SetActorHiddenInGame", nil, false)
+
+    -- 런처가 손에 완전히 들린 뒤에만 소총을 숨긴다.
+    if rifle ~= nil then
+        local hidden = self.ue:method(rifle, "SetActorHiddenInGame", nil, true)
+        if hidden.ok then
+            self.hidden_rifle = rifle
         end
     end
-    pcall(function()
-        visual:K2_SetRelativeTransform(
-            {
-                Rotation = rotator_quaternion(LAUNCHER_RELATIVE_ROTATION),
-                Translation = copy_vector(LAUNCHER_RELATIVE_LOCATION),
-                Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-            },
-            false,
-            {},
-            true
-        )
-    end)
-    pcall(function()
-        visual:SetHiddenInGame(false, false)
-        visual:SetVisibility(true, false)
-    end)
-    self.launcher_visual = visual
-    self.launcher_visual_generation = self.root.actor_generation
-    self.launcher_visual_probe_logged = false
-    self.logger:emit("INFO", "missile_launcher_visual_ready", {
+    self.launcher_actor = launcher
+    self.logger:emit("INFO", "missile_launcher_drawn", {
         attached = attached,
-        material_applied = self.launcher_material ~= nil,
-        mesh_asset = LAUNCHER_MESH_ASSET,
-        socket = LAUNCHER_ATTACH_SOCKET,
+        rifle_hidden = self.hidden_rifle ~= nil,
+        serial = record.serial,
     })
-    return visual
+    return launcher
 end
 
-function MissileSalvo:destroy_launcher_visual(reason)
-    local visual = self.launcher_visual
-    self.launcher_visual = nil
-    self.launcher_visual_generation = nil
-    if visual == nil then
-        return
+-- 살보 종료: 소총을 되보이고 런처 소품을 파괴한다. 어떤 종단 경로에서도
+-- 소총이 숨은 채 남지 않도록 observe 의 안전망과 함께 이중으로 닫는다.
+function MissileSalvo:stow_launcher(reason)
+    local rifle = self.hidden_rifle
+    self.hidden_rifle = nil
+    if rifle ~= nil and self.ue:is_valid(rifle).ok then
+        self.ue:method(rifle, "SetActorHiddenInGame", nil, false)
     end
-    local valid = self.ue:is_valid(visual)
-    if valid.ok then
-        pcall(function() visual:K2_DestroyComponent(visual) end)
-        self.logger:emit("INFO", "missile_launcher_visual_removed", {
+    local launcher = self.launcher_actor
+    self.launcher_actor = nil
+    if launcher ~= nil and self.ue:is_valid(launcher).ok then
+        pcall(function() launcher:K2_DestroyActor() end)
+        self.logger:emit("INFO", "missile_launcher_stowed", {
             reason = reason or "unspecified",
         })
     end
-end
-
--- 살보 동안 발사구를 실제 발사 방향으로 돌린다. 부착 컴포넌트의 월드
--- 회전 쓰기는 그 순간의 상대 회전으로 환산되므로, 살보가 끝나면 등짐
--- 자세 그대로 몸을 따라 돈다.
-function MissileSalvo:aim_launcher_visual(direction)
-    local visual = self.launcher_visual
-    if visual == nil or not self.ue:is_valid(visual).ok then
-        return false
-    end
-    local aimed = pcall(function()
-        visual:K2_SetWorldRotation(
-            direction_rotator(direction),
-            false,
-            {},
-            true
-        )
-    end)
-    return aimed
 end
 
 function MissileSalvo:target_aim_point(target)
@@ -1162,37 +1170,47 @@ function MissileSalvo:fallback_muzzle_location(zoe_actor)
 end
 
 function MissileSalvo:muzzle_location(record)
-    local visual = self:ensure_launcher_visual(record.zoe_actor)
-    if visual ~= nil then
-        local socket_name = self.ue:fname(LAUNCHER_MUZZLE_SOCKET)
-        if socket_name.ok then
-            local exists = self.ue:method(
-                visual,
-                "DoesSocketExist",
-                nil,
-                socket_name.value
+    local launcher = self:draw_launcher(record)
+    if launcher ~= nil then
+        local mesh_class = self.ue:static_find(SKELETAL_MESH_COMPONENT_CLASS)
+        local mesh = mesh_class.ok
+            and self.ue:method_object(
+                launcher,
+                "GetComponentByClass",
+                mesh_class.value
             )
-            if exists.ok and unwrap(exists.value) == true then
-                local socket = self.ue:method(
-                    visual,
-                    "GetSocketTransform",
-                    non_nil,
-                    socket_name.value,
-                    0
+            or nil
+        if mesh ~= nil and mesh.ok then
+            local socket_name = self.ue:fname(LAUNCHER_MUZZLE_SOCKET)
+            if socket_name.ok then
+                local exists = self.ue:method(
+                    mesh.value,
+                    "DoesSocketExist",
+                    nil,
+                    socket_name.value
                 )
-                if socket.ok and socket.value ~= nil then
-                    local ok, translation = pcall(function()
-                        return copy_vector(socket.value.Translation)
-                    end)
-                    if ok then
-                        return translation, "launcher_muzzle_socket"
+                if exists.ok and unwrap(exists.value) == true then
+                    local socket = self.ue:method(
+                        mesh.value,
+                        "GetSocketTransform",
+                        non_nil,
+                        socket_name.value,
+                        0
+                    )
+                    if socket.ok and socket.value ~= nil then
+                        local ok, translation = pcall(function()
+                            return copy_vector(socket.value.Translation)
+                        end)
+                        if ok then
+                            return translation, "launcher_muzzle_socket"
+                        end
                     end
                 end
             end
         end
         local world = self.ue:method(
-            visual,
-            "K2_GetComponentLocation",
+            launcher,
+            "K2_GetActorLocation",
             non_nil
         )
         if world.ok and world.value ~= nil then
@@ -1201,7 +1219,7 @@ function MissileSalvo:muzzle_location(record)
             end)
             if ok then
                 translation.Z = translation.Z + 20.0
-                return translation, "launcher_component"
+                return translation, "launcher_actor"
             end
         end
     end
@@ -1256,9 +1274,8 @@ function MissileSalvo:muzzle_transform(record, target)
             Z = 0.35,
         }) or { X = 0.0, Y = 0.0, Z = 1.0 }
     end
-    self:aim_launcher_visual(direction)
-    if not self.launcher_visual_probe_logged then
-        self.launcher_visual_probe_logged = true
+    if not self.launch_probe_logged then
+        self.launch_probe_logged = true
         self.logger:emit("INFO", "missile_launch_probe", {
             direction_x = direction.X,
             direction_y = direction.Y,
@@ -1274,19 +1291,43 @@ function MissileSalvo:muzzle_transform(record, target)
         Y = muzzle.Y + direction.Y * MUZZLE_CLEARANCE,
         Z = muzzle.Z + direction.Z * MUZZLE_CLEARANCE,
     }
-    return direction_transform(launch_location, direction)
+    return direction_transform(launch_location, direction), direction
 end
 
--- 스폰한 미사일에 표적을 직접 심는다. 쓰기는 전부 우리 미사일 객체와 그
--- 이동 컴포넌트에만 향한다. (1) BP 유도가 쓰는 표적 변수 후보를 채우고,
--- (2) 엔진 ProjectileMovement 호밍을 켠다 - BP 내부 획득이 실패해도
--- 엔진이 표적 루트 컴포넌트로 가속한다.
-function MissileSalvo:apply_missile_guidance(bullet, target)
+-- 스폰한 미사일에 발사 속도와 표적을 직접 심는다. 쓰기는 전부 우리
+-- 미사일 객체와 그 이동 컴포넌트에만 향한다. (1) 초기 속도를 월드
+-- 공간에 직접 기록해 스폰 회전 규약과 무관하게 표적 방향으로 출발시키고
+-- (헬기 보너스 로켓의 실증 패턴), (2) BP 유도가 쓰는 표적 변수 후보를
+-- 채우고, (3) 엔진 ProjectileMovement 호밍을 켠다 - BP 내부 획득이
+-- 실패해도 엔진이 표적 루트 컴포넌트로 가속한다.
+function MissileSalvo:apply_missile_guidance(bullet, target, direction)
     local guidance = {
         homing_component = false,
         native_homing = false,
         target_property = false,
+        velocity_set = false,
     }
+    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
+    local movement_object = movement.ok and unwrap(movement.value) or nil
+    if movement_object ~= nil and direction ~= nil then
+        pcall(function()
+            movement_object.InitialSpeed = MISSILE_INITIAL_SPEED
+            movement_object.MaxSpeed = math.max(
+                tonumber(movement_object.MaxSpeed) or 0.0,
+                MISSILE_INITIAL_SPEED
+            )
+            movement_object.bInitialVelocityInLocalSpace = false
+            movement_object.Velocity = {
+                X = direction.X * MISSILE_INITIAL_SPEED,
+                Y = direction.Y * MISSILE_INITIAL_SPEED,
+                Z = direction.Z * MISSILE_INITIAL_SPEED,
+            }
+            guidance.velocity_set = true
+        end)
+        pcall(function()
+            movement_object:Activate(true)
+        end)
+    end
     if target == nil then
         return guidance
     end
@@ -1295,8 +1336,6 @@ function MissileSalvo:apply_missile_guidance(bullet, target)
         guidance.target_property = unwrap(bullet.PalCharacter) == target
             or bullet.PalCharacter == target
     end)
-    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
-    local movement_object = movement.ok and unwrap(movement.value) or nil
     if movement_object ~= nil then
         local root = self.ue:method_object(target, "K2_GetRootComponent")
         pcall(function()
@@ -1322,7 +1361,7 @@ function MissileSalvo:spawn_one_missile(record, target)
     local projectile = self:ensure_projectile_class()
     local creator = self:ensure_bullet_creator()
     local defaults = self:ensure_launcher_defaults()
-    local transform = self:muzzle_transform(record, target)
+    local transform, launch_direction = self:muzzle_transform(record, target)
     if projectile == nil or creator == nil or defaults == nil
         or transform == nil
     then
@@ -1425,7 +1464,11 @@ function MissileSalvo:spawn_one_missile(record, target)
             end
         end
     end
-    local guidance = self:apply_missile_guidance(bullet.value, target)
+    local guidance = self:apply_missile_guidance(
+        bullet.value,
+        target,
+        launch_direction
+    )
     local address = self.ue:address(bullet.value)
     return Result.ok(
         {
@@ -1454,6 +1497,7 @@ function MissileSalvo:finish_salvo(record, status, reason)
     then
         self.root.actions:cancel(SHOT_KEY, "missile_salvo_finished")
     end
+    self:stow_launcher("salvo_" .. string.lower(status))
     self.record = nil
     state.action_id = nil
     state.state = S.IDLE
@@ -1560,11 +1604,13 @@ function MissileSalvo:observe(context)
     if clock.ok then
         self:update_cooldowns(clock.value)
     end
+    -- 안전망: 살보 기록이 없는데 런처 소품이나 숨은 소총이 남아 있으면
+    -- 즉시 원상 복구한다. 어떤 경로로도 소총이 숨은 채 방치되지 않는다.
+    if self.launcher_actor ~= nil or self.hidden_rifle ~= nil then
+        self:stow_launcher("observe_orphan_recovery")
+    end
     if type(context) == "table" and context.zoe_actor ~= nil then
         self.root.missile_salvo_actor = context.zoe_actor
-        -- 배치 중에는 런처를 상시 착용한다. 살보 경계에서 나타났다
-        -- 사라지는 팝인을 만들지 않는다.
-        self:ensure_launcher_visual(context.zoe_actor)
         return self:reserve_automatic_missile(context)
     end
     return Result.ok(false, "missile_salvo_idle", "missile_salvo_observe")
@@ -1600,13 +1646,13 @@ function MissileSalvo:clear(reason)
     state.missile_retry_ready_at = 0
     state.missile_cooldown_remaining_seconds = 0
     state.missile_retry_backoff_remaining_seconds = 0
-    self:destroy_launcher_visual(reason or "missile_salvo_clear")
+    self:stow_launcher(reason or "missile_salvo_clear")
     self.root.missile_salvo_actor = nil
     self.projectile_class = nil
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
-    self.launcher_mesh = nil
-    self.launcher_material = nil
+    self.launcher_class = nil
+    self.gameplay_statics = nil
     self.defaults_cache = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}

@@ -183,6 +183,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.objects.launcher_mesh_asset = launcher_mesh_asset
     state.objects.launcher_material_asset = launcher_material_asset
     state.launcher_visual_components = {}
+    state.spawned_launcher_actors = {}
     state.launcher_mesh_loaded = settings.launcher_mesh_loaded ~= false
     function grenade_weapon_class:GetCDO()
         return grenade_weapon_cdo
@@ -1049,6 +1050,66 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     )
         state.begin_deferred_actor_requests =
             state.begin_deferred_actor_requests + 1
+        if actor_class_value == custom_missile_class then
+            local launcher_mesh_component = object({
+                address = 9960 + #state.spawned_launcher_actors * 10,
+            })
+            function launcher_mesh_component:DoesSocketExist(socket)
+                local name = socket
+                    and (socket.text or tostring(socket)) or ""
+                return name == "Muzzle"
+            end
+            function launcher_mesh_component:GetSocketTransform(_s, _space)
+                return {
+                    Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                    Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+                    Translation = { X = 130.0, Y = 230.0, Z = 355.0 },
+                }
+            end
+            local launcher_root = object({
+                address = 9961 + #state.spawned_launcher_actors * 10,
+            })
+            local launcher = object({
+                address = 9962 + #state.spawned_launcher_actors * 10,
+                deferred_spawn = true,
+                kind = "held_launcher",
+                owner = owner,
+                spawn_transform = transform,
+            })
+            function launcher_root:K2_AttachToComponent(parent, socket)
+                launcher.attached_parent = parent
+                launcher.attached_socket = socket
+                    and (socket.text or tostring(socket)) or nil
+                return true
+            end
+            function launcher:K2_GetRootComponent()
+                return launcher_root
+            end
+            function launcher:GetComponentByClass(class_value)
+                if type(class_value) == "table"
+                    and class_value.zsf_skeletal_mesh_component == true
+                then
+                    return launcher_mesh_component
+                end
+                return nil
+            end
+            function launcher:SetActorEnableCollision(value)
+                self.collision_enabled = value
+            end
+            function launcher:SetActorHiddenInGame(hidden)
+                self.hidden = hidden
+            end
+            function launcher:K2_GetActorLocation()
+                return { X = 130.0, Y = 228.0, Z = 340.0 }
+            end
+            function launcher:K2_DestroyActor()
+                self.destroyed = true
+                self.valid = false
+            end
+            state.spawned_launcher_actors[#state.spawned_launcher_actors + 1] =
+                launcher
+            return launcher
+        end
         if actor_class_value == grenade_explosion_class then
             state.next_explosion_address = state.next_explosion_address + 1
             local explosion = object({
@@ -1111,7 +1172,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
                     foreign_parameter_component.hp_value
                         - actor.power.damage * 1000
             end
-        else
+        elseif actor.kind ~= "held_launcher" then
             state:invoke_hook(GRENADE_BEGIN_PLAY_PATH, "after", actor)
         end
         return actor
