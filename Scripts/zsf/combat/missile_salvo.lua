@@ -78,12 +78,18 @@ local FALLBACK_HAND_SOCKET = "Socket_Weapon_R"
 local FALLBACK_MUZZLE_SOCKET = "spine_03"
 local MUZZLE_UP_OFFSET = 55.0
 local MUZZLE_CLEARANCE = 35.0
--- 발사 방향: 표적 지향 + 위쪽 소량 혼합. 초기 속도는 월드 공간에 직접
--- 기록하므로(헬기 보너스 로켓과 동일 패턴) 스폰 회전 규약과 무관하게
--- 표적으로 출발한다.
-local LAUNCH_UP_BLEND = 0.18
+-- 발사 방향: 표적 정조준(상향은 발사 연출용 소량만). 초기 속도는 월드
+-- 공간에 직접 기록하므로(헬기 보너스 로켓과 동일 패턴) 스폰 회전 규약과
+-- 무관하게 표적으로 출발한다.
+--
+-- 속도를 스톡 유도가 감당 못 하게 올리면 선회 반경(속도^2/가속)이 커져
+-- 미사일이 표적 주위를 도는 궤도에 갇힌다(2026-08-19 실게임 관측:
+-- 1600 + 상향 0.18 = 빙빙 돎). 그래서 (1) 초기 방향은 표적 정조준,
+-- (2) 발사 속도는 스톡 MaxSpeed 를 절대 넘지 않으며, (3) 스톡 튜닝
+-- 필드(MaxSpeed/InitialSpeed)는 쓰지 않는다.
+local LAUNCH_UP_BLEND = 0.05
 local TARGET_AIM_HEIGHT = 60.0
-local MISSILE_INITIAL_SPEED = 1600.0
+local MISSILE_LAUNCH_SPEED = 1000.0
 
 local PROJECTILE_PACKAGE =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
@@ -838,6 +844,7 @@ function MissileSalvo:fire_next_shot(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
+        launch_speed = spawned.value.launch_speed,
         serial = record.serial,
         shot = record.shots_fired,
         shots_required = SHOTS_REQUIRED,
@@ -1337,7 +1344,7 @@ end
 -- 유도는 스톡 투사체 BP 의 자체 표적 획득(지상 교전에서 작동 확인)에
 -- 맡기고, 초기 속도가 표적 지향이므로 유도가 없어도 명중권이다.
 function MissileSalvo:apply_missile_launch(bullet, direction)
-    local launch = { velocity_set = false }
+    local launch = { velocity_set = false, launch_speed = 0 }
     if direction == nil then
         return launch
     end
@@ -1345,17 +1352,18 @@ function MissileSalvo:apply_missile_launch(bullet, direction)
     local movement_object = movement.ok and unwrap(movement.value) or nil
     if movement_object ~= nil then
         pcall(function()
-            movement_object.InitialSpeed = MISSILE_INITIAL_SPEED
-            movement_object.MaxSpeed = math.max(
-                tonumber(movement_object.MaxSpeed) or 0.0,
-                MISSILE_INITIAL_SPEED
-            )
+            local speed = MISSILE_LAUNCH_SPEED
+            local stock_max = tonumber(movement_object.MaxSpeed) or 0.0
+            if stock_max > 0.0 then
+                speed = math.min(speed, stock_max)
+            end
             movement_object.bInitialVelocityInLocalSpace = false
             movement_object.Velocity = {
-                X = direction.X * MISSILE_INITIAL_SPEED,
-                Y = direction.Y * MISSILE_INITIAL_SPEED,
-                Z = direction.Z * MISSILE_INITIAL_SPEED,
+                X = direction.X * speed,
+                Y = direction.Y * speed,
+                Z = direction.Z * speed,
             }
+            launch.launch_speed = speed
             launch.velocity_set = true
         end)
     end
@@ -1478,6 +1486,7 @@ function MissileSalvo:spawn_one_missile(record, target)
         {
             bullet_address = address.ok and tostring(address.value)
                 or "unreadable",
+            launch_speed = launch.launch_speed,
             velocity_set = launch.velocity_set,
         },
         "missile_salvo_shot_spawned",
