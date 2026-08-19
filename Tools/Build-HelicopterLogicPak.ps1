@@ -207,7 +207,12 @@ $deprecated = @(
             $_.Name -match '^BP_ZSFZoeUniqueRideWeapon\.(uasset|uexp)$' -or
             $_.Name -match '^IA_ZSF' -or
             $_.Name -match '^IMC_ZSF' -or
-            $_.Name -match 'Helicopter.*(Input|Controller)'
+            $_.Name -match 'Helicopter.*(Input|Controller)' -or
+            # 장착 시대의 유물: GrassBoss 무기 생성기에 커스텀 런처를
+            # 등록하던 클래스 범위 오버라이드. E1' 이후 무기 생성은 0회,
+            # 살보의 CDO 피해 읽기는 모드 pak 의 BP 클래스에서 직접
+            # 온다. 야생 GrassBoss 까지 걸리는 유일한 항목이라 제거한다.
+            $_.Name -match '^BP_NPCWeaponGenerator_GrassBoss\.(uasset|uexp)$'
         }
 )
 foreach ($file in $deprecated) {

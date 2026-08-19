@@ -1311,19 +1311,43 @@ end
 
 -- 발사 반동: 런처를 발사 반대 방향으로 차고 한 박자 뒤 되돌린다.
 -- "들고만 있는데 미사일이 나간다"는 정적 연출을 깨는 최소 동작이다.
-function MissileSalvo:ensure_montage(cache_field, object_path)
+-- 클론 몽타주는 아무도 선로드하지 않으므로 load_asset 이 필수다.
+-- load_asset 은 패키지 경로, static_find 는 객체 경로를 받는다
+-- (ensure_explosion_class 와 동일 패턴 - 객체 경로를 load_asset 에
+-- 넘기면 로드가 실패해 몽타주가 조용히 빠진다: 2026-08-20 06:54 빌드
+-- 실게임에서 fire_animation=false x16 으로 확인된 결함).
+function MissileSalvo:ensure_montage(cache_field, package_path, object_path)
     local cached = self[cache_field]
     if cached ~= nil and self.ue:is_valid(cached).ok then
         return cached
     end
     self[cache_field] = nil
     local found = self.ue:static_find(object_path)
-    if not found.ok and type(self.ue.load_asset) == "function" then
-        self.ue:load_asset(object_path)
+    if not found.ok then
+        -- pak 동봉 자산의 검증 로더(헬기 핑크 텍스처와 동일 경로).
+        local asset_name = object_path:match("%.([^%.]+)$")
+        if asset_name ~= nil then
+            local packaged = self.ue:load_packaged_object(
+                package_path,
+                asset_name
+            )
+            if packaged.ok and self.ue:is_valid(packaged.value).ok then
+                self[cache_field] = packaged.value
+                return self[cache_field]
+            end
+        end
+        if type(self.ue.load_asset) == "function" then
+            self.ue:load_asset(package_path)
+        end
         found = self.ue:static_find(object_path)
     end
     if found.ok then
         self[cache_field] = found.value
+    elseif not self.montage_load_failure_logged then
+        self.montage_load_failure_logged = true
+        self.logger:emit("WARN", "missile_montage_asset_unavailable", {
+            object_path = object_path,
+        })
     end
     return self[cache_field]
 end
@@ -1364,7 +1388,11 @@ end
 function MissileSalvo:play_fire_animation(zoe_actor)
     return self:play_zoe_montage(
         zoe_actor,
-        self:ensure_montage("fire_montage", FIRE_MONTAGE_OBJECT),
+        self:ensure_montage(
+            "fire_montage",
+            FIRE_MONTAGE_ASSET,
+            FIRE_MONTAGE_OBJECT
+        ),
         "fire_heavy_weapon"
     )
 end
@@ -1372,7 +1400,11 @@ end
 function MissileSalvo:play_draw_animation(zoe_actor)
     return self:play_zoe_montage(
         zoe_actor,
-        self:ensure_montage("draw_montage", DRAW_MONTAGE_OBJECT),
+        self:ensure_montage(
+            "draw_montage",
+            DRAW_MONTAGE_ASSET,
+            DRAW_MONTAGE_OBJECT
+        ),
         "draw_missile_launcher"
     )
 end
