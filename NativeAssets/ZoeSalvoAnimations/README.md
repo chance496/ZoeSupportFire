@@ -1,0 +1,26 @@
+# ZoeSalvoAnimations
+
+살보 연출용 몽타주 클론 2종. `/Game/Mods/ZoeSupportFire/Animation/` 에
+마운트되어 `missile_salvo.lua` 가 `Montage_Play` 로 재생한다.
+
+| 자산 | 원본(게임 팩) | 변경 |
+| --- | --- | --- |
+| `AM_ZoeSalvoDraw` | `/Game/Pal/Animation/Character/Player/Female/MissileLauncher/AM_Player_Female_Draw_MissileLauncher` | `Notifies` 3건 제거(BP_AnimNotifyState_HiddenWeapon ×1, PalAnimNotifyState_WeaponControl ×2) + 패키지·오브젝트 개명 |
+| `AM_ZoeSalvoFire` | `/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/AM_Player_Female_Fire_HeavyWeapon` | 패키지·오브젝트 개명(원본 노티파이 0건) |
+
+## 왜 노티파이를 제거했나
+
+스톡 draw 몽타주의 무기 표시 노티파이는 재생 중 캐릭터의 현재
+무기(=조이의 돌격소총)를 되살린다. 살보 연출은 소총을 시각적으로 숨긴
+상태이므로, 노티파이가 소총·런처 동시 노출 깜빡임을 만들었다
+(2026-08-20 00:49 실게임 판정). 재단언 폴링 대신 자산 수준에서
+원인을 제거했다. 애니메이션 데이터 자체는 스톡 `AS_` 시퀀스를 그대로
+참조하므로 게임 업데이트로 시퀀스가 개선되면 자동 반영된다.
+
+## 재생성 절차
+
+1. `UnrealPak Pal-Windows.pak -Extract <dir> -Filter="*<montage>*"`
+2. `UAssetWriter dump <uasset> <Mappings.usmap> <json>`
+3. 패키지 경로·오브젝트명 치환 + 몽타주 export 의 `Notifies` 배열 비우기
+4. `UAssetWriter <json> <out.uasset> <Mappings.usmap>`
+5. `Tools\Build-HelicopterLogicPak.ps1` 이 이 디렉터리에서 스테이징한다

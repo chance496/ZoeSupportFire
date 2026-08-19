@@ -96,6 +96,35 @@ assert_equal(mock.launcher_visual_components[1].hidden, false,
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
     "rifle fire must be serialized off while the launcher is held")
 
+-- 살보 보호 창: 슈퍼아머(피격 반응 4종 잠금) + 피해 50% + 회피 양보.
+assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], true,
+    "blow velocity must be disabled during the salvo")
+assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], true,
+    "lean back must be disabled during the salvo")
+assert_equal(mock.objects.zoe_damage_reaction.DisableLargeDown, true,
+    "large down must be disabled during the salvo")
+assert_equal(mock.objects.ai_damage_reaction.IsIgnoreDamageRolling, true,
+    "damage rolling must be ignored during the salvo")
+assert_equal(
+    mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate,
+    0.5,
+    "received damage must be halved during the salvo"
+)
+assert_equal(root.missile_salvo_service:is_protection_window(), true,
+    "the protection window must be open while the launcher is held")
+local dodge_yield = root.dodge_counter_service:handle_direct_hit(
+    mock.objects.actor,
+    "salvo-window-probe",
+    { causer_address = "probe" },
+    nil,
+    {}
+)
+assert_equal(dodge_yield, false,
+    "the dodge counter must yield to the salvo protection window")
+assert_equal(root.dodge_counter.last_reason,
+    "MISSILE_SALVO_PROTECTION_PASSTHROUGH",
+    "the dodge yield must be attributed to the salvo window")
+
 -- 4발이 전부 직접 생성으로 나가야 한다. 각 발사는 one-shot 콜백이다.
 for shot = 1, 4 do
     invoke(SHOT_KEY)
@@ -153,6 +182,21 @@ assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the delayed stow")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
     "rifle fire must resume after the delayed stow")
+assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
+    "blow velocity must be restored after the stow")
+assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,
+    "lean back must be restored after the stow")
+assert_equal(mock.objects.zoe_damage_reaction.DisableLargeDown, false,
+    "large down must be restored after the stow")
+assert_equal(mock.objects.ai_damage_reaction.IsIgnoreDamageRolling, false,
+    "damage rolling must be restored after the stow")
+assert_equal(
+    mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate,
+    1.0,
+    "received damage rate must be restored after the stow"
+)
+assert_equal(root.missile_salvo_service:is_protection_window(), false,
+    "the protection window must close with the stow")
 for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
     assert_true(translation.X > 120.0,

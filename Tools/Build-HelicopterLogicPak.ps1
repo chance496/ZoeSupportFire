@@ -83,8 +83,21 @@ $modActorFiles = @(
     (Join-Path $CookedModActorDirectory 'ModActor.uasset')
     (Join-Path $CookedModActorDirectory 'ModActor.uexp')
 )
+# 살보 연출용 노티파이 제거 몽타주. 스톡 draw/fire 몽타주의 클론에서
+# 무기 표시 노티파이(BP_AnimNotifyState_HiddenWeapon /
+# PalAnimNotifyState_WeaponControl)를 벗겨낸 자산이다 -
+# NativeAssets\ZoeSalvoAnimations\README.md 가 재생성 절차를 기록한다.
+$animationSourceDirectory = Join-Path $projectRoot `
+    'NativeAssets\ZoeSalvoAnimations'
+$animationAssetFiles = @(
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoDraw.uasset')
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoDraw.uexp')
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFire.uasset')
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFire.uexp')
+)
 foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
-    @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles) {
+    @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles +
+    $animationAssetFiles) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required LogicMods build input is missing: $required"
     }
@@ -230,6 +243,15 @@ foreach ($voiceAssetFile in $voiceAssetFiles) {
 # The pinned helper requests core assets immediately and 45 voice assets in
 # priority order, two per 100 ms. Always overlay the exact proven pair so a
 # rebuild from an older PAK cannot restore the startup burst.
+$animationStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Animation'
+New-Item -ItemType Directory -Path $animationStage -Force | Out-Null
+foreach ($animationAssetFile in $animationAssetFiles) {
+    $stageAssetPath = Join-Path $animationStage `
+        (Split-Path -Leaf $animationAssetFile)
+    Copy-Item -LiteralPath $animationAssetFile -Destination $stageAssetPath `
+        -Force
+}
+
 $systemStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\System'
 New-Item -ItemType Directory -Path $systemStage -Force | Out-Null
 foreach ($systemAssetFile in $systemAssetFiles) {

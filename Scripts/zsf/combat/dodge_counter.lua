@@ -4074,6 +4074,18 @@ function DodgeCounter:handle_direct_hit(
         self:bump_boundary_metric(boundary, "pass_through")
         return false
     end
+    -- 살보 보호 창(사용자 지정 설계): 런처를 든 동안 회피는 양보한다.
+    -- 슈퍼아머+피해 50%가 그 대가를 지불하며, 굴림·반격 수류탄이 살보
+    -- 몽타주와 겹치던 상태 충돌(2026-08-20 00:49 크래시)을 제거한다.
+    if self.root.missile_salvo_service ~= nil
+        and type(self.root.missile_salvo_service.is_protection_window)
+            == "function"
+        and self.root.missile_salvo_service:is_protection_window()
+    then
+        state.last_reason = "MISSILE_SALVO_PROTECTION_PASSTHROUGH"
+        self:bump_boundary_metric(boundary, "pass_through")
+        return false
+    end
     local key = self:decision_key(
         source.causer_address,
         receiver_address,

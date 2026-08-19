@@ -203,6 +203,10 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uasset',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.ubulk',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.uasset',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.uexp',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uasset',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uexp',
     'Mods/ZoeSupportFire/ModActor.uasset',
     'Mods/ZoeSupportFire/ModActor.uexp',
     'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
@@ -819,8 +823,11 @@ foreach ($requiredMissileSalvoToken in @(
     'K2_SetWorldRotation',
     'closest_approach',
     'Montage_Play',
-    'AM_Player_Female_Fire_HeavyWeapon',
-    'AM_Player_Female_Draw_MissileLauncher'
+    'AM_ZoeSalvoFire',
+    'AM_ZoeSalvoDraw',
+    'is_protection_window',
+    'SetBlowVelocityDisableFlag',
+    'AdditionalEnemyReceiveDamageRate'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

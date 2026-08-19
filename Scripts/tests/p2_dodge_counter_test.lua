@@ -123,6 +123,12 @@ local started = Bootstrap.start({
 })
 assert_true(started.ok, "dodge startup")
 local root = started.value
+-- 이 테스트는 회피 파이프라인 격리가 목적이다. 통합 흐름에서 자동
+-- 살보가 무장되면 보호 창이 회피를 양보시키므로(설계 동작 - 살보
+-- 테스트가 검증), 여기서는 창을 닫아 회피 자체를 검증한다.
+root.missile_salvo_service.is_protection_window = function()
+    return false
+end
 activate_applicability_fallback(root, mock)
 deploy(root, mock)
 bind_enemy_target(root, mock)
@@ -942,9 +948,9 @@ assert_equal(native_sample_index, 1,
     "the same native damage path is never sampled again by a fallback")
 
 native_now = 60.1
--- E1' 이후 회피와 미사일 살보는 소유권을 다투지 않는다. 살보가 활성인
--- 상태에서도 선택된 회피는 즉시 구른다 (살보 쪽이 구르기 동안 발사를
--- 미루는 검증은 p2_actual_missile_salvo_test 가 담당한다).
+-- 살보 보호 창(사용자 지정 설계): 살보가 활성이면 회피는 양보하고,
+-- 피해는 슈퍼아머+50% 감쇄가 받는다. 굴림·반격 수류탄이 살보 몽타주와
+-- 겹치던 상태 충돌(2026-08-20 00:49 크래시)은 이 양보로 제거된다.
 local native_salvo_service = native_root.missile_salvo_service
 native_root.missile_salvo.salvo_serial =
     native_root.missile_salvo.salvo_serial + 1
@@ -962,6 +968,8 @@ native_salvo_service.record = {
 }
 assert_equal(native_salvo_service:has_active_salvo(), true,
     "the concrete fourth-shot window is an active missile salvo")
+assert_equal(native_salvo_service:is_protection_window(), true,
+    "the active salvo opens the protection window")
 local post_dodge_transition_wakes = 0
 local original_is_transition_active = native_root.is_transition_active
 local original_schedule_service_observation =
@@ -975,6 +983,24 @@ native_root.schedule_service_observation = function(_, delay_ms)
     post_dodge_transition_wakes = post_dodge_transition_wakes + 1
     return Result.ok(true, "transition_wake_scheduled", "test")
 end
+assert_equal(native_callback(
+    native_mock.objects.actor,
+    native_mock.objects.target,
+    4,
+    3,
+    true,
+    60005
+), false, "the dodge yields to the active salvo protection window")
+assert_equal(native_root.dodge_counter.last_reason,
+    "MISSILE_SALVO_PROTECTION_PASSTHROUGH",
+    "the yield is attributed to the salvo window")
+assert_equal(native_sample_index, 1,
+    "the yielded hit is never sampled")
+assert_equal(native_mock.roll_active, false,
+    "no roll may start during the salvo window")
+-- 창이 닫히면 회피가 정상 동작한다.
+native_salvo_service.record = nil
+native_root.missile_salvo.action_id = nil
 assert_equal(native_callback(
     native_mock.objects.actor,
     native_mock.objects.target,
@@ -995,11 +1021,9 @@ assert_equal(native_popup_event_callback(3, 2), true,
 assert_equal(native_sample_index, 2,
     "selected native direct hit samples exactly once")
 assert_equal(native_mock.roll_active, true,
-    "the selected dodge rolls immediately even during a missile salvo")
+    "the selected dodge rolls once the window closes")
 assert_equal(native_root:status().dodge_counter_grenades_scheduled, 1,
     "the immediate roll schedules exactly one grenade")
-native_salvo_service.record = nil
-native_root.missile_salvo.action_id = nil
 assert_equal(native_callback(
     native_mock.objects.actor,
     native_mock.objects.target,
@@ -1057,9 +1081,10 @@ assert_true(native_status.native_bridge_duplicate_checks >= 1,
     "native duplicate damage check is deduplicated")
 assert_equal(native_status.native_bridge_filtered_callbacks, 0,
     "native V2 filters non-direct damage before the full Lua decision")
-assert_equal(native_status.native_bridge_full_lua_decisions, 4,
-    "only exact-Zoe direct attacks enter the full Lua decision")
-assert_equal(native_status.native_bridge_route_callbacks, 9,
+-- 살보 양보 프로브가 완전 결정 1회를 추가한다(양보도 완전 결정 경로다).
+assert_equal(native_status.native_bridge_full_lua_decisions, 5,
+    "exact-Zoe direct attacks plus the salvo-yield probe enter the decision")
+assert_equal(native_status.native_bridge_route_callbacks, 10,
     "every emulated native damage entry uses the raw-address route")
 assert_equal(native_status.native_bridge_route_foreign, 1,
     "foreign defenders leave through the raw-address route")

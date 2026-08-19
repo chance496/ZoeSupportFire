@@ -72,12 +72,9 @@ local LAUNCHER_MESH_OBJECT =
     "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003"
     .. "/SK_Weapon_RocketLauncher_003.SK_Weapon_RocketLauncher_003"
 local FIRE_MONTAGE_OBJECT =
-    "/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/"
-    .. "AM_Player_Female_Fire_HeavyWeapon.AM_Player_Female_Fire_HeavyWeapon"
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.AM_ZoeSalvoFire"
 local DRAW_MONTAGE_OBJECT =
-    "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
-    .. "AM_Player_Female_Draw_MissileLauncher"
-    .. ".AM_Player_Female_Draw_MissileLauncher"
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.AM_ZoeSalvoDraw"
 
 local function object(fields)
     local value = fields or {}
@@ -383,6 +380,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         if path == DRAW_MONTAGE_OBJECT then
             return state.objects.draw_montage_asset
         end
+        if path == "/Script/Pal.PalDamageReactionComponent" then
+            return state.objects.damage_reaction_class
+        end
+        if path == "/Script/Pal.PalAIDamageReactionComponent" then
+            return state.objects.ai_damage_reaction_class
+        end
         if path == CUSTOM_MISSILE_MATERIAL_OBJECT
             and state.custom_missile_visual_assets_loaded == true
         then
@@ -598,6 +601,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.objects.zoe_primitives = zoe_primitives
     local parameter_component = object({
         address = 9912,
+        AdditionalEnemyReceiveDamageRate = 1.0,
         hp_value = settings.zoe_hp_value or 4900000,
         owner = settings.parameter_component_owner or zoe,
     })
@@ -671,6 +675,59 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local draw_montage_asset = object({ address = 9939 })
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
+    -- 살보 보호 창 표면: 이동 컴포넌트 플래그 2종 + 피격 반응 2종 +
+    -- 피해율. 전부 원상 추적 대상이라 초기값은 스톡 상태다.
+    local zoe_movement = object({ address = 9941 })
+    state.objects.zoe_movement = zoe_movement
+    state.salvo_movement_flags = {}
+    function zoe_movement:SetBlowVelocityDisableFlag(flag, value)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.salvo_movement_flags["blow:" .. name] = value
+    end
+    function zoe_movement:SetLeanBackDisableFlag(flag, value)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.salvo_movement_flags["lean:" .. name] = value
+    end
+    function zoe:GetCharacterMovement()
+        return zoe_movement
+    end
+    local zoe_damage_reaction = object({
+        address = 9942,
+        DisableLargeDown = false,
+    })
+    state.objects.zoe_damage_reaction = zoe_damage_reaction
+    local ai_damage_reaction = object({
+        address = 9943,
+        IsIgnoreDamageRolling = false,
+    })
+    state.objects.ai_damage_reaction = ai_damage_reaction
+    local damage_reaction_class = object({ address = 9944 })
+    local ai_damage_reaction_class = object({ address = 9945 })
+    state.objects.damage_reaction_class = damage_reaction_class
+    state.objects.ai_damage_reaction_class = ai_damage_reaction_class
+    local previous_zoe_component_lookup = zoe.GetComponentByClass
+    function zoe:GetComponentByClass(class_value)
+        if class_value == damage_reaction_class then
+            return zoe_damage_reaction
+        end
+        if type(previous_zoe_component_lookup) == "function" then
+            return previous_zoe_component_lookup(self, class_value)
+        end
+        return nil
+    end
+    function zoe:GetController()
+        return state.zoe_controller
+    end
+    local previous_controller_lookup = state.zoe_controller.GetComponentByClass
+    function state.zoe_controller:GetComponentByClass(class_value)
+        if class_value == ai_damage_reaction_class then
+            return ai_damage_reaction
+        end
+        if type(previous_controller_lookup) == "function" then
+            return previous_controller_lookup(self, class_value)
+        end
+        return nil
+    end
     local function make_launcher_visual_component()
         local component = object({
             address = 9950 + #state.launcher_visual_components,

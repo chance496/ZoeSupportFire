@@ -40,10 +40,8 @@ local SHOT_INTERVAL_MS = 500
 local REVEAL_DELAY_MS = 320
 local FIRST_SHOT_DELAY_MS = 700
 local REVEAL_KEY = "missile_salvo:launcher_reveal"
--- 스톡 몽타주의 무기 표시 노티파이가 숨긴 소총을 되살리므로, 몽타주
--- 재생 뒤와 매 발마다 숨김을 재단언한다.
-local REHIDE_DELAY_MS = 450
-local REHIDE_KEY = "missile_salvo:rifle_rehide"
+-- 무기 표시 노티파이는 몽타주 클론에서 자산 수준으로 제거됐다
+-- (AM_ZoeSalvoDraw). 소총을 되살릴 주체가 없으므로 재단언 체인은 없다.
 -- 정상 완료 시 수납(소총 복귀+사격 잠금 해제)을 마지막 발보다 늦춘다.
 -- 즉시 풀면 4발째 미사일과 소총 사격이 겹쳐 보인다.
 local STOW_DELAY_MS = 600
@@ -115,19 +113,19 @@ local FUSE_MAX_TICKS = 38
 local FUSE_APPROACH_WINDOW = 600.0
 local FUSE_RECEDE_MARGIN = 60.0
 local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
--- 발사·꺼내기 연출은 조이 자신의 스톡 몽타주로 재생한다. 소품을
--- 기계적으로 흔드는 반동은 "무반동총" 판정을 받고 폐기됐다. 두 몽타주는
--- 게임 AssetRegistry 에서 추출한 그녀 스켈레톤(Player Female)용 자산이다.
+-- 발사·꺼내기 연출은 조이 자신의 스톡 몽타주 클론으로 재생한다. 소품을
+-- 기계적으로 흔드는 반동은 "무반동총" 판정을 받고 폐기됐다. 스톡 draw
+-- 몽타주의 무기 표시 노티파이(BP_AnimNotifyState_HiddenWeapon /
+-- PalAnimNotifyState_WeaponControl)가 숨긴 소총을 되살렸으므로,
+-- 노티파이를 벗겨낸 모드 소유 클론(AM_ZoeSalvoDraw/AM_ZoeSalvoFire -
+-- NativeAssets\ZoeSalvoAnimations, LogicMods pak 동봉)을 쓴다. 애니메이션
+-- 데이터 자체는 스톡 AS_ 시퀀스를 그대로 참조한다.
 local DRAW_MONTAGE_ASSET =
-    "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
-    .. "AM_Player_Female_Draw_MissileLauncher"
-local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET
-    .. ".AM_Player_Female_Draw_MissileLauncher"
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw"
+local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET .. ".AM_ZoeSalvoDraw"
 local FIRE_MONTAGE_ASSET =
-    "/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/"
-    .. "AM_Player_Female_Fire_HeavyWeapon"
-local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET
-    .. ".AM_Player_Female_Fire_HeavyWeapon"
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire"
+local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET .. ".AM_ZoeSalvoFire"
 -- 조준 자세: 발사 순간 조이 몸을 표적 쪽으로 돌리고(yaw 스냅), 런처는
 -- 몸 기준 원뿔 안에서만 돌린다. 몸과 무관하게 런처만 표적으로 돌리면
 -- 어깨 뒤로 쏘는 자세가 나온다(2026-08-20 실게임 스크린샷).
@@ -139,6 +137,19 @@ local AIM_PITCH_MAX_DEG = 45.0
 -- SetDisableShootFlag 와 동일 프리미티브). 무기·탄약·장착 상태 변이가
 -- 아니고, stow 시 반드시 해제된다.
 local SALVO_FIRE_FLAG = "ZSFMissileSalvo"
+-- 살보 보호 창(사용자 지정 설계): 살보 동안 피격 반응을 잠그고(슈퍼
+-- 아머 - 헬기 탑승이 세션 검증한 리스 4종), 회피를 끄고(회피 서비스가
+-- is_protection_window 로 양보), 보상으로 받는 피해를 50%로 줄인다.
+-- 역동적 상태 전이(플린치·굴림·반격 수류탄)가 살보 몽타주와 겹치며
+-- 애니메이션 파손과 2026-08-20 00:49 크래시(굴림+수류탄+꺼내기 동시
+-- 진행)를 만들었다 - 이 창이 그 겹침 자체를 제거한다.
+local DAMAGE_REACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalDamageReactionComponent"
+local AI_DAMAGE_REACTION_COMPONENT_CLASS =
+    "/Script/Pal.PalAIDamageReactionComponent"
+local PARAMETER_COMPONENT_CLASS =
+    "/Script/Pal.PalCharacterParameterComponent"
+local SALVO_DAMAGE_RATE = 0.50
 local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
 local MISSILE_EXPLOSION_ASSET =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/"
@@ -269,6 +280,7 @@ function MissileSalvo.new(root, ue, logger, clock)
         fire_block = nil,
         fire_montage = nil,
         flights = {},
+        protection = nil,
         hidden_rifle = nil,
         launcher_actor = nil,
         launcher_defaults_cdo = nil,
@@ -927,8 +939,6 @@ function MissileSalvo:fire_next_shot(record)
         shots_required = SHOTS_REQUIRED,
         velocity_set = spawned.value.velocity_set,
     })
-    -- 몽타주 노티파이가 소총을 되살렸을 수 있다. 발마다 재단언한다.
-    self:assert_rifle_hidden()
     if record.shots_fired >= SHOTS_REQUIRED then
         return self:finish_salvo(record, "COMPLETED", "all_shots_fired")
     end
@@ -1233,6 +1243,8 @@ function MissileSalvo:draw_launcher(record)
     end
     -- 직렬화: 런처를 든 동안에는 소총이 쏘지 않는다.
     local fire_blocked = self:block_rifle_fire(shooter_component)
+    -- 보호 창: 슈퍼아머 + 피해 50% (회피는 이 창을 보고 스스로 양보).
+    self:acquire_protection(zoe)
     self.launcher_actor = launcher
     self.logger:emit("INFO", "missile_launcher_drawn", {
         attached = attached,
@@ -1388,21 +1400,6 @@ function MissileSalvo:reveal_launcher(record)
     end)
     -- 꺼내는 순간 그녀의 스톡 "미사일런처 꺼내기" 몽타주를 재생한다.
     local draw_played = self:play_draw_animation(record.zoe_actor)
-    -- 꺼내기 몽타주의 무기 표시 노티파이가 소총을 되살리므로 한 박자
-    -- 뒤 숨김을 재단언한다.
-    if draw_played and self.root.actions ~= nil
-        and type(self.root.actions.schedule) == "function"
-    then
-        self.root.actions:schedule(
-            REHIDE_KEY,
-            REHIDE_DELAY_MS,
-            record.token,
-            function()
-                self:assert_rifle_hidden()
-                return Result.ok(true, "missile_rifle_rehidden", "missile_salvo_reveal")
-            end
-        )
-    end
     self.logger:emit("INFO", "missile_launcher_revealed", {
         draw_animation = draw_played,
         revealed = revealed,
@@ -1411,12 +1408,205 @@ function MissileSalvo:reveal_launcher(record)
     return Result.ok(true, "missile_launcher_revealed", "missile_salvo_reveal")
 end
 
--- 몽타주 노티파이가 소총을 되살렸다면 다시 숨긴다 (멱등).
-function MissileSalvo:assert_rifle_hidden()
-    local rifle = self.hidden_rifle
-    if rifle ~= nil and self.ue:is_valid(rifle).ok then
-        self.ue:method(rifle, "SetActorHiddenInGame", nil, true)
+-- 회피 서비스가 양보 판정에 쓰는 창. 무장부터 지연 수납까지 참이다.
+function MissileSalvo:is_protection_window()
+    return self.record ~= nil
+        or self.hidden_rifle ~= nil
+        or self.fire_block ~= nil
+        or self.protection ~= nil
+end
+
+function MissileSalvo:zoe_component(zoe, class_path)
+    local class = self.ue:static_find(class_path)
+    if not class.ok then
+        return nil
     end
+    local component = self.ue:method_object(
+        zoe,
+        "GetComponentByClass",
+        class.value
+    )
+    return component.ok and component.value or nil
+end
+
+-- 살보 보호 창 획득: 헬기 탑승이 세션 검증한 리스와 동일한 4종 + 피해율.
+-- 각 항목은 원상을 기록하고 소유 여부를 추적한다. 실패해도 살보는
+-- 계속되며(fail-open), stow 가 소유 항목만 되돌린다.
+function MissileSalvo:acquire_protection(zoe)
+    if self.protection ~= nil then
+        return
+    end
+    local p = { flag = nil }
+    local flag = self.ue:fname(SALVO_FIRE_FLAG)
+    if flag.ok then
+        p.flag = flag.value
+    end
+    local movement = self.ue:method_object(zoe, "GetCharacterMovement")
+    local movement_object = movement.ok and movement.value or nil
+    if movement_object == nil then
+        local read = self.ue:member(zoe, "CharacterMovement", non_nil)
+        local value = read.ok and unwrap(read.value) or nil
+        if value ~= nil and self.ue:is_valid(value).ok then
+            movement_object = value
+        end
+    end
+    if movement_object ~= nil and p.flag ~= nil then
+        local blow = self.ue:method(
+            movement_object,
+            "SetBlowVelocityDisableFlag",
+            nil,
+            p.flag,
+            true
+        )
+        local lean = self.ue:method(
+            movement_object,
+            "SetLeanBackDisableFlag",
+            nil,
+            p.flag,
+            true
+        )
+        p.movement = movement_object
+        p.blow_owned = blow.ok
+        p.lean_owned = lean.ok
+    end
+    local reaction = self:zoe_component(zoe, DAMAGE_REACTION_COMPONENT_CLASS)
+    if reaction ~= nil then
+        pcall(function()
+            local current = unwrap(reaction.DisableLargeDown)
+            if type(current) == "boolean" then
+                p.large_down_original = current
+                if current ~= true then
+                    reaction.DisableLargeDown = true
+                    p.large_down_owned =
+                        unwrap(reaction.DisableLargeDown) == true
+                    p.reaction = reaction
+                end
+            end
+        end)
+    end
+    pcall(function()
+        local controller = unwrap(zoe:GetController())
+        if controller == nil then
+            return
+        end
+        local ai_class = self.ue:static_find(
+            AI_DAMAGE_REACTION_COMPONENT_CLASS
+        )
+        if not ai_class.ok then
+            return
+        end
+        local ai_read = self.ue:method_object(
+            controller,
+            "GetComponentByClass",
+            ai_class.value
+        )
+        if not ai_read.ok then
+            return
+        end
+        local ai_reaction = ai_read.value
+        local current = unwrap(ai_reaction.IsIgnoreDamageRolling)
+        if type(current) == "boolean" then
+            p.ignore_rolling_original = current
+            if current ~= true then
+                ai_reaction.IsIgnoreDamageRolling = true
+                p.ignore_rolling_owned =
+                    unwrap(ai_reaction.IsIgnoreDamageRolling) == true
+                p.ai_reaction = ai_reaction
+            end
+        end
+    end)
+    local parameter = nil
+    local parameter_read = self.ue:method_object(
+        zoe,
+        "GetCharacterParameterComponent"
+    )
+    if parameter_read.ok then
+        parameter = parameter_read.value
+    else
+        parameter = self:zoe_component(zoe, PARAMETER_COMPONENT_CLASS)
+    end
+    if parameter ~= nil then
+        pcall(function()
+            local current = unwrap(
+                parameter.AdditionalEnemyReceiveDamageRate
+            )
+            if type(current) == "number" then
+                p.damage_rate_original = current
+                parameter.AdditionalEnemyReceiveDamageRate =
+                    SALVO_DAMAGE_RATE
+                local verified = unwrap(
+                    parameter.AdditionalEnemyReceiveDamageRate
+                )
+                p.damage_rate_owned = verified == SALVO_DAMAGE_RATE
+                p.parameter = parameter
+            end
+        end)
+    end
+    self.protection = p
+    self.logger:emit("INFO", "missile_salvo_protection_acquired", {
+        blow_disabled = p.blow_owned == true,
+        damage_rate = p.damage_rate_owned == true
+            and SALVO_DAMAGE_RATE or "unchanged",
+        ignore_rolling = p.ignore_rolling_original == true
+            or p.ignore_rolling_owned == true,
+        large_down_disabled = p.large_down_original == true
+            or p.large_down_owned == true,
+        lean_disabled = p.lean_owned == true,
+    })
+end
+
+function MissileSalvo:release_protection()
+    local p = self.protection
+    self.protection = nil
+    if p == nil then
+        return
+    end
+    if p.movement ~= nil and p.flag ~= nil
+        and self.ue:is_valid(p.movement).ok
+    then
+        if p.blow_owned then
+            self.ue:method(
+                p.movement,
+                "SetBlowVelocityDisableFlag",
+                nil,
+                p.flag,
+                false
+            )
+        end
+        if p.lean_owned then
+            self.ue:method(
+                p.movement,
+                "SetLeanBackDisableFlag",
+                nil,
+                p.flag,
+                false
+            )
+        end
+    end
+    if p.large_down_owned and p.reaction ~= nil
+        and self.ue:is_valid(p.reaction).ok
+    then
+        pcall(function()
+            p.reaction.DisableLargeDown = p.large_down_original
+        end)
+    end
+    if p.ignore_rolling_owned and p.ai_reaction ~= nil
+        and self.ue:is_valid(p.ai_reaction).ok
+    then
+        pcall(function()
+            p.ai_reaction.IsIgnoreDamageRolling =
+                p.ignore_rolling_original
+        end)
+    end
+    if p.damage_rate_owned and p.parameter ~= nil
+        and self.ue:is_valid(p.parameter).ok
+    then
+        pcall(function()
+            p.parameter.AdditionalEnemyReceiveDamageRate =
+                p.damage_rate_original
+        end)
+    end
+    self.logger:emit("INFO", "missile_salvo_protection_released", {})
 end
 
 -- 살보 종료: 소총을 되보이고 런처 시각을 파괴한다. 어떤 종단 경로에서도
@@ -1426,10 +1616,10 @@ function MissileSalvo:stow_launcher(reason)
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
-        self.root.actions:cancel(REHIDE_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
     end
     local fire_released = self:release_rifle_fire()
+    self:release_protection()
     local rifle = self.hidden_rifle
     self.hidden_rifle = nil
     if rifle ~= nil and self.ue:is_valid(rifle).ok then
