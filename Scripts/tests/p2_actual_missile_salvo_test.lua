@@ -186,12 +186,17 @@ local yaw_gap = math.abs(((launcher_yaw + 180.0) % 360.0) - 180.0)
 assert_true(yaw_gap <= 60.0,
     "the launcher aim must stay inside the body cone")
 
--- 발사 반동: 매 발마다 런처가 발사 반대 방향으로 킥 후 복귀한다.
+-- 발사 연출: 기계 반동 대신 조이 자신의 스톡 몽타주가 재생된다.
+-- 꺼낼 때 1회(미사일런처 꺼내기) + 발마다 1회(중화기 발사) = 최소 5회.
+assert_true(#mock.montage_plays >= 5,
+    "Zoe must play her stock draw/fire montages")
+assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
+    "the reveal beat must play the missile-launcher draw montage")
+assert_equal(mock.montage_plays[2], mock.objects.fire_montage_asset,
+    "every shot must play the heavy-weapon fire montage")
 local launcher_offsets = mock.launcher_visual_components[1].world_offsets or {}
-assert_true(#launcher_offsets >= 4,
-    "the launcher must kick on every shot")
-assert_true(launcher_offsets[1].X < 0.0,
-    "the recoil kick must oppose the launch direction")
+assert_equal(#launcher_offsets, 0,
+    "the mechanical prop recoil is retired")
 
 -- 신관 검증 1: 표적 근접 시 폭발 스폰(위력 = 런처 CDO 780) 후 미사일
 -- 은퇴.

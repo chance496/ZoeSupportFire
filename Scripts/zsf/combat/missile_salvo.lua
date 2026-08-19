@@ -107,12 +107,19 @@ local FUSE_MAX_TICKS = 38
 local FUSE_APPROACH_WINDOW = 600.0
 local FUSE_RECEDE_MARGIN = 60.0
 local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
--- 발사 반동: 작게 차고(6u) 3단계로 나눠 되돌려 순간이동처럼 보이지
--- 않게 한다.
-local RECOIL_DISTANCE = 6.0
-local RECOIL_RETURN_STEPS = 3
-local RECOIL_STEP_MS = 50
-local RECOIL_KEY = "missile_salvo:recoil_return"
+-- 발사·꺼내기 연출은 조이 자신의 스톡 몽타주로 재생한다. 소품을
+-- 기계적으로 흔드는 반동은 "무반동총" 판정을 받고 폐기됐다. 두 몽타주는
+-- 게임 AssetRegistry 에서 추출한 그녀 스켈레톤(Player Female)용 자산이다.
+local DRAW_MONTAGE_ASSET =
+    "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
+    .. "AM_Player_Female_Draw_MissileLauncher"
+local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET
+    .. ".AM_Player_Female_Draw_MissileLauncher"
+local FIRE_MONTAGE_ASSET =
+    "/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/"
+    .. "AM_Player_Female_Fire_HeavyWeapon"
+local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET
+    .. ".AM_Player_Female_Fire_HeavyWeapon"
 -- 조준 자세: 발사 순간 조이 몸을 표적 쪽으로 돌리고(yaw 스냅), 런처는
 -- 몸 기준 원뿔 안에서만 돌린다. 몸과 무관하게 런처만 표적으로 돌리면
 -- 어깨 뒤로 쏘는 자세가 나온다(2026-08-20 실게임 스크린샷).
@@ -249,12 +256,15 @@ function MissileSalvo.new(root, ue, logger, clock)
         bullet_creator = nil,
         clock = clock or os.time,
         defaults_cache = nil,
+        draw_montage = nil,
         explosion_class = nil,
         fire_block = nil,
+        fire_montage = nil,
         flights = {},
         hidden_rifle = nil,
         launcher_actor = nil,
         launcher_defaults_cdo = nil,
+        montage_failure_logged = false,
         launch_probe_logged = false,
         logger = logger,
         projectile_class = nil,
@@ -901,6 +911,7 @@ function MissileSalvo:fire_next_shot(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
+        fire_animation = self:play_fire_animation(record.zoe_actor),
         fuse_armed = spawned.value.fuse_armed,
         launch_speed = spawned.value.launch_speed,
         serial = record.serial,
@@ -908,7 +919,6 @@ function MissileSalvo:fire_next_shot(record)
         shots_required = SHOTS_REQUIRED,
         velocity_set = spawned.value.velocity_set,
     })
-    self:kick_launcher_recoil(spawned.value.launch_direction, record)
     if record.shots_fired >= SHOTS_REQUIRED then
         return self:finish_salvo(record, "COMPLETED", "all_shots_fired")
     end
@@ -1279,67 +1289,70 @@ end
 
 -- 발사 반동: 런처를 발사 반대 방향으로 차고 한 박자 뒤 되돌린다.
 -- "들고만 있는데 미사일이 나간다"는 정적 연출을 깨는 최소 동작이다.
-function MissileSalvo:kick_launcher_recoil(direction, record)
-    local launcher = self.launcher_actor
-    if direction == nil or launcher == nil
-        or not self.ue:is_valid(launcher).ok
-    then
+function MissileSalvo:ensure_montage(cache_field, object_path)
+    local cached = self[cache_field]
+    if cached ~= nil and self.ue:is_valid(cached).ok then
+        return cached
+    end
+    self[cache_field] = nil
+    local found = self.ue:static_find(object_path)
+    if not found.ok and type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(object_path)
+        found = self.ue:static_find(object_path)
+    end
+    if found.ok then
+        self[cache_field] = found.value
+    end
+    return self[cache_field]
+end
+
+-- 조이 자신의 애님 인스턴스에 스톡 몽타주를 재생한다. 읽기 + 자기
+-- 몸의 애니메이션 재생뿐이며, 무기·액션·회전 상태에는 손대지 않는다.
+function MissileSalvo:play_zoe_montage(zoe_actor, montage, label)
+    if zoe_actor == nil or montage == nil then
         return false
     end
-    local kick = {
-        X = -direction.X * RECOIL_DISTANCE,
-        Y = -direction.Y * RECOIL_DISTANCE,
-        Z = -direction.Z * RECOIL_DISTANCE,
-    }
-    local kicked = pcall(function()
-        launcher:K2_AddWorldOffset(kick, false, {}, true)
-    end)
-    if not kicked then
+    local mesh = self.ue:method_object(zoe_actor, "GetMainMesh")
+    if not mesh.ok then
         return false
     end
-    if self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return true
+    local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
+    if not anim.ok then
+        return false
     end
-    -- 복귀는 균등 3단계로 나눠 순간이동처럼 보이지 않게 한다.
-    local step = {
-        X = -kick.X / RECOIL_RETURN_STEPS,
-        Y = -kick.Y / RECOIL_RETURN_STEPS,
-        Z = -kick.Z / RECOIL_RETURN_STEPS,
-    }
-    local remaining = RECOIL_RETURN_STEPS
-    local function return_step()
-        local held = self.launcher_actor
-        if held == launcher and self.ue:is_valid(held).ok then
-            pcall(function()
-                held:K2_AddWorldOffset(step, false, {}, true)
-            end)
-        else
-            return Result.ok(
-                false,
-                "missile_recoil_orphaned",
-                "missile_recoil"
-            )
-        end
-        remaining = remaining - 1
-        if remaining > 0 then
-            self.root.actions:schedule(
-                RECOIL_KEY,
-                RECOIL_STEP_MS,
-                record.token,
-                return_step
-            )
-        end
-        return Result.ok(true, "missile_recoil_returned", "missile_recoil")
-    end
-    self.root.actions:schedule(
-        RECOIL_KEY,
-        RECOIL_STEP_MS,
-        record.token,
-        return_step
+    local played = self.ue:method(
+        anim.value,
+        "Montage_Play",
+        nil,
+        montage,
+        1.0,
+        0,
+        0.0,
+        true
     )
-    return true
+    if not played.ok and not self.montage_failure_logged then
+        self.montage_failure_logged = true
+        self.logger:result("WARN", "missile_montage_play_failed", played, {
+            montage = label,
+        })
+    end
+    return played.ok
+end
+
+function MissileSalvo:play_fire_animation(zoe_actor)
+    return self:play_zoe_montage(
+        zoe_actor,
+        self:ensure_montage("fire_montage", FIRE_MONTAGE_OBJECT),
+        "fire_heavy_weapon"
+    )
+end
+
+function MissileSalvo:play_draw_animation(zoe_actor)
+    return self:play_zoe_montage(
+        zoe_actor,
+        self:ensure_montage("draw_montage", DRAW_MONTAGE_OBJECT),
+        "draw_missile_launcher"
+    )
 end
 
 -- 홀스터 다음 박자: 숨겨 두었던 런처를 드러낸다.
@@ -1363,7 +1376,10 @@ function MissileSalvo:reveal_launcher(record)
         launcher:SetHiddenInGame(false, false)
         launcher:SetVisibility(true, false)
     end)
+    -- 꺼내는 순간 그녀의 스톡 "미사일런처 꺼내기" 몽타주를 재생한다.
+    local draw_played = self:play_draw_animation(record.zoe_actor)
     self.logger:emit("INFO", "missile_launcher_revealed", {
+        draw_animation = draw_played,
         revealed = revealed,
         serial = record.serial,
     })
@@ -1377,7 +1393,6 @@ function MissileSalvo:stow_launcher(reason)
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
-        self.root.actions:cancel(RECOIL_KEY, "missile_launcher_stow")
     end
     local fire_released = self:release_rifle_fire()
     local rifle = self.hidden_rifle
@@ -2196,6 +2211,8 @@ function MissileSalvo:clear(reason)
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
     self.explosion_class = nil
+    self.fire_montage = nil
+    self.draw_montage = nil
     self.defaults_cache = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}

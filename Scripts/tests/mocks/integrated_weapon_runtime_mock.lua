@@ -71,6 +71,13 @@ local MISSILE_PROJECTILE_CLASS = MISSILE_PROJECTILE_ASSET
 local LAUNCHER_MESH_OBJECT =
     "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003"
     .. "/SK_Weapon_RocketLauncher_003.SK_Weapon_RocketLauncher_003"
+local FIRE_MONTAGE_OBJECT =
+    "/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/"
+    .. "AM_Player_Female_Fire_HeavyWeapon.AM_Player_Female_Fire_HeavyWeapon"
+local DRAW_MONTAGE_OBJECT =
+    "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
+    .. "AM_Player_Female_Draw_MissileLauncher"
+    .. ".AM_Player_Female_Draw_MissileLauncher"
 
 local function object(fields)
     local value = fields or {}
@@ -370,6 +377,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         then
             return launcher_mesh_asset
         end
+        if path == FIRE_MONTAGE_OBJECT then
+            return state.objects.fire_montage_asset
+        end
+        if path == DRAW_MONTAGE_OBJECT then
+            return state.objects.draw_montage_asset
+        end
         if path == CUSTOM_MISSILE_MATERIAL_OBJECT
             and state.custom_missile_visual_assets_loaded == true
         then
@@ -644,6 +657,20 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return { X = 1.0, Y = 0.0, Z = 0.0 }
     end
     state.objects.zoe_main_mesh = zoe_main_mesh
+    local zoe_anim_instance = object({ address = 9937 })
+    state.objects.zoe_anim_instance = zoe_anim_instance
+    state.montage_plays = {}
+    function zoe_anim_instance:Montage_Play(montage)
+        state.montage_plays[#state.montage_plays + 1] = montage
+        return 1.0
+    end
+    function zoe_main_mesh:GetAnimInstance()
+        return zoe_anim_instance
+    end
+    local fire_montage_asset = object({ address = 9938 })
+    local draw_montage_asset = object({ address = 9939 })
+    state.objects.fire_montage_asset = fire_montage_asset
+    state.objects.draw_montage_asset = draw_montage_asset
     local function make_launcher_visual_component()
         local component = object({
             address = 9950 + #state.launcher_visual_components,
