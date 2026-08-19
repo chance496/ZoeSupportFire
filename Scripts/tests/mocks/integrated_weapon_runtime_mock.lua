@@ -68,6 +68,9 @@ local MISSILE_PROJECTILE_ASSET =
     .. "Blueprints/BP_ZoeMultiGuidedMissileProjectile"
 local MISSILE_PROJECTILE_CLASS = MISSILE_PROJECTILE_ASSET
     .. ".BP_ZoeMultiGuidedMissileProjectile_C"
+local LAUNCHER_MESH_OBJECT =
+    "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003"
+    .. "/SK_Weapon_RocketLauncher_003.SK_Weapon_RocketLauncher_003"
 
 local function object(fields)
     local value = fields or {}
@@ -173,6 +176,14 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     state.objects.missile_projectile_class = missile_projectile_class
     state.objects.custom_missile_cdo = custom_missile_cdo
+    -- 런처 시각 부착 표면: 스톡 런처 메시 + 모드 재질. 컴포넌트 팩토리는
+    -- zoe 정의 이후에 설치된다.
+    local launcher_mesh_asset = object({ address = 9934 })
+    local launcher_material_asset = object({ address = 9935 })
+    state.objects.launcher_mesh_asset = launcher_mesh_asset
+    state.objects.launcher_material_asset = launcher_material_asset
+    state.launcher_visual_components = {}
+    state.launcher_mesh_loaded = settings.launcher_mesh_loaded ~= false
     function grenade_weapon_class:GetCDO()
         return grenade_weapon_cdo
     end
@@ -352,6 +363,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             and state.custom_missile_asset_loaded == true
         then
             return missile_projectile_class
+        end
+        if path == LAUNCHER_MESH_OBJECT
+            and state.launcher_mesh_loaded == true
+        then
+            return launcher_mesh_asset
         end
         if path == CUSTOM_MISSILE_MATERIAL_OBJECT
             and state.custom_missile_visual_assets_loaded == true
@@ -627,6 +643,85 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return { X = 1.0, Y = 0.0, Z = 0.0 }
     end
     state.objects.zoe_main_mesh = zoe_main_mesh
+    local function make_launcher_visual_component()
+        local component = object({
+            address = 9950 + #state.launcher_visual_components,
+            attached_socket = nil,
+            destroyed = false,
+            hidden = nil,
+            materials = {},
+            skeletal_mesh = nil,
+            visible = nil,
+            world_rotation = nil,
+        })
+        function component:SetSkeletalMeshAsset(mesh)
+            self.skeletal_mesh = mesh
+        end
+        function component:SetCollisionEnabled(value)
+            self.collision_enabled = value
+        end
+        function component:SetGenerateOverlapEvents(value)
+            self.generate_overlap = value
+        end
+        function component:SetMaterial(slot, material)
+            self.materials[slot + 1] = material
+        end
+        function component:K2_AttachToComponent(parent, socket)
+            self.attached_parent = parent
+            self.attached_socket = socket
+                and (socket.text or tostring(socket)) or nil
+            return true
+        end
+        function component:K2_SetRelativeTransform()
+            self.relative_transform_set = true
+        end
+        function component:K2_SetWorldRotation(rotation)
+            self.world_rotation = rotation
+        end
+        function component:SetHiddenInGame(hidden)
+            self.hidden = hidden
+        end
+        function component:SetVisibility(visible)
+            self.visible = visible
+        end
+        function component:DoesSocketExist(socket)
+            local name = socket and (socket.text or tostring(socket)) or ""
+            return name == "Muzzle"
+        end
+        function component:GetSocketTransform(_socket, _space)
+            return {
+                Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+                Translation = { X = 120.0, Y = 220.0, Z = 360.0 },
+            }
+        end
+        function component:K2_GetComponentLocation()
+            return { X = 118.0, Y = 218.0, Z = 340.0 }
+        end
+        function component:K2_DestroyComponent()
+            self.destroyed = true
+            self.valid = false
+        end
+        state.launcher_visual_components[#state.launcher_visual_components + 1] =
+            component
+        return component
+    end
+    local previous_add_component = zoe.AddComponentByClass
+    function zoe:AddComponentByClass(class_value, manual, transform, deferred)
+        if class_value == skeletal_mesh_component_class then
+            return make_launcher_visual_component()
+        end
+        if type(previous_add_component) == "function" then
+            return previous_add_component(
+                self,
+                class_value,
+                manual,
+                transform,
+                deferred
+            )
+        end
+        return nil
+    end
     function zoe:K2_SetActorRotation(rotation)
         state.last_actor_rotation = rotation
         return true
@@ -643,6 +738,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     function state.objects.target:K2_GetActorLocation()
         return { X = 2100.0, Y = 1200.0, Z = 500.0 }
+    end
+    local target_root_component = object({ address = 9936 })
+    state.objects.target_root_component = target_root_component
+    function state.objects.target:K2_GetRootComponent()
+        return target_root_component
     end
     function state.objects.target:GetActorBounds(_, origin)
         local location = self:K2_GetActorLocation()
@@ -765,6 +865,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             bHidden = false,
             actor_collision = true,
             ProjectileMovement = movement,
+            ProjectileComp = movement,
             StaticMesh = mesh,
             NS_SkillSign02 = effect,
             RootComponent = sphere,

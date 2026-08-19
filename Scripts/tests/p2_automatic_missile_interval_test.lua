@@ -44,6 +44,11 @@ local salvo = MissileSalvo.new(root, {}, logger, function()
 end)
 salvo.active = true
 root.missile_salvo.missile_ready_at = 1015
+-- 이 단위 테스트는 쿨다운-예약 페이싱만 본다. 시각 부착은 전체 스택
+-- 테스트(p2_actual_missile_salvo_test)가 검증한다.
+function salvo:ensure_launcher_visual()
+    return nil
+end
 
 function salvo:target_context()
     return Result.ok({

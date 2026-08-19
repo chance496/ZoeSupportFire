@@ -112,6 +112,41 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile did not register self-collision exclusions")
 end
 
+-- 연출 요구: 런처가 조이 몸(spine_03)에 실제로 보이고, 미사일은 그
+-- 발사구 소켓에서 표적 방향으로 나간다.
+assert_equal(#mock.launcher_visual_components, 1,
+    "exactly one launcher visual component is worn")
+local visual = mock.launcher_visual_components[1]
+assert_equal(visual.skeletal_mesh, mock.objects.launcher_mesh_asset,
+    "the stock launcher body mesh is applied to the worn component")
+assert_equal(visual.materials[1], mock.objects.custom_missile_material,
+    "the pink launcher material fills slot zero")
+assert_equal(visual.attached_socket, "spine_03",
+    "the launcher is attached to the proven spine socket")
+assert_equal(visual.hidden, false, "the worn launcher is not hidden")
+assert_equal(visual.visible, true, "the worn launcher is visible")
+assert_true(visual.world_rotation ~= nil,
+    "the launcher was aimed at the target during the salvo")
+assert_true(visual.world_rotation.Yaw > 0,
+    "the launcher yaw points toward the target quadrant")
+
+-- 유도 요구: 각 미사일은 발사구에서 표적을 향해 출발하고, 표적이 우리
+-- 미사일에 직접 심어진다 (무기·사수 상태는 여전히 무접촉).
+for index, bullet in ipairs(mock.spawned_bullets) do
+    local translation = bullet.spawn_transform.Translation
+    assert_true(translation.X > 120.0,
+        "missile " .. tostring(index) .. " does not launch toward the target")
+    assert_equal(bullet.PalCharacter, mock.objects.target,
+        "missile " .. tostring(index) .. " target property was not seeded")
+    assert_equal(bullet.ProjectileComp.bIsHomingProjectile, true,
+        "missile " .. tostring(index) .. " native homing is off")
+    assert_equal(
+        bullet.ProjectileComp.HomingTargetComponent,
+        mock.objects.target_root_component,
+        "missile " .. tostring(index) .. " homing component is not the target"
+    )
+end
+
 -- 핵심 불변조건: 무기 시스템 변이 0회. 소총은 단 한 프레임도 흔들리지
 -- 않는다. 이 단언들이 무기 인계 세대의 결함군 전체를 재발 방지한다.
 assert_equal(mock.weapon_generation_requests, 0,
@@ -140,6 +175,22 @@ root:observe_weapon_service(root.observation_context, "test_second_salvo")
 assert_true(root.missile_salvo.action_id ~= nil,
     "second salvo reservation after cooldown")
 assert_equal(root.missile_salvo.salvo_serial, 2, "salvo serial advanced")
+
+-- 구르기(회피) 중에는 발사가 150ms 단위로 유예되고, 회피가 끝나면
+-- 이어서 발사된다. 회피와 살보는 소유권을 다투지 않는다.
+local dodge_service = root.dodge_counter_service
+local original_is_rolling = dodge_service.is_rolling
+dodge_service.is_rolling = function() return true end
+invoke(SHOT_KEY)
+assert_equal(mock.spawn_bullet_requests, 4,
+    "no missile may spawn while the dodge roll is active")
+local deferred_entry = root.actions.entries[SHOT_KEY]
+assert_true(deferred_entry ~= nil and deferred_entry.delay_ms == 150,
+    "the deferred shot is rescheduled on the 150ms dodge slice")
+dodge_service.is_rolling = original_is_rolling
+invoke(SHOT_KEY)
+assert_equal(mock.spawn_bullet_requests, 5,
+    "the deferred shot fires after the roll ends")
 
 -- 헬기 세션 정리는 남은 발사를 폐기하지만 무기에는 손대지 않는다.
 local quiesced = root.missile_salvo_service:quiesce_for_helicopter(

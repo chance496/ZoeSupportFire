@@ -795,7 +795,8 @@ if ($runtimeText -notmatch [regex]::Escape(
     Add-Failure 'runtime_helicopter_weapon_service_gate_missing'
 }
 # E1' 미사일 살보의 핵심 계약. 발사 경로는 비장착 직접 생성이어야 하고,
-# 살보 경계 불변조건 로그가 존재해야 한다.
+# 살보 경계 불변조건 로그가 존재해야 하며, 연출 계약(착용 런처 메시에서
+# 표적 유도 발사)이 유지되어야 한다.
 foreach ($requiredMissileSalvoToken in @(
     'BULLET_CREATOR_SPAWN_UNEQUIPPED',
     'BP_ZoeMultiGuidedMissileProjectile_C',
@@ -803,7 +804,11 @@ foreach ($requiredMissileSalvoToken in @(
     'SpawnBullet',
     'missile_salvo_start',
     'missile_salvo_finish',
-    'RegisterIgnoreActor'
+    'RegisterIgnoreActor',
+    'SK_Weapon_RocketLauncher_003',
+    'SetSkeletalMeshAsset',
+    'MI_ZoeMultiGuidedMissileLauncher',
+    'HomingTargetComponent'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
