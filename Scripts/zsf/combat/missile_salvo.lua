@@ -107,10 +107,18 @@ local FUSE_MAX_TICKS = 38
 local FUSE_APPROACH_WINDOW = 600.0
 local FUSE_RECEDE_MARGIN = 60.0
 local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
--- 발사 반동: 발사 순간 런처를 발사 반대 방향으로 차고 한 박자 뒤 복귀.
-local RECOIL_DISTANCE = 12.0
-local RECOIL_RETURN_MS = 140
+-- 발사 반동: 작게 차고(6u) 3단계로 나눠 되돌려 순간이동처럼 보이지
+-- 않게 한다.
+local RECOIL_DISTANCE = 6.0
+local RECOIL_RETURN_STEPS = 3
+local RECOIL_STEP_MS = 50
 local RECOIL_KEY = "missile_salvo:recoil_return"
+-- 조준 자세: 발사 순간 조이 몸을 표적 쪽으로 돌리고(yaw 스냅), 런처는
+-- 몸 기준 원뿔 안에서만 돌린다. 몸과 무관하게 런처만 표적으로 돌리면
+-- 어깨 뒤로 쏘는 자세가 나온다(2026-08-20 실게임 스크린샷).
+local AIM_YAW_LIMIT_DEG = 60.0
+local AIM_PITCH_MIN_DEG = -25.0
+local AIM_PITCH_MAX_DEG = 45.0
 -- 살보 직렬화: 런처를 든 동안 소총 사격을 게임 자체의 이름 붙은 사격
 -- 금지 플래그로 멈춘다(헬기가 탑승 중 플레이어 무기에 쓰는
 -- SetDisableShootFlag 와 동일 프리미티브). 무기·탄약·장착 상태 변이가
@@ -1215,23 +1223,56 @@ function MissileSalvo:draw_launcher(record)
     return launcher
 end
 
--- 들려 있는 런처를 발사 방향으로 돌린다. 부착 컴포넌트의 월드 회전
--- 쓰기는 그 순간의 상대 회전으로 환산되므로 이후에는 몸을 따라 돈다.
--- 등짐 빌드(2026-08-19 22:22 세션)에서 실증된 호출이다.
-function MissileSalvo:aim_launcher(direction)
+-- 조이 몸(액터/컨트롤러) 회전 쓰기는 릴리스 보호 테스트가 금지한다
+-- (지도 방위·회전 오염 결함군의 재발 방지 규칙 - p3 finish details 가드).
+-- 몸 조준은 런처 원뿔 제한으로 근사하고, 진짜 몸 조준 모션은 에디터
+-- BP 액션 과제로 남긴다.
+
+-- 들려 있는 런처를 발사 방향으로 돌리되, 몸 전방 기준 원뿔 안으로
+-- 제한한다. 몸이 미처 못 돈 프레임에도 어깨 뒤로 쏘는 그림이 나오지
+-- 않는다. (K2_SetWorldRotation 은 등짐 빌드 세션에서 실증된 호출.)
+function MissileSalvo:aim_launcher(zoe_actor, direction)
     local launcher = self.launcher_actor
     if direction == nil or launcher == nil
         or not self.ue:is_valid(launcher).ok
     then
         return false
     end
-    local aimed = pcall(function()
-        launcher:K2_SetWorldRotation(
-            direction_rotator(direction),
-            false,
-            {},
-            true
+    local rotator = direction_rotator(direction)
+    local body_yaw = nil
+    if zoe_actor ~= nil then
+        local forward = self.ue:method(
+            zoe_actor,
+            "GetActorForwardVector",
+            non_nil
         )
+        if forward.ok and forward.value ~= nil then
+            local ok, value = pcall(function()
+                return math.deg(
+                    math.atan(forward.value.Y, forward.value.X)
+                )
+            end)
+            if ok then
+                body_yaw = value
+            end
+        end
+    end
+    if body_yaw ~= nil then
+        local offset = (rotator.Yaw - body_yaw + 180.0) % 360.0 - 180.0
+        if offset > AIM_YAW_LIMIT_DEG then
+            offset = AIM_YAW_LIMIT_DEG
+        elseif offset < -AIM_YAW_LIMIT_DEG then
+            offset = -AIM_YAW_LIMIT_DEG
+        end
+        rotator.Yaw = body_yaw + offset
+    end
+    if rotator.Pitch > AIM_PITCH_MAX_DEG then
+        rotator.Pitch = AIM_PITCH_MAX_DEG
+    elseif rotator.Pitch < AIM_PITCH_MIN_DEG then
+        rotator.Pitch = AIM_PITCH_MIN_DEG
+    end
+    local aimed = pcall(function()
+        launcher:K2_SetWorldRotation(rotator, false, {}, true)
     end)
     return aimed
 end
@@ -1256,37 +1297,48 @@ function MissileSalvo:kick_launcher_recoil(direction, record)
     if not kicked then
         return false
     end
-    if self.root.actions ~= nil
-        and type(self.root.actions.schedule) == "function"
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
     then
-        self.root.actions:schedule(
-            RECOIL_KEY,
-            RECOIL_RETURN_MS,
-            record.token,
-            function()
-                local held = self.launcher_actor
-                if held == launcher and self.ue:is_valid(held).ok then
-                    pcall(function()
-                        held:K2_AddWorldOffset(
-                            {
-                                X = -kick.X,
-                                Y = -kick.Y,
-                                Z = -kick.Z,
-                            },
-                            false,
-                            {},
-                            true
-                        )
-                    end)
-                end
-                return Result.ok(
-                    true,
-                    "missile_recoil_returned",
-                    "missile_recoil"
-                )
-            end
-        )
+        return true
     end
+    -- 복귀는 균등 3단계로 나눠 순간이동처럼 보이지 않게 한다.
+    local step = {
+        X = -kick.X / RECOIL_RETURN_STEPS,
+        Y = -kick.Y / RECOIL_RETURN_STEPS,
+        Z = -kick.Z / RECOIL_RETURN_STEPS,
+    }
+    local remaining = RECOIL_RETURN_STEPS
+    local function return_step()
+        local held = self.launcher_actor
+        if held == launcher and self.ue:is_valid(held).ok then
+            pcall(function()
+                held:K2_AddWorldOffset(step, false, {}, true)
+            end)
+        else
+            return Result.ok(
+                false,
+                "missile_recoil_orphaned",
+                "missile_recoil"
+            )
+        end
+        remaining = remaining - 1
+        if remaining > 0 then
+            self.root.actions:schedule(
+                RECOIL_KEY,
+                RECOIL_STEP_MS,
+                record.token,
+                return_step
+            )
+        end
+        return Result.ok(true, "missile_recoil_returned", "missile_recoil")
+    end
+    self.root.actions:schedule(
+        RECOIL_KEY,
+        RECOIL_STEP_MS,
+        record.token,
+        return_step
+    )
     return true
 end
 
@@ -1495,9 +1547,9 @@ function MissileSalvo:muzzle_transform(record, target)
             Z = 0.35,
         }) or { X = 0.0, Y = 0.0, Z = 1.0 }
     end
-    -- 조준 연출: 발사구가 실제 발사 방향을 향하도록 런처를 돌린다.
-    -- "앞으로 들고만 있다"는 지적의 해소 - 매 발마다 표적을 추적한다.
-    self:aim_launcher(direction)
+    -- 조준 자세: 런처가 몸 기준 원뿔 안에서 발사 방향을 향한다.
+    -- 매 발마다 갱신된다.
+    self:aim_launcher(record.zoe_actor, direction)
     if not self.launch_probe_logged then
         self.launch_probe_logged = true
         self.logger:emit("INFO", "missile_launch_probe", {

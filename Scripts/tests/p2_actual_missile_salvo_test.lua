@@ -174,9 +174,17 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile " .. tostring(index) .. " fuse must run in proximity mode")
 end
 
--- 조준 연출: 매 발마다 런처 월드 회전이 발사 방향으로 기록된다.
+-- 조준 자세: 런처는 몸 전방 기준 원뿔(±60도) 안에서만 발사 방향을
+-- 향한다. 몸(액터/컨트롤러) 회전 쓰기는 릴리스 가드가 금지한다.
+assert_equal(mock.last_actor_rotation, nil,
+    "the salvo must never write Zoe's actor rotation")
 assert_true(mock.launcher_visual_components[1].world_rotation ~= nil,
     "the held launcher must be aimed at the firing direction")
+local launcher_yaw = mock.launcher_visual_components[1].world_rotation.Yaw
+-- 모의 조이의 전방은 +X (yaw 0도)다.
+local yaw_gap = math.abs(((launcher_yaw + 180.0) % 360.0) - 180.0)
+assert_true(yaw_gap <= 60.0,
+    "the launcher aim must stay inside the body cone")
 
 -- 발사 반동: 매 발마다 런처가 발사 반대 방향으로 킥 후 복귀한다.
 local launcher_offsets = mock.launcher_visual_components[1].world_offsets or {}
