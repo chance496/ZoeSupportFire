@@ -809,8 +809,9 @@ foreach ($requiredMissileSalvoToken in @(
     'SetSkeletalMeshAsset',
     'GetAttachSocketName',
     'missile_launcher_drawn',
+    'missile_launcher_revealed',
     'missile_launcher_stowed',
-    'HomingTargetComponent'
+    'bInitialVelocityInLocalSpace'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

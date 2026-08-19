@@ -86,10 +86,13 @@ assert_true(contains_log("event=missile_salvo_start"),
     "salvo_start invariant log missing")
 assert_equal(#mock.launcher_visual_components, 1,
     "the launcher visual is drawn at salvo start")
-assert_equal(mock.launcher_visual_components[1].hidden, false,
-    "the drawn launcher is visible")
+assert_equal(mock.launcher_visual_components[1].hidden, true,
+    "the launcher stays holstered for the first beat")
 assert_equal(mock.shooter_weapon.bHidden, true,
-    "the rifle hides only while the launcher is held")
+    "the rifle holsters as soon as the launcher is ready")
+invoke("missile_salvo:launcher_reveal")
+assert_equal(mock.launcher_visual_components[1].hidden, false,
+    "the reveal beat shows the launcher")
 
 -- 4발이 전부 직접 생성으로 나가야 한다. 각 발사는 one-shot 콜백이다.
 for shot = 1, 4 do
@@ -141,15 +144,12 @@ for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
     assert_true(translation.X > 120.0,
         "missile " .. tostring(index) .. " does not launch toward the target")
-    assert_equal(bullet.PalCharacter, mock.objects.target,
-        "missile " .. tostring(index) .. " target property was not seeded")
-    assert_equal(bullet.ProjectileComp.bIsHomingProjectile, true,
-        "missile " .. tostring(index) .. " native homing is off")
-    assert_equal(
-        bullet.ProjectileComp.HomingTargetComponent,
-        mock.objects.target_root_component,
-        "missile " .. tostring(index) .. " homing component is not the target"
-    )
+    assert_equal(bullet.PalCharacter, nil,
+        "missile " .. tostring(index) .. " must not receive unproven writes")
+    assert_equal(bullet.ProjectileComp.bIsHomingProjectile, nil,
+        "missile " .. tostring(index) .. " native homing must stay untouched")
+    assert_equal(bullet.ProjectileComp.HomingTargetComponent, nil,
+        "missile " .. tostring(index) .. " homing component must stay untouched")
     assert_equal(bullet.ProjectileComp.bInitialVelocityInLocalSpace, false,
         "missile " .. tostring(index) .. " velocity must be world-space")
     assert_true(bullet.ProjectileComp.Velocity.X > 0.0,

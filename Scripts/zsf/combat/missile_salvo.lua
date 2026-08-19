@@ -35,8 +35,11 @@ MissileSalvo.OWNER = OWNER
 
 local SHOTS_REQUIRED = 4
 local SHOT_INTERVAL_MS = 500
--- 런처를 꺼내 드는 순간이 첫 발보다 먼저 보이도록 두는 간격.
-local FIRST_SHOT_DELAY_MS = 350
+-- 꺼내기 2단계 연출: 소총이 먼저 사라지고(홀스터), 잠시 뒤 런처가
+-- 나타나며, 그 뒤에 첫 발이 나간다. "뿅 하고 생기는" 즉시 교체를 막는다.
+local REVEAL_DELAY_MS = 320
+local FIRST_SHOT_DELAY_MS = 700
+local REVEAL_KEY = "missile_salvo:launcher_reveal"
 -- 구르기(회피) 중에는 발사를 미룬다. 150ms 간격 유계 재시도.
 local DODGE_DEFER_MS = 150
 local MAX_DODGE_DEFERS = 40
@@ -81,9 +84,6 @@ local MUZZLE_CLEARANCE = 35.0
 local LAUNCH_UP_BLEND = 0.18
 local TARGET_AIM_HEIGHT = 60.0
 local MISSILE_INITIAL_SPEED = 1600.0
--- 네이티브 ProjectileMovement 호밍 가속. BP 내부 유도와 무관하게 엔진이
--- 표적 루트 컴포넌트를 향해 가속한다. 우리 미사일에만 쓴다.
-local HOMING_ACCELERATION = 9000.0
 
 local PROJECTILE_PACKAGE =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
@@ -740,9 +740,22 @@ function MissileSalvo:arm_salvo(context, target, now)
         target_distance_m = target.distance_m == nil and "unreadable"
             or math.floor(target.distance_m + 0.5),
     })
-    -- 런처를 먼저 꺼내 들어 "소총 대신 꺼내는" 순간이 화면에 보이게 한다.
-    -- 실패해도 발사는 폴백 위치에서 계속된다 (소총은 숨기지 않은 상태).
-    self:draw_launcher(record)
+    -- 꺼내기 2단계: 소총이 먼저 사라지고(draw), 한 박자 뒤 런처가
+    -- 나타난다(reveal). 실패해도 발사는 폴백 위치에서 계속된다
+    -- (소총은 숨기지 않은 상태).
+    local drawn = self:draw_launcher(record)
+    if drawn ~= nil and self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        self.root.actions:schedule(
+            REVEAL_KEY,
+            REVEAL_DELAY_MS,
+            record.token,
+            function()
+                return self:reveal_launcher(record)
+            end
+        )
+    end
     local scheduled = self:schedule_next_shot(record, FIRST_SHOT_DELAY_MS)
     if not scheduled.ok then
         return self:finish_salvo(record, "CANCELLED", scheduled.code)
@@ -825,12 +838,10 @@ function MissileSalvo:fire_next_shot(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
-        homing_component = spawned.value.homing_component,
-        native_homing = spawned.value.native_homing,
         serial = record.serial,
         shot = record.shots_fired,
         shots_required = SHOTS_REQUIRED,
-        target_property = spawned.value.target_property,
+        velocity_set = spawned.value.velocity_set,
     })
     if record.shots_fired >= SHOTS_REQUIRED then
         return self:finish_salvo(record, "COMPLETED", "all_shots_fired")
@@ -1069,12 +1080,14 @@ function MissileSalvo:draw_launcher(record)
             true
         )
     end)
+    -- 홀스터 단계: 런처는 숨긴 채 준비만 하고, 소총을 먼저 치운다.
+    -- 등장은 reveal 콜백이 맡는다.
     pcall(function()
-        launcher:SetHiddenInGame(false, false)
-        launcher:SetVisibility(true, false)
+        launcher:SetHiddenInGame(true, false)
+        launcher:SetVisibility(false, false)
     end)
 
-    -- 런처가 손에 완전히 들린 뒤에만 소총을 숨긴다.
+    -- 런처 준비가 끝난 뒤에만 소총을 숨긴다 (빈손 방지 fail-closed).
     if rifle ~= nil then
         local hidden = self.ue:method(rifle, "SetActorHiddenInGame", nil, true)
         if hidden.ok then
@@ -1090,9 +1103,42 @@ function MissileSalvo:draw_launcher(record)
     return launcher
 end
 
+-- 홀스터 다음 박자: 숨겨 두었던 런처를 드러낸다.
+function MissileSalvo:reveal_launcher(record)
+    if self.record ~= record or self.active ~= true then
+        return Result.ok(
+            false,
+            "missile_launcher_reveal_stale",
+            "missile_salvo_reveal"
+        )
+    end
+    local launcher = self.launcher_actor
+    if launcher == nil or not self.ue:is_valid(launcher).ok then
+        return Result.ok(
+            false,
+            "missile_launcher_reveal_missing",
+            "missile_salvo_reveal"
+        )
+    end
+    local revealed = pcall(function()
+        launcher:SetHiddenInGame(false, false)
+        launcher:SetVisibility(true, false)
+    end)
+    self.logger:emit("INFO", "missile_launcher_revealed", {
+        revealed = revealed,
+        serial = record.serial,
+    })
+    return Result.ok(true, "missile_launcher_revealed", "missile_salvo_reveal")
+end
+
 -- 살보 종료: 소총을 되보이고 런처 시각을 파괴한다. 어떤 종단 경로에서도
 -- 소총이 숨은 채 남지 않도록 observe 의 안전망과 함께 이중으로 닫는다.
 function MissileSalvo:stow_launcher(reason)
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
+    end
     local rifle = self.hidden_rifle
     self.hidden_rifle = nil
     if rifle ~= nil and self.ue:is_valid(rifle).ok then
@@ -1279,22 +1325,25 @@ function MissileSalvo:muzzle_transform(record, target)
     return direction_transform(launch_location, direction), direction
 end
 
--- 스폰한 미사일에 발사 속도와 표적을 직접 심는다. 쓰기는 전부 우리
--- 미사일 객체와 그 이동 컴포넌트에만 향한다. (1) 초기 속도를 월드
--- 공간에 직접 기록해 스폰 회전 규약과 무관하게 표적 방향으로 출발시키고
--- (헬기 보너스 로켓의 실증 패턴), (2) BP 유도가 쓰는 표적 변수 후보를
--- 채우고, (3) 엔진 ProjectileMovement 호밍을 켠다 - BP 내부 획득이
--- 실패해도 엔진이 표적 루트 컴포넌트로 가속한다.
-function MissileSalvo:apply_missile_guidance(bullet, target, direction)
-    local guidance = {
-        homing_component = false,
-        native_homing = false,
-        target_property = false,
-        velocity_set = false,
-    }
+-- 스폰한 미사일의 초기 속도를 월드 공간에 직접 기록한다 - 스폰 회전
+-- 규약과 무관하게 표적 방향으로 출발한다. 필드 집합은 헬기 보너스
+-- 로켓이 세션 단위로 실증한 것(InitialSpeed/MaxSpeed/
+-- bInitialVelocityInLocalSpace/Velocity)과 정확히 같다.
+--
+-- 표적 유도 심기(HomingTargetComponent 약참조 쓰기, PalCharacter 쓰기,
+-- Activate 재호출)는 하지 않는다: 2026-08-19 23:14 크래시 덤프가 1발째
+-- 유도 기록 0.3초 뒤 UE4SS 내부 0xFFFFFFFFFFFFFFFF 읽기 AV 를 보였고,
+-- 그 세 쓰기는 이 저장소에서 유일하게 실증 전례가 없는 리플렉션이다.
+-- 유도는 스톡 투사체 BP 의 자체 표적 획득(지상 교전에서 작동 확인)에
+-- 맡기고, 초기 속도가 표적 지향이므로 유도가 없어도 명중권이다.
+function MissileSalvo:apply_missile_launch(bullet, direction)
+    local launch = { velocity_set = false }
+    if direction == nil then
+        return launch
+    end
     local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
     local movement_object = movement.ok and unwrap(movement.value) or nil
-    if movement_object ~= nil and direction ~= nil then
+    if movement_object ~= nil then
         pcall(function()
             movement_object.InitialSpeed = MISSILE_INITIAL_SPEED
             movement_object.MaxSpeed = math.max(
@@ -1307,36 +1356,10 @@ function MissileSalvo:apply_missile_guidance(bullet, target, direction)
                 Y = direction.Y * MISSILE_INITIAL_SPEED,
                 Z = direction.Z * MISSILE_INITIAL_SPEED,
             }
-            guidance.velocity_set = true
-        end)
-        pcall(function()
-            movement_object:Activate(true)
+            launch.velocity_set = true
         end)
     end
-    if target == nil then
-        return guidance
-    end
-    pcall(function()
-        bullet.PalCharacter = target
-        guidance.target_property = unwrap(bullet.PalCharacter) == target
-            or bullet.PalCharacter == target
-    end)
-    if movement_object ~= nil then
-        local root = self.ue:method_object(target, "K2_GetRootComponent")
-        pcall(function()
-            movement_object.bIsHomingProjectile = true
-            movement_object.HomingAccelerationMagnitude =
-                HOMING_ACCELERATION
-            guidance.native_homing = true
-        end)
-        if root.ok then
-            pcall(function()
-                movement_object.HomingTargetComponent = root.value
-                guidance.homing_component = true
-            end)
-        end
-    end
-    return guidance
+    return launch
 end
 
 -- 비장착 직접 생성 경로. 헬기 보너스 로켓(service.lua spawn_bonus_rocket)과
@@ -1449,19 +1472,13 @@ function MissileSalvo:spawn_one_missile(record, target)
             end
         end
     end
-    local guidance = self:apply_missile_guidance(
-        bullet.value,
-        target,
-        launch_direction
-    )
+    local launch = self:apply_missile_launch(bullet.value, launch_direction)
     local address = self.ue:address(bullet.value)
     return Result.ok(
         {
             bullet_address = address.ok and tostring(address.value)
                 or "unreadable",
-            homing_component = guidance.homing_component,
-            native_homing = guidance.native_homing,
-            target_property = guidance.target_property,
+            velocity_set = launch.velocity_set,
         },
         "missile_salvo_shot_spawned",
         "missile_salvo_spawn"
