@@ -1346,6 +1346,7 @@ function HelicopterService:get_property(object, name)
 end
 
 function HelicopterService:set_bp_state(state, reason)
+    local previous = self.state
     self.state = state
     local root_state = self.root.helicopter
     root_state.state = state
@@ -1355,6 +1356,12 @@ function HelicopterService:set_bp_state(state, reason)
         state = state,
         reason = reason or "unspecified",
     })
+    -- 피격마다 발화하는 탑승 전용 훅은 세션 동안에만 산다(#1372 회피).
+    if state == HelicopterService.STATES.ABSENT then
+        self:release_mounted_damage_reaction_hook(reason)
+    elseif previous == HelicopterService.STATES.ABSENT then
+        self:ensure_mounted_damage_reaction_hook()
+    end
 end
 
 function HelicopterService:gameplay_statics_default()
@@ -7760,6 +7767,54 @@ end
 -- native Ride. Clear only that exact mounted Zoe reaction description before
 -- the Blueprint chooses an AI action; no combat action is cancelled and all
 -- ordinary damage, HP and non-mounted reactions remain stock.
+-- 세션 스코프 훅 수명. 피격마다 발화하는 훅을 지상에서 상시 유지하면
+-- UE4SS 훅 디스패처의 상류 경합(#1372) 표면이 된다. 세션 시작에 설치,
+-- ABSENT 복귀에 해제한다.
+function HelicopterService:ensure_mounted_damage_reaction_hook()
+    if self.mounted_damage_reaction_hook_installed == true then
+        return true
+    end
+    -- This stock Blueprint is normally already loaded with Zoe's AI
+    -- controller. Loading it here is read-only and makes the optional hook
+    -- deterministic on worlds where no other Pal has taken damage yet.
+    if type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(
+            AI_DAMAGE_REACTION_PACKAGE .. ".BP_AIADamageReaction"
+        )
+    end
+    local reaction_hook = self.hooks:register_hook(
+        AI_DAMAGE_REACTION_HOOK.key,
+        AI_DAMAGE_REACTION_HOOK.path,
+        function(...)
+            return self:on_mounted_damage_reaction(...)
+        end,
+        nil
+    )
+    self.mounted_damage_reaction_hook_installed = reaction_hook.ok == true
+    if not reaction_hook.ok then
+        self.root.helicopter.mounted_damage_reaction_hook_failures =
+            self.root.helicopter.mounted_damage_reaction_hook_failures + 1
+        self.logger:result(
+            "WARN",
+            "helicopter_damage_reaction_hook_unavailable",
+            reaction_hook,
+            { gameplay_continues = true }
+        )
+    end
+    return self.mounted_damage_reaction_hook_installed
+end
+
+function HelicopterService:release_mounted_damage_reaction_hook(reason)
+    if self.mounted_damage_reaction_hook_installed ~= true then
+        return
+    end
+    self.mounted_damage_reaction_hook_installed = false
+    self.hooks:unregister(
+        AI_DAMAGE_REACTION_HOOK.key,
+        reason or "helicopter_session_ended"
+    )
+end
+
 function HelicopterService:on_mounted_damage_reaction(
     context_parameter,
     reaction_info_parameter
@@ -8226,33 +8281,11 @@ function HelicopterService:install_hooks()
             end
         ),
     }
-    -- This stock Blueprint is normally already loaded with Zoe's AI
-    -- controller. Loading it here is read-only and makes the optional hook
-    -- deterministic on worlds where no other Pal has taken damage yet.
-    if type(self.ue.load_asset) == "function" then
-        self.ue:load_asset(
-            AI_DAMAGE_REACTION_PACKAGE .. ".BP_AIADamageReaction"
-        )
-    end
-    local reaction_hook = self.hooks:register_hook(
-        AI_DAMAGE_REACTION_HOOK.key,
-        AI_DAMAGE_REACTION_HOOK.path,
-        function(...)
-            return self:on_mounted_damage_reaction(...)
-        end,
-        nil
-    )
-    self.mounted_damage_reaction_hook_installed = reaction_hook.ok == true
-    if not reaction_hook.ok then
-        self.root.helicopter.mounted_damage_reaction_hook_failures =
-            self.root.helicopter.mounted_damage_reaction_hook_failures + 1
-        self.logger:result(
-            "WARN",
-            "helicopter_damage_reaction_hook_unavailable",
-            reaction_hook,
-            { gameplay_continues = true }
-        )
-    end
+    -- 탑승 피격 반응 훅(OnDamageReaction)은 지상 전투에서도 피격마다
+    -- 발화하는 최다 빈도 UE4SS 훅이라, 상류 훅 디스패처 경합
+    -- (UE4SS-RE#1372: 핫 함수 훅 + 초기화 중 오브젝트 = pcall 이 못 잡는
+    -- 네이티브 AV)을 피해 헬기 세션 동안에만 설치한다.
+    -- set_bp_state 의 ABSENT 전이가 수명을 소유한다.
     -- 지도 아이콘 방향 정렬 훅. 실패해도 게임플레이에는 영향이 없고
     -- 다음 탑승 확정에서 재시도한다.
     self:ensure_map_icon_hook()

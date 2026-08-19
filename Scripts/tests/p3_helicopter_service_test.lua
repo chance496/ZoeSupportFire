@@ -1792,18 +1792,31 @@ end
 do
     local service, root, _, _, hooks = new_fixture()
     assert_true(service:install_hooks().ok,
-        "ordinary helicopter hooks install with the reaction boundary")
+        "ordinary helicopter hooks install without the reaction boundary")
+    -- 피격마다 발화하는 탑승 전용 훅은 상류 UE4SS 훅 디스패처 경합
+    -- (UE4SS-RE#1372)을 피해 헬기 세션 동안에만 산다. 부트스트랩
+    -- 시점에는 설치되지 않아야 한다.
+    assert_equal(hooks.entries.zsf_helicopter_ai_damage_reaction, nil,
+        "the mounted reaction hook must not exist outside a session")
+    assert_equal(service.mounted_damage_reaction_hook_installed, false,
+        "reaction hook readiness starts unset")
+    service:set_bp_state(service.STATES.APPROACHING, "test_session_start")
     local entry = hooks.entries.zsf_helicopter_ai_damage_reaction
     assert_true(type(entry) == "table",
-        "the mounted reaction hook is tracked")
+        "the session start installs the mounted reaction hook")
     assert_equal(entry.path,
         "/Game/Pal/Blueprint/Component/DamageReaction/"
             .. "BP_AIADamageReaction.BP_AIADamageReaction_C:OnDamageReaction",
         "the hook targets only the stock AI reaction Blueprint")
     assert_equal(service.mounted_damage_reaction_hook_installed, true,
-        "reaction hook readiness is observable")
+        "reaction hook readiness is observable during the session")
     assert_equal(root.helicopter.mounted_damage_reaction_hook_failures, 0,
         "hook registration records no failure")
+    service:set_bp_state(service.STATES.ABSENT, "test_session_end")
+    assert_equal(hooks.entries.zsf_helicopter_ai_damage_reaction, nil,
+        "returning to ABSENT releases the mounted reaction hook")
+    assert_equal(service.mounted_damage_reaction_hook_installed, false,
+        "reaction hook readiness clears with the session")
 end
 
 -- Ride mounts the player through the stock RiderComponent and Zoe's authored
