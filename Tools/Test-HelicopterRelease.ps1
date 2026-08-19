@@ -806,7 +806,7 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_start',
     'missile_salvo_finish',
     'RegisterIgnoreActor',
-    'BeginDeferredActorSpawnFromClass',
+    'SetSkeletalMeshAsset',
     'GetAttachSocketName',
     'missile_launcher_drawn',
     'missile_launcher_stowed',

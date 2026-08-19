@@ -50,14 +50,25 @@ local BATTLE_FINISH_ESCAPE = 1
 local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 
--- 런처 연출: 살보가 시작되면 진짜 살보 런처 BP 액터를 스폰해 조이가
--- 소총을 들던 바로 그 손 소켓(소총 액터의 부착 소켓을 그대로 읽어옴)에
--- 부착하고, 소총은 살보 동안 시각적으로만 숨긴다. 살보가 끝나면 런처를
--- 파괴하고 소총을 되보인다. CurrentWeapon/장착 상태는 단 한 순간도
--- 바뀌지 않는다 - 이것은 스폰된 소품 액터이지 장착 무기가 아니다.
+-- 런처 연출: 살보가 시작되면 조이가 소총을 들던 바로 그 손 소켓(소총
+-- 액터의 부착 소켓을 그대로 읽어옴)에 런처 시각(스톡 런처 몸체 메시 +
+-- 모드 핑크 재질)을 붙이고, 소총은 살보 동안 시각적으로만 숨긴다.
+-- 살보가 끝나면 런처를 파괴하고 소총을 되보인다.
+--
+-- 구현은 순수 SkeletalMeshComponent 다. PalWeaponBase 파생 BP 를 소품
+-- 액터로 스폰하는 경로는 2026-08-19 22:44 실게임에서 첫 살보 무장
+-- 직후 AV 크래시를 냈다(로그 종단·쿨다운 만료 시각 정합) - 무기 파생
+-- 클래스의 초기화가 장착 문맥을 전제하므로, 채택 리뷰의 경고대로 그
+-- 계열은 소품으로 쓰지 않는다. CurrentWeapon/장착 상태는 단 한 순간도
+-- 바뀌지 않는다.
 local SKELETAL_MESH_COMPONENT_CLASS = "/Script/Engine.SkeletalMeshComponent"
-local GAMEPLAY_STATICS_CLASS = "/Script/Engine.GameplayStatics"
-local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
+local LAUNCHER_MESH_ASSET =
+    "/Game/Pal/Model/Weapon/RocketLauncher/SK_Weapon_RocketLauncher_003"
+    .. "/SK_Weapon_RocketLauncher_003.SK_Weapon_RocketLauncher_003"
+local LAUNCHER_MATERIAL_ASSET =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
+    .. "/Materials/MI_ZoeMultiGuidedMissileLauncher"
+    .. ".MI_ZoeMultiGuidedMissileLauncher"
 local LAUNCHER_MUZZLE_SOCKET = "Muzzle"
 -- 소총 부착 소켓을 읽지 못했을 때의 폴백.
 local FALLBACK_HAND_SOCKET = "Socket_Weapon_R"
@@ -178,10 +189,8 @@ function MissileSalvo.new(root, ue, logger, clock)
         bullet_creator = nil,
         clock = clock or os.time,
         defaults_cache = nil,
-        gameplay_statics = nil,
         hidden_rifle = nil,
         launcher_actor = nil,
-        launcher_class = nil,
         launcher_defaults_cdo = nil,
         launch_probe_logged = false,
         logger = logger,
@@ -910,42 +919,17 @@ function MissileSalvo:ensure_launcher_defaults()
     return cache
 end
 
-function MissileSalvo:ensure_gameplay_statics()
-    local valid = self.gameplay_statics ~= nil
-        and self.ue:is_valid(self.gameplay_statics)
-    if valid and valid.ok then
-        return self.gameplay_statics
+function MissileSalvo:load_render_asset(object_path)
+    local found = self.ue:static_find(object_path)
+    if found.ok then
+        return found.value
     end
-    local default_object = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
-    if default_object.ok then
-        self.gameplay_statics = default_object.value
-        return self.gameplay_statics
-    end
-    local class = self.ue:static_find(GAMEPLAY_STATICS_CLASS)
-    if class.ok then
-        local cdo = self.ue:method_object(class.value, "GetCDO")
-        if cdo.ok then
-            self.gameplay_statics = cdo.value
-            return self.gameplay_statics
+    if type(self.ue.load_asset) == "function" then
+        self.ue:load_asset(object_path)
+        found = self.ue:static_find(object_path)
+        if found.ok then
+            return found.value
         end
-    end
-    return nil
-end
-
-function MissileSalvo:ensure_launcher_class()
-    local valid = self.launcher_class ~= nil
-        and self.ue:is_valid(self.launcher_class)
-    if valid and valid.ok then
-        return self.launcher_class
-    end
-    local class = self.ue:static_find(DEFAULTS_CLASS)
-    if not class.ok and type(self.ue.load_asset) == "function" then
-        self.ue:load_asset(DEFAULTS_CLASS)
-        class = self.ue:static_find(DEFAULTS_CLASS)
-    end
-    if class.ok then
-        self.launcher_class = class.value
-        return self.launcher_class
     end
     return nil
 end
@@ -990,10 +974,11 @@ function MissileSalvo:read_rifle_and_socket(zoe_actor)
     return rifle, socket_name
 end
 
--- 살보 시작: 진짜 런처 BP 액터를 스폰해 소총 손 소켓에 부착하고, 소총은
--- 시각적으로만 숨긴다. 런처가 완전히 준비되기 전에는 소총을 절대 숨기지
--- 않는다 (빈손 방지 fail-closed). 이 액터는 장착 무기가 아니므로 무기
--- 시스템·AI 어디에도 등록되지 않는다.
+-- 살보 시작: 런처 시각 컴포넌트를 소총 손 소켓에 붙이고, 소총은
+-- 시각적으로만 숨긴다. 런처가 완전히 들리기 전에는 소총을 절대 숨기지
+-- 않는다 (빈손 방지 fail-closed). 전 단계가 22:22 빌드에서 세션 내내
+-- 크래시 없이 돌던 프리미티브(AddComponentByClass + SetSkeletalMeshAsset
+-- + 소켓 부착)만 쓴다.
 function MissileSalvo:draw_launcher(record)
     if self.launcher_actor ~= nil
         and self.ue:is_valid(self.launcher_actor).ok
@@ -1002,65 +987,60 @@ function MissileSalvo:draw_launcher(record)
     end
     self.launcher_actor = nil
     local zoe = record.zoe_actor
-    local statics = self:ensure_gameplay_statics()
-    local launcher_class = self:ensure_launcher_class()
-    if statics == nil or launcher_class == nil then
+    self.logger:emit("INFO", "missile_launcher_draw_started", {
+        serial = record.serial,
+    })
+    local mesh_asset = self:load_render_asset(LAUNCHER_MESH_ASSET)
+    local material = self:load_render_asset(LAUNCHER_MATERIAL_ASSET)
+    local component_class = self.ue:static_find(
+        SKELETAL_MESH_COMPONENT_CLASS
+    )
+    if mesh_asset == nil or not component_class.ok then
         self.logger:emit("WARN", "missile_launcher_draw_unavailable", {
-            gameplay_statics = statics ~= nil,
-            launcher_class = launcher_class ~= nil,
+            component_class = component_class.ok,
+            mesh_asset = mesh_asset ~= nil,
         })
         return nil
     end
-    local zoe_location = { X = 0.0, Y = 0.0, Z = 0.0 }
-    local location_read = self.ue:method(zoe, "K2_GetActorLocation", non_nil)
-    if location_read.ok and location_read.value ~= nil then
+    local created = self.ue:method_object(
+        zoe,
+        "AddComponentByClass",
+        component_class.value,
+        false,
+        {
+            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+            Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
+            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+        },
+        false
+    )
+    if not created.ok then
+        self.logger:result("WARN", "missile_launcher_create_failed", created)
+        return nil
+    end
+    local launcher = created.value
+    local configured = pcall(function()
+        launcher:SetSkeletalMeshAsset(mesh_asset)
+        launcher:SetCollisionEnabled(0)
+        launcher:SetGenerateOverlapEvents(false)
+    end)
+    if not configured then
+        pcall(function() launcher:K2_DestroyComponent(launcher) end)
+        self.logger:emit("WARN", "missile_launcher_configure_failed", {})
+        return nil
+    end
+    if material ~= nil then
         pcall(function()
-            zoe_location = copy_vector(location_read.value)
+            launcher:SetMaterial(0, material)
         end)
     end
-    local spawn_pose = {
-        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-        Translation = zoe_location,
-        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-    }
-    local deferred = self.ue:method_object(
-        statics,
-        "BeginDeferredActorSpawnFromClass",
-        zoe,
-        launcher_class,
-        spawn_pose,
-        1,
-        zoe
-    )
-    if not deferred.ok or not self.ue:is_valid(deferred.value).ok then
-        self.logger:result("WARN", "missile_launcher_spawn_failed", deferred)
-        return nil
-    end
-    local launcher = deferred.value
-    local finished = self.ue:method_object(
-        statics,
-        "FinishSpawningActor",
-        launcher,
-        spawn_pose
-    )
-    if not finished.ok then
-        pcall(function() launcher:K2_DestroyActor() end)
-        self.logger:result("WARN", "missile_launcher_finish_failed", finished)
-        return nil
-    end
-    launcher = finished.value
-    self.ue:method(launcher, "SetActorEnableCollision", nil, false)
 
     local rifle, socket_name = self:read_rifle_and_socket(zoe)
     local attached = false
     local main_mesh = self.ue:method_object(zoe, "GetMainMesh")
-    local launcher_root = self.ue:method_object(
-        launcher,
-        "K2_GetRootComponent"
-    )
-    if main_mesh.ok and launcher_root.ok and socket_name ~= nil then
+    if main_mesh.ok and socket_name ~= nil then
         pcall(function()
-            attached = launcher_root.value:K2_AttachToComponent(
+            attached = launcher:K2_AttachToComponent(
                 main_mesh.value,
                 socket_name,
                 2,
@@ -1071,13 +1051,28 @@ function MissileSalvo:draw_launcher(record)
         end)
     end
     if not attached then
-        pcall(function() launcher:K2_DestroyActor() end)
+        pcall(function() launcher:K2_DestroyComponent(launcher) end)
         self.logger:emit("WARN", "missile_launcher_attach_failed", {
             socket_available = socket_name ~= nil,
         })
         return nil
     end
-    self.ue:method(launcher, "SetActorHiddenInGame", nil, false)
+    pcall(function()
+        launcher:K2_SetRelativeTransform(
+            {
+                Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
+                Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+            },
+            false,
+            {},
+            true
+        )
+    end)
+    pcall(function()
+        launcher:SetHiddenInGame(false, false)
+        launcher:SetVisibility(true, false)
+    end)
 
     -- 런처가 손에 완전히 들린 뒤에만 소총을 숨긴다.
     if rifle ~= nil then
@@ -1095,7 +1090,7 @@ function MissileSalvo:draw_launcher(record)
     return launcher
 end
 
--- 살보 종료: 소총을 되보이고 런처 소품을 파괴한다. 어떤 종단 경로에서도
+-- 살보 종료: 소총을 되보이고 런처 시각을 파괴한다. 어떤 종단 경로에서도
 -- 소총이 숨은 채 남지 않도록 observe 의 안전망과 함께 이중으로 닫는다.
 function MissileSalvo:stow_launcher(reason)
     local rifle = self.hidden_rifle
@@ -1106,7 +1101,7 @@ function MissileSalvo:stow_launcher(reason)
     local launcher = self.launcher_actor
     self.launcher_actor = nil
     if launcher ~= nil and self.ue:is_valid(launcher).ok then
-        pcall(function() launcher:K2_DestroyActor() end)
+        pcall(function() launcher:K2_DestroyComponent(launcher) end)
         self.logger:emit("INFO", "missile_launcher_stowed", {
             reason = reason or "unspecified",
         })
@@ -1172,45 +1167,35 @@ end
 function MissileSalvo:muzzle_location(record)
     local launcher = self:draw_launcher(record)
     if launcher ~= nil then
-        local mesh_class = self.ue:static_find(SKELETAL_MESH_COMPONENT_CLASS)
-        local mesh = mesh_class.ok
-            and self.ue:method_object(
+        local socket_name = self.ue:fname(LAUNCHER_MUZZLE_SOCKET)
+        if socket_name.ok then
+            local exists = self.ue:method(
                 launcher,
-                "GetComponentByClass",
-                mesh_class.value
+                "DoesSocketExist",
+                nil,
+                socket_name.value
             )
-            or nil
-        if mesh ~= nil and mesh.ok then
-            local socket_name = self.ue:fname(LAUNCHER_MUZZLE_SOCKET)
-            if socket_name.ok then
-                local exists = self.ue:method(
-                    mesh.value,
-                    "DoesSocketExist",
-                    nil,
-                    socket_name.value
+            if exists.ok and unwrap(exists.value) == true then
+                local socket = self.ue:method(
+                    launcher,
+                    "GetSocketTransform",
+                    non_nil,
+                    socket_name.value,
+                    0
                 )
-                if exists.ok and unwrap(exists.value) == true then
-                    local socket = self.ue:method(
-                        mesh.value,
-                        "GetSocketTransform",
-                        non_nil,
-                        socket_name.value,
-                        0
-                    )
-                    if socket.ok and socket.value ~= nil then
-                        local ok, translation = pcall(function()
-                            return copy_vector(socket.value.Translation)
-                        end)
-                        if ok then
-                            return translation, "launcher_muzzle_socket"
-                        end
+                if socket.ok and socket.value ~= nil then
+                    local ok, translation = pcall(function()
+                        return copy_vector(socket.value.Translation)
+                    end)
+                    if ok then
+                        return translation, "launcher_muzzle_socket"
                     end
                 end
             end
         end
         local world = self.ue:method(
             launcher,
-            "K2_GetActorLocation",
+            "K2_GetComponentLocation",
             non_nil
         )
         if world.ok and world.value ~= nil then
@@ -1219,7 +1204,7 @@ function MissileSalvo:muzzle_location(record)
             end)
             if ok then
                 translation.Z = translation.Z + 20.0
-                return translation, "launcher_actor"
+                return translation, "launcher_component"
             end
         end
     end
@@ -1651,8 +1636,6 @@ function MissileSalvo:clear(reason)
     self.projectile_class = nil
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
-    self.launcher_class = nil
-    self.gameplay_statics = nil
     self.defaults_cache = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}

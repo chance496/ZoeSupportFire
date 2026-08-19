@@ -84,9 +84,9 @@ assert_true(reserved.ok, "salvo reservation observation")
 assert_true(root.missile_salvo.action_id ~= nil, "salvo reservation")
 assert_true(contains_log("event=missile_salvo_start"),
     "salvo_start invariant log missing")
-assert_equal(#mock.spawned_launcher_actors, 1,
-    "the launcher prop is drawn at salvo start")
-assert_equal(mock.spawned_launcher_actors[1].hidden, false,
+assert_equal(#mock.launcher_visual_components, 1,
+    "the launcher visual is drawn at salvo start")
+assert_equal(mock.launcher_visual_components[1].hidden, false,
     "the drawn launcher is visible")
 assert_equal(mock.shooter_weapon.bHidden, true,
     "the rifle hides only while the launcher is held")
@@ -121,21 +121,25 @@ end
 -- 연출 요구: 살보 동안 진짜 런처 BP 액터가 소총 손 소켓에 들려 있고,
 -- 소총은 시각적으로만 숨는다. 미사일은 런처 발사구에서 표적 방향으로
 -- 나가며, 초기 속도는 월드 공간에 직접 기록된다.
-assert_equal(#mock.spawned_launcher_actors, 1,
-    "exactly one launcher prop actor is drawn for the salvo")
-local launcher = mock.spawned_launcher_actors[1]
+assert_equal(#mock.launcher_visual_components, 1,
+    "exactly one launcher visual is drawn for the salvo")
+local launcher = mock.launcher_visual_components[1]
 assert_equal(launcher.attached_socket, "Socket_Weapon_R",
     "the launcher is held at the rifle's own hand socket")
-assert_equal(launcher.collision_enabled, false,
-    "the launcher prop never collides")
+assert_equal(launcher.skeletal_mesh, mock.objects.launcher_mesh_asset,
+    "the stock launcher body mesh is applied")
+assert_equal(launcher.materials[1], mock.objects.custom_missile_material,
+    "the pink launcher material fills slot zero")
+assert_equal(launcher.collision_enabled, 0,
+    "the launcher visual never collides")
 assert_equal(launcher.destroyed, true,
-    "the launcher prop is destroyed when the salvo completes")
+    "the launcher visual is destroyed when the salvo completes")
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the salvo")
 for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
-    assert_true(translation.X > 130.0,
+    assert_true(translation.X > 120.0,
         "missile " .. tostring(index) .. " does not launch toward the target")
     assert_equal(bullet.PalCharacter, mock.objects.target,
         "missile " .. tostring(index) .. " target property was not seeded")
@@ -209,10 +213,10 @@ assert_equal(mock.weapon_generation_requests, 0,
     "quiesce must not generate weapons")
 assert_equal(mock.weapon_change_requests, 0,
     "quiesce must not change weapons")
-assert_equal(#mock.spawned_launcher_actors, 2,
-    "the second salvo drew its own launcher prop")
-assert_equal(mock.spawned_launcher_actors[2].destroyed, true,
-    "quiesce destroys the drawn launcher prop")
+assert_equal(#mock.launcher_visual_components, 2,
+    "the second salvo drew its own launcher visual")
+assert_equal(mock.launcher_visual_components[2].destroyed, true,
+    "quiesce destroys the drawn launcher visual")
 assert_equal(mock.shooter_weapon.bHidden, false,
     "quiesce restores rifle visibility")
 
