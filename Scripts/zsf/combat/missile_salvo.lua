@@ -844,6 +844,8 @@ function MissileSalvo:fire_next_shot(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
+        collision_restored = spawned.value.collision_restored,
+        exploded_reset = spawned.value.exploded_reset,
         launch_speed = spawned.value.launch_speed,
         serial = record.serial,
         shot = record.shots_fired,
@@ -1343,13 +1345,94 @@ end
 -- 그 세 쓰기는 이 저장소에서 유일하게 실증 전례가 없는 리플렉션이다.
 -- 유도는 스톡 투사체 BP 의 자체 표적 획득(지상 교전에서 작동 확인)에
 -- 맡기고, 초기 속도가 표적 지향이므로 유도가 없어도 명중권이다.
+function MissileSalvo:missile_component(bullet, names)
+    for _, name in ipairs(names) do
+        local read = self.ue:member(bullet, name, non_nil)
+        if read.ok then
+            local value = unwrap(read.value)
+            if value ~= nil and self.ue:is_valid(value).ok then
+                return value
+            end
+        end
+    end
+    return nil
+end
+
+-- SpawnBullet 은 이전에 폭발한 풀링 객체를 되돌려줄 수 있다(헬기 보너스
+-- 로켓에서 실증된 동작). 그 객체는 IsExploded=true, 충돌 비활성 상태라
+-- 지형·표적을 전부 통과한다. 스톡 무기의 네이티브 발사 경로가 하던
+-- 복원을 그대로 수행한다 - 시퀀스는 service.lua 의
+-- initialize_bonus_rocket 과 동일하고, 전부 우리 미사일 객체에만 쓴다.
+function MissileSalvo:restore_missile_pool_state(bullet, movement_object)
+    local restore = { collision_restored = false, exploded_reset = false }
+    local sphere = self:missile_component(
+        bullet,
+        { "SphereComp", "CollisionComp" }
+    )
+    pcall(function()
+        if sphere ~= nil then
+            bullet.CollisionComp = sphere
+        end
+        if movement_object ~= nil then
+            bullet.ProjectileMovement = movement_object
+        end
+        bullet.IsExploded = false
+        restore.exploded_reset = bullet.IsExploded == false
+    end)
+    self.ue:method(bullet, "ResetLifeTimer", nil)
+    if sphere ~= nil then
+        local mode = self.ue:method(sphere, "SetCollisionEnabled", nil, 1)
+        self.ue:method(sphere, "SetGenerateOverlapEvents", nil, true)
+        self.ue:method(sphere, "Activate", nil, true)
+        if movement_object ~= nil then
+            self.ue:method(
+                movement_object,
+                "SetUpdatedComponent",
+                nil,
+                sphere
+            )
+        end
+        restore.collision_restored = mode.ok
+    end
+    self.ue:method(bullet, "SetActorEnableCollision", nil, true)
+    self.ue:method(bullet, "SetActorHiddenInGame", nil, false)
+    local trail = self:missile_component(
+        bullet,
+        { "Niagara", "Niagara_GEN_VARIABLE" }
+    )
+    if trail ~= nil then
+        pcall(function()
+            trail:SetHiddenInGame(false, false)
+            trail:Activate(true)
+        end)
+    end
+    local mesh = self:missile_component(
+        bullet,
+        { "StaticMesh", "StaticMesh_GEN_VARIABLE" }
+    )
+    if mesh ~= nil then
+        pcall(function()
+            mesh:SetHiddenInGame(false, false)
+        end)
+    end
+    return restore
+end
+
 function MissileSalvo:apply_missile_launch(bullet, direction)
-    local launch = { velocity_set = false, launch_speed = 0 }
+    local launch = {
+        collision_restored = false,
+        exploded_reset = false,
+        launch_speed = 0,
+        velocity_set = false,
+    }
+    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
+    local movement_object = movement.ok and unwrap(movement.value) or nil
+    local restore = self:restore_missile_pool_state(bullet, movement_object)
+    launch.collision_restored = restore.collision_restored
+    launch.exploded_reset = restore.exploded_reset
     if direction == nil then
         return launch
     end
-    local movement = self.ue:member(bullet, "ProjectileComp", non_nil)
-    local movement_object = movement.ok and unwrap(movement.value) or nil
     if movement_object ~= nil then
         pcall(function()
             local speed = MISSILE_LAUNCH_SPEED
@@ -1366,6 +1449,9 @@ function MissileSalvo:apply_missile_launch(bullet, direction)
             launch.launch_speed = speed
             launch.velocity_set = true
         end)
+        -- 풀에서 나온 이동 컴포넌트는 비활성일 수 있다. 헬기 보너스
+        -- 로켓과 동일하게 속도 기록 후 재활성화한다.
+        self.ue:method(movement_object, "Activate", nil, true)
     end
     return launch
 end
@@ -1486,6 +1572,8 @@ function MissileSalvo:spawn_one_missile(record, target)
         {
             bullet_address = address.ok and tostring(address.value)
                 or "unreadable",
+            collision_restored = launch.collision_restored,
+            exploded_reset = launch.exploded_reset,
             launch_speed = launch.launch_speed,
             velocity_set = launch.velocity_set,
         },

@@ -154,6 +154,24 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile " .. tostring(index) .. " velocity must be world-space")
     assert_true(bullet.ProjectileComp.Velocity.X > 0.0,
         "missile " .. tostring(index) .. " does not fly toward the target")
+    -- 풀링 복원: SpawnBullet 이 돌려준 폭발 상태 객체가 스톡 충돌
+    -- 상태로 되살아나야 지형·표적에 맞고 폭발한다.
+    assert_equal(bullet.IsExploded, false,
+        "missile " .. tostring(index) .. " exploded state was not reset")
+    assert_equal(bullet.actor_collision, true,
+        "missile " .. tostring(index) .. " actor collision is off")
+    assert_equal(bullet.SphereComp.collision_enabled, 1,
+        "missile " .. tostring(index) .. " sphere collision mode is wrong")
+    assert_equal(bullet.SphereComp.generate_overlap, true,
+        "missile " .. tostring(index) .. " overlap events are off")
+    assert_equal(bullet.SphereComp.activated, true,
+        "missile " .. tostring(index) .. " collision was not activated")
+    assert_equal(bullet.ProjectileComp.updated_component, bullet.SphereComp,
+        "missile " .. tostring(index) .. " movement is not driving the sphere")
+    assert_true((bullet.life_resets or 0) >= 1,
+        "missile " .. tostring(index) .. " life timer was not reset")
+    assert_equal(bullet.CollisionComp, bullet.SphereComp,
+        "missile " .. tostring(index) .. " base collision pointer not restored")
 end
 
 -- 핵심 불변조건: 무기 시스템 변이 0회. 소총은 단 한 프레임도 흔들리지

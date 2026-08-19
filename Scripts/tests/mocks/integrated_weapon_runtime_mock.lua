@@ -864,9 +864,14 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         local bullet = object({
             address = state.next_bullet_address,
             bHidden = false,
-            actor_collision = true,
+            -- 풀링 시뮬레이션: SpawnBullet 이 돌려주는 객체는 이전 폭발
+            -- 상태(IsExploded=true, 충돌 꺼짐)일 수 있다. 살보 경로는
+            -- 반드시 스톡 상태를 복원해야 한다.
+            IsExploded = true,
+            actor_collision = false,
             ProjectileMovement = movement,
             ProjectileComp = movement,
+            SphereComp = sphere,
             StaticMesh = mesh,
             NS_SkillSign02 = effect,
             RootComponent = sphere,
@@ -878,6 +883,24 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         })
         function bullet:K2_GetRootComponent()
             return self.RootComponent
+        end
+        function bullet:ResetLifeTimer()
+            self.life_resets = (self.life_resets or 0) + 1
+        end
+        function bullet:SetActorEnableCollision(value)
+            self.actor_collision = value
+        end
+        function bullet:SetActorHiddenInGame(hidden)
+            self.bHidden = hidden
+        end
+        function sphere:SetGenerateOverlapEvents(value)
+            self.generate_overlap = value
+        end
+        function sphere:Activate(reset)
+            self.activated = reset == true or reset == nil
+        end
+        function movement:SetUpdatedComponent(component)
+            self.updated_component = component
         end
         state.post_destroy_projectile_accesses =
             state.post_destroy_projectile_accesses or 0
