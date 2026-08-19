@@ -814,7 +814,9 @@ foreach ($requiredMissileSalvoToken in @(
     'bInitialVelocityInLocalSpace',
     'BP_ZoeWazaExplosion_C',
     'SetPower',
-    'missile_detonated'
+    'missile_detonated',
+    'SetDisableShootFlag',
+    'arm_native_impact'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

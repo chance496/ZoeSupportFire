@@ -93,6 +93,8 @@ assert_equal(mock.shooter_weapon.bHidden, true,
 invoke("missile_salvo:launcher_reveal")
 assert_equal(mock.launcher_visual_components[1].hidden, false,
     "the reveal beat shows the launcher")
+assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
+    "rifle fire must be serialized off while the launcher is held")
 
 -- 4발이 전부 직접 생성으로 나가야 한다. 각 발사는 one-shot 콜백이다.
 for shot = 1, 4 do
@@ -140,6 +142,8 @@ assert_equal(launcher.destroyed, true,
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the salvo")
+assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
+    "rifle fire must resume when the launcher is stowed")
 for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
     assert_true(translation.X > 120.0,
@@ -154,58 +158,77 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile " .. tostring(index) .. " velocity must be world-space")
     assert_true(bullet.ProjectileComp.Velocity.X > 0.0,
         "missile " .. tostring(index) .. " does not fly toward the target")
-    -- 기폭 소유권: 스톡 충돌/폭발 상태에는 손대지 않고(23:45 착탄
-    -- 크래시 재발 방지), 표시만 되살린 채 신관이 기폭을 소유한다.
-    assert_equal(bullet.IsExploded, true,
-        "missile " .. tostring(index) .. " native exploded state must be untouched")
-    assert_equal(bullet.actor_collision, false,
-        "missile " .. tostring(index) .. " native collision must stay disabled")
+    -- 검증된 네이티브 착탄 무장: 세 프로퍼티 쓰기가 전부 확인된 발만
+    -- 충돌이 켜진다(23:45 반쪽 무장 크래시의 재발 방지 계약).
+    assert_equal(bullet.IsExploded, false,
+        "missile " .. tostring(index) .. " exploded state was not reset")
+    assert_equal(bullet.CollisionComp, bullet.SphereComp,
+        "missile " .. tostring(index) .. " collision pointer not restored")
+    assert_equal(bullet.ProjectileMovement, bullet.ProjectileComp,
+        "missile " .. tostring(index) .. " movement pointer not restored")
+    assert_equal(bullet.actor_collision, true,
+        "missile " .. tostring(index) .. " actor collision must be armed")
+    assert_equal(bullet.SphereComp.collision_enabled, 1,
+        "missile " .. tostring(index) .. " sphere collision mode is wrong")
     assert_equal(bullet.bHidden, false,
         "missile " .. tostring(index) .. " must be visible in flight")
+    -- 무장 성공 시 신관은 0.5초 시한 안전망으로만 돈다.
     local fuse_key = "missile_salvo:fuse:1:" .. tostring(index)
-    assert_true(root.actions.entries[fuse_key] ~= nil,
-        "missile " .. tostring(index) .. " fuse is not armed")
+    local fuse_entry = root.actions.entries[fuse_key]
+    assert_true(fuse_entry ~= nil,
+        "missile " .. tostring(index) .. " safety-net fuse is not armed")
+    assert_equal(fuse_entry.delay_ms, 500,
+        "missile " .. tostring(index) .. " fuse must run in net mode")
 end
 
--- 신관 검증 1: 표적 근접 시 회피 수류탄과 동일한 명시적 폭발이 스폰되고
--- (위력 = 런처 CDO 780), 미사일은 은퇴한다.
+-- 발사 반동: 매 발마다 런처가 발사 반대 방향으로 킥 후 복귀한다.
+local launcher_offsets = mock.launcher_visual_components[1].world_offsets or {}
+assert_true(#launcher_offsets >= 4,
+    "the launcher must kick on every shot")
+assert_true(launcher_offsets[1].X < 0.0,
+    "the recoil kick must oppose the launch direction")
+
+-- 신관 검증 1: 네이티브 착탄이 무장됐으므로 근접해도 신관은 터지지
+-- 않는다(엔진 착탄 소관). 외부 파괴(착탄 시뮬레이션) 시 조용히 회수된다.
 local first_bullet = mock.spawned_bullets[1]
 first_bullet.simulated_location = { X = 2100.0, Y = 1150.0, Z = 500.0 }
 invoke("missile_salvo:fuse:1:1")
-assert_equal(#mock.spawned_explosions, 1,
-    "proximity fuse did not spawn the explosion")
-assert_equal(mock.spawned_explosions[1].power.damage, 780,
-    "missile explosion power must come from the launcher CDO")
-assert_equal(first_bullet.destroyed, true,
-    "the detonated missile must be retired")
+assert_equal(#mock.spawned_explosions, 0,
+    "the net fuse must not detonate on proximity")
+first_bullet:K2_DestroyActor()
+invoke("missile_salvo:fuse:1:1")
+assert_equal(#mock.spawned_explosions, 0,
+    "a natively-impacted missile must be dropped without a fuse explosion")
 assert_equal(root.actions.entries["missile_salvo:fuse:1:1"], nil,
-    "the spent fuse must be dropped")
+    "the fuse of an impacted missile must be dropped")
 
--- 신관 검증 2: 표적 근접이 없으면 시한(38틱)으로 공중 폭발한다.
+-- 신관 검증 2: 아무것도 못 맞춘 발은 9틱(4.5초) 시한으로 자폭한다.
 local second_bullet = mock.spawned_bullets[2]
-for _ = 1, 38 do
+for _ = 1, 9 do
     if root.actions.entries["missile_salvo:fuse:1:2"] == nil then
         break
     end
     invoke("missile_salvo:fuse:1:2")
 end
-assert_equal(#mock.spawned_explosions, 2,
-    "timeout fuse did not spawn the explosion")
+assert_equal(#mock.spawned_explosions, 1,
+    "timeout net fuse did not spawn the explosion")
+assert_equal(mock.spawned_explosions[1].power.damage, 780,
+    "missile explosion power must come from the launcher CDO")
 assert_equal(second_bullet.destroyed, true,
     "the timed-out missile must be retired")
 
 -- 남은 두 발도 시한 소진까지 돌려 정리한다.
 for shot = 3, 4 do
     local key = "missile_salvo:fuse:1:" .. tostring(shot)
-    for _ = 1, 38 do
+    for _ = 1, 9 do
         if root.actions.entries[key] == nil then
             break
         end
         invoke(key)
     end
 end
-assert_equal(#mock.spawned_explosions, 4,
-    "all four missiles must detonate exactly once")
+assert_equal(#mock.spawned_explosions, 3,
+    "the three surviving missiles must detonate exactly once each")
 
 -- 핵심 불변조건: 무기 시스템 변이 0회. 소총은 단 한 프레임도 흔들리지
 -- 않는다. 이 단언들이 무기 인계 세대의 결함군 전체를 재발 방지한다.

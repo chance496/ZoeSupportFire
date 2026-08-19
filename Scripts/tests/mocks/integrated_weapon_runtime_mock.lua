@@ -679,6 +679,10 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         function component:K2_SetWorldRotation(rotation)
             self.world_rotation = rotation
         end
+        function component:K2_AddWorldOffset(delta)
+            self.world_offsets = self.world_offsets or {}
+            self.world_offsets[#self.world_offsets + 1] = delta
+        end
         function component:SetHiddenInGame(hidden)
             self.hidden = hidden
         end
@@ -1232,6 +1236,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local shooter = state.objects.shooter
     shooter.bIsDisableShootingTemporarily =
         settings.shooter_temporarily_disabled == true
+    state.shoot_disable_flags = {}
+    function shooter:SetDisableShootFlag(flag, blocked)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.shoot_disable_flags[name] = blocked
+    end
     function shooter:CanShoot()
         state.can_shoot_requests = state.can_shoot_requests + 1
         local weapon = state.shooter_weapon
