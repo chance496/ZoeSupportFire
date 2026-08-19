@@ -137,13 +137,22 @@ assert_equal(launcher.materials[1], mock.objects.custom_missile_material,
     "the pink launcher material fills slot zero")
 assert_equal(launcher.collision_enabled, 0,
     "the launcher visual never collides")
+-- 정상 완료의 수납은 0.6초 지연된다: 마지막 발 직후에는 아직 런처를
+-- 들고 있고 소총은 숨김+잠금 상태다.
+assert_equal(launcher.destroyed, false,
+    "the launcher must still be held right after the last missile")
+assert_equal(mock.shooter_weapon.bHidden, true,
+    "the rifle must stay hidden until the delayed stow")
+assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
+    "rifle fire must stay locked until the delayed stow")
+invoke("missile_salvo:stow")
 assert_equal(launcher.destroyed, true,
-    "the launcher visual is destroyed when the salvo completes")
+    "the delayed stow destroys the launcher visual")
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
-    "the rifle is visible again after the salvo")
+    "the rifle is visible again after the delayed stow")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
-    "rifle fire must resume when the launcher is stowed")
+    "rifle fire must resume after the delayed stow")
 for index, bullet in ipairs(mock.spawned_bullets) do
     local translation = bullet.spawn_transform.Translation
     assert_true(translation.X > 120.0,

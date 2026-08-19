@@ -40,6 +40,14 @@ local SHOT_INTERVAL_MS = 500
 local REVEAL_DELAY_MS = 320
 local FIRST_SHOT_DELAY_MS = 700
 local REVEAL_KEY = "missile_salvo:launcher_reveal"
+-- 스톡 몽타주의 무기 표시 노티파이가 숨긴 소총을 되살리므로, 몽타주
+-- 재생 뒤와 매 발마다 숨김을 재단언한다.
+local REHIDE_DELAY_MS = 450
+local REHIDE_KEY = "missile_salvo:rifle_rehide"
+-- 정상 완료 시 수납(소총 복귀+사격 잠금 해제)을 마지막 발보다 늦춘다.
+-- 즉시 풀면 4발째 미사일과 소총 사격이 겹쳐 보인다.
+local STOW_DELAY_MS = 600
+local STOW_KEY = "missile_salvo:stow"
 -- 구르기(회피) 중에는 발사를 미룬다. 150ms 간격 유계 재시도.
 local DODGE_DEFER_MS = 150
 local MAX_DODGE_DEFERS = 40
@@ -919,6 +927,8 @@ function MissileSalvo:fire_next_shot(record)
         shots_required = SHOTS_REQUIRED,
         velocity_set = spawned.value.velocity_set,
     })
+    -- 몽타주 노티파이가 소총을 되살렸을 수 있다. 발마다 재단언한다.
+    self:assert_rifle_hidden()
     if record.shots_fired >= SHOTS_REQUIRED then
         return self:finish_salvo(record, "COMPLETED", "all_shots_fired")
     end
@@ -1378,12 +1388,35 @@ function MissileSalvo:reveal_launcher(record)
     end)
     -- 꺼내는 순간 그녀의 스톡 "미사일런처 꺼내기" 몽타주를 재생한다.
     local draw_played = self:play_draw_animation(record.zoe_actor)
+    -- 꺼내기 몽타주의 무기 표시 노티파이가 소총을 되살리므로 한 박자
+    -- 뒤 숨김을 재단언한다.
+    if draw_played and self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        self.root.actions:schedule(
+            REHIDE_KEY,
+            REHIDE_DELAY_MS,
+            record.token,
+            function()
+                self:assert_rifle_hidden()
+                return Result.ok(true, "missile_rifle_rehidden", "missile_salvo_reveal")
+            end
+        )
+    end
     self.logger:emit("INFO", "missile_launcher_revealed", {
         draw_animation = draw_played,
         revealed = revealed,
         serial = record.serial,
     })
     return Result.ok(true, "missile_launcher_revealed", "missile_salvo_reveal")
+end
+
+-- 몽타주 노티파이가 소총을 되살렸다면 다시 숨긴다 (멱등).
+function MissileSalvo:assert_rifle_hidden()
+    local rifle = self.hidden_rifle
+    if rifle ~= nil and self.ue:is_valid(rifle).ok then
+        self.ue:method(rifle, "SetActorHiddenInGame", nil, true)
+    end
 end
 
 -- 살보 종료: 소총을 되보이고 런처 시각을 파괴한다. 어떤 종단 경로에서도
@@ -1393,6 +1426,8 @@ function MissileSalvo:stow_launcher(reason)
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(REHIDE_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
     end
     local fire_released = self:release_rifle_fire()
     local rifle = self.hidden_rifle
@@ -2040,7 +2075,28 @@ function MissileSalvo:finish_salvo(record, status, reason)
     then
         self.root.actions:cancel(SHOT_KEY, "missile_salvo_finished")
     end
-    self:stow_launcher("salvo_" .. string.lower(status))
+    -- 정상 완료는 수납을 한 박자 늦춰 마지막 미사일과 소총 재개가
+    -- 겹치지 않게 한다. 취소·회수 계열은 즉시 원상 복구한다.
+    local stow_reason = "salvo_" .. string.lower(status)
+    local stow_deferred = false
+    if status == "COMPLETED"
+        and self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        local scheduled = self.root.actions:schedule(
+            STOW_KEY,
+            STOW_DELAY_MS,
+            record.token,
+            function()
+                self:stow_launcher(stow_reason .. "_delayed")
+                return Result.ok(true, "missile_salvo_stowed", "missile_salvo_stow")
+            end
+        )
+        stow_deferred = scheduled.ok
+    end
+    if not stow_deferred then
+        self:stow_launcher(stow_reason)
+    end
     self.record = nil
     state.action_id = nil
     state.state = S.IDLE
@@ -2148,11 +2204,15 @@ function MissileSalvo:observe(context)
         self:update_cooldowns(clock.value)
     end
     -- 안전망: 살보 기록이 없는데 런처 소품·숨은 소총·사격 잠금이 남아
-    -- 있으면 즉시 원상 복구한다. 어떤 경로로도 소총이 숨거나 잠긴 채
-    -- 방치되지 않는다.
-    if self.launcher_actor ~= nil
-        or self.hidden_rifle ~= nil
-        or self.fire_block ~= nil
+    -- 있으면 원상 복구한다. 단, 정상 완료의 지연 수납이 예약돼 있으면
+    -- 그 예약이 소유자다.
+    local stow_pending = self.root.actions ~= nil
+        and type(self.root.actions.entries) == "table"
+        and self.root.actions.entries[STOW_KEY] ~= nil
+    if (self.launcher_actor ~= nil
+            or self.hidden_rifle ~= nil
+            or self.fire_block ~= nil)
+        and not stow_pending
     then
         self:stow_launcher("observe_orphan_recovery")
     end
