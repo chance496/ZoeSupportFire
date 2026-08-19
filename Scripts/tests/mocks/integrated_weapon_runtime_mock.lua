@@ -75,6 +75,8 @@ local FIRE_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.AM_ZoeSalvoFire"
 local DRAW_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.AM_ZoeSalvoDraw"
+local STOW_MONTAGE_OBJECT =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.AM_ZoeSalvoStow"
 
 local function object(fields)
     local value = fields or {}
@@ -380,6 +382,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         if path == DRAW_MONTAGE_OBJECT then
             return state.objects.draw_montage_asset
         end
+        if path == STOW_MONTAGE_OBJECT then
+            return state.objects.stow_montage_asset
+        end
         if path == "/Script/Pal.PalDamageReactionComponent" then
             return state.objects.damage_reaction_class
         end
@@ -673,8 +678,10 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     local fire_montage_asset = object({ address = 9938 })
     local draw_montage_asset = object({ address = 9939 })
+    local stow_montage_asset = object({ address = 9946 })
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
+    state.objects.stow_montage_asset = stow_montage_asset
     -- 살보 보호 창 표면: 이동 컴포넌트 플래그 2종 + 피격 반응 2종 +
     -- 피해율. 전부 원상 추적 대상이라 초기값은 스톡 상태다.
     local zoe_movement = object({ address = 9941 })

@@ -7,6 +7,7 @@
 | --- | --- | --- |
 | `AM_ZoeSalvoDraw` | `/Game/Pal/Animation/Character/Player/Female/MissileLauncher/AM_Player_Female_Draw_MissileLauncher` | `Notifies` 3건 제거(BP_AnimNotifyState_HiddenWeapon ×1, PalAnimNotifyState_WeaponControl ×2) + 패키지·오브젝트 개명 |
 | `AM_ZoeSalvoFire` | `/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/AM_Player_Female_Fire_HeavyWeapon` | 패키지·오브젝트 개명(원본 노티파이 0건) |
+| `AM_ZoeSalvoStow` | `/Game/Pal/Animation/Character/Player/Female/AssaultRifle/AM_Player_Female_Draw_AssaultRifle` | `Notifies` 2건 제거 + 패키지·오브젝트 개명. 정상 완료의 지연 수납에서 소총을 다시 꺼내 드는 모션 |
 
 ## 왜 노티파이를 제거했나
 

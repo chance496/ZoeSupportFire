@@ -38,8 +38,16 @@ local SHOT_INTERVAL_MS = 500
 -- 꺼내기 2단계 연출: 소총이 먼저 사라지고(홀스터), 잠시 뒤 런처가
 -- 나타나며, 그 뒤에 첫 발이 나간다. "뿅 하고 생기는" 즉시 교체를 막는다.
 local REVEAL_DELAY_MS = 320
-local FIRST_SHOT_DELAY_MS = 700
+-- 꺼내기 몽타주(0.667초)가 첫 발의 stop-all 에 잘리지 않고 완주하도록
+-- 첫 발을 몽타주 종료 뒤로 둔다(2026-08-20 실게임: 700ms 에서는 꺼내기
+-- 동작의 핵심 구간이 보이기 전에 잘렸다).
+local FIRST_SHOT_DELAY_MS = 1050
 local REVEAL_KEY = "missile_salvo:launcher_reveal"
+-- 구르기 중 살보 유예: 구르기 종료를 300ms 간격으로 살피고(최대 8회 =
+-- 2.4초 - 구르기 창 800ms 를 넉넉히 덮는다) 끝나는 즉시 무장한다.
+local ROLL_WAIT_MS = 300
+local ROLL_WAIT_MAX_TRIES = 8
+local ROLL_WAIT_KEY = "missile_salvo:roll_wait"
 -- 무기 표시 노티파이는 몽타주 클론에서 자산 수준으로 제거됐다
 -- (AM_ZoeSalvoDraw). 소총을 되살릴 주체가 없으므로 재단언 체인은 없다.
 -- 정상 완료 시 수납(소총 복귀+사격 잠금 해제)을 마지막 발보다 늦춘다.
@@ -126,6 +134,11 @@ local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET .. ".AM_ZoeSalvoDraw"
 local FIRE_MONTAGE_ASSET =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire"
 local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET .. ".AM_ZoeSalvoFire"
+-- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
+-- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
+local STOW_MONTAGE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow"
+local STOW_MONTAGE_OBJECT = STOW_MONTAGE_ASSET .. ".AM_ZoeSalvoStow"
 -- 조준 자세: 발사 순간 조이 몸을 표적 쪽으로 돌리고(yaw 스냅), 런처는
 -- 몸 기준 원뿔 안에서만 돌린다. 몸과 무관하게 런처만 표적으로 돌리면
 -- 어깨 뒤로 쏘는 자세가 나온다(2026-08-20 실게임 스크린샷).
@@ -687,6 +700,36 @@ end
 -- 네이티브 표적 이벤트가 호출하는 살보 예약 진입점. 기존 디렉터의
 -- 진입 계약을 계승한다: 스킵은 Result.ok(false, reason), 예약 성공은
 -- Result.ok(true, ...) 다.
+-- 구르기가 끝난 직후 살보 예약을 재시도한다. 유계 재시도이며 관측
+-- 이벤트가 오면 그쪽 예약이 우선한다(reserve 가 멱등 게이트).
+function MissileSalvo:schedule_roll_wait(context)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return false
+    end
+    self.roll_wait_tries = (self.roll_wait_tries or 0) + 1
+    if self.roll_wait_tries > ROLL_WAIT_MAX_TRIES then
+        self.roll_wait_tries = 0
+        return false
+    end
+    if self.roll_wait_tries == 1 then
+        self.logger:emit("INFO", "missile_salvo_roll_deferred", {
+            retry_ms = ROLL_WAIT_MS,
+        })
+    end
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    local scheduled = self.root.actions:schedule(
+        ROLL_WAIT_KEY,
+        ROLL_WAIT_MS,
+        token,
+        function()
+            return self:reserve_automatic_missile(context)
+        end
+    )
+    return scheduled.ok
+end
+
 function MissileSalvo:reserve_automatic_missile(context)
     local state = self.root.missile_salvo
     if self.active ~= true or self.root.active ~= true then
@@ -703,6 +746,18 @@ function MissileSalvo:reserve_automatic_missile(context)
             "missile_salvo_reserve"
         )
     end
+    -- 구르기 중에는 살보를 시작하지 않는다(사용자 지정: 회피 직후로
+    -- 유예). 구르기 자세 위에서 무장하면 맨손+허공 발사 그림이 된다.
+    -- 짧은 재시도 체인으로 구르기 종료 직후 이어서 무장한다.
+    if self:is_dodge_rolling() then
+        self:schedule_roll_wait(context)
+        return Result.ok(
+            false,
+            "missile_salvo_roll_deferred",
+            "missile_salvo_reserve"
+        )
+    end
+    self.roll_wait_tries = 0
     -- 헬기 세션(접근~복귀) 동안에는 새 살보를 시작하지 않는다.
     if type(self.root.is_helicopter_session_active) == "function"
         and self.root:is_helicopter_session_active()
@@ -1409,6 +1464,18 @@ function MissileSalvo:play_draw_animation(zoe_actor)
     )
 end
 
+function MissileSalvo:play_stow_animation(zoe_actor)
+    return self:play_zoe_montage(
+        zoe_actor,
+        self:ensure_montage(
+            "stow_montage",
+            STOW_MONTAGE_ASSET,
+            STOW_MONTAGE_OBJECT
+        ),
+        "stow_draw_rifle"
+    )
+end
+
 -- 홀스터 다음 박자: 숨겨 두었던 런처를 드러낸다.
 function MissileSalvo:reveal_launcher(record)
     if self.record ~= record or self.active ~= true then
@@ -1659,11 +1726,20 @@ function MissileSalvo:stow_launcher(reason)
     end
     local launcher = self.launcher_actor
     self.launcher_actor = nil
+    local stow_animation = false
     if launcher ~= nil and self.ue:is_valid(launcher).ok then
         pcall(function() launcher:K2_DestroyComponent(launcher) end)
+        -- 정상 완료에서만 소총을 다시 꺼내 드는 모션을 재생한다.
+        if reason ~= nil
+            and string.find(reason, "salvo_completed", 1, true) ~= nil
+        then
+            stow_animation =
+                self:play_stow_animation(self.root.missile_salvo_actor)
+        end
         self.logger:emit("INFO", "missile_launcher_stowed", {
             fire_released = fire_released,
             reason = reason or "unspecified",
+            stow_animation = stow_animation,
         })
     end
 end
@@ -2475,6 +2551,11 @@ function MissileSalvo:clear(reason)
     state.missile_retry_ready_at = 0
     state.missile_cooldown_remaining_seconds = 0
     state.missile_retry_backoff_remaining_seconds = 0
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(ROLL_WAIT_KEY, "missile_salvo_clear")
+    end
     self:stow_launcher(reason or "missile_salvo_clear")
     -- 비행 중인 미사일과 신관을 함께 회수한다. 폭발 없이 조용히 은퇴.
     for key, flight in pairs(self.flights) do
@@ -2495,6 +2576,7 @@ function MissileSalvo:clear(reason)
     self.explosion_class = nil
     self.fire_montage = nil
     self.draw_montage = nil
+    self.stow_montage = nil
     self.defaults_cache = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}

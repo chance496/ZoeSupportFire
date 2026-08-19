@@ -207,6 +207,8 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.uexp',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uasset',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uexp',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.uasset',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.uexp',
     'Mods/ZoeSupportFire/ModActor.uasset',
     'Mods/ZoeSupportFire/ModActor.uexp',
     'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
@@ -823,6 +825,8 @@ foreach ($requiredMissileSalvoToken in @(
     'Montage_Play',
     'AM_ZoeSalvoFire',
     'AM_ZoeSalvoDraw',
+    'AM_ZoeSalvoStow',
+    'missile_salvo_roll_deferred',
     'is_protection_window',
     'SetBlowVelocityDisableFlag',
     'AdditionalEnemyReceiveDamageRate'

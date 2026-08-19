@@ -177,6 +177,9 @@ assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
 invoke("missile_salvo:stow")
 assert_equal(launcher.destroyed, true,
     "the delayed stow destroys the launcher visual")
+assert_equal(mock.montage_plays[#mock.montage_plays],
+    mock.objects.stow_montage_asset,
+    "the delayed stow plays the rifle re-draw montage")
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the delayed stow")
@@ -318,11 +321,23 @@ root:observe_weapon_service(root.observation_context, "test_cooldown_active")
 assert_equal(root.missile_salvo.action_id, nil,
     "cooldown must reject a new reservation")
 
--- 쿨다운 경과 후에는 두 번째 살보가 정상 예약된다.
+-- 쿨다운 경과 후, 구르기 중이면 살보 예약 자체가 유예되고(맨손 발사
+-- 방지 - 사용자 지정), 구르기가 끝난 재시도에서 무장된다.
 now = now + 16
+local dodge_service_for_reserve = root.dodge_counter_service
+local original_reserve_rolling = dodge_service_for_reserve.is_rolling
+dodge_service_for_reserve.is_rolling = function() return true end
 root:observe_weapon_service(root.observation_context, "test_second_salvo")
+assert_equal(root.missile_salvo.action_id, nil,
+    "no salvo may arm while a dodge roll is active")
+local roll_wait = root.actions.entries["missile_salvo:roll_wait"]
+assert_true(roll_wait ~= nil, "the roll-wait retry must be scheduled")
+assert_equal(roll_wait.delay_ms, 300,
+    "the roll-wait retry runs on the 300ms cadence")
+dodge_service_for_reserve.is_rolling = original_reserve_rolling
+invoke("missile_salvo:roll_wait")
 assert_true(root.missile_salvo.action_id ~= nil,
-    "second salvo reservation after cooldown")
+    "the salvo arms right after the roll ends")
 assert_equal(root.missile_salvo.salvo_serial, 2, "salvo serial advanced")
 
 -- 구르기(회피) 중에는 발사가 150ms 단위로 유예되고, 회피가 끝나면

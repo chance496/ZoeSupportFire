@@ -94,6 +94,8 @@ $animationAssetFiles = @(
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoDraw.uexp')
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFire.uasset')
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFire.uexp')
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoStow.uasset')
+    (Join-Path $animationSourceDirectory 'AM_ZoeSalvoStow.uexp')
 )
 foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
     @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles +
