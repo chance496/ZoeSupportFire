@@ -1807,6 +1807,90 @@ do
         "the proxy actor yaw is the last fallback even without a probe")
 end
 
+-- Icon identity is the MapInfo PlayerName, not the Is Local flag: the local
+-- icon receives updates while Is Local is still false (creation order), and
+-- the old flag-based skip let exactly those calls draw the uncorrected stock
+-- rotation - the "corrects only once in a while" 2026-08-20 verdict. A call
+-- with Is Local already false needs only the parameter edit; a call with it
+-- true still gets the transient flip and scheduled restore.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local controller = object("player_controller")
+    controller.GetControlRotation = function()
+        return { Yaw = 90.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player_controller = controller
+    service.mounted_player_name = "LocalPilot"
+
+    local function icon(is_local)
+        return {
+            valid = true,
+            GetAddress = function() return "icon" end,
+            IsValid = function() return true end,
+            ["Is Local"] = is_local,
+        }
+    end
+    local function info(name)
+        return {
+            PlayerName = name,
+            Transform = {
+                Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+            },
+        }
+    end
+
+    -- Local-off call: the parameter is corrected without any flip.
+    local off_icon = icon(false)
+    local off_info = info("LocalPilot")
+    service:on_map_icon_update_begin(off_icon, off_info)
+    assert_true(math.abs(off_info.Transform.Rotation.Z
+            - math.sin(math.rad(90.0) * 0.5)) < 0.001,
+        "a local-off call still receives the corrected rotation")
+    assert_equal(off_icon["Is Local"], false,
+        "a local-off call needs no flip")
+    assert_equal(actions.entries.zsf_map_icon_local_restore, nil,
+        "a local-off call schedules no restore")
+
+    -- Local-on call: parameter corrected, transient flip plus restore.
+    local on_icon = icon(true)
+    local on_info = info("LocalPilot")
+    service:on_map_icon_update_begin(on_icon, on_info)
+    assert_true(math.abs(on_info.Transform.Rotation.Z
+            - math.sin(math.rad(90.0) * 0.5)) < 0.001,
+        "a local-on call receives the corrected rotation")
+    assert_equal(on_icon["Is Local"], false,
+        "a local-on call is flipped for the body")
+    assert_true(actions.entries.zsf_map_icon_local_restore ~= nil,
+        "a local-on call schedules the 0ms restore")
+    actions.entries.zsf_map_icon_local_restore.callback()
+    assert_equal(on_icon["Is Local"], true,
+        "the scheduled restore returns the flag to true")
+
+    -- A genuinely remote icon (different player name) stays untouched.
+    local remote_icon = icon(false)
+    local remote_info = info("SomeoneElse")
+    service:on_map_icon_update_begin(remote_icon, remote_info)
+    assert_equal(remote_info.Transform.Rotation.Z, 0.0,
+        "another player's icon rotation is never edited")
+
+    -- An unreadable local name treats every icon as local (solo play).
+    service.mounted_player_name = nil
+    local unknown_icon = icon(false)
+    local unknown_info = info("SomeoneElse")
+    service:on_map_icon_update_begin(unknown_icon, unknown_info)
+    assert_true(math.abs(unknown_info.Transform.Rotation.Z
+            - math.sin(math.rad(90.0) * 0.5)) < 0.001,
+        "an unknown local name falls back to treating icons as local")
+
+    assert_true(
+        service:map_icon_probe_counts_text():find(
+            "param_only_local_off", 1, true) ~= nil,
+        "the outcome counters record the local-off correction path")
+end
+
 -- The tap-time census separates a physical no-overlap (altitude or trigger
 -- radius) from a logical registration failure, and the rider resolution
 -- probe verifies whether the stock world maps Zoe back to the player rider.

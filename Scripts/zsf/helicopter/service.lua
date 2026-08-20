@@ -666,8 +666,10 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_interact_dispatch_active = false,
         mounted_native_interact_seen = false,
         mounted_interact_cleared_flags = nil,
+        mounted_player_name = nil,
         next_mounted_interact_enable_check_at = 0.0,
         next_map_heading_probe_log_at = 0.0,
+        map_icon_probe_counts = {},
         input_keys = {},
         last_tick_clock = nil,
         next_context_check_at = 0.0,
@@ -8366,8 +8368,14 @@ function HelicopterService:record_map_icon_probe(outcome, detail)
         or self.map_icon_probe_generation ~= self.root.actor_generation
     then
         self.map_icon_probe_logged = {}
+        self.map_icon_probe_counts = {}
         self.map_icon_probe_generation = self.root.actor_generation
     end
+    if type(self.map_icon_probe_counts) ~= "table" then
+        self.map_icon_probe_counts = {}
+    end
+    self.map_icon_probe_counts[outcome] =
+        (self.map_icon_probe_counts[outcome] or 0) + 1
     if self.map_icon_probe_logged[outcome] == true then
         return
     end
@@ -8377,6 +8385,24 @@ function HelicopterService:record_map_icon_probe(outcome, detail)
         outcome = outcome,
         state = tostring(self.state),
     })
+end
+
+-- 결과별 누적 수를 "이름=수,..." 로 요약한다. 어떤 갱신 경로가 몇 번
+-- 스킵·교정됐는지가 지도 간헐 결함 판정의 핵심 수치다.
+function HelicopterService:map_icon_probe_counts_text()
+    local counts = self.map_icon_probe_counts
+    if type(counts) ~= "table" then
+        return "none"
+    end
+    local parts = {}
+    for outcome, count in pairs(counts) do
+        parts[#parts + 1] = tostring(outcome) .. "=" .. tostring(count)
+    end
+    if #parts == 0 then
+        return "none"
+    end
+    table.sort(parts)
+    return table.concat(parts, ",")
 end
 
 -- UpdateMapInfo pre 훅. 탑승 중 로컬 아이콘에 두 가지를 함께 한다.
@@ -8405,11 +8431,28 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("widget_missing")
         return nil
     end
-    local is_local = nil
+    -- 아이콘 신원은 Is Local 이 아니라 MapInfo 의 PlayerName 으로
+    -- 판별한다. 2026-08-20 실게임("한참 기다리면 한 번 정도 수정")의
+    -- 원인: 로컬 아이콘이 Is Local=false 상태로 갱신되는 호출(생성 직후
+    -- 등)을 종전 코드가 원격으로 오인해 스킵했고, 그 스킵된 본문은
+    -- 보정 없는 스톡 MapInfo 회전을 그대로 그렸다. 이름이 로컬
+    -- 플레이어와 다를 때만 진짜 원격이다(이름을 못 읽으면 단일
+    -- 플레이어로 간주하고 진행).
+    local info_name = nil
     pcall(function()
-        is_local = unwrap(widget["Is Local"])
+        local info = unwrap(map_info_parameter)
+        if info ~= nil then
+            local raw = unwrap(info.PlayerName)
+            if raw ~= nil then
+                info_name = tostring(raw)
+            end
+        end
     end)
-    if is_local ~= true then
+    local local_name = self.mounted_player_name
+    if type(local_name) == "string" and local_name ~= ""
+        and type(info_name) == "string" and info_name ~= ""
+        and info_name ~= local_name
+    then
         self:record_map_icon_probe("remote_icon")
         return nil
     end
@@ -8436,6 +8479,7 @@ function HelicopterService:on_map_icon_update_begin(
             player_actor_yaw = heading_probe.player_actor_yaw or "unavailable",
             proxy_actor_yaw = heading_probe.proxy_actor_yaw or "unavailable",
             source = heading_probe.source or "unavailable",
+            outcomes = self:map_icon_probe_counts_text(),
             written_yaw = math.floor(heading_yaw + 0.5),
         })
     end
@@ -8469,6 +8513,17 @@ function HelicopterService:on_map_icon_update_begin(
             and "param_rotation_verified"
             or "param_rotation_ineffective"
     )
+    -- Is Local 이 이미 꺼져 있는 호출은 본문이 그대로 (교정된) MapInfo
+    -- 분기를 타므로 플립이 필요 없다. 켜져 있을 때만 본문 실행 동안
+    -- 잠깐 끄고 0ms 예약이 복원한다.
+    local is_local = nil
+    pcall(function()
+        is_local = unwrap(widget["Is Local"])
+    end)
+    if is_local ~= true then
+        self:record_map_icon_probe("param_only_local_off")
+        return nil
+    end
     local flip_verified = false
     pcall(function()
         widget["Is Local"] = false
@@ -11260,6 +11315,18 @@ function HelicopterService:confirm_boarding(now)
     self.mounted_interact_cycle = nil
     self.mounted_native_interact_seen = false
     self.mounted_interact_cleared_flags = nil
+    -- 지도 아이콘 신원 판별용 로컬 플레이어 이름. 읽기 실패는 단일
+    -- 플레이어로 간주되어 모든 아이콘을 로컬로 취급한다.
+    self.mounted_player_name = nil
+    pcall(function()
+        local state = unwrap(self.player_controller.PlayerState)
+        if state ~= nil then
+            local name = unwrap(state:GetPlayerName())
+            if name ~= nil then
+                self.mounted_player_name = tostring(name)
+            end
+        end
+    end)
     self:clear_mounted_interact_disable_flags("boarding_confirmed")
     local interact_probe = self:mounted_interact_probe(
         self.player_interact_component
@@ -12893,6 +12960,7 @@ function HelicopterService:clear(reason)
     self.mounted_interact_dispatch_active = false
     self.mounted_native_interact_seen = false
     self.mounted_interact_cleared_flags = nil
+    self.mounted_player_name = nil
     self.partner_toggle_ui_active = false
     self.player = nil
     self.player_controller = nil
