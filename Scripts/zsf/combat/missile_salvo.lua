@@ -976,6 +976,55 @@ function MissileSalvo:fire_next_shot(record)
     then
         return self:finish_salvo(record, "CANCELLED", "target_lost")
     end
+    -- 첫 발 직전에만 교전 게이트와 정지 lease 를 적용한다. 이 지점은
+    -- 예약된 게임 스레드라 AttackForEnemy pre 훅의 네이티브 디스패치
+    -- 밖이다 - hate 판독의 ProcessEvent 재진입과 AI 컴포넌트 조작을
+    -- 훅 스택 안에서 수행하던 첫 구현은 상류 UE4SS 디스패처 경합
+    -- (기저 크래시 계급)의 표면을 키웠다 (2026-08-20 22:0x 재발 대응).
+    if record.shots_fired == 0 then
+        local observer = self.root.native_target_observer
+        if type(observer) == "table"
+            and type(observer.target_in_combat_with_us) == "function"
+        then
+            local in_combat, combat_reason =
+                observer:target_in_combat_with_us(
+                    target_result.value.target,
+                    {
+                        zoe_actor = record.zoe_actor,
+                        trainer = record.trainer,
+                    }
+                )
+            if not in_combat then
+                observer:reject_neutral_target(
+                    target_result.value.target,
+                    "salvo_first_shot",
+                    combat_reason
+                )
+                -- 표준 쿨다운으로 재무장 루프를 식힌다. 그 사이 표적이
+                -- 반격해 hate 가 생기면 다음 주기가 정상 교전으로 진행된다.
+                local clock = self:current_time()
+                if clock.ok then
+                    self:start_cooldown(clock.value, "NEUTRAL_TARGET_REJECTED")
+                end
+                return self:finish_salvo(record, "CANCELLED", "neutral_target")
+            end
+        end
+        if self.protection ~= nil and self.protection.stillness == nil then
+            local movement = self.ue:method_object(
+                record.zoe_actor,
+                "GetCharacterMovement"
+            )
+            self.protection.stillness = SalvoStillness.acquire(
+                self.ue,
+                record.zoe_actor,
+                movement.ok and movement.value or nil
+            )
+            self.logger:emit("INFO", "missile_salvo_hold_still", {
+                acquired = self.protection.stillness ~= nil,
+                serial = record.serial,
+            })
+        end
+    end
     local spawned = self:spawn_one_missile(record, target_result.value.target)
     if not spawned.ok then
         self.root.missile_salvo.spawn_failures =
@@ -1574,10 +1623,11 @@ function MissileSalvo:acquire_protection(zoe)
         p.blow_owned = blow.ok
         p.lean_owned = lean.ok
     end
-    -- 살보 창 정지 lease. 소유 규칙과 원리는 zsf.combat.salvo_stillness
-    -- 모듈이 담당한다(무변이 게이트 준수를 위한 분리). 복구는
+    -- 살보 창 정지 lease 는 여기서 획득하지 않는다. 이 획득 경로는
+    -- AttackForEnemy pre 훅 안에서 동기 실행될 수 있어, AI 컴포넌트
+    -- 조작이 그 컨트롤러 자신의 호출 스택과 겹친다. lease 는 첫 발사
+    -- 직전(예약 경로)의 fire_next_shot 이 획득하고, 복구는
     -- release_protection 이 다른 해제보다 먼저 수행한다.
-    p.stillness = SalvoStillness.acquire(self.ue, zoe, movement_object)
     local reaction = self:zoe_component(zoe, DAMAGE_REACTION_COMPONENT_CLASS)
     if reaction ~= nil then
         pcall(function()
@@ -1667,7 +1717,6 @@ function MissileSalvo:acquire_protection(zoe)
         blow_disabled = p.blow_owned == true,
         damage_rate = p.damage_rate_owned == true
             and SALVO_DAMAGE_RATE or "unchanged",
-        hold_still = p.stillness ~= nil,
         ignore_rolling = p.ignore_rolling_original == true
             or p.ignore_rolling_owned == true,
         large_down_disabled = p.large_down_original == true

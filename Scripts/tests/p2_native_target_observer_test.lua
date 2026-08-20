@@ -379,40 +379,37 @@ do
     assert_equal(reason, "hate_unreadable",
         "the fail-open path is named for diagnostics")
 
-    local set_calls = {}
-    local param = {
-        GetAddress = function() return "gate_neutral_param" end,
+    local set_calls = 0
+    local target_value = {
+        GetAddress = function() return "gate_neutral_reject" end,
         IsValid = function() return true end,
-        set = function(_, value)
-            set_calls[#set_calls + 1] = { value = value }
+        set = function()
+            set_calls = set_calls + 1
         end,
     }
     local before = root.missile_salvo.neutral_target_rejections or 0
     observer:reject_neutral_target(
-        param,
-        { phase = "before", route = "otomo_controller.AttackForEnemy" },
+        target_value,
+        "salvo_first_shot",
         "no_active_hate"
     )
     assert_equal(root.missile_salvo.neutral_target_rejections, before + 1,
         "a neutral rejection is counted")
-    assert_equal(#set_calls, 1,
-        "an AttackForEnemy rejection clears the enemy parameter once")
-    assert_equal(set_calls[1].value, nil,
-        "the cleared enemy parameter is None")
-
-    observer:reject_neutral_target(param, nil, "no_active_hate")
-    assert_equal(#set_calls, 1,
-        "a probe-path rejection never touches a parameter")
+    assert_equal(set_calls, 0,
+        "a rejection is observe-only and never writes a hook parameter")
 end
 
--- 살보 정지 lease: 보호 창이 조이 controller 의 ActionsComp Tick 을
--- 소유 규칙대로 멈추고(켜져 있던 것만), 해제가 다른 복구보다 먼저
--- 되돌린다. 잔여 속도는 한 번의 StopMovementImmediately 로 지운다.
+-- 살보 정지 lease: 첫 발사 직전(예약 경로)이 조이 controller 의
+-- ActionsComp Tick 을 소유 규칙대로 멈추고(켜져 있던 것만), 해제가
+-- 다른 복구보다 먼저 되돌린다. 잔여 속도는 StopMovementImmediately
+-- 한 번으로 지운다. 획득이 acquire_protection(훅 스택 안에서 동기
+-- 실행될 수 있음)에 있지 않은 것 자체가 크래시 대응 계약이다.
 do
     local MissileSalvo = require("zsf.combat.missile_salvo")
+    local SalvoStillness = require("zsf.combat.salvo_stillness")
+    local ue = root.native_target_observer.ue
     local logger = { emit = function() end, result = function() end }
-    local salvo = MissileSalvo.new(root, root.native_target_observer.ue,
-        logger, function() return now end)
+    local salvo = MissileSalvo.new(root, ue, logger, function() return now end)
     local calls = {}
     local tick_enabled = true
     local actions_comp = {
@@ -446,11 +443,19 @@ do
         GetCharacterMovement = function() return movement end,
         GetController = function() return controller end,
     }
+
+    -- acquire_protection 은 더 이상 정지 lease 를 만들지 않는다.
     salvo:acquire_protection(zoe)
+    assert_equal(tick_enabled, true,
+        "the protection acquire never touches the ActionsComp tick")
+    assert_true(salvo.protection.stillness == nil,
+        "the hook-reachable acquire path owns no stillness lease")
+
+    -- 첫 발사 직전 경로가 소유한다.
+    local lease = SalvoStillness.acquire(ue, zoe, movement)
+    assert_true(lease ~= nil, "an enabled tick is owned by the lease")
     assert_equal(tick_enabled, false,
-        "the salvo window suspends the enabled ActionsComp tick")
-    assert_true(salvo.protection.stillness ~= nil,
-        "an enabled tick is owned by the stillness lease")
+        "the lease suspends the enabled ActionsComp tick")
     local stopped = false
     for _, entry in ipairs(calls) do
         if entry == "stop_movement" then
@@ -458,6 +463,7 @@ do
         end
     end
     assert_true(stopped, "residual velocity is cleared once at acquire")
+    salvo.protection.stillness = lease
 
     calls = {}
     salvo:release_protection()
@@ -468,10 +474,10 @@ do
 
     -- 이미 꺼져 있던 Tick(예: 헬기 lease)은 소유하지 않는다.
     tick_enabled = false
-    salvo:acquire_protection(zoe)
-    assert_true(salvo.protection.stillness == nil,
+    assert_true(SalvoStillness.acquire(ue, zoe, nil) == nil,
         "an already-disabled tick is never owned")
-    salvo:release_protection()
+    assert_equal(SalvoStillness.release(ue, nil), false,
+        "an unowned lease is never restored")
     assert_equal(tick_enabled, false,
         "an unowned tick is never re-enabled by the release")
 end

@@ -430,12 +430,12 @@ function NativeTargetObserver:target_in_combat_with_us(target_value, context)
         and "no_active_hate" or "hate_elsewhere"
 end
 
--- 게이트가 거부한 표적을 기록하고(주소별 1회 INFO + 누적 카운터),
--- AttackForEnemy pre 훅이면 적 파라미터를 비워 스톡 공격 명령까지
--- 무효화한다. 파라미터 쓰기 실패는 관찰 전용으로 남는다.
+-- 게이트가 거부한 표적을 기록한다(주소별 1회 INFO + 누적 카운터).
+-- 관찰 전용이다: 훅 파라미터나 네이티브 공격 명령에는 일절 손대지
+-- 않는다(파라미터 무효화 시도는 크래시 위험 표면으로 폐기, 2026-08-20).
 function NativeTargetObserver:reject_neutral_target(
-    target_parameter,
-    boundary,
+    target_value,
+    route_label,
     reason
 )
     local state = self.root.missile_salvo
@@ -444,18 +444,12 @@ function NativeTargetObserver:reject_neutral_target(
             (state.neutral_target_rejections or 0) + 1
     end
     local address = "unreadable"
-    local resolved = unwrap_object(self.ue, target_parameter)
+    local resolved = unwrap_object(self.ue, target_value)
     if resolved.ok then
         local stable = self.ue:address(resolved.value)
         if stable.ok then
             address = tostring(stable.value)
         end
-    end
-    local cleared = false
-    if boundary ~= nil and boundary.phase == "before" then
-        cleared = pcall(function()
-            target_parameter:set(nil)
-        end)
     end
     if type(self.neutral_rejection_logged) ~= "table"
         or self.neutral_rejection_generation ~= self.root.actor_generation
@@ -466,9 +460,8 @@ function NativeTargetObserver:reject_neutral_target(
     if self.neutral_rejection_logged[address] ~= true then
         self.neutral_rejection_logged[address] = true
         self.logger:emit("INFO", "native_target_rejected_neutral", {
-            attack_command_cleared = cleared,
             reason = reason,
-            route = boundary ~= nil and boundary.route or "current_action",
+            route = route_label or "unspecified",
             target_address = address,
         })
     end
@@ -546,13 +539,11 @@ function NativeTargetObserver:on_native_target(
         self.root:halt_target_probe("native_target_event")
     end
 
-    local in_combat, combat_reason =
-        self:target_in_combat_with_us(target_parameter, context)
-    if not in_combat then
-        self:reject_neutral_target(target_parameter, boundary, combat_reason)
-        return nil
-    end
-
+    -- 교전 게이트는 이 콜백에서 절대 평가하지 않는다. 이 콜백은
+    -- AttackForEnemy pre 훅의 네이티브 디스패치 안이고, hate 판독의
+    -- ProcessEvent 재진입은 상류 UE4SS 훅 디스패처 경합(기저 크래시
+    -- 계급, 2026-08-20 22:0x 재발)의 표면을 키운다. 게이트는 예약
+    -- 경로(쿨다운 프로브와 첫 발사 직전)가 소유한다.
     local accepted = self.combat_observer:accept_native_target(
         target_parameter,
         boundary.route,
@@ -689,13 +680,18 @@ function NativeTargetObserver:probe_current_action_target(context)
             "native_target_current_action_probe")
     end
 
-    -- 자동 살보 재수락 경로에도 같은 교전 게이트를 적용한다. 조이의
-    -- 스톡 액션이 중립 팰을 물고 있으면 이 프로브가 15초마다 살보를
-    -- 재예약하던 것이 2026-08-20 살보 3~5의 직접 경로였다.
+    -- 자동 살보 재수락 경로의 교전 게이트. 조이의 스톡 액션이 중립
+    -- 팰을 물고 있으면 이 프로브가 15초마다 살보를 재예약하던 것이
+    -- 2026-08-20 살보 3~5의 직접 경로였다. 이 프로브는 예약된 게임
+    -- 스레드 틱에서 돌므로 hate 판독이 훅 디스패치와 겹치지 않는다.
     local in_combat, combat_reason =
         self:target_in_combat_with_us(target.value, context)
     if not in_combat then
-        self:reject_neutral_target(target.value, nil, combat_reason)
+        self:reject_neutral_target(
+            target.value,
+            "current_action.TargetActor",
+            combat_reason
+        )
         return Result.ok(false, "native_target_neutral_rejected",
             "native_target_current_action_probe")
     end

@@ -22,8 +22,8 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne '조이 강화 모드') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.6.5') {
-    throw "This Workshop release builder only accepts version 0.6.5; found $($info.Version)"
+if ($info.Version -ne '0.6.6') {
+    throw "This Workshop release builder only accepts version 0.6.6; found $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
