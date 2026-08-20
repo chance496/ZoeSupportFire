@@ -1498,6 +1498,141 @@ do
         "summon and dismount are the only two accepted holds")
 end
 
+-- Shipping input does not deliver a short mounted F to StartTriggerInteract
+-- on a human-partner ride (2026-08-20 hook-scope evidence: on-foot cycles
+-- fire the hook, mounted cycles never do). The mounted interact adapter
+-- replays exactly the tap cycles the native route missed and must stay
+-- hands-off for native-delivered cycles, dismount holds and open menus.
+do
+    local service, root = new_fixture()
+    local controller = object("player_controller")
+    local player = object("player")
+    local zoe = object("zoe")
+    local interact_component = object("player_interact_component")
+    local key_down = false
+    local held_seconds = 0.0
+    local busy_interacting = false
+    local start_calls = {}
+    local end_calls = {}
+    controller.IsInputKeyDown = function()
+        return key_down
+    end
+    controller.GetInputKeyTimeDown = function()
+        return held_seconds
+    end
+    interact_component.InteractiveObjects = { object("statue_trigger") }
+    interact_component.IsEnableInteract = function()
+        return true
+    end
+    interact_component.IsInteracting = function()
+        return busy_interacting
+    end
+    interact_component.IsOnePushInteracting = function()
+        return false
+    end
+    interact_component.IsToggleInteracting = function()
+        return false
+    end
+    interact_component.StartTriggerInteract = function(_, action_type, toggle)
+        table.insert(start_calls, {
+            action_type = action_type,
+            toggle = toggle,
+        })
+    end
+    interact_component.EndTriggerInteract = function(_, action_type)
+        table.insert(end_calls, { action_type = action_type })
+    end
+    service.active = true
+    service.player = player
+    service.zoe = zoe
+    service.player_controller = controller
+    service.player_interact_component = interact_component
+    service.state = HelicopterService.STATES.MOUNTED
+
+    -- A short tap with no native delivery is replayed exactly once, on the
+    -- release edge, as a complete Interact1 press cycle.
+    key_down = true
+    held_seconds = 0.2
+    service:update_mounted_interact_adapter(0.0)
+    service:update_mounted_interact_adapter(0.1)
+    key_down = false
+    held_seconds = 0.0
+    service:update_mounted_interact_adapter(0.2)
+    assert_equal(#start_calls, 1,
+        "an undelivered mounted tap replays exactly one trigger start")
+    assert_equal(start_calls[1].action_type, 1,
+        "the replayed trigger is Interact1")
+    assert_equal(start_calls[1].toggle, false,
+        "the replayed trigger is a one-push, not a toggle")
+    assert_equal(#end_calls, 1,
+        "the replayed trigger closes its own key cycle")
+    assert_equal(root.helicopter.mounted_interact_dispatches, 1,
+        "the replayed dispatch is counted once")
+    service:update_mounted_interact_adapter(0.3)
+    assert_equal(#start_calls, 1,
+        "a released key without a cycle cannot dispatch again")
+
+    -- A cycle the native input route already delivered stays untouched.
+    key_down = true
+    held_seconds = 0.2
+    service:update_mounted_interact_adapter(0.4)
+    service:on_player_interaction_started(interact_component)
+    service:update_mounted_interact_adapter(0.5)
+    key_down = false
+    held_seconds = 0.0
+    service:update_mounted_interact_adapter(0.6)
+    assert_equal(#start_calls, 1,
+        "a native-delivered cycle is never replayed")
+    assert_equal(root.helicopter.mounted_interact_native_cycles, 1,
+        "the native-delivered cycle is recorded as evidence")
+
+    -- The 0.65 s dismount hold contract is untouched: a full hold never
+    -- replays an interact even though no native delivery was seen.
+    service.partner_interaction_latched = false
+    key_down = true
+    held_seconds = 0.8
+    service:update_mounted_interact_adapter(0.7)
+    key_down = false
+    held_seconds = 0.0
+    service:update_mounted_interact_adapter(0.8)
+    assert_equal(#start_calls, 1,
+        "a dismount-length hold never replays an interact")
+
+    -- An interaction that is already in progress (open statue menu) blocks
+    -- a stacked replay even when the raw key still samples as pressed.
+    busy_interacting = true
+    key_down = true
+    held_seconds = 0.2
+    service:update_mounted_interact_adapter(0.9)
+    key_down = false
+    held_seconds = 0.0
+    service:update_mounted_interact_adapter(1.0)
+    assert_equal(#start_calls, 1,
+        "an in-progress interaction blocks a stacked replay")
+    busy_interacting = false
+
+    -- The diagnostic probe reads candidates and enable state without touching
+    -- gameplay state.
+    local probe = service:mounted_interact_probe(interact_component)
+    assert_equal(probe.candidates, 1,
+        "the probe counts the overlap candidate list")
+    assert_equal(probe.interact_enabled, true,
+        "the probe reads the interact enable flag")
+
+    -- A stale cycle from a session that ended mid-press cannot replay after
+    -- the next mount confirmation clears it.
+    key_down = true
+    held_seconds = 0.2
+    service:update_mounted_interact_adapter(1.1)
+    service.mounted_interact_cycle = nil
+    service.mounted_native_interact_seen = false
+    key_down = false
+    held_seconds = 0.0
+    service:update_mounted_interact_adapter(1.2)
+    assert_equal(#start_calls, 1,
+        "a cleared cycle cannot replay on a later release edge")
+end
+
 -- A second held-F request can arrive while the first proxy is returning and
 -- while post-GetOff proxy/visibility cleanup is still pending. Preserve that
 -- one intent; a pending-kill proxy left in UE's object array cannot delay the

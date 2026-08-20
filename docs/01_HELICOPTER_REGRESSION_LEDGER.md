@@ -1,6 +1,6 @@
 # 헬리콥터 작업 기준 및 회귀 기록
 
-마지막 갱신: 2026-08-19 19:03 KST
+마지막 갱신: 2026-08-20 20:26 KST
 
 이 문서는 헬리콥터 관련 수정을 처음부터 다시 시작하기 위한 문서가 아니다.
 현재 설치본에서 이미 정상인 기능을 보존하면서 남은 결함만 고치기 위한 연속성
@@ -364,6 +364,52 @@
   `230C19...CF17E`, Native PAK `6453...295`, DLL `4401...49E`와 양쪽 활성
   항목 각각 1개는 정상 기준선과 동일하다.
 
+### P4: 탑승 중 상호작용(줍기·조각상)과 지도 방향 (0.6.1 후보)
+
+사용자 보고(2026-08-20): 탑승 중 (1) 지도의 플레이어 방향 표시가 틀리고,
+(2) 아이템 획득이 안 되고, (3) 조각상(빠른이동) 상호작용이 안 된다.
+셋 모두 일반 날탈에서는 정상이다.
+
+- 08:04~08:07 세션 퍼포먼스 훅 스코프가 상호작용 결함의 계열을 실증했다:
+  `PalInteractComponent:StartTriggerInteract` pre 훅이 도보 창(serial 2·5·9·
+  10·11)에서는 각 1회씩 발화했지만 `MOUNTED` 창에서는 0회다. 지상 소환이
+  PalLongPressObject 부재 때문에 Lua F-hold 어댑터를 요구했던 것과 같은
+  계열로, 휴먼 파트너 탑승은 스톡 입력이 짧은 F 를 인터랙트로 전달하지
+  않는다. 스톡 충돌 프리셋 해독상 후보 수집은 살아 있어야 한다
+  (`InteractiveObject` 트리거는 Pawn·PlayerPawn 오브젝트를 Overlap 하고,
+  라이더의 `RidingCharacter` 프리셋은 SystemVolume 채널 Overlap 을 유지).
+- 0.6.1 후보의 탑승 인터랙트 어댑터: `MOUNTED` 100 ms 틱에서 짧은 탭
+  (0.65초 미만, 같은 사이클에 네이티브 전달 무관찰, 열린 상호작용 없음,
+  하차 hold 미소비)을 놓는 순간에만 캐시된 로컬 InteractComponent 로
+  `StartTriggerInteract(Interact1)`+`EndTriggerInteract` 한 쌍을 재생한다.
+  재진입 가드가 자체 디스패치를 네이티브 전달로 오인하지 않게 하고,
+  네이티브가 전달한 사이클·hold 하차·열린 메뉴는 전부 무접촉 통과다.
+  0.65초 hold 하차 계약과 지상 F-hold 소환 계약은 변경되지 않았다.
+- 진단: 매 디스패치와 탑승 확정마다 후보 수(`InteractiveObjects`),
+  `IsEnableInteract`, 플레이어·조이 캡슐 충돌 프로파일을 INFO 로 남긴다.
+  실게임 탭 한 번으로 수집 결함(candidates=0, 충돌 프로파일 계열)과 전달
+  결함(candidates>0)이 분리된다.
+- 지도 방향: run14 이후 소스는 시각 프록시 메시 컴포넌트 월드 yaw 이며,
+  0.6.1 이 그 소스를 실게임에서 처음 검증한다. BP 재해독으로
+  `HelicopterVisual` 월드 회전이 `MakeRotator(틸트 roll, 틸트 pitch,
+  액터 yaw)` 를 3.2 interp 로 추종하고 액터 yaw 는 수평속도 25 초과에서만
+  ControlRotation yaw 를 2.0 interp 로 추종함을 확인했다 — 컴포넌트 월드
+  yaw = 화면의 기수 방향이고 메시 상대 오프셋은 없다. 후보는
+  probe 없는 `GetPlayerInfoForMap` 경로에도 프록시 액터 yaw 폴백을
+  적용하고(종전에는 probe 테이블이 있을 때만 폴백), 지도 아이콘 갱신마다
+  `helicopter_map_heading_probe` 에 source·control·visual·player·written
+  yaw 를 남겨 상수 오프셋이 있으면 한 번의 지도 열기로 특정되게 했다.
+  주의: 오늘 두 세션(07:3x, 08:0x) 모두 탑승 중 지도를 연 기록이 없어
+  시각 컴포넌트 소스는 아직 실게임 미검증이다.
+- 같은 세션 08:07 에 소환 4연속 `boarding_clearance_unavailable` 실패가
+  기록됐다. 이번 후보 범위 밖이며 별도 조사 대상으로 남긴다.
+- 검증: Lua 모의 테스트 39개, 헬기 서비스 테스트(신규 탑승 인터랙트
+  6건 포함), source-only·설치본 릴리스 검사 통과. LogicMods `7F315C...`,
+  Native PAK `6453B0...`, DLL `4537B0...` 은 0.6.0 과 동일하고 변경 파일은
+  `service.lua` `0558A8...518D` 와 버전 메타뿐이다. 실게임 확인 대기:
+  탑승 중 조각상 F·아이템 줍기 F·지도 방향(지도를 탑승 중에 열 것),
+  그리고 기존 보호 기준(hold 하차·기관총·소환/하차/재소환).
+
 ### P3: 탑승 피해 50% 실게임 확인
 
 - 탑승 중에는 일반 20% 확률 회피·구르기·수류탄 경로를 실행하지 않는다.
@@ -544,3 +590,4 @@ stock 지도 UI 패키지를 PAK으로 교체하지 않는다. 지도 방향은 
 | 2026-08-20 07:17 | 꺼내기 완주·수납 모션·구르기 유예, missile_salvo.lua·통합 모의·p2_actual_missile_salvo_test·Build-HelicopterLogicPak.ps1·Test-HelicopterRelease.ps1·NativeAssets/ZoeSalvoAnimations(+AM_ZoeSalvoStow) (DLL 불변 4537B0) | 07:05 빌드 실게임 사용자 판정: 발사 자세 합격, (1) 꺼내기 모션 부재 - 로그는 draw_animation=true x4, 즉 재생됐지만 0.667초 몽타주가 700ms 첫 발의 stop-all 에 380ms 만에 잘려 핵심 구간이 안 보임 → 첫 발을 1050ms 로 늦춰 완주 보장, (2) 소총 복귀 모션 부재 → 스톡 AM_Player_Female_Draw_AssaultRifle 을 추출·클론(AM_ZoeSalvoStow, Notifies 2건 제거·개명, 라운드트립 검증) 후 정상 완료의 지연 수납에서만 재생(취소·회수·헬기 계열은 즉시 원상 복구 유지), (3) 구르기 중 트리거 시 맨손+허공 발사 → 사용자 지정대로 살보 예약 자체를 구르기 밖으로 유예: reserve 진입에서 is_dodge_rolling 이면 300ms 재시도 체인(최대 8회=2.4초, 구르기 창 800ms 를 덮음, 세대 토큰 가드, teardown 취소), 종료 즉시 무장. 부수 확인: BP_NPCWeaponGenerator_GrassBoss 제거의 헬기 영향 없음 - 헬기의 두 참조는 생성기의 WeaponActorBP 를 읽어 "정확히 돌격소총" 검증만 하며(탑승 기관총 복구 게이트) 소총 매핑은 스톡 생성기 원본 항목이라 무관, 쓰기 0회. 전체 스택 테스트가 구르기 중 무예약+roll_wait 300ms 예약+종료 후 무장·지연 수납의 소총 재꺼내기 몽타주 재생을 단언. 전체 독립 테스트 PASS, LogicPak 재빌드(몽타주 6파일), 릴리스 검사 PASS(+AM_ZoeSalvoStow·missile_salvo_roll_deferred 토큰, +pak 엔트리 2), 0.6.0 재빌드·게임 프로세스 0 배포(백업 20260820-071732-834a86c6), 배포본 INFO+ZSFPERF 재활성. 판정: (1) 꺼내기 모션이 눈에 보이는지(1050ms 완주), (2) 살보 종료 시 소총 재꺼내기 모션, (3) 구르기 중 살보 무발동·종료 직후 정상 무장(맨손 발사 소멸), (4) 발사 자세·동시 노출 무재현·크래시 무재현 유지. |
 | 2026-08-20 07:28 | 기저 크래시 계급 특정(상류 UE4SS 훅 디스패처 경합) + 피격 훅 세션 스코프, service.lua·p3 테스트 2건 (DLL 불변 4537B0) | 07:20 크래시(crash_2026_08_20_07_20_41.dmp): 살보 시작 8초 전, 지상 교전·피격 중 사망 - 살보 코드 전체가 무관한 **기저 계급**임이 확정됐다(22:44 1차 크래시와 동일 프로필). 덤프 자체 해석: AV READ 0x4d, RIP=UE4SS.dll+0x950ed9(23:14 덤프의 +0x950240 과 같은 함수 영역), 폴팅은 워커 스레드 2개(121·163) 동시 진입, 게임 스레드 무관, 스택에 동일 프레임 반복 패턴. 이 지문은 UE4SS-RE#1372 와 정확히 일치: "피격류 고빈도 함수에 RegisterHook + 초기화 중 오브젝트 참조 → Lua 훅 디스패처가 Lua 진입 전에 무효 포인터를 역참조(pcall 무력) → 반복 프레임 콜스택, 보고 오프셋 0x94x~0x95xxxx" - 미해결 상류 버그. 검색된 통상 해법 bUseUObjectArrayCache=false 는 이 기계에 이미 적용돼 있었다(별개 결함). 우리가 가진 레버 = 핫 경로에서 우리 훅을 치우는 것: 모드의 최다 빈도 UE4SS 훅 zsf_helicopter_ai_damage_reaction(BP_AIADamageReaction:OnDamageReaction - 피격마다 발화, 창당 18~36회, 콜백 목적은 탑승 피격 처리뿐이라 지상에서는 즉시 반환하면서도 디스패처 경합 표면은 그대로 노출)을 **헬기 세션 스코프로 전환**: set_bp_state 가 수명을 소유 - ABSENT 이탈 시 설치, ABSENT 복귀 시 UnregisterHook(hook_registry:unregister 경유). 지상 전투에서 피격당 UE4SS Lua 디스패치가 0회가 된다. 잔여 노출은 저빈도 훅(partner_restriction 등)과 브리지 자체 경로로, 완전 해소는 상류 수정 또는 UE4SS 업그레이드 몫이라 재발 시 대응을 원장에 남긴다. p3 테스트 2건을 세션 스코프 계약(부트스트랩 미설치→세션 시작 설치→ABSENT 해제, 필수 훅 수 7→6)으로 갱신. 전체 스윕 PASS, 릴리스 검사 PASS, 0.6.0 재빌드·게임 프로세스 0 배포(백업 20260820-072857-05068e64), 배포본 INFO+ZSFPERF 재활성. 판정: (1) 지상 전투·피격 세션에서 크래시 빈도(기저 계급의 통계 관찰 - 발생 시 dmp 파일명 보고), (2) 탑승 피격 반응 억제가 세션 중 정상(훅 스코프 이동 검증), (3) 07:17 빌드의 모션 3종(꺼내기 완주·수납 모션·구르기 유예)은 크래시로 미검증 - 이번 세션에서 함께 판정. |
 | 2026-08-20 07:41 | 0.6.0 워크샵 릴리스 패키징 확정, Workshop/.workshop.json | 사용자 승인("됐다")에 따라 0.6.0 워크샵 배포 준비를 STEAM_WORKSHOP_RELEASE_PACKAGING_KO.md §13 순서로 완료. Info.json Version=0.6.0(기존), .workshop.json 변경노트를 8월 16일 최적화 후보 시절 문구에서 실제 0.6.0 내용(살보 무기 교체 제거 재설계·꺼내기/발사/수납 모션·직렬화·보호 창·신관 기폭·크래시 결함군 제거·훅 세션 스코프·성능 개선·기존 기능 유지)으로 갱신, last_published_version=0.5.0 유지(게시 성공 후 0.6.0 으로 갱신하는 것이 §13-10). 재스테이징·게이트 통과, 최종 산출물: Release/ZoeSupportFire-0.6.0-Workshop(스테이지) + 동명 .zip, ZIP_SHA256=1BF4C061BAE4C9D48358725506BF745769BF7831789C0A9EF8757BC96A31A682. 스테이지 검증: 구조 9항목(§8 평면 구조), main.lua log OFF·프로파일러 off, LogicMods pak 4,350,439B(살보 몽타주 3종 포함·GrassBoss 생성기 오버라이드 제거본), Native pak, PalSchema, 썸네일. 게시는 사용자 몫: 업로더에서 항목 3774098973 에 스테이지 내용물을 §12 평면 구조로 전달 후 게시, 성공 시 last_published_version 을 0.6.0 으로 갱신. 주의(§14 + 2026-08-16 사고 기록): 게시 후 본인이 항목을 구독하면 Workshop 설치가 개발 설치본을 덮어쓴 전례가 있으므로 개발 PC 에서는 구독을 피하거나 덮어쓰기를 예상할 것. |
+| 2026-08-20 20:26 | P4 탑승 인터랙트 어댑터 + 지도 heading 프로브/폴백, service.lua `0558A8...518D` (LogicMods `7F315C...`·Native `6453B0...`·DLL `4537B0...` 불변), 0.6.1 미게시 테스트 스테이지 ZIP `B47BA3...8A9B` | 사용자 보고 3건(탑승 중 지도 방향·아이템 획득·조각상 상호작용 불가) 착수. 08:0x 세션 훅 스코프로 탑승 중 StartTriggerInteract 0회/도보 정상 발화를 실증해 전달 결함 계열을 특정, 짧은 탭만 Interact1 로 재생하는 탑승 어댑터와 후보 수·enable·캡슐 프로파일 진단, 지도 소스별 yaw 프로브(매 갱신)·프록시 폴백 수정을 담았다. 모의 39 + 헬기 테스트(신규 6건) + source-only/설치 검사 통과, 로컬 배포·INFO/프로파일러 재활성 완료. 실게임 판정 대기(조각상 F·줍기 F·탑승 중 지도 열기·보호 기준 회귀). 08:07 소환 4연속 boarding_clearance_unavailable 은 별도 조사 대상으로 기록만 남김. |

@@ -650,6 +650,9 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         partner_hold_armed = false,
         partner_hold_consumed = false,
         partner_interaction_latched = false,
+        mounted_interact_cycle = nil,
+        mounted_interact_dispatch_active = false,
+        mounted_native_interact_seen = false,
         input_keys = {},
         last_tick_clock = nil,
         next_context_check_at = 0.0,
@@ -798,6 +801,9 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         partner_toggle_dispatches = 0,
         partner_hold_dispatches = 0,
         partner_hold_interaction_blocks = 0,
+        mounted_interact_dispatches = 0,
+        mounted_interact_native_cycles = 0,
+        mounted_interact_dispatch_failures = 0,
         partner_component_tick_suspensions = 0,
         partner_component_tick_restores = 0,
         partner_component_tick_failures = 0,
@@ -6554,10 +6560,21 @@ function HelicopterService:on_player_interaction_started(context)
     if not self.active or self.root.map_loading == true then
         return nil
     end
+    if self.mounted_interact_dispatch_active == true then
+        -- This is the mod's own mounted dispatch re-entering the hook. The
+        -- latch must keep meaning "the native input route delivered this
+        -- press", so the mod's replayed trigger is not recorded.
+        return nil
+    end
     if self:is_current_player_interact_component_fast(context) then
         -- Consume the entire F-key cycle in the stable service tick. This hook
         -- never performs reflected calls from inside native ProcessEvent.
         self.partner_interaction_latched = true
+        if self.state == HelicopterService.STATES.MOUNTED then
+            -- Evidence flag for the mounted interact adapter: the shipping
+            -- input path did deliver a mounted StartTriggerInteract.
+            self.mounted_native_interact_seen = true
+        end
     end
     return nil
 end
@@ -6659,6 +6676,182 @@ function HelicopterService:update_partner_hold_adapter(sampled_ride_active)
                 or self.state == HelicopterService.STATES.RETURNING)
             and "start" or "stop",
     }, "human_partner_guarded_hold")
+end
+
+-- 탑승 중 F 인터랙트 어댑터. 2026-08-20 실측(퍼포먼스 훅 스코프)에서 도보
+-- F 는 StartTriggerInteract 훅을 발화시키지만 탑승 창에서는 0회였다 —
+-- 지상 소환의 PalLongPressObject 부재와 같은 계열로, 휴먼 파트너 탑승은
+-- 스톡 입력이 짧은 F 를 인터랙트로 전달하지 않는다. 이 어댑터는 지상
+-- F-hold 어댑터와 같은 원리로 그 빠진 전달만 보완한다: 짧은 탭
+-- (partner_hold_seconds 미만)을 놓는 순간, 같은 사이클에서 네이티브
+-- 전달이 관찰되지 않았을 때만 로컬 InteractComponent 의 Interact1 을
+-- 직접 시작·종료한다. 줍기·조각상은 one-push 라 릴리스 시점 시작으로
+-- 충분하다. 0.65초 hold 하차 계약은 어떤 분기에서도 바뀌지 않으며,
+-- 네이티브가 살아 있는 사이클은 항상 무접촉으로 통과시킨다.
+function HelicopterService:update_mounted_interact_adapter(now)
+    local down = self:key_down("F")
+    local cycle = self.mounted_interact_cycle
+    if down then
+        if cycle == nil then
+            cycle = {
+                pressed_at = now,
+                native_seen = self.partner_interaction_latched == true
+                    or self.mounted_native_interact_seen == true,
+                hold_consumed = self.partner_hold_consumed == true,
+                held_seconds = 0.0,
+            }
+            self.mounted_interact_cycle = cycle
+            self.mounted_native_interact_seen = false
+        end
+        if self.partner_interaction_latched == true
+            or self.mounted_native_interact_seen == true
+        then
+            cycle.native_seen = true
+        end
+        if self.partner_hold_consumed == true then
+            cycle.hold_consumed = true
+        end
+        local held = self:key_held_seconds("F")
+        if held > cycle.held_seconds then
+            cycle.held_seconds = held
+        end
+        return false
+    end
+    self.mounted_interact_cycle = nil
+    self.mounted_native_interact_seen = false
+    if cycle == nil then
+        return false
+    end
+    if cycle.native_seen then
+        self.root.helicopter.mounted_interact_native_cycles =
+            self.root.helicopter.mounted_interact_native_cycles + 1
+        return false
+    end
+    if cycle.hold_consumed
+        or cycle.held_seconds >= CONFIG.partner_hold_seconds
+    then
+        return false
+    end
+    return self:dispatch_mounted_interact(cycle)
+end
+
+function HelicopterService:dispatch_mounted_interact(cycle)
+    local helicopter = self.root.helicopter
+    local component = self.player_interact_component
+    if not self:is_valid(component) then
+        helicopter.mounted_interact_dispatch_failures =
+            helicopter.mounted_interact_dispatch_failures + 1
+        self.logger:emit(
+            "WARN",
+            "helicopter_mounted_interact_component_missing",
+            { gameplay_continues = true }
+        )
+        return false
+    end
+    -- Never stack a replayed trigger onto an interaction that is already in
+    -- progress (an open statue menu keeps IsInteracting true, and raw
+    -- IsInputKeyDown still samples F while UI input mode owns the key).
+    local busy_checks =
+        { "IsInteracting", "IsOnePushInteracting", "IsToggleInteracting" }
+    for _, method_name in ipairs(busy_checks) do
+        local ok, value = reflected_call(component, method_name)
+        if ok and unwrap(value) == true then
+            return false
+        end
+    end
+    local probe = self:mounted_interact_probe(component)
+    self.mounted_interact_dispatch_active = true
+    local started = pcall(function()
+        component:StartTriggerInteract(1, false)
+    end)
+    local ended = pcall(function()
+        component:EndTriggerInteract(1)
+    end)
+    self.mounted_interact_dispatch_active = false
+    if started then
+        helicopter.mounted_interact_dispatches =
+            helicopter.mounted_interact_dispatches + 1
+    else
+        helicopter.mounted_interact_dispatch_failures =
+            helicopter.mounted_interact_dispatch_failures + 1
+    end
+    self.logger:emit("INFO", "helicopter_mounted_interact_dispatched", {
+        candidates = probe.candidates,
+        interact_enabled = probe.interact_enabled,
+        player_capsule_profile = probe.player_capsule_profile,
+        zoe_capsule_profile = probe.zoe_capsule_profile,
+        held_ms = math.floor((cycle.held_seconds or 0.0) * 1000.0 + 0.5),
+        start_ok = started,
+        end_ok = ended,
+    })
+    return started
+end
+
+-- 진단 프로브. 후보 수집(오버랩)과 입력 전달 중 어느 쪽이 죽어 있는지를
+-- 한 번의 실게임 탭으로 판별하기 위한 읽기 전용 스냅샷이다. 후보 수가
+-- 0 이면 수집 결함(충돌 프로파일 계열), 후보가 있는데 상호작용이 안 되면
+-- 전달 결함이 확정된다.
+function HelicopterService:mounted_interact_probe(component)
+    local probe = {
+        candidates = "unavailable",
+        interact_enabled = "unavailable",
+        player_capsule_profile = self:capsule_profile_text(self.player),
+        zoe_capsule_profile = self:capsule_profile_text(self.zoe),
+    }
+    pcall(function()
+        local objects = component.InteractiveObjects
+        if objects == nil then
+            return
+        end
+        local count = 0
+        if type(objects) == "table"
+            and type(objects.ForEach) ~= "function"
+        then
+            for _ in pairs(objects) do
+                count = count + 1
+            end
+        elseif type(objects.ForEach) == "function" then
+            objects:ForEach(function()
+                count = count + 1
+            end)
+        else
+            return
+        end
+        probe.candidates = count
+    end)
+    local ok, value = reflected_call(component, "IsEnableInteract")
+    if ok then
+        probe.interact_enabled = unwrap(value) == true
+    end
+    return probe
+end
+
+function HelicopterService:capsule_profile_text(actor)
+    local text = "unavailable"
+    pcall(function()
+        if not self:is_valid(actor) then
+            return
+        end
+        local capsule = unwrap(
+            self:get_component(actor, CAPSULE_COMPONENT_CLASS)
+        )
+        if not self:is_valid(capsule) then
+            return
+        end
+        local name = unwrap(capsule:GetCollisionProfileName())
+        if name == nil then
+            return
+        end
+        local converted, value = pcall(function()
+            return name:ToString()
+        end)
+        if converted and type(value) == "string" then
+            text = value
+        else
+            text = tostring(name)
+        end
+    end)
+    return text
 end
 
 function HelicopterService:on_otomo_active_changed(
@@ -7966,19 +8159,21 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("heading_unavailable")
         return nil
     end
-    -- 보정 프로브: 다섯 번째 갱신마다(지도 열림 중 ~5초 간격) 후보 각도를
-    -- 함께 남긴다. 화살표가 상수만큼 어긋나면 이 줄과 사용자 관찰의
-    -- 대조가 그 상수를 즉시 특정한다.
+    -- 보정 프로브: 아이콘 갱신은 지도가 열려 있을 때 ~0.3 Hz 로만 오므로
+    -- 매 갱신을 기록한다. 화살표가 상수만큼 어긋나면 이 줄과 사용자
+    -- 관찰의 대조가 그 상수와 소스를 즉시 특정한다. player_actor_yaw 는
+    -- 스톡 Is Local 분기가 그렸을 값(폰 ActorRotation)이다.
     local helicopter = self.root.helicopter
     local flips = (helicopter.map_icon_local_flips or 0) + 1
-    if flips % 5 == 1 then
-        self.logger:emit("INFO", "helicopter_map_heading_probe", {
-            control_yaw = heading_probe.control_yaw or "unavailable",
-            visual_component_yaw =
-                heading_probe.visual_component_yaw or "unavailable",
-            written_yaw = math.floor(heading_yaw + 0.5),
-        })
-    end
+    self.logger:emit("INFO", "helicopter_map_heading_probe", {
+        control_yaw = heading_probe.control_yaw or "unavailable",
+        visual_component_yaw =
+            heading_probe.visual_component_yaw or "unavailable",
+        player_actor_yaw = heading_probe.player_actor_yaw or "unavailable",
+        proxy_actor_yaw = heading_probe.proxy_actor_yaw or "unavailable",
+        source = heading_probe.source or "unavailable",
+        written_yaw = math.floor(heading_yaw + 0.5),
+    })
     local half = math.rad(heading_yaw) * 0.5
     local sin_half = math.sin(half)
     local cos_half = math.cos(half)
@@ -8053,12 +8248,14 @@ end
 -- 후보 각도들을 채워 진단에 쓴다.
 function HelicopterService:mounted_map_heading(probe)
     local heading_yaw = nil
+    local heading_source = nil
     pcall(function()
         if self:is_valid(self.helicopter_visual) then
             local rotation = self.helicopter_visual:K2_GetComponentRotation()
             local yaw = tonumber(rotation.Yaw)
             if yaw ~= nil then
                 heading_yaw = yaw
+                heading_source = "visual_component"
                 if probe ~= nil then
                     probe.visual_component_yaw = math.floor(yaw + 0.5)
                 end
@@ -8077,13 +8274,31 @@ function HelicopterService:mounted_map_heading(probe)
                 if probe ~= nil and control_yaw ~= nil then
                     probe.control_yaw = math.floor(control_yaw + 0.5)
                 end
-                if heading_yaw == nil then
+                if heading_yaw == nil and control_yaw ~= nil then
                     heading_yaw = control_yaw
+                    heading_source = "control_rotation"
                 end
             end
         end
     end)
+    -- The proxy actor's yaw is a real fallback, not a probe-only value. The
+    -- probe==nil data path (GetPlayerInfoForMap) must reach the same answer
+    -- as the icon hook when the visual component and controller reads fail.
+    if heading_yaw == nil then
+        pcall(function()
+            local proxy = self.controller_actor
+            if self:is_valid(proxy) then
+                local rotation = proxy:K2_GetActorRotation()
+                local yaw = tonumber(rotation.Yaw)
+                if yaw ~= nil then
+                    heading_yaw = yaw
+                    heading_source = "proxy_actor"
+                end
+            end
+        end)
+    end
     if probe ~= nil then
+        probe.source = heading_source or "unavailable"
         pcall(function()
             local proxy = self.controller_actor
             if self:is_valid(proxy) then
@@ -8099,9 +8314,6 @@ function HelicopterService:mounted_map_heading(probe)
                     math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
             end
         end)
-    end
-    if heading_yaw == nil and probe ~= nil then
-        heading_yaw = tonumber(probe.proxy_actor_yaw)
     end
     return heading_yaw
 end
@@ -10747,6 +10959,22 @@ function HelicopterService:confirm_boarding(now)
         )
     end
     self:request_boarding_voice(session.serial)
+    -- A fresh mount owns a fresh interact-adapter cycle; a stale release edge
+    -- from a previous session must never replay into this one.
+    self.mounted_interact_cycle = nil
+    self.mounted_native_interact_seen = false
+    local interact_probe = self:mounted_interact_probe(
+        self.player_interact_component
+    )
+    self.logger:emit("INFO", "helicopter_mounted_interact_baseline", {
+        candidates = interact_probe.candidates,
+        interact_enabled = interact_probe.interact_enabled,
+        interact_component_valid =
+            self:is_valid(self.player_interact_component),
+        player_capsule_profile = interact_probe.player_capsule_profile,
+        zoe_capsule_profile = interact_probe.zoe_capsule_profile,
+        mount_serial = session.serial,
+    })
     local movement_type_value = "<unavailable>"
     pcall(function()
         movement_type_value = reflected_value_text(
@@ -12044,6 +12272,7 @@ function HelicopterService:tick()
                     "mounted_input_guard"
                 )
             end
+            self:update_mounted_interact_adapter(now)
             local alive = true
             if now >= (self.next_health_check_at or 0.0) then
                 self.next_health_check_at = now + CONFIG.health_check_seconds
@@ -12354,6 +12583,9 @@ function HelicopterService:clear(reason)
     self.partner_hold_armed = false
     self.partner_hold_consumed = false
     self.partner_interaction_latched = false
+    self.mounted_interact_cycle = nil
+    self.mounted_interact_dispatch_active = false
+    self.mounted_native_interact_seen = false
     self.partner_toggle_ui_active = false
     self.player = nil
     self.player_controller = nil
