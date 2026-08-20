@@ -820,6 +820,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     function zoe:K2_SetActorRotation(rotation)
         state.last_actor_rotation = rotation
+        state.actor_rotation_writes = (state.actor_rotation_writes or 0) + 1
         return true
     end
     function state.zoe_controller:SetControlRotation(rotation)

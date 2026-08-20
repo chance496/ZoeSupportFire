@@ -237,10 +237,16 @@ for index, bullet in ipairs(mock.spawned_bullets) do
         "missile " .. tostring(index) .. " fuse must run in proximity mode")
 end
 
--- 조준 자세: 런처는 몸 전방 기준 원뿔(±60도) 안에서만 발사 방향을
--- 향한다. 몸(액터/컨트롤러) 회전 쓰기는 릴리스 가드가 금지한다.
-assert_equal(mock.last_actor_rotation, nil,
-    "the salvo must never write Zoe's actor rotation")
+-- 조준 자세 계약 개정(2026-08-20): 정지 lease 가 살보 창 동안 AI 의
+-- 회전 소유권을 비우므로, 첫 발 직전 몸이 표적을 보는 일회 yaw 스냅은
+-- 허용된다 - 정확히 한 번, yaw 성분만. 상시 스냅·창 밖 쓰기는 여전히
+-- 금지 계약이다(쓰기 횟수 1 단언이 이를 집행한다).
+assert_equal(mock.actor_rotation_writes, 1,
+    "the salvo faces the target exactly once, inside the stillness window")
+assert_true(mock.last_actor_rotation ~= nil
+        and mock.last_actor_rotation.Pitch == 0.0
+        and mock.last_actor_rotation.Roll == 0.0,
+    "the body snap writes only the yaw component")
 assert_true(mock.launcher_visual_components[1].world_rotation ~= nil,
     "the held launcher must be aimed at the firing direction")
 local launcher_yaw = mock.launcher_visual_components[1].world_rotation.Yaw

@@ -159,6 +159,11 @@ local LAUNCHER_GRIP_OFFSET_Z = -4.0
 -- 상태(무기·액션·틱)를 로그로 남겨 기전을 특정한다.
 local POST_RELEASE_PROBE_DELAY_MS = 3000
 local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
+-- 꺼내기 몽타주(0.667s)가 끝나고 첫 발(1.05s)까지 남는 ~0.4s 유휴
+-- 공백을 발사 몽타주(2s) 선행 재생으로 채운다. 노티파이 없는 클론이라
+-- 포즈 외 부작용이 없고, 첫 발의 재시작이 그대로 이어받는다.
+local AIM_SETTLE_DELAY_MS = 680
+local AIM_SETTLE_KEY = "missile_salvo:aim_settle"
 -- 살보 직렬화: 런처를 든 동안 소총 사격을 게임 자체의 이름 붙은 사격
 -- 금지 플래그로 멈춘다(헬기가 탑승 중 플레이어 무기에 쓰는
 -- SetDisableShootFlag 와 동일 프리미티브). 무기·탄약·장착 상태 변이가
@@ -917,6 +922,21 @@ function MissileSalvo:arm_salvo(context, target, now)
                 return self:reveal_launcher(record)
             end
         )
+        self.root.actions:schedule(
+            AIM_SETTLE_KEY,
+            AIM_SETTLE_DELAY_MS,
+            record.token,
+            function()
+                if self.record == record then
+                    self:play_fire_animation(record.zoe_actor)
+                end
+                return Result.ok(
+                    true,
+                    "missile_salvo_aim_settled",
+                    "missile_salvo_aim"
+                )
+            end
+        )
     end
     local scheduled = self:schedule_next_shot(record, FIRST_SHOT_DELAY_MS)
     if not scheduled.ok then
@@ -1032,6 +1052,25 @@ function MissileSalvo:fire_next_shot(record)
                 serial = record.serial,
             })
         end
+        -- 발사 자세의 뿌리: 몸이 표적을 본다(2026-08-20 스크린샷 판정 -
+        -- 런처만 월드 조준되고 몸은 딴 곳을 봐 자세가 무너짐). 정지
+        -- lease 가 창 동안 AI 의 회전 소유권을 내려놓게 하므로, 첫 발
+        -- 직전의 이 일회 yaw 스냅은 어떤 소유자와도 다투지 않는다
+        -- (00:25 에 기각된 상시 스냅과 달리 일회·정지 창 한정). 이후
+        -- 런처의 ±60° 조준 클램프는 자연히 몸과 정렬된다.
+        pcall(function()
+            local zoe_location = record.zoe_actor:K2_GetActorLocation()
+            local target_location =
+                target_result.value.target:K2_GetActorLocation()
+            local yaw = math.deg(math.atan(
+                target_location.Y - zoe_location.Y,
+                target_location.X - zoe_location.X
+            ))
+            record.zoe_actor:K2_SetActorRotation(
+                { Pitch = 0.0, Yaw = yaw, Roll = 0.0 },
+                false
+            )
+        end)
     end
     local spawned = self:spawn_one_missile(record, target_result.value.target)
     if not spawned.ok then
@@ -1895,6 +1934,7 @@ function MissileSalvo:stow_launcher(reason)
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(AIM_SETTLE_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
         self.root.actions:cancel(RELEASE_KEY, "missile_launcher_stow")
         self.root.actions:cancel(
