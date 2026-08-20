@@ -148,6 +148,14 @@ local STOW_MONTAGE_OBJECT = STOW_MONTAGE_ASSET .. ".AM_ZoeSalvoStow"
 local HOLD_MONTAGE_ASSET =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHold"
 local HOLD_MONTAGE_OBJECT = HOLD_MONTAGE_ASSET .. ".AM_ZoeSalvoHold"
+-- 전신 홀드: 같은 조준 시퀀스를 전신 슬롯에 얹은 클론. 상체 슬롯만으론
+-- 하체가 일반 서기로 남아 두 자세가 섞여 보인다(사용자 판정) - 사격
+-- 자세는 다리를 벌려 지지해야 한다. 슬롯이 그녀의 AnimBP 에 없으면
+-- 재생 길이 0 으로 드러나므로 상체 홀드로 자동 폴백한다.
+local HOLD_FULL_MONTAGE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHoldFull"
+local HOLD_FULL_MONTAGE_OBJECT =
+    HOLD_FULL_MONTAGE_ASSET .. ".AM_ZoeSalvoHoldFull"
 -- 사격 잠금·보호 창 해제는 수납 몽타주(0.667초)가 끝난 뒤로 미룬다.
 -- 해제 직후 재개된 AI 사격 몽타주를 수납 몽타주의 stop-all 이 밟으면
 -- 조준 자세가 깨진 채 사격이 멈춘다(2026-08-20 실게임: 살보 후 떨림).
@@ -176,11 +184,9 @@ local AIM_SETTLE_KEY = "missile_salvo:aim_settle"
 -- 호출이 TMap 다수를 값으로 반환하는 애니메이션 정보 조회였고, 이 계열
 -- (구조체-값 반환 리플렉션과 타입 오버라이드 쓰기)은 게이트 금지
 -- 토큰으로 봉인됐다. 자세는 홀드 몽타주가 단독 소유한다.
--- 월드당 최초 표적 관측 후 첫 살보까지의 정착 지연(초). 구 15초 초기
--- 쿨다운은 전투 중 첫 소환을 통째로 세워 두었다(2026-08-20 실측: 소환
--- 77ms 만에 표적 확보 후 15초 완전 침묵). 소환 연출과 겹치지 않을
--- 만큼만 기다리고 기존 쿨다운-웨이크 연쇄로 자동 무장한다.
-local INITIAL_SETTLE_SECONDS = 2.0
+-- 초기 지연은 없다(사용자 지정: 소환 즉시 교전). 구 15초 초기 쿨다운과
+-- 그 후속 2초 정착 모두 전투 중 첫 소환을 세워 두던 원인이라 삭제됐고,
+-- 첫 적대 관측이 곧바로 무장한다. 살보 간 페이싱은 완료 쿨다운이 갖는다.
 -- 살보 직렬화: 런처를 든 동안 소총 사격을 게임 자체의 이름 붙은 사격
 -- 금지 플래그로 멈춘다(헬기가 탑승 중 플레이어 무기에 쓰는
 -- SetDisableShootFlag 와 동일 프리미티브). 무기·탄약·장착 상태 변이가
@@ -317,6 +323,8 @@ function MissileSalvo.new(root, ue, logger, clock)
         fire_block = nil,
         fire_montage = nil,
         hold_montage = nil,
+        hold_full_montage = nil,
+        hold_active_montage = nil,
         montage_length_logged = {},
         flights = {},
         protection = nil,
@@ -830,23 +838,6 @@ function MissileSalvo:reserve_automatic_missile(context)
         return clock
     end
     self:update_cooldowns(clock.value)
-    -- 첫 적대 관측은 짧은 정착 지연만 둔다. 정착이 끝나면 쿨다운 웨이크
-    -- 연쇄가 관찰-예약을 다시 열어 자동으로 첫 살보가 나간다.
-    if state.missile_ready_at == 0 then
-        local initial = self:start_cooldown(
-            clock.value,
-            "FIRST_HOSTILE_SETTLE",
-            INITIAL_SETTLE_SECONDS
-        )
-        if not initial.ok then
-            return initial
-        end
-        return Result.ok(
-            false,
-            "initial_missile_cooldown_active",
-            "missile_salvo_reserve"
-        )
-    end
     if state.missile_cooldown_remaining_seconds > 0 then
         return Result.ok(
             false,
@@ -1582,7 +1573,27 @@ function MissileSalvo:play_stow_animation(zoe_actor)
 end
 
 function MissileSalvo:play_hold_animation(zoe_actor)
-    return self:play_zoe_montage(
+    -- 전신 홀드(다리 벌린 지지 자세 포함)를 먼저 시도하고, 슬롯이 죽어
+    -- 있으면(길이 0) 상체 홀드로 폴백한다. 실제로 재생된 몽타주를
+    -- 기억해 재확인·정지가 같은 대상을 본다.
+    local full = self:ensure_montage(
+        "hold_full_montage",
+        HOLD_FULL_MONTAGE_ASSET,
+        HOLD_FULL_MONTAGE_OBJECT
+    )
+    if full ~= nil then
+        local full_played, full_length = self:play_zoe_montage(
+            zoe_actor,
+            full,
+            "hold_missile_launcher_full",
+            false
+        )
+        if full_played and full_length ~= nil and full_length > 0.0 then
+            self.hold_active_montage = full
+            return full_played, full_length
+        end
+    end
+    local played, length = self:play_zoe_montage(
         zoe_actor,
         self:ensure_montage(
             "hold_montage",
@@ -1592,13 +1603,17 @@ function MissileSalvo:play_hold_animation(zoe_actor)
         "hold_missile_launcher",
         false
     )
+    if played then
+        self.hold_active_montage = self.hold_montage
+    end
+    return played, length
 end
 
 -- 홀드가 아직 재생 중인지 확인하고 죽었으면 되살린다. 루프 섹션이라
 -- 자연 종료는 없지만, 블렌드 아웃·외부 간섭의 안전망이다. 재시작은
 -- 정지 자세라 시각적으로 이어진다.
 function MissileSalvo:ensure_hold_pose(zoe_actor)
-    local montage = self.hold_montage
+    local montage = self.hold_active_montage
     if montage == nil then
         return self:play_hold_animation(zoe_actor)
     end
@@ -1623,7 +1638,7 @@ end
 -- 취소 계열 수납에서 루프 홀드를 명시적으로 끝낸다. 정상 완료는 stow
 -- 몽타주의 stop-all 재생이 자연스럽게 이어받으므로 부를 일이 없다.
 function MissileSalvo:stop_hold_pose(zoe_actor)
-    local montage = self.hold_montage
+    local montage = self.hold_active_montage
     if montage == nil or zoe_actor == nil
         or not self.ue:is_valid(zoe_actor).ok
     then
@@ -1949,6 +1964,7 @@ function MissileSalvo:emit_post_release_probe(serial)
     -- 큰데 잔탄이 0 이면 진짜로 말라 있다는 뜻이다 - 다음 세션이 판정.
     local magazine_size = "unreadable"
     local inventory_bullets = "unreadable"
+    local shooter_is_shooting = "unreadable"
     pcall(function()
         local component_class = self.ue:static_find(SHOOTER_COMPONENT_CLASS)
         if not component_class.ok then
@@ -1962,6 +1978,13 @@ function MissileSalvo:emit_post_release_probe(serial)
         if not shooter.ok then
             return
         end
+        -- 사격 사슬 분별: 창 종료 후 슈터가 실제 사격 상태에 들어갔는지.
+        pcall(function()
+            local shooting = unwrap(shooter.value.bIsShooting)
+            if type(shooting) == "boolean" then
+                shooter_is_shooting = shooting
+            end
+        end)
         local weapon = self.ue:method_object(shooter.value, "GetHasWeapon")
         if not weapon.ok then
             return
@@ -2029,6 +2052,7 @@ function MissileSalvo:emit_post_release_probe(serial)
         magazine_size = magazine_size,
         protection_outstanding = self.protection ~= nil,
         serial = serial,
+        shooter_is_shooting = shooter_is_shooting,
     })
     return Result.ok(true, "probe_emitted", "missile_salvo_probe")
 end
@@ -2068,6 +2092,14 @@ function MissileSalvo:stow_launcher(reason)
                     fire_released = released,
                 })
                 self:schedule_post_release_probe()
+                -- 창이 닫힌 직후 네이티브 사격 사슬을 재점화한다
+                -- (검증된 2026-08-09 경로 - 관찰자 모듈이 소유).
+                local observer = self.root.native_target_observer
+                if type(observer) == "table"
+                    and type(observer.nudge_native_engagement) == "function"
+                then
+                    observer:nudge_native_engagement("salvo_combat_released")
+                end
                 return Result.ok(
                     true,
                     "missile_salvo_combat_released",
@@ -2080,12 +2112,18 @@ function MissileSalvo:stow_launcher(reason)
     if not deferred_release then
         fire_released = self:release_rifle_fire()
         self:release_protection()
-        -- 프로브는 실제 살보 완료 뒤에만 남긴다. 정리·회수·헬기 경로의
-        -- 즉시 해제가 새 예약을 만들면 teardown 위생이 깨진다.
+        -- 프로브·재점화는 실제 살보 완료 뒤에만 남긴다. 정리·회수·헬기
+        -- 경로의 즉시 해제가 새 예약을 만들면 teardown 위생이 깨진다.
         if reason ~= nil
             and string.find(reason, "salvo_completed", 1, true) ~= nil
         then
             self:schedule_post_release_probe()
+            local observer = self.root.native_target_observer
+            if type(observer) == "table"
+                and type(observer.nudge_native_engagement) == "function"
+            then
+                observer:nudge_native_engagement("salvo_combat_released")
+            end
         end
     end
     -- 정상 완료가 아니면 루프 홀드 자세를 즉시 끝낸다(정상 완료는 stow
@@ -2958,6 +2996,8 @@ function MissileSalvo:clear(reason)
     self.draw_montage = nil
     self.stow_montage = nil
     self.hold_montage = nil
+    self.hold_full_montage = nil
+    self.hold_active_montage = nil
     self.montage_length_logged = {}
     self.defaults_cache = nil
     self.aggro_cut_generation = nil

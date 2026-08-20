@@ -733,6 +733,76 @@ function NativeTargetObserver:probe_current_action_target(context)
     return reserved
 end
 
+-- 살보 창이 닫힌 뒤 네이티브 전투를 재점화한다. NPC 소총에는 소모
+-- 탄약 상태가 없어(0/15 표시는 코스메틱 - 발사 중인 일반 NPC 소총도
+-- 동일하게 읽힘) 사격 불능의 뿌리는 탄이 아니라 액션 사슬이다: 창이
+-- 닫혀도 스톡 무기 사용 액션이 조준 단계에서 맴돌면 사격 몽타주가
+-- 시작되지 않는다. ed54601 이전 세대가 실게임 PASS 로 검증한 유일한
+-- 재개 경로(2026-08-09 기록 native-owner-action-restore)를 그대로
+-- 쓴다: 컨트롤러에 표적을 재주입하고, 살아 있는 전투 부모 액션에
+-- 다음(무기 사용) 액션 생성을 요청한다. 무기·탄약·장착 상태는
+-- 건드리지 않으며, 예약된 게임 스레드 경로에서만 호출된다.
+function NativeTargetObserver:nudge_native_engagement(reason)
+    local zoe = self.root.missile_salvo_actor
+    if zoe == nil or not self.ue:is_valid(zoe).ok then
+        return false
+    end
+    local combat = self.root.combat
+    local target = type(combat) == "table"
+        and combat.selected_target_object or nil
+    if target == nil or not self.ue:is_valid(target).ok then
+        return false
+    end
+    local controller = self.ue:method_object(zoe, "GetController")
+    if not controller.ok then
+        return false
+    end
+    local attacked = self.ue:method(
+        controller.value,
+        "AttackForEnemy",
+        nil,
+        target
+    )
+    local next_action_requested = false
+    local action_component = self.ue:method_object(
+        controller.value,
+        "GetAIActionComponent"
+    )
+    if action_component.ok then
+        local action = self.ue:method_object(
+            action_component.value,
+            "GetCurrentAction_BP"
+        )
+        if action.ok then
+            local set_target = self.ue:method(
+                action.value,
+                "SetTargetAndNextAction",
+                nil,
+                target
+            )
+            local actor_actions = self.ue:method_object(
+                action.value,
+                "GetActorActionComponentRef"
+            )
+            if set_target.ok and actor_actions.ok then
+                local started = self.ue:method(
+                    action.value,
+                    "StartNextAction_Event",
+                    nil,
+                    actor_actions.value
+                )
+                next_action_requested = started.ok
+            end
+        end
+    end
+    self.logger:emit("INFO", "native_reengage_nudged", {
+        attacked = attacked.ok,
+        next_action_requested = next_action_requested,
+        reason = reason,
+    })
+    return attacked.ok or next_action_requested
+end
+
 function NativeTargetObserver:observe(context)
     if self.active ~= true then
         return Result.err(

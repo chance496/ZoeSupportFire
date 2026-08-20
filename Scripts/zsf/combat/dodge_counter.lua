@@ -69,14 +69,12 @@ local DODGE_ACTION_LEFT = 71
 local DODGE_ACTION_RIGHT = 72
 local DODGE_WINDOW_MS = 800
 local DECISION_CACHE_SECONDS = 0.075
--- 구르기 연출 쿨다운(초). 회피 무효화(20%)는 무조건이지만, 구르기
--- 연출이 연타 보스 상대로 연쇄되면 소총 사격 액션이 재진입할 창이
--- 사라진다(0.6.10 실측: 살보 직후 10초에 구르기 5회 = 사격 기아).
--- 구르기 ~0.8초 + AI 재진입 여유를 합쳐 4초당 1회로 상한한다.
+-- 구르기 연출 쿨다운(초). 회피는 사격보다 우선한다(사용자 지정) - 구르기
+-- 는 현재 액션이 무엇이든 선점한다. 다만 연타 보스 상대 구르기 폭풍이
+-- 사격 재진입 창을 없애던 결함(0.6.10 실측: 10초에 5회 = 사격 기아)은
+-- 이 쿨다운 하나가 구조적으로 막는다: 구르기 ~0.8초 + AI 재진입 여유를
+-- 합쳐 4초당 1회 상한, 쿨다운 중 선택된 회피는 무효화만 적용된다.
 local ROLL_PRESENTATION_COOLDOWN_SECONDS = 4.0
--- 구르기가 절대 선점하지 않는 액션(그녀의 사격 그 자체). 무효화는
--- 그대로 적용되고 연출만 건너뛴다.
-local ATTACK_OWNER_ACTION_TOKEN = "BP_NPCAction_WeaponUse"
 local PRIMITIVE_COMPONENT_CLASS = "/Script/Engine.PrimitiveComponent"
 local BULLET_COLLISION_CHANNEL = 15
 local COLLISION_RESPONSE_IGNORE = 0
@@ -271,7 +269,6 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         nullified_without_roll = 0,
         owner = nil,
         owner_count = 0,
-        rolls_skipped_attack_owner = 0,
         rolls_skipped_cooldown = 0,
         rolls_started = 0,
         state = DodgeCounter.STATES.DORMANT,
@@ -1503,25 +1500,6 @@ function DodgeCounter:prepare_roll_slot(component)
     end
 
     local previous = self.ue:method_object(component, "GetCurrentAction")
-    -- 사격 액션이 슬롯을 잡고 있으면 절대 선점하지 않는다. 구르기
-    -- 연출이 발사를 반복 파괴해 살보 사이 소총이 침묵하던 원인이다
-    -- (0.6.10 실측: WeaponUse 강제취소 연쇄). 무효화는 호출측이 그대로
-    -- 적용하고 연출만 건너뛴다.
-    if previous.ok then
-        local description = self.ue:describe_object(previous.value)
-        local full_name = tostring(description.full_name or "")
-        if full_name:find(ATTACK_OWNER_ACTION_TOKEN, 1, true) ~= nil then
-            return Result.ok(
-                false,
-                "rolling_slot_attack_owner_yield",
-                "dodge_prepare_roll_slot",
-                {
-                    previous_action_class = description.class,
-                    previous_action_full_name = description.full_name,
-                }
-            )
-        end
-    end
     local cancelled = self.ue:method(
         component,
         "CancelAllAction",
@@ -1644,17 +1622,6 @@ function DodgeCounter:begin_roll(actor, attacker, sample)
     local prepared = self:prepare_roll_slot(component.value)
     if not prepared.ok then
         return prepared
-    end
-    if prepared.code == "rolling_slot_attack_owner_yield" then
-        local state = self.root.dodge_counter
-        state.rolls_skipped_attack_owner =
-            state.rolls_skipped_attack_owner + 1
-        return Result.err(
-            "dodge_roll_skipped_attack_owner",
-            "the rifle attack owns the action slot; roll skipped",
-            "dodge_begin_roll",
-            prepared.meta
-        )
     end
     local owner_action_preempted = prepared.value == true
     local action = self.ue:method_object(

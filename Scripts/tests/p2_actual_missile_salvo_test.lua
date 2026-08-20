@@ -62,32 +62,13 @@ for _ = 1, 6 do
 end
 assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
--- 첫 적대 관측은 짧은 정착 지연만 시작해야 한다. 구 15초 초기 쿨다운은
--- 전투 중 첫 소환을 통째로 세워 두었다(2026-08-20 실측) - 정착은 2초를
--- 넘지 않는다.
+-- 첫 적대 관측 즉시 무장한다(사용자 지정: 소환 즉시 교전). 구 15초
+-- 초기 쿨다운과 그 후속 2초 정착은 전투 중 첫 소환을 세워 두던
+-- 원인이라 삭제됐다. 살보 간 페이싱은 완료 쿨다운이 갖는다.
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
-assert_equal(root.missile_salvo.state, "IDLE",
-    "first hostile observation must only arm the settle delay")
-assert_true(root.missile_salvo.missile_ready_at > now,
-    "the settle delay was not started")
-assert_true(root.missile_salvo.missile_ready_at - now <= 2,
-    "the first-hostile settle must be at most two seconds")
-assert_true(contains_log("FIRST_HOSTILE_SETTLE"),
-    "the settle delay must be attributed as FIRST_HOSTILE_SETTLE")
-assert_equal(root.actions.entries[SHOT_KEY], nil,
-    "no shot may be scheduled during the settle delay")
-
--- 쿨다운 경과 후의 관찰(쿨다운 wake -> observe 연쇄와 동일 경로)이
--- 살보를 예약한다. 같은 표적과의 지속 교전에서는 네이티브 이벤트가
--- 병합되므로 observe 가 자동 재예약의 소유자다.
-now = now + 16
-local reserved = root:observe_weapon_service(
-    root.observation_context,
-    "test_cooldown_elapsed"
-)
-assert_true(reserved.ok, "salvo reservation observation")
-assert_true(root.missile_salvo.action_id ~= nil, "salvo reservation")
+assert_true(root.missile_salvo.action_id ~= nil,
+    "the first hostile observation must arm the salvo immediately")
 assert_true(contains_log("event=missile_salvo_start"),
     "salvo_start invariant log missing")
 assert_equal(#mock.launcher_visual_components, 1,
@@ -105,10 +86,10 @@ assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
 -- 슈터의 무기 타입 오버라이드 표면은 단 한 번도 호출되지 않아야 한다.
 assert_equal(mock.override_weapon_type_sets, 0,
     "the retired pose override must never be written")
--- 꺼내기 몽타주가 끝나는 박자: 견착 홀드가 자세를 이어받는다.
+-- 꺼내기 몽타주가 끝나는 박자: 전신 견착 홀드가 자세를 이어받는다.
 invoke("missile_salvo:aim_settle")
-assert_equal(mock.montage_plays[2], mock.objects.hold_montage_asset,
-    "the aim settle must start the shoulder-hold montage")
+assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
+    "the aim settle must start the full-body shoulder-hold montage")
 
 -- 살보 보호 창: 슈퍼아머(피격 반응 4종 잠금) + 피해 50% + 회피 양보.
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], true,
@@ -208,6 +189,11 @@ assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
     "rifle fire must resume after the deferred combat release")
 assert_equal(mock.override_weapon_type_resets, 0,
     "the retired pose override surface stays untouched at release")
+-- 창이 닫히면 네이티브 사격 사슬을 재점화한다(검증된 2026-08-09 경로).
+assert_true(mock.native_attack_requests >= 1,
+    "the combat release must re-engage the native attack chain")
+assert_true(contains_log("event=native_reengage_nudged"),
+    "the re-engagement nudge must be logged")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored after the stow")
 assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,
@@ -281,8 +267,8 @@ assert_true(#mock.montage_plays >= 7,
     "Zoe must play draw, hold, four fires and the stow")
 assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
-assert_equal(mock.montage_plays[2], mock.objects.hold_montage_asset,
-    "the aim settle must play the shoulder-hold montage")
+assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
+    "the aim settle must play the full-body shoulder-hold montage")
 assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
     "every shot must play the heavy-weapon fire montage")
 for _, play in ipairs(mock.montage_play_records) do
@@ -422,6 +408,8 @@ assert_equal(mock.shooter_weapon.bHidden, false,
     "quiesce restores rifle visibility")
 assert_equal(mock.override_weapon_type_sets, 0,
     "the retired pose override stays untouched across salvos and quiesce")
+assert_equal(mock.native_attack_requests, 1,
+    "cancel paths must not fire the re-engagement nudge")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")
