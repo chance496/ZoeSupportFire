@@ -411,10 +411,12 @@ assert_true(startup.ok,
     "summon UI service starts without touching a map widget package")
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
-assert_equal(mandatory_hook_calls, 6,
-    "four helicopter hooks plus the map icon Is-Local pre-hook and the"
-        .. " map-info source override were registered (the per-hit mounted"
-        .. " reaction hook is session-scoped now - UE4SS-RE#1372 - and the"
-        .. " dead map-body frame post-hook is retired)")
+assert_equal(mandatory_hook_calls, 7,
+    "four helicopter hooks plus the two map arrow-writer Is-Local pre-hooks"
+        .. " (UpdateMapInfo and the ~2 Hz SetPlayerStateMapInfo discovered"
+        .. " 2026-08-20) and the map-info source override were registered"
+        .. " (the per-hit mounted reaction hook is session-scoped now -"
+        .. " UE4SS-RE#1372 - and the dead map-body frame post-hook is"
+        .. " retired)")
 
 print("PASS p3_helicopter_finish_details_test")

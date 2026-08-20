@@ -1,6 +1,6 @@
 # 헬리콥터 작업 기준 및 회귀 기록
 
-마지막 갱신: 2026-08-20 20:26 KST
+마지막 갱신: 2026-08-20 20:47 KST
 
 이 문서는 헬리콥터 관련 수정을 처음부터 다시 시작하기 위한 문서가 아니다.
 현재 설치본에서 이미 정상인 기능을 보존하면서 남은 결함만 고치기 위한 연속성
@@ -390,25 +390,50 @@
   실게임 탭 한 번으로 수집 결함(candidates=0, 충돌 프로파일 계열)과 전달
   결함(candidates>0)이 분리된다.
 - 지도 방향: run14 이후 소스는 시각 프록시 메시 컴포넌트 월드 yaw 이며,
-  0.6.1 이 그 소스를 실게임에서 처음 검증한다. BP 재해독으로
-  `HelicopterVisual` 월드 회전이 `MakeRotator(틸트 roll, 틸트 pitch,
-  액터 yaw)` 를 3.2 interp 로 추종하고 액터 yaw 는 수평속도 25 초과에서만
-  ControlRotation yaw 를 2.0 interp 로 추종함을 확인했다 — 컴포넌트 월드
-  yaw = 화면의 기수 방향이고 메시 상대 오프셋은 없다. 후보는
-  probe 없는 `GetPlayerInfoForMap` 경로에도 프록시 액터 yaw 폴백을
-  적용하고(종전에는 probe 테이블이 있을 때만 폴백), 지도 아이콘 갱신마다
-  `helicopter_map_heading_probe` 에 source·control·visual·player·written
-  yaw 를 남겨 상수 오프셋이 있으면 한 번의 지도 열기로 특정되게 했다.
-  주의: 오늘 두 세션(07:3x, 08:0x) 모두 탑승 중 지도를 연 기록이 없어
-  시각 컴포넌트 소스는 아직 실게임 미검증이다.
+  BP 재해독으로 `HelicopterVisual` 월드 회전이 `MakeRotator(틸트 roll,
+  틸트 pitch, 액터 yaw)` 를 3.2 interp 로 추종하고 액터 yaw 는 수평속도
+  25 초과에서만 ControlRotation yaw 를 2.0 interp 로 추종함을 확인했다 —
+  컴포넌트 월드 yaw = 화면의 기수 방향이고 메시 상대 오프셋은 없다.
+- **0.6.1 실게임 판정(20:29~20:33, 탑승 4회)**: (1) 상호작용 —
+  `helicopter_mounted_interact_baseline` 4회 전부 `candidates=0` +
+  `interact_enabled=false`, 플레이어 캡슐은 스톡 `RidingCharacter`.
+  즉 탑승 진입이 플레이어 `PalInteractComponent` 를 **플래그로 비활성**
+  상태로 남기고, 그 비활성이 후보 수집(오버랩 등록)까지 막는다. 탭
+  재생은 발화했지만(start_ok=true) 후보가 없어 무의미했다. 줍기·조각상·
+  탑승 자동 수거가 모두 이 하나의 상류 결함으로 설명된다. (2) 지도 —
+  기록한 시각 yaw 는 제어/기체 방향과 정확히 일치(-55 ≡ 305 = control)
+  했고 폰 yaw 는 169/131/-50 으로 배회했는데 사용자 스크린샷의 화살표는
+  폰 yaw 와 일치했다. 위젯 재해독으로 원인을 특정: **화살표 기록자는
+  UpdateMapInfo 하나가 아니라 `SetPlayerStateMapInfo`(~2 Hz,
+  GetPlayerInfoForMap 소비자)가 하나 더 있고**, 같은 SelectRotator(폰
+  ActorRotation, MapInfo 회전, Is Local) 패턴으로 미훅 상태에서 즉시
+  덮어썼다. run13 의 "편집 소비돼도 화살표 불변"도 이걸로 설명된다.
+- **0.6.2 후보**: (1) `SetPlayerStateMapInfo` 에 동일한 pre 훅(파라미터
+  회전 편집 + Is Local 플립)을 추가 등록하고, 부분 실패 재시도가
+  duplicate_registration 을 성공으로 집계하게 했다. heading 프로브는 1초
+  스로틀. (2) 탑승 확정 시 `InteractDisableFlags` 의 TMap 을 판독해
+  true 로 걸린 이름만 정확히 `SetEnableInteractByFlagName(name, true)`
+  로 해제하고, 그 이름들을 세션 목록에 담아 탭·0.5초 감시에서 같은
+  이름이 재설정될 때만 다시 해제한다. 세션 중 새로 나타나는 이름(RMB
+  조준 등)은 목록 밖이라 그대로 존중하며 하차 시 아무것도 복구하지
+  않는다. 이름 있는 차단자가 없는데도 비활성이면 진입 시 1회만 기본
+  슬롯(`SetEnableInteract(true)`)을 해제한다. 해제 전/후 플래그 문자열과
+  결과가 `helicopter_mounted_interact_flags_cleared` 로 남는다.
+- 남은 위험: 비활성 중 이미 트리거 안에 있던 오브젝트는 해제 후에도
+  재진입 전까지 후보 등록이 안 될 수 있다(탑승 확정 시점 해제라 실제
+  영향은 접근 순서상 제한적). 사용자의 "헬기가 너무 커서" 가설은 이번
+  판정으로는 판별 불가 — 해제 후에도 조각상 옆에서 `candidates=0` 이
+  계속되면 그때 수집(거리·트리거 반경) 계열로 이동한다.
 - 같은 세션 08:07 에 소환 4연속 `boarding_clearance_unavailable` 실패가
   기록됐다. 이번 후보 범위 밖이며 별도 조사 대상으로 남긴다.
-- 검증: Lua 모의 테스트 39개, 헬기 서비스 테스트(신규 탑승 인터랙트
-  6건 포함), source-only·설치본 릴리스 검사 통과. LogicMods `7F315C...`,
-  Native PAK `6453B0...`, DLL `4537B0...` 은 0.6.0 과 동일하고 변경 파일은
-  `service.lua` `0558A8...518D` 와 버전 메타뿐이다. 실게임 확인 대기:
-  탑승 중 조각상 F·아이템 줍기 F·지도 방향(지도를 탑승 중에 열 것),
-  그리고 기존 보호 기준(hold 하차·기관총·소환/하차/재소환).
+- 검증: Lua 모의 테스트 39개, 헬기 서비스 테스트(탑승 인터랙트 6건 +
+  플래그 해제 규칙 + 이중 지도 훅 등록, finish-details 훅 수 7 갱신),
+  source-only·설치본 릴리스 검사 통과. LogicMods `7F315C...`, Native PAK
+  `6453B0...`, DLL `4537B0...` 은 0.6.0 과 동일하고 변경 파일은
+  `service.lua` `71DE63...` 와 버전 메타뿐이다. 실게임 확인 대기:
+  탑승 중 조각상 F·아이템 줍기·드랍 위 통과 자동 수거·지도 방향
+  (탑승 중 지도 열기), `helicopter_mounted_interact_flags_cleared` 의
+  플래그 이름 확인, 기존 보호 기준(hold 하차·기관총·소환/하차/재소환).
 
 ### P3: 탑승 피해 50% 실게임 확인
 
@@ -591,3 +616,4 @@ stock 지도 UI 패키지를 PAK으로 교체하지 않는다. 지도 방향은 
 | 2026-08-20 07:28 | 기저 크래시 계급 특정(상류 UE4SS 훅 디스패처 경합) + 피격 훅 세션 스코프, service.lua·p3 테스트 2건 (DLL 불변 4537B0) | 07:20 크래시(crash_2026_08_20_07_20_41.dmp): 살보 시작 8초 전, 지상 교전·피격 중 사망 - 살보 코드 전체가 무관한 **기저 계급**임이 확정됐다(22:44 1차 크래시와 동일 프로필). 덤프 자체 해석: AV READ 0x4d, RIP=UE4SS.dll+0x950ed9(23:14 덤프의 +0x950240 과 같은 함수 영역), 폴팅은 워커 스레드 2개(121·163) 동시 진입, 게임 스레드 무관, 스택에 동일 프레임 반복 패턴. 이 지문은 UE4SS-RE#1372 와 정확히 일치: "피격류 고빈도 함수에 RegisterHook + 초기화 중 오브젝트 참조 → Lua 훅 디스패처가 Lua 진입 전에 무효 포인터를 역참조(pcall 무력) → 반복 프레임 콜스택, 보고 오프셋 0x94x~0x95xxxx" - 미해결 상류 버그. 검색된 통상 해법 bUseUObjectArrayCache=false 는 이 기계에 이미 적용돼 있었다(별개 결함). 우리가 가진 레버 = 핫 경로에서 우리 훅을 치우는 것: 모드의 최다 빈도 UE4SS 훅 zsf_helicopter_ai_damage_reaction(BP_AIADamageReaction:OnDamageReaction - 피격마다 발화, 창당 18~36회, 콜백 목적은 탑승 피격 처리뿐이라 지상에서는 즉시 반환하면서도 디스패처 경합 표면은 그대로 노출)을 **헬기 세션 스코프로 전환**: set_bp_state 가 수명을 소유 - ABSENT 이탈 시 설치, ABSENT 복귀 시 UnregisterHook(hook_registry:unregister 경유). 지상 전투에서 피격당 UE4SS Lua 디스패치가 0회가 된다. 잔여 노출은 저빈도 훅(partner_restriction 등)과 브리지 자체 경로로, 완전 해소는 상류 수정 또는 UE4SS 업그레이드 몫이라 재발 시 대응을 원장에 남긴다. p3 테스트 2건을 세션 스코프 계약(부트스트랩 미설치→세션 시작 설치→ABSENT 해제, 필수 훅 수 7→6)으로 갱신. 전체 스윕 PASS, 릴리스 검사 PASS, 0.6.0 재빌드·게임 프로세스 0 배포(백업 20260820-072857-05068e64), 배포본 INFO+ZSFPERF 재활성. 판정: (1) 지상 전투·피격 세션에서 크래시 빈도(기저 계급의 통계 관찰 - 발생 시 dmp 파일명 보고), (2) 탑승 피격 반응 억제가 세션 중 정상(훅 스코프 이동 검증), (3) 07:17 빌드의 모션 3종(꺼내기 완주·수납 모션·구르기 유예)은 크래시로 미검증 - 이번 세션에서 함께 판정. |
 | 2026-08-20 07:41 | 0.6.0 워크샵 릴리스 패키징 확정, Workshop/.workshop.json | 사용자 승인("됐다")에 따라 0.6.0 워크샵 배포 준비를 STEAM_WORKSHOP_RELEASE_PACKAGING_KO.md §13 순서로 완료. Info.json Version=0.6.0(기존), .workshop.json 변경노트를 8월 16일 최적화 후보 시절 문구에서 실제 0.6.0 내용(살보 무기 교체 제거 재설계·꺼내기/발사/수납 모션·직렬화·보호 창·신관 기폭·크래시 결함군 제거·훅 세션 스코프·성능 개선·기존 기능 유지)으로 갱신, last_published_version=0.5.0 유지(게시 성공 후 0.6.0 으로 갱신하는 것이 §13-10). 재스테이징·게이트 통과, 최종 산출물: Release/ZoeSupportFire-0.6.0-Workshop(스테이지) + 동명 .zip, ZIP_SHA256=1BF4C061BAE4C9D48358725506BF745769BF7831789C0A9EF8757BC96A31A682. 스테이지 검증: 구조 9항목(§8 평면 구조), main.lua log OFF·프로파일러 off, LogicMods pak 4,350,439B(살보 몽타주 3종 포함·GrassBoss 생성기 오버라이드 제거본), Native pak, PalSchema, 썸네일. 게시는 사용자 몫: 업로더에서 항목 3774098973 에 스테이지 내용물을 §12 평면 구조로 전달 후 게시, 성공 시 last_published_version 을 0.6.0 으로 갱신. 주의(§14 + 2026-08-16 사고 기록): 게시 후 본인이 항목을 구독하면 Workshop 설치가 개발 설치본을 덮어쓴 전례가 있으므로 개발 PC 에서는 구독을 피하거나 덮어쓰기를 예상할 것. |
 | 2026-08-20 20:26 | P4 탑승 인터랙트 어댑터 + 지도 heading 프로브/폴백, service.lua `0558A8...518D` (LogicMods `7F315C...`·Native `6453B0...`·DLL `4537B0...` 불변), 0.6.1 미게시 테스트 스테이지 ZIP `B47BA3...8A9B` | 사용자 보고 3건(탑승 중 지도 방향·아이템 획득·조각상 상호작용 불가) 착수. 08:0x 세션 훅 스코프로 탑승 중 StartTriggerInteract 0회/도보 정상 발화를 실증해 전달 결함 계열을 특정, 짧은 탭만 Interact1 로 재생하는 탑승 어댑터와 후보 수·enable·캡슐 프로파일 진단, 지도 소스별 yaw 프로브(매 갱신)·프록시 폴백 수정을 담았다. 모의 39 + 헬기 테스트(신규 6건) + source-only/설치 검사 통과, 로컬 배포·INFO/프로파일러 재활성 완료. 실게임 판정 대기(조각상 F·줍기 F·탑승 중 지도 열기·보호 기준 회귀). 08:07 소환 4연속 boarding_clearance_unavailable 은 별도 조사 대상으로 기록만 남김. |
+| 2026-08-20 20:47 | P4 판정 반영 2차 후보: SetPlayerStateMapInfo 이중 훅 + InteractDisableFlags 세션 해제, service.lua `71DE63...` (pak/DLL 불변), 0.6.2 미게시 테스트 스테이지 ZIP `9AD18A...601B` | 0.6.1 실게임 판정 확보: 탑승 4회 전부 candidates=0 + interact_enabled=false(플레이어 캡슐은 스톡 RidingCharacter) — 탑승 진입이 인터랙트를 플래그 비활성으로 남기는 상류 결함 특정. 지도는 기록 yaw 가 기체 방향과 일치하는데 화살표는 폰 yaw 를 따름 — 위젯 재해독으로 미훅 2차 화살표 기록자 `SetPlayerStateMapInfo`(~2 Hz) 특정, run13 불변 미스터리 해소. 후보는 2차 기록자 동일 pre 훅 + 확정 시점 플래그 정밀 해제(세션 이름 목록 한정 재해제, 하차 무복구)를 담았다. 모의 39 + 헬기 테스트 확장 + 릴리스/설치 검사 통과, 로컬 배포·INFO 재활성 완료. 실게임 판정 대기. |

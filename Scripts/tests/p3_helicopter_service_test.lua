@@ -1633,6 +1633,139 @@ do
         "a cleared cycle cannot replay on a later release edge")
 end
 
+-- Real-game baselines (2026-08-20, four mounts) showed IsEnableInteract false
+-- with zero candidates while on-foot interaction works, so ride entry leaves
+-- interact disable flags behind. The clear routine may release exactly the
+-- names observed at mount confirmation, re-release only those same names
+-- later, and must leave every other flag (for example a genuine aim flag
+-- raised mid-session) untouched.
+do
+    local service = (new_fixture())
+    local interact_component = object("player_interact_component")
+    local flag_calls = {}
+    local default_calls = 0
+    interact_component.InteractDisableFlags = {
+        Flags = { ZSFRideEntry = true, AlreadyReleased = false },
+    }
+    interact_component.IsEnableInteract = function()
+        for _, flagged in pairs(interact_component.InteractDisableFlags.Flags) do
+            if flagged == true then
+                return false
+            end
+        end
+        return true
+    end
+    interact_component.SetEnableInteractByFlagName = function(_, name, enable)
+        interact_component.InteractDisableFlags.Flags[tostring(name)] =
+            not enable
+        table.insert(flag_calls, { name = tostring(name), enable = enable })
+    end
+    interact_component.SetEnableInteract = function()
+        default_calls = default_calls + 1
+    end
+    service.active = true
+    service.player_interact_component = interact_component
+    service.state = HelicopterService.STATES.MOUNTED
+
+    assert_equal(
+        service:clear_mounted_interact_disable_flags("boarding_confirmed"),
+        true,
+        "the entry clear releases the observed blocker and re-enables interact")
+    assert_equal(#flag_calls, 1,
+        "only the flag that was actually raised is released")
+    assert_equal(flag_calls[1].name, "ZSFRideEntry",
+        "the raised entry flag is released by its exact name")
+    assert_equal(flag_calls[1].enable, true,
+        "the release enables interact for that flag")
+    assert_equal(default_calls, 0,
+        "the nameless default slot is untouched when a named blocker exists")
+
+    assert_equal(
+        service:clear_mounted_interact_disable_flags("mounted_watchdog"),
+        false,
+        "an enabled component is a no-op for the watchdog")
+    assert_equal(#flag_calls, 1,
+        "an enabled component receives no further flag writes")
+
+    -- The same entry name re-raised mid-session is re-released.
+    interact_component.InteractDisableFlags.Flags.ZSFRideEntry = true
+    assert_equal(
+        service:clear_mounted_interact_disable_flags("mounted_tap"),
+        true,
+        "a re-raised entry flag is released again")
+    assert_equal(#flag_calls, 2,
+        "the re-release writes the same entry name once more")
+    assert_equal(flag_calls[2].name, "ZSFRideEntry",
+        "the re-release targets only the recorded entry name")
+
+    -- A new name raised mid-session (for example a genuine aim disable) is
+    -- respected: it is not in the entry set, so it is never cleared.
+    interact_component.InteractDisableFlags.Flags.MidSessionAim = true
+    assert_equal(
+        service:clear_mounted_interact_disable_flags("mounted_watchdog"),
+        false,
+        "a mid-session flag outside the entry set is honored")
+    assert_equal(#flag_calls, 2,
+        "no flag write targets the mid-session name")
+    interact_component.InteractDisableFlags.Flags.MidSessionAim = nil
+
+    -- A disabled component with no named blocker falls back to the default
+    -- slot exactly once per session, at entry.
+    local service2 = (new_fixture())
+    local empty_component = object("empty_interact_component")
+    local empty_enabled = false
+    empty_component.InteractDisableFlags = { Flags = {} }
+    empty_component.IsEnableInteract = function()
+        return empty_enabled
+    end
+    empty_component.SetEnableInteract = function()
+        empty_enabled = true
+    end
+    service2.active = true
+    service2.player_interact_component = empty_component
+    service2.state = HelicopterService.STATES.MOUNTED
+    assert_equal(
+        service2:clear_mounted_interact_disable_flags("boarding_confirmed"),
+        true,
+        "a nameless disable falls back to the default slot at entry")
+end
+
+-- The map arrow has two stock writers: UpdateMapInfo and the ~2 Hz
+-- SetPlayerStateMapInfo that consumes GetPlayerInfoForMap. Both must carry
+-- the same pre-hook, and a partial registration must finish on retry without
+-- treating its own earlier success as a failure.
+do
+    local service, _, _, _, hooks = (function()
+        local s, r, a, u = new_fixture()
+        return s, r, a, u, s.hooks
+    end)()
+    local registered = service:ensure_map_icon_hook()
+    assert_true(registered.ok, "the UpdateMapInfo hook registers")
+    assert_true(
+        hooks.entries.zsf_helicopter_map_icon_heading ~= nil,
+        "the low-frequency UpdateMapInfo writer is hooked")
+    assert_true(
+        hooks.entries.zsf_helicopter_map_icon_state_heading ~= nil,
+        "the high-frequency SetPlayerStateMapInfo writer is hooked")
+    assert_true(
+        hooks.entries.zsf_helicopter_map_icon_state_heading.path:find(
+            "SetPlayerStateMapInfo", 1, true) ~= nil,
+        "the state hook targets the second arrow writer")
+    assert_true(
+        type(hooks.entries.zsf_helicopter_map_icon_state_heading.before)
+            == "function",
+        "the state hook is a pre hook (BP post callbacks never fire)")
+    assert_equal(service.map_icon_hook_installed, true,
+        "both arrow writers must be hooked before install is recorded")
+
+    -- Retry after a partial failure: the surviving registration reports
+    -- duplicate_registration and must count as installed.
+    service.map_icon_hook_installed = false
+    service:ensure_map_icon_hook()
+    assert_equal(service.map_icon_hook_installed, true,
+        "duplicate registrations on retry still count as installed")
+end
+
 -- A second held-F request can arrive while the first proxy is returning and
 -- while post-GetOff proxy/visibility cleanup is still pending. Preserve that
 -- one intent; a pending-kill proxy left in UE's object array cannot delay the

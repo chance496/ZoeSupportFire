@@ -72,6 +72,18 @@ local MAP_ICON_PLAYER_HOOK = {
     path = MAP_ICON_PLAYER_PACKAGE
         .. ".WBP_Map_IconPlayer_C:UpdateMapInfo",
 }
+-- 2026-08-20 위젯 재해독: 화살표 각도 기록자는 UpdateMapInfo 하나가
+-- 아니다. SetPlayerStateMapInfo 가 같은 SelectRotator(폰 ActorRotation,
+-- MapInfo 회전, Is Local) 패턴으로 Arrow 각도를 약 2 Hz 로 다시 쓴다 —
+-- GetPlayerInfoForMap 반환을 받는 실제 고빈도 소비자가 이 함수라서,
+-- run13 의 "편집이 소비되는데 화살표 불변"은 이 미훅 기록자가 즉시
+-- 폰 회전으로 덮어쓴 결과였다. 두 함수 본문이 동일 패턴이므로 같은
+-- pre 훅(파라미터 회전 편집 + Is Local 플립)을 공유한다.
+local MAP_ICON_STATE_HOOK = {
+    key = "zsf_helicopter_map_icon_state_heading",
+    path = MAP_ICON_PLAYER_PACKAGE
+        .. ".WBP_Map_IconPlayer_C:SetPlayerStateMapInfo",
+}
 -- 지도 데이터 소스. 지도 화면의 Update Player Icon 이 매 갱신마다
 -- PalPlayerState:GetPlayerInfoForMap 반환 Transform 을 아이콘 위치에,
 -- 그 회전을 (Is Local 이 꺼진 아이콘의) Arrow 각도에 쓴다. 네이티브
@@ -653,6 +665,9 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_interact_cycle = nil,
         mounted_interact_dispatch_active = false,
         mounted_native_interact_seen = false,
+        mounted_interact_cleared_flags = nil,
+        next_mounted_interact_enable_check_at = 0.0,
+        next_map_heading_probe_log_at = 0.0,
         input_keys = {},
         last_tick_clock = nil,
         next_context_check_at = 0.0,
@@ -804,6 +819,7 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_interact_dispatches = 0,
         mounted_interact_native_cycles = 0,
         mounted_interact_dispatch_failures = 0,
+        mounted_interact_flag_clears = 0,
         partner_component_tick_suspensions = 0,
         partner_component_tick_restores = 0,
         partner_component_tick_failures = 0,
@@ -6702,6 +6718,9 @@ function HelicopterService:update_mounted_interact_adapter(now)
             }
             self.mounted_interact_cycle = cycle
             self.mounted_native_interact_seen = false
+            -- A tap is the moment the player expects interaction to work, so
+            -- a re-disabled entry flag is re-cleared before the release edge.
+            self:clear_mounted_interact_disable_flags("mounted_tap")
         end
         if self.partner_interaction_latched == true
             or self.mounted_native_interact_seen == true
@@ -6778,6 +6797,7 @@ function HelicopterService:dispatch_mounted_interact(cycle)
     self.logger:emit("INFO", "helicopter_mounted_interact_dispatched", {
         candidates = probe.candidates,
         interact_enabled = probe.interact_enabled,
+        disable_flags = probe.disable_flags,
         player_capsule_profile = probe.player_capsule_profile,
         zoe_capsule_profile = probe.zoe_capsule_profile,
         held_ms = math.floor((cycle.held_seconds or 0.0) * 1000.0 + 0.5),
@@ -6791,10 +6811,137 @@ end
 -- 한 번의 실게임 탭으로 판별하기 위한 읽기 전용 스냅샷이다. 후보 수가
 -- 0 이면 수집 결함(충돌 프로파일 계열), 후보가 있는데 상호작용이 안 되면
 -- 전달 결함이 확정된다.
+-- InteractDisableFlags 판독. FFlagContainer 는 TMap<FName, bool> Flags
+-- 하나이며 어떤 이름이든 true 로 남아 있으면 IsEnableInteract 가 false 다.
+-- 반환은 { [이름 문자열] = boolean } 이고 판독 실패면 nil 이다.
+function HelicopterService:read_interact_disable_flags(component)
+    local collected = nil
+    pcall(function()
+        local container = unwrap(component.InteractDisableFlags)
+        if container == nil then
+            return
+        end
+        local map = unwrap(container.Flags)
+        if map == nil then
+            return
+        end
+        local flags = {}
+        if type(map) == "table" and type(map.ForEach) ~= "function" then
+            for name, value in pairs(map) do
+                flags[reflected_value_text(name)] = unwrap(value) == true
+            end
+            collected = flags
+        elseif type(map.ForEach) == "function" then
+            map:ForEach(function(key, value)
+                flags[reflected_value_text(key)] = unwrap(value) == true
+            end)
+            collected = flags
+        end
+    end)
+    return collected
+end
+
+function HelicopterService:interact_disable_flags_text(flags)
+    if type(flags) ~= "table" then
+        return "unreadable"
+    end
+    local parts = {}
+    for name, value in pairs(flags) do
+        parts[#parts + 1] = tostring(name) .. "=" .. tostring(value)
+    end
+    if #parts == 0 then
+        return "none"
+    end
+    table.sort(parts)
+    return table.concat(parts, ",")
+end
+
+-- 탑승 진입이 남긴 인터랙트 비활성 플래그를 정확히 해제한다. 도보에서는
+-- 상호작용 훅이 발화하므로 IsEnableInteract 는 true 인데, 2026-08-20
+-- 실게임 baseline 4회 전부 탑승 확정 시점에 false 였다. 휴먼 파트너
+-- 탑승은 스톡 재활성 경로가 실행되지 않는 계열이므로, 확정 시점에
+-- true 로 관찰된 그 이름들만 세션 목록에 담아 해제하고, 이후에는 같은
+-- 이름이 재설정될 때만 다시 해제한다. RMB 조준처럼 세션 중 새로
+-- 나타나는 이름은 목록에 없으므로 그대로 존중되고, 하차 후에는 아무
+-- 것도 복구하지 않아 스톡 경로가 자기 플래그를 그대로 소유한다.
+function HelicopterService:clear_mounted_interact_disable_flags(reason)
+    local helicopter = self.root.helicopter
+    local component = self.player_interact_component
+    if not self:is_valid(component) then
+        return false
+    end
+    local ok, value = reflected_call(component, "IsEnableInteract")
+    if ok and unwrap(value) == true then
+        return false
+    end
+    local flags = self:read_interact_disable_flags(component)
+    local names = {}
+    if type(flags) == "table" then
+        for name, flagged in pairs(flags) do
+            if flagged == true then
+                names[#names + 1] = name
+            end
+        end
+        table.sort(names)
+    end
+    local entry_set = self.mounted_interact_cleared_flags
+    local first_call = entry_set == nil
+    if first_call then
+        entry_set = {}
+        self.mounted_interact_cleared_flags = entry_set
+    end
+    local cleared = {}
+    for _, name in ipairs(names) do
+        if first_call or entry_set[name] == true then
+            local flag_name = name
+            local fname = self.ue:fname(name)
+            if fname.ok and fname.value ~= nil then
+                flag_name = fname.value
+            end
+            local dispatched = pcall(function()
+                component:SetEnableInteractByFlagName(flag_name, true, false)
+            end)
+            if dispatched then
+                entry_set[name] = true
+                cleared[#cleared + 1] = name
+            end
+        end
+    end
+    local default_slot_used = false
+    local after_ok, after_value = reflected_call(component, "IsEnableInteract")
+    local after = after_ok and unwrap(after_value) == true
+    if not after and #cleared == 0 and first_call then
+        -- 이름 있는 차단자가 관찰되지 않는데도 비활성이면 기본 슬롯
+        -- 해제를 한 번만 시도한다.
+        default_slot_used = pcall(function()
+            component:SetEnableInteract(true, false)
+        end)
+        local retry_ok, retry_value =
+            reflected_call(component, "IsEnableInteract")
+        after = retry_ok and unwrap(retry_value) == true
+    end
+    if #cleared > 0 or default_slot_used then
+        helicopter.mounted_interact_flag_clears =
+            (helicopter.mounted_interact_flag_clears or 0) + #cleared
+        self.logger:emit("INFO", "helicopter_mounted_interact_flags_cleared", {
+            reason = reason or "unspecified",
+            flags_before = self:interact_disable_flags_text(flags),
+            cleared = #cleared > 0
+                and table.concat(cleared, ",") or "none",
+            default_slot_used = default_slot_used,
+            interact_enabled_after = after == true,
+        })
+    end
+    return after == true
+end
+
 function HelicopterService:mounted_interact_probe(component)
     local probe = {
         candidates = "unavailable",
         interact_enabled = "unavailable",
+        disable_flags = self:interact_disable_flags_text(
+            self:read_interact_disable_flags(component)
+        ),
         player_capsule_profile = self:capsule_profile_text(self.player),
         zoe_capsule_profile = self:capsule_profile_text(self.zoe),
     }
@@ -8159,21 +8306,26 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("heading_unavailable")
         return nil
     end
-    -- 보정 프로브: 아이콘 갱신은 지도가 열려 있을 때 ~0.3 Hz 로만 오므로
-    -- 매 갱신을 기록한다. 화살표가 상수만큼 어긋나면 이 줄과 사용자
-    -- 관찰의 대조가 그 상수와 소스를 즉시 특정한다. player_actor_yaw 는
-    -- 스톡 Is Local 분기가 그렸을 값(폰 ActorRotation)이다.
+    -- 보정 프로브: UpdateMapInfo(~0.5 Hz)와 SetPlayerStateMapInfo(~2 Hz)
+    -- 가 함께 이 훅을 지나므로 1초 스로틀로 기록한다. 화살표가 상수만큼
+    -- 어긋나면 이 줄과 사용자 관찰의 대조가 그 상수와 소스를 즉시
+    -- 특정한다. player_actor_yaw 는 스톡 Is Local 분기가 그렸을 값
+    -- (폰 ActorRotation)이다.
     local helicopter = self.root.helicopter
     local flips = (helicopter.map_icon_local_flips or 0) + 1
-    self.logger:emit("INFO", "helicopter_map_heading_probe", {
-        control_yaw = heading_probe.control_yaw or "unavailable",
-        visual_component_yaw =
-            heading_probe.visual_component_yaw or "unavailable",
-        player_actor_yaw = heading_probe.player_actor_yaw or "unavailable",
-        proxy_actor_yaw = heading_probe.proxy_actor_yaw or "unavailable",
-        source = heading_probe.source or "unavailable",
-        written_yaw = math.floor(heading_yaw + 0.5),
-    })
+    local probe_now = self:clock_now()
+    if probe_now >= (self.next_map_heading_probe_log_at or 0.0) then
+        self.next_map_heading_probe_log_at = probe_now + 1.0
+        self.logger:emit("INFO", "helicopter_map_heading_probe", {
+            control_yaw = heading_probe.control_yaw or "unavailable",
+            visual_component_yaw =
+                heading_probe.visual_component_yaw or "unavailable",
+            player_actor_yaw = heading_probe.player_actor_yaw or "unavailable",
+            proxy_actor_yaw = heading_probe.proxy_actor_yaw or "unavailable",
+            source = heading_probe.source or "unavailable",
+            written_yaw = math.floor(heading_yaw + 0.5),
+        })
+    end
     local half = math.rad(heading_yaw) * 0.5
     local sin_half = math.sin(half)
     local cos_half = math.cos(half)
@@ -8442,9 +8594,34 @@ function HelicopterService:ensure_map_icon_hook()
             { gameplay_continues = true }
         )
     end
+    local function accepted(result)
+        -- A partial failure retries both hooks on the next boarding, so the
+        -- half that already succeeded reports duplicate_registration; that
+        -- duplicate means the live hook is already in place.
+        return result.ok == true or result.code == "duplicate_registration"
+    end
     local registered = register()
-    self.map_icon_hook_installed = registered.ok == true
-    if not registered.ok then
+    -- 두 번째 화살표 기록자. 고빈도(~2 Hz) 쪽이라 이 훅이 빠지면 저빈도
+    -- UpdateMapInfo 편집은 다음 SetPlayerStateMapInfo 호출이 폰 회전으로
+    -- 즉시 덮어쓴다 (2026-08-20 실게임 판정의 직접 원인).
+    local state_registered = self.hooks:register_hook(
+        MAP_ICON_STATE_HOOK.key,
+        MAP_ICON_STATE_HOOK.path,
+        function(...)
+            return self:on_map_icon_update_begin(...)
+        end
+    )
+    if not accepted(state_registered) then
+        self.logger:result(
+            "WARN",
+            "helicopter_map_icon_state_hook_unavailable",
+            state_registered,
+            { gameplay_continues = true }
+        )
+    end
+    self.map_icon_hook_installed = accepted(registered)
+        and accepted(state_registered)
+    if not accepted(registered) then
         self.logger:result(
             "WARN",
             "helicopter_map_icon_hook_unavailable",
@@ -10963,12 +11140,15 @@ function HelicopterService:confirm_boarding(now)
     -- from a previous session must never replay into this one.
     self.mounted_interact_cycle = nil
     self.mounted_native_interact_seen = false
+    self.mounted_interact_cleared_flags = nil
+    self:clear_mounted_interact_disable_flags("boarding_confirmed")
     local interact_probe = self:mounted_interact_probe(
         self.player_interact_component
     )
     self.logger:emit("INFO", "helicopter_mounted_interact_baseline", {
         candidates = interact_probe.candidates,
         interact_enabled = interact_probe.interact_enabled,
+        disable_flags = interact_probe.disable_flags,
         interact_component_valid =
             self:is_valid(self.player_interact_component),
         player_capsule_profile = interact_probe.player_capsule_profile,
@@ -12273,6 +12453,12 @@ function HelicopterService:tick()
                 )
             end
             self:update_mounted_interact_adapter(now)
+            if now >= (self.next_mounted_interact_enable_check_at or 0.0) then
+                -- Auto-pickup needs interact to stay enabled between taps, so
+                -- a re-set entry flag is also re-cleared on a slow watchdog.
+                self.next_mounted_interact_enable_check_at = now + 0.5
+                self:clear_mounted_interact_disable_flags("mounted_watchdog")
+            end
             local alive = true
             if now >= (self.next_health_check_at or 0.0) then
                 self.next_health_check_at = now + CONFIG.health_check_seconds
@@ -12586,6 +12772,7 @@ function HelicopterService:clear(reason)
     self.mounted_interact_cycle = nil
     self.mounted_interact_dispatch_active = false
     self.mounted_native_interact_seen = false
+    self.mounted_interact_cleared_flags = nil
     self.partner_toggle_ui_active = false
     self.player = nil
     self.player_controller = nil
