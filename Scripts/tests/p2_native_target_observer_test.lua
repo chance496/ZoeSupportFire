@@ -480,6 +480,36 @@ do
         "an unowned lease is never restored")
     assert_equal(tick_enabled, false,
         "an unowned tick is never re-enabled by the release")
+
+    -- 해제 검증·수리: lease 대상이 무효화돼 복구가 현재 컴포넌트에 닿지
+    -- 못하면(실게임: 해제 후에도 tick=false 로 떨며 정지) 소유했던 창에
+    -- 한해 현재 컴포넌트를 직접 되살린다. 외부 소유(헬기)면 무접촉.
+    tick_enabled = false
+    local dead_comp = {
+        GetAddress = function() return "dead_actions_comp" end,
+        IsValid = function() return false end,
+    }
+    local restored, repaired = SalvoStillness.release_and_repair(
+        ue, { actions_comp = dead_comp }, zoe, false)
+    assert_equal(restored, false,
+        "a dead lease target cannot be restored directly")
+    assert_equal(repaired, true,
+        "the repair revives the current component's disabled tick")
+    assert_equal(tick_enabled, true,
+        "the current ActionsComp tick is running again after repair")
+
+    tick_enabled = false
+    restored, repaired = SalvoStillness.release_and_repair(
+        ue, { actions_comp = dead_comp }, zoe, true)
+    assert_equal(repaired, false,
+        "a helicopter-owned stillness is never repaired over")
+    assert_equal(tick_enabled, false,
+        "the external owner keeps the tick suspended")
+
+    restored, repaired = SalvoStillness.release_and_repair(
+        ue, nil, zoe, false)
+    assert_equal(repaired, false,
+        "an unowned window never repairs anything")
 end
 
 io.write(

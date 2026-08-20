@@ -151,10 +151,18 @@ local RELEASE_KEY = "missile_salvo:combat_release"
 local AIM_YAW_LIMIT_DEG = 60.0
 local AIM_PITCH_MIN_DEG = -25.0
 local AIM_PITCH_MAX_DEG = 45.0
--- 그립 정렬 오프셋(소켓 공간, X=총열 방향). 근거는 draw_launcher 의
--- 부착 주석 참조.
-local LAUNCHER_GRIP_OFFSET_X = 20.0
-local LAUNCHER_GRIP_OFFSET_Z = -4.0
+-- 견착 배치(액터 좌표계). 미사일런처는 어깨에 얹혀 발사한다(2026-08-20
+-- 사용자 지정). 손 소켓 추종은 몽타주·피격 상태에 따라 허리 들림·얼굴
+-- 침범으로 무너지므로, 등장·조준 시점마다 오른어깨 자리에 월드 배치한다.
+-- 메시 그립이 원점이고 발사관 중심선이 그 위 +23 이므로 그립을 가슴
+-- 높이(+6)에 두면 관이 어깨선(+29)에 얹힌다.
+local SHOULDER_FORWARD = 10.0
+local SHOULDER_RIGHT = 16.0
+local SHOULDER_UP = 6.0
+-- 부착 시점 상대 오프셋은 견착 월드 배치가 대체했다(수명 관리용 부착만
+-- 유지).
+local LAUNCHER_GRIP_OFFSET_X = 0.0
+local LAUNCHER_GRIP_OFFSET_Z = 0.0
 -- 살보 종료 뒤 소총 상태 프로브 지연. 간헐 "소총 못 쏨"의 발생 시점
 -- 상태(무기·액션·틱)를 로그로 남겨 기전을 특정한다.
 local POST_RELEASE_PROBE_DELAY_MS = 3000
@@ -929,6 +937,7 @@ function MissileSalvo:arm_salvo(context, target, now)
             function()
                 if self.record == record then
                     self:play_fire_animation(record.zoe_actor)
+                    self:place_launcher_shouldered(record.zoe_actor)
                 end
                 return Result.ok(
                     true,
@@ -1439,6 +1448,38 @@ end
 -- 들려 있는 런처를 발사 방향으로 돌리되, 몸 전방 기준 원뿔 안으로
 -- 제한한다. 몸이 미처 못 돈 프레임에도 어깨 뒤로 쏘는 그림이 나오지
 -- 않는다. (K2_SetWorldRotation 은 등짐 빌드 세션에서 실증된 호출.)
+-- 견착 배치 실행부. 액터 위치·전방·우측 벡터만 읽어 오른어깨 자리에
+-- 런처 그립을 월드 배치한다. 부착 관계는 유지되므로 이후에도 캐릭터를
+-- 따라다니되, 배치 사이의 손 애니메이션 표류는 다음 배치가 재정렬한다.
+function MissileSalvo:place_launcher_shouldered(zoe_actor)
+    local launcher = self.launcher_actor
+    if launcher == nil or not self.ue:is_valid(launcher).ok
+        or zoe_actor == nil or not self.ue:is_valid(zoe_actor).ok
+    then
+        return false
+    end
+    local placed = pcall(function()
+        local origin = zoe_actor:K2_GetActorLocation()
+        local forward = zoe_actor:GetActorForwardVector()
+        local right = zoe_actor:GetActorRightVector()
+        launcher:K2_SetWorldLocation(
+            {
+                X = origin.X
+                    + forward.X * SHOULDER_FORWARD
+                    + right.X * SHOULDER_RIGHT,
+                Y = origin.Y
+                    + forward.Y * SHOULDER_FORWARD
+                    + right.Y * SHOULDER_RIGHT,
+                Z = origin.Z + SHOULDER_UP,
+            },
+            false,
+            {},
+            false
+        )
+    end)
+    return placed
+end
+
 function MissileSalvo:aim_launcher(zoe_actor, direction)
     local launcher = self.launcher_actor
     if direction == nil or launcher == nil
@@ -1618,6 +1659,8 @@ function MissileSalvo:reveal_launcher(record)
         launcher:SetHiddenInGame(false, false)
         launcher:SetVisibility(true, false)
     end)
+    -- 등장 즉시 견착 위치로 얹는다.
+    self:place_launcher_shouldered(record.zoe_actor)
     -- 꺼내는 순간 그녀의 스톡 "미사일런처 꺼내기" 몽타주를 재생한다.
     local draw_played = self:play_draw_animation(record.zoe_actor)
     self.logger:emit("INFO", "missile_launcher_revealed", {
@@ -1798,8 +1841,20 @@ function MissileSalvo:release_protection()
         return
     end
     -- 정지 lease 를 가장 먼저 복구해 스톡 AI 가 나머지 해제와 함께
-    -- 즉시 소유권을 되찾게 한다. 소유한 경우에만 켠다.
-    SalvoStillness.release(self.ue, p.stillness)
+    -- 즉시 소유권을 되찾게 한다. 복구 검증·수리 규칙은 stillness 모듈이
+    -- 소유한다(2026-08-20 실측: protection_released 가 찍히고도 +3초
+    -- probe 에서 tick=false, 동결된 대시/스턴 = "벌벌 떨며 정지").
+    -- 헬기 세션이 소유한 정지는 존중한다.
+    local helicopter_owned =
+        type(self.root.is_helicopter_session_active) == "function"
+        and self.root:is_helicopter_session_active() == true
+    local stillness_restored, stillness_repaired =
+        SalvoStillness.release_and_repair(
+            self.ue,
+            p.stillness,
+            self.root.missile_salvo_actor,
+            helicopter_owned
+        )
     if p.movement ~= nil and p.flag ~= nil
         and self.ue:is_valid(p.movement).ok
     then
@@ -1845,7 +1900,10 @@ function MissileSalvo:release_protection()
                 p.damage_rate_original
         end)
     end
-    self.logger:emit("INFO", "missile_salvo_protection_released", {})
+    self.logger:emit("INFO", "missile_salvo_protection_released", {
+        stillness_repaired = stillness_repaired,
+        stillness_restored = stillness_restored,
+    })
 end
 
 -- 살보 종료 +3초 소총 상태 프로브. "런처 뒤 소총 못 쏨"이 간헐 재현될
@@ -2165,6 +2223,8 @@ function MissileSalvo:muzzle_transform(record, target)
     if record.launcher_aimed ~= true then
         record.launcher_aimed = true
         self:aim_launcher(record.zoe_actor, direction)
+        -- 조준 회전이 정해진 직후 견착 위치를 다시 얹는다(회전→위치 순).
+        self:place_launcher_shouldered(record.zoe_actor)
     end
     if not self.launch_probe_logged then
         self.launch_probe_logged = true

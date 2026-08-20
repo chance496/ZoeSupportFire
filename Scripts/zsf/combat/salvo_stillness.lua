@@ -70,4 +70,40 @@ function SalvoStillness.release(ue, lease)
     return restored
 end
 
+-- 복구 + 검증·수리. 2026-08-20 실측: 해제 이벤트가 찍히고도 +3초 probe
+-- 에서 현재 ActionsComp Tick 이 false 로 남아 조이가 동결된 대시/스턴
+-- 액션 위에서 떨며 정지했다 - 창 중 컴포넌트 교체나 lease 대상 무효화로
+-- lease 복구가 현재 컴포넌트에 닿지 않는 사례다. lease 를 소유했던
+-- 창에 한해(=우리가 껐던 창), 현재 컴포넌트의 꺼진 Tick 을 직접
+-- 되살린다. 헬기 세션이 정지를 소유 중이면 손대지 않는다.
+-- 반환: restored(lease 복구), repaired(현재 컴포넌트 수리).
+function SalvoStillness.release_and_repair(ue, lease, zoe_actor, external_owner)
+    local restored = SalvoStillness.release(ue, lease)
+    local repaired = false
+    if lease == nil or external_owner == true then
+        return restored, repaired
+    end
+    pcall(function()
+        if zoe_actor == nil or not ue:is_valid(zoe_actor).ok then
+            return
+        end
+        local controller = unwrap(zoe_actor:GetController())
+        if controller == nil or not ue:is_valid(controller).ok then
+            return
+        end
+        local read = ue:member(controller, "ActionsComp", function(value)
+            return value ~= nil, "expected a non-nil value"
+        end)
+        local current = read.ok and unwrap(read.value) or nil
+        if current == nil or not ue:is_valid(current).ok then
+            return
+        end
+        if unwrap(current:IsComponentTickEnabled()) == false then
+            current:SetComponentTickEnabled(true)
+            repaired = unwrap(current:IsComponentTickEnabled()) == true
+        end
+    end)
+    return restored, repaired
+end
+
 return SalvoStillness
