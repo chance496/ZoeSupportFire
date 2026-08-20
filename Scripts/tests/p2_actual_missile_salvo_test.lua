@@ -183,8 +183,15 @@ assert_equal(mock.montage_plays[#mock.montage_plays],
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the delayed stow")
+-- 사격 잠금·보호 해제는 수납 몽타주(0.667초) 뒤의 combat_release 가
+-- 수행한다 - 수납 직후에는 아직 잠겨 있어야 한다.
+assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
+    "rifle fire stays locked until the stow montage finishes")
+assert_true(root.actions.entries["missile_salvo:combat_release"] ~= nil,
+    "the deferred combat release must be scheduled")
+invoke("missile_salvo:combat_release")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
-    "rifle fire must resume after the delayed stow")
+    "rifle fire must resume after the deferred combat release")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored after the stow")
 assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,

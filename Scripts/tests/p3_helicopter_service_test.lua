@@ -3452,14 +3452,23 @@ do
         return nil
     end
     service2:acquire_mounted_damage_reaction_lease(movement2)
+    -- 2026-08-20: 유일한 두 소유자(헬기 리스·살보 보호 창)가 모두 없을 때
+    -- 만난 true 는 과거에 샌 고아 값이다(고아가 "외부 소유"로 오인되면
+    -- 영영 복원되지 않아 회피가 전멸했다). 소유권을 회수하고 복원이
+    -- 지상 기본값 false 로 되돌린다.
     assert_equal(
         service2.mounted_damage_reaction_lease.ignore_rolling_owned,
+        true,
+        "an orphaned-true dice switch is reclaimed"
+    )
+    assert_equal(
+        service2.mounted_damage_reaction_lease.ignore_rolling_original,
         false,
-        "an originally-true dice switch is never owned"
+        "the reclaimed switch restores to the ground default"
     )
     service2:restore_mounted_damage_reaction_lease("test_getoff")
-    assert_equal(ai_reaction2.IsIgnoreDamageRolling, true,
-        "an originally-true dice switch is left untouched")
+    assert_equal(ai_reaction2.IsIgnoreDamageRolling, false,
+        "the reclaimed switch returns to false on dismount")
 end
 
 -- The native action gate policy (ABI v2): the bridge pulls the whole

@@ -139,6 +139,11 @@ local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET .. ".AM_ZoeSalvoFire"
 local STOW_MONTAGE_ASSET =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow"
 local STOW_MONTAGE_OBJECT = STOW_MONTAGE_ASSET .. ".AM_ZoeSalvoStow"
+-- 사격 잠금·보호 창 해제는 수납 몽타주(0.667초)가 끝난 뒤로 미룬다.
+-- 해제 직후 재개된 AI 사격 몽타주를 수납 몽타주의 stop-all 이 밟으면
+-- 조준 자세가 깨진 채 사격이 멈춘다(2026-08-20 실게임: 살보 후 떨림).
+local STOW_RELEASE_DELAY_MS = 750
+local RELEASE_KEY = "missile_salvo:combat_release"
 -- 조준 자세: 발사 순간 조이 몸을 표적 쪽으로 돌리고(yaw 스냅), 런처는
 -- 몸 기준 원뿔 안에서만 돌린다. 몸과 무관하게 런처만 표적으로 돌리면
 -- 어깨 뒤로 쏘는 자세가 나온다(2026-08-20 실게임 스크린샷).
@@ -1611,6 +1616,17 @@ function MissileSalvo:acquire_protection(zoe)
                 p.ignore_rolling_owned =
                     unwrap(ai_reaction.IsIgnoreDamageRolling) == true
                 p.ai_reaction = ai_reaction
+            else
+                -- 이미 true 인데 헬기 리스도 없다면 고아 값이다. 소유권을
+                -- 회수해 이번 해제가 false 로 되돌리게 한다.
+                local heli = self.root.helicopter_service
+                local heli_owns = heli ~= nil
+                    and type(heli.mounted_damage_reaction_lease) == "table"
+                if not heli_owns then
+                    p.ignore_rolling_original = false
+                    p.ignore_rolling_owned = true
+                    p.ai_reaction = ai_reaction
+                end
             end
         end
     end)
@@ -1716,9 +1732,40 @@ function MissileSalvo:stow_launcher(reason)
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(RELEASE_KEY, "missile_launcher_stow")
     end
-    local fire_released = self:release_rifle_fire()
-    self:release_protection()
+    -- 정상 완료는 사격 잠금·보호 해제를 수납 몽타주 뒤로 미룬다.
+    -- 그 외(취소·회수·헬기) 경로는 즉시 원상 복구한다.
+    local deferred_release = reason ~= nil
+        and string.find(reason, "salvo_completed", 1, true) ~= nil
+        and self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    local fire_released = "deferred"
+    if deferred_release then
+        local token = self.root:make_actor_token(self.root:next_action_id())
+        local scheduled = self.root.actions:schedule(
+            RELEASE_KEY,
+            STOW_RELEASE_DELAY_MS,
+            token,
+            function()
+                local released = self:release_rifle_fire()
+                self:release_protection()
+                self.logger:emit("INFO", "missile_salvo_combat_released", {
+                    fire_released = released,
+                })
+                return Result.ok(
+                    true,
+                    "missile_salvo_combat_released",
+                    "missile_salvo_stow"
+                )
+            end
+        )
+        deferred_release = scheduled.ok
+    end
+    if not deferred_release then
+        fire_released = self:release_rifle_fire()
+        self:release_protection()
+    end
     local rifle = self.hidden_rifle
     self.hidden_rifle = nil
     if rifle ~= nil and self.ue:is_valid(rifle).ok then
@@ -1896,8 +1943,13 @@ function MissileSalvo:muzzle_transform(record, target)
         }) or { X = 0.0, Y = 0.0, Z = 1.0 }
     end
     -- 조준 자세: 런처가 몸 기준 원뿔 안에서 발사 방향을 향한다.
-    -- 매 발마다 갱신된다.
-    self:aim_launcher(record.zoe_actor, direction)
+    -- 첫 발에서 한 번만 돌린다 - 발마다 갱신하면 몸 회전과 원뿔 경계가
+    -- 상호작용해 발사구가 발 사이를 크게 널뛴다(2026-08-20 실게임:
+    -- 미사일 발사 위치 요동). 이후에는 몸을 따라 자연히 돈다.
+    if record.launcher_aimed ~= true then
+        record.launcher_aimed = true
+        self:aim_launcher(record.zoe_actor, direction)
+    end
     if not self.launch_probe_logged then
         self.launch_probe_logged = true
         self.logger:emit("INFO", "missile_launch_probe", {
@@ -2506,7 +2558,8 @@ function MissileSalvo:observe(context)
     -- 그 예약이 소유자다.
     local stow_pending = self.root.actions ~= nil
         and type(self.root.actions.entries) == "table"
-        and self.root.actions.entries[STOW_KEY] ~= nil
+        and (self.root.actions.entries[STOW_KEY] ~= nil
+            or self.root.actions.entries[RELEASE_KEY] ~= nil)
     if (self.launcher_actor ~= nil
             or self.hidden_rifle ~= nil
             or self.fire_block ~= nil)

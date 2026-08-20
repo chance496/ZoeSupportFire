@@ -1533,6 +1533,57 @@ function DodgeCounter:prepare_roll_slot(component)
     )
 end
 
+-- 구르기 즉사 시 IsIgnoreDamageRolling 의 고아 true 를 수리한다.
+-- 헬기 탑승 리스나 살보 보호 창이 살아 있으면 그쪽이 주인이므로 손대지
+-- 않는다. 읽은 값은 항상 로그에 남겨 가설 검증에 쓴다(세션당 예산 6회).
+function DodgeCounter:repair_orphaned_rolling_flag(actor)
+    self.rolling_flag_probes = (self.rolling_flag_probes or 0) + 1
+    if self.rolling_flag_probes > 6 then
+        return
+    end
+    local heli = self.root.helicopter_service
+    local heli_owns = heli ~= nil
+        and type(heli.mounted_damage_reaction_lease) == "table"
+    local salvo = self.root.missile_salvo_service
+    local salvo_owns = salvo ~= nil and salvo.protection ~= nil
+    local flag_value = "unreadable"
+    local repaired = false
+    pcall(function()
+        local controller = unwrap(actor:GetController())
+        if controller == nil then
+            return
+        end
+        local ai_class = self.ue:static_find(
+            "/Script/Pal.PalAIDamageReactionComponent"
+        )
+        if not ai_class.ok then
+            return
+        end
+        local ai_read = self.ue:method_object(
+            controller,
+            "GetComponentByClass",
+            ai_class.value
+        )
+        if not ai_read.ok then
+            return
+        end
+        local current = unwrap(ai_read.value.IsIgnoreDamageRolling)
+        flag_value = tostring(current)
+        if current == true and not heli_owns and not salvo_owns then
+            ai_read.value.IsIgnoreDamageRolling = false
+            repaired =
+                unwrap(ai_read.value.IsIgnoreDamageRolling) == false
+        end
+    end)
+    self.logger:emit("WARN", "dodge_rolling_flag_probe", {
+        flag = flag_value,
+        heli_lease = heli_owns,
+        probe = self.rolling_flag_probes,
+        repaired = repaired,
+        salvo_window = salvo_owns,
+    })
+end
+
 function DodgeCounter:begin_roll(actor, attacker, sample)
     local component = self.ue:method_object(actor, "GetActionComponent")
     if not component.ok then
@@ -1586,6 +1637,14 @@ function DodgeCounter:begin_roll(actor, attacker, sample)
             nil,
             action.value
         )
+        -- 2026-08-20 실게임: 헬기·살보 리스가 모두 해제된 상태에서도
+        -- 구르기가 즉사(rolling_action_not_observed x23)했다. 유력
+        -- 원인은 IsIgnoreDamageRolling 의 잔존 true(한 번 샌 값은 이후
+        -- 획득이 "외부 소유"로 오인해 영원히 복원되지 않는다). 실패
+        -- 순간 플래그를 읽어, 어느 리스도 잡고 있지 않은 true 면 즉시
+        -- false 로 수리하고 증거를 남긴다. false 로 읽히면 이 가설이
+        -- 반증되므로 그 값 자체가 다음 단서다.
+        self:repair_orphaned_rolling_flag(actor)
         return Result.err(
             "rolling_action_not_observed",
             verified.message or verified.code,

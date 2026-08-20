@@ -5063,6 +5063,16 @@ function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
             end)
             ignore_rolling_owned = written and verified_ok
                 and verified == true
+        else
+            -- 이미 true 인데 살보 보호 창도 잡고 있지 않다면 과거에 샌
+            -- 고아 값이다(2026-08-20: 고아 true 가 "외부 소유"로 오인돼
+            -- 영영 복원되지 않아 회피가 전멸했다). 소유권을 회수해 이번
+            -- 하차 복원이 false 로 되돌리게 한다.
+            local salvo = self.root.missile_salvo_service
+            if salvo == nil or salvo.protection == nil then
+                ignore_rolling_original = false
+                ignore_rolling_owned = true
+            end
         end
     end)
 
@@ -6794,12 +6804,22 @@ function HelicopterService:dispatch_mounted_interact(cycle)
         helicopter.mounted_interact_dispatch_failures =
             helicopter.mounted_interact_dispatch_failures + 1
     end
+    local player_census = self:capsule_overlap_census(self.player)
+    local zoe_census = self:capsule_overlap_census(self.zoe)
     self.logger:emit("INFO", "helicopter_mounted_interact_dispatched", {
         candidates = probe.candidates,
         interact_enabled = probe.interact_enabled,
         disable_flags = probe.disable_flags,
         player_capsule_profile = probe.player_capsule_profile,
         zoe_capsule_profile = probe.zoe_capsule_profile,
+        player_overlaps = player_census.total,
+        player_interact_overlaps = player_census.interactive,
+        zoe_overlaps = zoe_census.total,
+        zoe_interact_overlaps = zoe_census.interactive,
+        first_interactive = zoe_census.first_interactive ~= "none"
+            and zoe_census.first_interactive
+            or player_census.first_interactive,
+        rider_resolution = self:rider_resolution_probe(),
         held_ms = math.floor((cycle.held_seconds or 0.0) * 1000.0 + 0.5),
         start_ok = started,
         end_ok = ended,
@@ -6999,6 +7019,99 @@ function HelicopterService:capsule_profile_text(actor)
         end
     end)
     return text
+end
+
+-- 탭 시점 진단: 캡슐과 실제로 겹쳐 있는 프리미티브 수와 그중 상호작용
+-- 트리거로 보이는 컴포넌트 수를 센다. enable=true 인데 candidates=0 인
+-- 현재 판정에서, 물리 오버랩 자체가 없는지(고도·트리거 반경 계열)
+-- 오버랩은 있는데 등록이 안 되는지(라이더 해석 계열)를 가른다.
+function HelicopterService:capsule_overlap_census(actor)
+    local census = {
+        total = "unavailable",
+        interactive = "unavailable",
+        first_interactive = "none",
+    }
+    pcall(function()
+        local capsule = unwrap(
+            self:get_component(actor, CAPSULE_COMPONENT_CLASS)
+        )
+        if not self:is_valid(capsule) then
+            return
+        end
+        local overlaps = unwrap(capsule:GetOverlappingComponents())
+        if overlaps == nil then
+            return
+        end
+        local total = 0
+        local interactive = 0
+        local first = nil
+        local function visit(component)
+            component = unwrap(component)
+            if component == nil then
+                return
+            end
+            total = total + 1
+            local full_name = ""
+            pcall(function()
+                full_name = tostring(component:GetClass():GetFullName())
+            end)
+            if full_name:find("Interact", 1, true) ~= nil then
+                interactive = interactive + 1
+                if first == nil then
+                    first = full_name
+                end
+            end
+        end
+        if type(overlaps) == "table"
+            and type(overlaps.ForEach) ~= "function"
+        then
+            for _, component in ipairs(overlaps) do
+                visit(component)
+            end
+        elseif type(overlaps.ForEach) == "function" then
+            overlaps:ForEach(function(_, component)
+                visit(component)
+            end)
+        else
+            return
+        end
+        census.total = total
+        census.interactive = interactive
+        census.first_interactive = first or "none"
+    end)
+    return census
+end
+
+-- 월드 차원의 라이더 해석 검증. 네이티브 Ride 는 확정돼 있어도
+-- (rider/controller IsRiding=true), 트리거·줍기류가 쓰는 역방향 조회
+-- PalUtility.FindRiderByRidingActor(조이) 가 이 탑승을 플레이어로
+-- 해석하는지는 별개다. "player" 가 아니면 스톡 세계가 이 기체를 탑승
+-- 관계로 인식하지 못하는 것이 실증된다.
+function HelicopterService:rider_resolution_probe()
+    local resolution = "unavailable"
+    pcall(function()
+        local utility = self:pal_utility_default()
+        if not self:is_valid(utility) or not self:is_valid(self.zoe) then
+            return
+        end
+        local called, value = reflected_call(
+            utility,
+            "FindRiderByRidingActor",
+            self.zoe
+        )
+        if not called then
+            return
+        end
+        value = unwrap(value)
+        if value == nil then
+            resolution = "nil"
+        elseif self:is_same(value, self.player) then
+            resolution = "player"
+        else
+            resolution = "other"
+        end
+    end)
+    return resolution
 end
 
 function HelicopterService:on_otomo_active_changed(
@@ -8391,29 +8504,20 @@ function HelicopterService:on_map_icon_update_begin(
     return nil
 end
 
--- 탑승 중 지도 화살표가 가리켜야 할 yaw. 1순위 소스는 화면에 실제로
--- 보이는 기체 — 시각 프록시의 메시 컴포넌트(helicopter_visual) 월드
--- 회전이다. run14 실측: 파라미터 편집·플립이 재독 검증까지 통과해
--- 쓰기는 소비되는데, 카메라 ControlRotation 소스는 이동 상태에 따라
--- 기체 시각 방향과 어긋났다(사용자: 우측 이동 시에만 유사). 컴포넌트가
--- 없으면 종전 소스(ControlRotation)로 폴백한다. probe 테이블이 오면
--- 후보 각도들을 채워 진단에 쓴다.
+-- 탑승 중 지도 화살표가 가리켜야 할 yaw. 1순위 소스는 카메라
+-- ControlRotation 이다 — 바닐라 날탈은 정지 중에도 탈것이 카메라
+-- 방향으로 돌아서 화살표가 항상 카메라를 따르는데, 우리 기체 시각은
+-- 수평속도 25 초과에서만 2.0/3.2 이중 interp 로 카메라를 뒤늦게 쫓고
+-- 호버링에서는 마지막 이동 방향에 동결된다. 2026-08-20 실게임 판정
+-- ("맞을 때도 있고 아닐 때도 있다")의 정체가 바로 이 시각 소스의
+-- 지연·동결이었다. run14 의 ControlRotation 기각은 당시 미훅
+-- SetPlayerStateMapInfo 가 폰 회전으로 화살표를 덮어쓰던 시기의 오염된
+-- 판정이라 무효다(둘 다 훅된 지금은 기록값이 그대로 그려짐을 프로브로
+-- 확인). 컨트롤러가 없으면 기체 시각, 그다음 프록시 액터 yaw 로
+-- 폴백한다. probe 테이블이 오면 후보 각도들을 채워 진단에 쓴다.
 function HelicopterService:mounted_map_heading(probe)
     local heading_yaw = nil
     local heading_source = nil
-    pcall(function()
-        if self:is_valid(self.helicopter_visual) then
-            local rotation = self.helicopter_visual:K2_GetComponentRotation()
-            local yaw = tonumber(rotation.Yaw)
-            if yaw ~= nil then
-                heading_yaw = yaw
-                heading_source = "visual_component"
-                if probe ~= nil then
-                    probe.visual_component_yaw = math.floor(yaw + 0.5)
-                end
-            end
-        end
-    end)
     pcall(function()
         if self:is_valid(self.player_controller) then
             local called, control = reflected_call(
@@ -8426,9 +8530,24 @@ function HelicopterService:mounted_map_heading(probe)
                 if probe ~= nil and control_yaw ~= nil then
                     probe.control_yaw = math.floor(control_yaw + 0.5)
                 end
-                if heading_yaw == nil and control_yaw ~= nil then
+                if control_yaw ~= nil then
                     heading_yaw = control_yaw
                     heading_source = "control_rotation"
+                end
+            end
+        end
+    end)
+    pcall(function()
+        if self:is_valid(self.helicopter_visual) then
+            local rotation = self.helicopter_visual:K2_GetComponentRotation()
+            local yaw = tonumber(rotation.Yaw)
+            if yaw ~= nil then
+                if probe ~= nil then
+                    probe.visual_component_yaw = math.floor(yaw + 0.5)
+                end
+                if heading_yaw == nil then
+                    heading_yaw = yaw
+                    heading_source = "visual_component"
                 end
             end
         end
@@ -11153,6 +11272,7 @@ function HelicopterService:confirm_boarding(now)
             self:is_valid(self.player_interact_component),
         player_capsule_profile = interact_probe.player_capsule_profile,
         zoe_capsule_profile = interact_probe.zoe_capsule_profile,
+        rider_resolution = self:rider_resolution_probe(),
         mount_serial = session.serial,
     })
     local movement_type_value = "<unavailable>"
