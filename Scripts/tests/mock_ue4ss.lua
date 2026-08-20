@@ -265,6 +265,9 @@ function MockUE4SS.new(options)
         function weapon:GetRemainBulletCount()
             return self.remaining_bullets
         end
+        function weapon:GetInventoryBulletCount()
+            return weapon_settings.inventory_bullets or 0
+        end
         function weapon:GetMagazineSize()
             if weapon_type == 14 then
                 return weapon_settings.magazine_size or 4

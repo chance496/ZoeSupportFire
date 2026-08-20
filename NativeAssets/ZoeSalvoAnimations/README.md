@@ -1,6 +1,6 @@
 # ZoeSalvoAnimations
 
-살보 연출용 몽타주 클론 2종. `/Game/Mods/ZoeSupportFire/Animation/` 에
+살보 연출용 몽타주 클론들. `/Game/Mods/ZoeSupportFire/Animation/` 에
 마운트되어 `missile_salvo.lua` 가 `Montage_Play` 로 재생한다.
 
 | 자산 | 원본(게임 팩) | 변경 |
@@ -8,6 +8,7 @@
 | `AM_ZoeSalvoDraw` | `/Game/Pal/Animation/Character/Player/Female/MissileLauncher/AM_Player_Female_Draw_MissileLauncher` | `Notifies` 3건 제거(BP_AnimNotifyState_HiddenWeapon ×1, PalAnimNotifyState_WeaponControl ×2) + 패키지·오브젝트 개명 |
 | `AM_ZoeSalvoFire` | `/Game/Pal/Animation/Character/Player/Female/HeavyWeapon/AM_Player_Female_Fire_HeavyWeapon` | 패키지·오브젝트 개명(원본 노티파이 0건) |
 | `AM_ZoeSalvoStow` | `/Game/Pal/Animation/Character/Player/Female/AssaultRifle/AM_Player_Female_Draw_AssaultRifle` | `Notifies` 2건 제거 + 패키지·오브젝트 개명. 정상 완료의 지연 수납에서 소총을 다시 꺼내 드는 모션 |
+| `AM_ZoeSalvoHold` | `/Game/Pal/Animation/Character/Player/Female/MissileLauncher/AS_Player_Female_Aim_MissileLauncher` (몽타주 골격은 `AM_ZoeSalvoDraw` 클론 재사용) | 애님 참조를 aim 시퀀스로 교체, `SequenceLength`·세그먼트 타이밍을 시퀀스 길이(1.3667s)로 일치, 단일 섹션 `Default` 의 `NextSectionName` 을 자기 자신으로 지정해 무한 루프, `Notifies` 0건, `UpperSlot`. 살보 창 동안 런처를 어깨에 거치한 채 유지하는 홀드 포즈 |
 
 ## 왜 노티파이를 제거했나
 
@@ -25,3 +26,8 @@
 3. 패키지 경로·오브젝트명 치환 + 몽타주 export 의 `Notifies` 배열 비우기
 4. `UAssetWriter <json> <out.uasset> <Mappings.usmap>`
 5. `Tools\Build-HelicopterLogicPak.ps1` 이 이 디렉터리에서 스테이징한다
+
+루프 몽타주(`AM_ZoeSalvoHold`)는 3단계에서 추가로: 참조 시퀀스의
+`SequenceLength` 를 덤프해 몽타주의 `SequenceLength`·`SegmentLength`·
+`AnimEndTime` 에 동일하게 기입하고, 섹션의 `NextSectionName` 을 자기
+섹션명(`Default`)으로 설정한다(`IsZero` 를 `false` 로 바꿔야 직렬화됨).

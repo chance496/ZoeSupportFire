@@ -209,6 +209,8 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uexp',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.uasset',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.uexp',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHold.uasset',
+    'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHold.uexp',
     'Mods/ZoeSupportFire/ModActor.uasset',
     'Mods/ZoeSupportFire/ModActor.uexp',
     'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
@@ -799,9 +801,9 @@ if ($runtimeText -notmatch [regex]::Escape(
     Add-Failure 'runtime_helicopter_weapon_service_gate_missing'
 }
 # E1' 미사일 살보의 핵심 계약. 발사 경로는 비장착 직접 생성이어야 하고,
-# 살보 경계 불변조건 로그가 존재해야 하며, 연출 계약(살보 동안 진짜 런처
-# BP 소품을 소총 손 소켓에 꺼내 들고 그 발사구에서 표적 유도 발사)이
-# 유지되어야 한다.
+# 살보 경계 불변조건 로그가 존재해야 하며, 연출 계약(살보 동안 런처
+# 메시를 소총 손 소켓에 꺼내 들고, 견착 홀드 몽타주가 파지 자세를
+# 만들며, 그 발사구에서 표적 유도 발사)이 유지되어야 한다.
 foreach ($requiredMissileSalvoToken in @(
     'BULLET_CREATOR_SPAWN_UNEQUIPPED',
     'BP_ZoeMultiGuidedMissileProjectile_C',
@@ -820,12 +822,17 @@ foreach ($requiredMissileSalvoToken in @(
     'SetPower',
     'missile_detonated',
     'SetDisableShootFlag',
-    'K2_SetWorldRotation',
     'closest_approach',
     'Montage_Play',
     'AM_ZoeSalvoFire',
     'AM_ZoeSalvoDraw',
     'AM_ZoeSalvoStow',
+    'AM_ZoeSalvoHold',
+    'SetOverrideWeaponType',
+    'ResetOverrideWeaponType',
+    'GetCurrentWeaponAnimationInfo',
+    'missile_salvo_pose_probe',
+    'missile_montage_length',
     'missile_salvo_roll_deferred',
     'is_protection_window',
     'SetBlowVelocityDisableFlag',
@@ -833,6 +840,18 @@ foreach ($requiredMissileSalvoToken in @(
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
+    }
+}
+# 런처 컴포넌트에 대한 월드 공간 배치·회전 쓰기는 자세의 주인(홀드
+# 몽타주·손 소켓)과 싸워 허리 들림·얼굴 침범을 만들던 경로다. 구조적
+# 재발 금지 (0.6.11).
+foreach ($forbiddenWorldWriteToken in @(
+    'K2_SetWorldRotation',
+    'K2_SetWorldLocation',
+    'place_launcher_shouldered'
+)) {
+    if ($missileSalvoText -match [regex]::Escape($forbiddenWorldWriteToken)) {
+        Add-Failure "lua_missile_salvo_world_write_present token=$forbiddenWorldWriteToken"
     }
 }
 # 무기 변이 0회 불변조건. 미사일 모듈은 CurrentWeapon/Shooter/Action 상태에

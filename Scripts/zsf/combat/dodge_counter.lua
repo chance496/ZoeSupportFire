@@ -69,6 +69,14 @@ local DODGE_ACTION_LEFT = 71
 local DODGE_ACTION_RIGHT = 72
 local DODGE_WINDOW_MS = 800
 local DECISION_CACHE_SECONDS = 0.075
+-- 구르기 연출 쿨다운(초). 회피 무효화(20%)는 무조건이지만, 구르기
+-- 연출이 연타 보스 상대로 연쇄되면 소총 사격 액션이 재진입할 창이
+-- 사라진다(0.6.10 실측: 살보 직후 10초에 구르기 5회 = 사격 기아).
+-- 구르기 ~0.8초 + AI 재진입 여유를 합쳐 4초당 1회로 상한한다.
+local ROLL_PRESENTATION_COOLDOWN_SECONDS = 4.0
+-- 구르기가 절대 선점하지 않는 액션(그녀의 사격 그 자체). 무효화는
+-- 그대로 적용되고 연출만 건너뛴다.
+local ATTACK_OWNER_ACTION_TOKEN = "BP_NPCAction_WeaponUse"
 local PRIMITIVE_COMPONENT_CLASS = "/Script/Engine.PrimitiveComponent"
 local BULLET_COLLISION_CHANNEL = 15
 local COLLISION_RESPONSE_IGNORE = 0
@@ -258,9 +266,13 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         defender_mismatches = 0,
         last_grenade_address = nil,
         last_reason = "NONE",
+        last_roll_started_at = nil,
         last_terminal = "NONE",
+        nullified_without_roll = 0,
         owner = nil,
         owner_count = 0,
+        rolls_skipped_attack_owner = 0,
+        rolls_skipped_cooldown = 0,
         rolls_started = 0,
         state = DodgeCounter.STATES.DORMANT,
         applicability_callbacks = 0,
@@ -1491,6 +1503,25 @@ function DodgeCounter:prepare_roll_slot(component)
     end
 
     local previous = self.ue:method_object(component, "GetCurrentAction")
+    -- 사격 액션이 슬롯을 잡고 있으면 절대 선점하지 않는다. 구르기
+    -- 연출이 발사를 반복 파괴해 살보 사이 소총이 침묵하던 원인이다
+    -- (0.6.10 실측: WeaponUse 강제취소 연쇄). 무효화는 호출측이 그대로
+    -- 적용하고 연출만 건너뛴다.
+    if previous.ok then
+        local description = self.ue:describe_object(previous.value)
+        local full_name = tostring(description.full_name or "")
+        if full_name:find(ATTACK_OWNER_ACTION_TOKEN, 1, true) ~= nil then
+            return Result.ok(
+                false,
+                "rolling_slot_attack_owner_yield",
+                "dodge_prepare_roll_slot",
+                {
+                    previous_action_class = description.class,
+                    previous_action_full_name = description.full_name,
+                }
+            )
+        end
+    end
     local cancelled = self.ue:method(
         component,
         "CancelAllAction",
@@ -1613,6 +1644,17 @@ function DodgeCounter:begin_roll(actor, attacker, sample)
     local prepared = self:prepare_roll_slot(component.value)
     if not prepared.ok then
         return prepared
+    end
+    if prepared.code == "rolling_slot_attack_owner_yield" then
+        local state = self.root.dodge_counter
+        state.rolls_skipped_attack_owner =
+            state.rolls_skipped_attack_owner + 1
+        return Result.err(
+            "dodge_roll_skipped_attack_owner",
+            "the rifle attack owns the action slot; roll skipped",
+            "dodge_begin_roll",
+            prepared.meta
+        )
     end
     local owner_action_preempted = prepared.value == true
     local action = self.ue:method_object(
@@ -3919,6 +3961,19 @@ function DodgeCounter:start_selected_dodge(
     boundary
 )
     local state = self.root.dodge_counter
+    -- 구르기 연출 쿨다운: 무효화 판정과 무관하게 연출 빈도만 상한한다.
+    if type(state.last_roll_started_at) == "number"
+        and type(now) == "number"
+        and now - state.last_roll_started_at
+            < ROLL_PRESENTATION_COOLDOWN_SECONDS
+    then
+        state.rolls_skipped_cooldown = state.rolls_skipped_cooldown + 1
+        return Result.err(
+            "dodge_roll_skipped_cooldown",
+            "roll presentation is rate-limited",
+            "dodge_start_selected"
+        )
+    end
     local rolled = self:begin_roll(receiver, source.actor, sample)
     if not rolled.ok then
         return rolled
@@ -3961,6 +4016,9 @@ function DodgeCounter:start_selected_dodge(
     state.owner = "DODGE_COUNTER"
     state.owner_count = 1
     state.rolls_started = state.rolls_started + 1
+    if type(now) == "number" then
+        state.last_roll_started_at = now
+    end
     state.state = DodgeCounter.STATES.ROLLING
 
     local rolling = self:observe_roll_active(
@@ -4249,16 +4307,26 @@ function DodgeCounter:handle_direct_hit(
     -- 회피는 즉시 실행되고, 살보 쪽이 구르기 동안 발사만 미룬다.
     local started = self:dispatch_start_dodge(start_context)
     if not started.ok then
-        self:bump_boundary_metric(boundary, "pass_through")
+        -- 회피 무효화는 보호 기능 명세상 무조건이다. 구르기 연출이 사격
+        -- 소유 양보·연출 쿨다운·검증 실패로 빠져도 피해 소거는 그대로
+        -- 적용한다. 과거의 "피격 보존" 폴백은 명세 위반이자 0.6.10 살보
+        -- 직후 생존성 저하의 원인이라 은퇴했다.
+        state.damage_ignored = state.damage_ignored + 1
+        state.nullified_without_roll = state.nullified_without_roll + 1
         state.last_reason = started.code
-        self:cache_decision(key, "PASS", now, attempt)
-        self.logger:result("WARN", "dodge_start_failed_hit_preserved", started, {
+        self:cache_decision(key, "REJECT", now, attempt)
+        self:bump_boundary_metric(boundary, "overrides")
+        self.logger:emit("INFO", "dodge_nullified_without_roll", {
             attempt = attempt,
+            cause = started.code,
+            previous_action_class = started.meta
+                and started.meta.previous_action_class or "none",
+            previous_action_full_name = started.meta
+                and started.meta.previous_action_full_name or "none",
             receiver_address = receiver_address,
-            rejection_mode = "UNCHANGED",
             route = boundary.route,
         })
-        return false
+        return true
     end
     self:bump_boundary_metric(boundary, "overrides")
     return true

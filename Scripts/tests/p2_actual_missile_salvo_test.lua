@@ -62,15 +62,21 @@ for _ = 1, 6 do
 end
 assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
--- 첫 적대 관측은 초기 쿨다운만 시작해야 한다 (소환 직후 즉발 방지).
+-- 첫 적대 관측은 짧은 정착 지연만 시작해야 한다. 구 15초 초기 쿨다운은
+-- 전투 중 첫 소환을 통째로 세워 두었다(2026-08-20 실측) - 정착은 2초를
+-- 넘지 않는다.
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
 assert_equal(root.missile_salvo.state, "IDLE",
-    "first hostile observation must only arm the initial cooldown")
+    "first hostile observation must only arm the settle delay")
 assert_true(root.missile_salvo.missile_ready_at > now,
-    "initial cooldown was not started")
+    "the settle delay was not started")
+assert_true(root.missile_salvo.missile_ready_at - now <= 2,
+    "the first-hostile settle must be at most two seconds")
+assert_true(contains_log("FIRST_HOSTILE_SETTLE"),
+    "the settle delay must be attributed as FIRST_HOSTILE_SETTLE")
 assert_equal(root.actions.entries[SHOT_KEY], nil,
-    "no shot may be scheduled during the initial cooldown")
+    "no shot may be scheduled during the settle delay")
 
 -- 쿨다운 경과 후의 관찰(쿨다운 wake -> observe 연쇄와 동일 경로)이
 -- 살보를 예약한다. 같은 표적과의 지속 교전에서는 네이티브 이벤트가
@@ -95,6 +101,17 @@ assert_equal(mock.launcher_visual_components[1].hidden, false,
     "the reveal beat shows the launcher")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
     "rifle fire must be serialized off while the launcher is held")
+-- 포즈 오버라이드 프로브: 살보 시작에 정확히 1회, 미사일런처(14)로.
+assert_equal(mock.override_weapon_type_sets, 1,
+    "the pose override must be written exactly once at draw")
+assert_equal(mock.last_override_weapon_type, 14,
+    "the pose override must select the missile-launcher type")
+assert_true(contains_log("event=missile_salvo_pose_probe"),
+    "the pose probe must be logged")
+-- 꺼내기 몽타주가 끝나는 박자: 견착 홀드가 자세를 이어받는다.
+invoke("missile_salvo:aim_settle")
+assert_equal(mock.montage_plays[2], mock.objects.hold_montage_asset,
+    "the aim settle must start the shoulder-hold montage")
 
 -- 살보 보호 창: 슈퍼아머(피격 반응 4종 잠금) + 피해 50% + 회피 양보.
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], true,
@@ -192,6 +209,10 @@ assert_true(root.actions.entries["missile_salvo:combat_release"] ~= nil,
 invoke("missile_salvo:combat_release")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
     "rifle fire must resume after the deferred combat release")
+assert_equal(mock.override_weapon_type_resets, 1,
+    "the pose override must be reset exactly once at combat release")
+assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
+    "the pose override must read back as cleared")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored after the stow")
 assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,
@@ -247,22 +268,39 @@ assert_true(mock.last_actor_rotation ~= nil
         and mock.last_actor_rotation.Pitch == 0.0
         and mock.last_actor_rotation.Roll == 0.0,
     "the body snap writes only the yaw component")
-assert_true(mock.launcher_visual_components[1].world_rotation ~= nil,
-    "the held launcher must be aimed at the firing direction")
-local launcher_yaw = mock.launcher_visual_components[1].world_rotation.Yaw
--- 모의 조이의 전방은 +X (yaw 0도)다.
-local yaw_gap = math.abs(((launcher_yaw + 180.0) % 360.0) - 180.0)
-assert_true(yaw_gap <= 60.0,
-    "the launcher aim must stay inside the body cone")
+-- 런처는 손 소켓 자식으로만 움직인다. 월드 공간 배치·회전 쓰기는 자세의
+-- 주인(홀드 몽타주)과 싸우던 경로라 0회 계약이다. 소켓 공간 그립
+-- 오프셋만 부착 시 1회 기록된다.
+assert_equal(mock.launcher_visual_components[1].world_rotation, nil,
+    "the launcher must never receive a world rotation write")
+local launcher_locations =
+    mock.launcher_visual_components[1].world_locations or {}
+assert_equal(#launcher_locations, 0,
+    "the launcher must never receive a world location write")
+assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 1,
+    "the socket-space grip transform is written exactly once at attach")
 
--- 발사 연출: 기계 반동 대신 조이 자신의 스톡 몽타주가 재생된다.
--- 꺼낼 때 1회(미사일런처 꺼내기) + 발마다 1회(중화기 발사) = 최소 5회.
-assert_true(#mock.montage_plays >= 5,
-    "Zoe must play her stock draw/fire montages")
+-- 발사 연출: 꺼내기(stop-all) → 견착 홀드(겹침) → 발마다 반동(겹침) →
+-- 수납(stop-all). 홀드는 stop-all 재생에 밟히면 안 된다.
+assert_true(#mock.montage_plays >= 7,
+    "Zoe must play draw, hold, four fires and the stow")
 assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
-assert_equal(mock.montage_plays[2], mock.objects.fire_montage_asset,
+assert_equal(mock.montage_plays[2], mock.objects.hold_montage_asset,
+    "the aim settle must play the shoulder-hold montage")
+assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
     "every shot must play the heavy-weapon fire montage")
+for _, play in ipairs(mock.montage_play_records) do
+    if play.montage == mock.objects.draw_montage_asset
+        or play.montage == mock.objects.stow_montage_asset
+    then
+        assert_equal(play.stop_all, true,
+            "draw/stow must start from a clean montage slate")
+    else
+        assert_equal(play.stop_all, false,
+            "hold/fire must layer without stopping the hold pose")
+    end
+end
 local launcher_offsets = mock.launcher_visual_components[1].world_offsets or {}
 assert_equal(#launcher_offsets, 0,
     "the mechanical prop recoil is retired")
@@ -387,6 +425,10 @@ assert_equal(mock.launcher_visual_components[2].destroyed, true,
     "quiesce destroys the drawn launcher visual")
 assert_equal(mock.shooter_weapon.bHidden, false,
     "quiesce restores rifle visibility")
+assert_equal(mock.override_weapon_type_sets, 2,
+    "the second salvo acquires its own pose override")
+assert_equal(mock.override_weapon_type_resets, 2,
+    "quiesce must reset the pose override on the cancel path")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")

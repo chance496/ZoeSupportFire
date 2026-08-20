@@ -605,6 +605,106 @@ assert_equal(mapped_root:status().dodge_counter_grenades_scheduled, 1,
 assert_true(mapped_root:teardown("mapped_npc_dodge").ok,
     "mapped NPC dodge teardown")
 
+-- 사격 소유자 양보(0.6.11): 소총 사격 액션이 슬롯을 잡고 있으면 구르기는
+-- 절대 선점하지 않는다. 무효화는 그대로 적용된다. 살보 직후 구르기가
+-- WeaponUse 를 반복 파괴해 소총이 침묵하던 결함(0.6.10 실측)의 재발
+-- 방지 계약이다.
+local attack_api, attack_mock = Mock.new({
+    combat = { target_present = false },
+    owner_action_busy = true,
+    owner_action_full_name =
+        "BP_NPCAction_WeaponUse_C /Mock/ZoeRifleAttack",
+})
+local attack_logs = {}
+local attack_started = Bootstrap.start({
+    api = attack_api,
+    clock = function() return 30.0 end,
+    dodge_random = function() return 0.1 end,
+    environment = {},
+    sink = function(line)
+        attack_logs[#attack_logs + 1] = line
+    end,
+})
+assert_true(attack_started.ok, "attack-owner startup")
+local attack_root = attack_started.value
+activate_applicability_fallback(attack_root, attack_mock)
+deploy(attack_root, attack_mock)
+bind_enemy_target(attack_root, attack_mock)
+local attack_hit = attack_mock:invoke_damage()
+assert_equal(attack_hit.applicable, false,
+    "the selected hit is nullified while the rifle attack owns the slot")
+assert_equal(attack_hit.hp_delta, 0,
+    "the nullified hit never reaches HP mutation")
+assert_equal(attack_mock.owner_action_preempt_requests, 0,
+    "the rifle attack action must never be preempted for the roll")
+assert_equal(attack_mock.roll_play_requests, 0,
+    "no roll starts while the rifle attack owns the slot")
+assert_equal(attack_root:status().dodge_counter_rolls_started, 0,
+    "the roll counter stays untouched on the yield")
+assert_equal(
+    attack_root:status().dodge_counter_rolls_skipped_attack_owner,
+    1,
+    "the attack-owner skip counter records the yield"
+)
+assert_equal(
+    attack_root:status().dodge_counter_nullified_without_roll,
+    1,
+    "the roll-less nullification is counted on the yield"
+)
+assert_true(find_event(attack_logs, "dodge_nullified_without_roll") ~= nil,
+    "the roll-less nullification evidence event is logged")
+assert_true(attack_root:teardown("attack_owner_yield").ok,
+    "attack-owner teardown")
+
+-- 구르기 연출 쿨다운(0.6.11): 4초 안의 두 번째 선택 회피는 무효화만
+-- 하고 구르기 연출을 건너뛴다. 연타 보스 상대 구르기 폭풍이 소총
+-- 사격을 굶기던 결함의 재발 방지 계약이다.
+local cadence_now = 40.0
+local cadence_api, cadence_mock = Mock.new({
+    combat = { target_present = false },
+})
+local cadence_started = Bootstrap.start({
+    api = cadence_api,
+    clock = function() return cadence_now end,
+    dodge_random = function() return 0.1 end,
+    environment = {},
+    sink = function() end,
+})
+assert_true(cadence_started.ok, "roll-cadence startup")
+local cadence_root = cadence_started.value
+activate_applicability_fallback(cadence_root, cadence_mock)
+deploy(cadence_root, cadence_mock)
+bind_enemy_target(cadence_root, cadence_mock)
+assert_equal(cadence_mock:invoke_damage().applicable, false,
+    "the first selected hit rolls and nullifies")
+assert_equal(cadence_mock.roll_play_requests, 1, "the first roll starts")
+cadence_mock:finish_roll()
+local cadence_window = cadence_mock:find_delayed_by_delay(800)
+assert_true(cadence_window ~= nil, "the fixed roll window is scheduled")
+assert_true(cadence_mock:invoke(cadence_window).ok,
+    "the fixed roll window completes")
+cadence_now = 41.0
+local second_hit = cadence_mock:invoke_damage()
+assert_equal(second_hit.applicable, false,
+    "the second selected hit within four seconds still nullifies")
+assert_equal(second_hit.hp_delta, 0,
+    "the rate-limited hit never reaches HP mutation")
+assert_equal(cadence_mock.roll_play_requests, 1,
+    "the roll presentation is rate-limited to one per four seconds")
+assert_equal(
+    cadence_root:status().dodge_counter_rolls_skipped_cooldown,
+    1,
+    "the cooldown skip counter records the suppression"
+)
+cadence_now = 45.0
+local third_hit = cadence_mock:invoke_damage()
+assert_equal(third_hit.applicable, false,
+    "the third selected hit past the cooldown nullifies")
+assert_equal(cadence_mock.roll_play_requests, 2,
+    "the roll presentation resumes once the cooldown elapses")
+assert_true(cadence_root:teardown("roll_cadence").ok,
+    "roll-cadence teardown")
+
 local unavailable_api, unavailable_mock = Mock.new({
     combat = { target_present = false },
     roll_action_available = false,
@@ -621,19 +721,26 @@ local unavailable_root = unavailable_started.value
 activate_applicability_fallback(unavailable_root, unavailable_mock)
 deploy(unavailable_root, unavailable_mock)
 bind_enemy_target(unavailable_root, unavailable_mock)
+-- 개정 계약(0.6.11): 회피 무효화는 무조건이다. 구르기 연출이 시작될 수
+-- 없어도 선택된 피격은 소거된다 - 과거의 "피격 보존" 폴백은 은퇴했다.
 local preserved = unavailable_mock:invoke_damage()
-assert_equal(preserved.applicable, true,
-    "failed roll start preserves the native hit")
-assert_equal(preserved.override, nil,
-    "failed roll start returns no override")
-assert_equal(preserved.hp_delta, -240000,
-    "failed roll start keeps native damage")
+assert_equal(preserved.applicable, false,
+    "a selected dodge nullifies even when the roll cannot start")
+assert_equal(preserved.override, false,
+    "the roll-less nullification still returns the rejection override")
+assert_equal(preserved.hp_delta, 0,
+    "the nullified hit never reaches HP mutation")
 assert_equal(unavailable_mock.roll_play_requests, 0,
     "unavailable roll is not dispatched")
 assert_equal(unavailable_mock.roll_direct_play_requests, 0,
     "generic rolling fallback stays disabled")
 assert_equal(unavailable_mock.owner_action_preempt_requests, 0,
     "missing mapped action preserves the current owner action")
+assert_equal(
+    unavailable_root:status().dodge_counter_nullified_without_roll,
+    1,
+    "the roll-less nullification is counted"
+)
 assert_equal(unavailable_root:status().dodge_counter_grenades_scheduled, 0,
     "failed roll start schedules no grenade")
 assert_true(unavailable_root:teardown("roll_unavailable").ok,
@@ -1186,7 +1293,7 @@ io.write(
     "grenade_scheduled_explosion=true grenade_fuse_lifecycle=true ",
     "post_destroy_uobject_access=false ",
     "mapped_npc_side_step=true ",
-    "failed_roll_preserves_hit=true ",
+    "roll_less_nullification=true ",
     "early_action_end_preserves_window=true native_bridge=true ",
     "native_direct_filter=true popup_suppression=true ",
     "popup_token_lifecycle=true teardown_clean=true\n"

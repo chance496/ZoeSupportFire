@@ -22,15 +22,20 @@ local function unwrap(value)
     return value
 end
 
--- 반환: lease 테이블(소유 시) 또는 nil. movement_object 가 오면 잔여
--- 속도를 함께 지운다.
+-- 반환: (lease 테이블 또는 nil, 사유 문자열). movement_object 가 오면
+-- 잔여 속도를 함께 지운다. 사유는 acquired / already_disabled(외부 소유
+-- 존중) / controller_unavailable / actions_comp_unavailable /
+-- disable_failed - "획득 실패"가 외부 소유인지 진짜 실패인지 로그에서
+-- 분별하기 위한 값이다.
 function SalvoStillness.acquire(ue, zoe, movement_object)
     local lease = nil
+    local reason = "controller_unavailable"
     pcall(function()
         local controller = unwrap(zoe:GetController())
         if controller == nil or not ue:is_valid(controller).ok then
             return
         end
+        reason = "actions_comp_unavailable"
         local read = ue:member(controller, "ActionsComp", function(value)
             return value ~= nil, "expected a non-nil value"
         end)
@@ -39,11 +44,15 @@ function SalvoStillness.acquire(ue, zoe, movement_object)
             return
         end
         if unwrap(actions_comp:IsComponentTickEnabled()) ~= true then
+            reason = "already_disabled"
             return
         end
         actions_comp:SetComponentTickEnabled(false)
         if unwrap(actions_comp:IsComponentTickEnabled()) == false then
             lease = { actions_comp = actions_comp }
+            reason = "acquired"
+        else
+            reason = "disable_failed"
         end
     end)
     if movement_object ~= nil then
@@ -51,7 +60,7 @@ function SalvoStillness.acquire(ue, zoe, movement_object)
             movement_object:StopMovementImmediately()
         end)
     end
-    return lease
+    return lease, reason
 end
 
 -- 소유한 lease 만 복구한다. 다른 보호 해제보다 먼저 호출해 스톡 AI 가

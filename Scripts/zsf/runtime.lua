@@ -1671,6 +1671,12 @@ local function new_root(generation, logger)
                 and self.dodge_counter.owner_count or 0,
             dodge_counter_rolls_started = self.dodge_counter
                 and self.dodge_counter.rolls_started or 0,
+            dodge_counter_nullified_without_roll = self.dodge_counter
+                and self.dodge_counter.nullified_without_roll or 0,
+            dodge_counter_rolls_skipped_attack_owner = self.dodge_counter
+                and self.dodge_counter.rolls_skipped_attack_owner or 0,
+            dodge_counter_rolls_skipped_cooldown = self.dodge_counter
+                and self.dodge_counter.rolls_skipped_cooldown or 0,
             dodge_counter_state = self.dodge_counter
                 and self.dodge_counter.state or "UNAVAILABLE",
             applicability_callbacks = self.dodge_counter

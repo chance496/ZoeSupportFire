@@ -77,6 +77,8 @@ local DRAW_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.AM_ZoeSalvoDraw"
 local STOW_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoStow.AM_ZoeSalvoStow"
+local HOLD_MONTAGE_OBJECT =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHold.AM_ZoeSalvoHold"
 
 local function object(fields)
     local value = fields or {}
@@ -385,6 +387,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         if path == STOW_MONTAGE_OBJECT then
             return state.objects.stow_montage_asset
         end
+        if path == HOLD_MONTAGE_OBJECT then
+            return state.objects.hold_montage_asset
+        end
         if path == "/Script/Pal.PalDamageReactionComponent" then
             return state.objects.damage_reaction_class
         end
@@ -439,6 +444,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local owner_action = object({ address = 9909, ended = false })
     function owner_action:IsEndAction()
         return self.ended == true
+    end
+    -- 사격 소유자 양보 검증용: 소유 액션의 클래스 전체 이름을 주입한다.
+    if settings.owner_action_full_name ~= nil then
+        function owner_action:GetFullName()
+            return settings.owner_action_full_name
+        end
     end
     local function rolling_action(address, started, action_type)
         local action = object({
@@ -669,9 +680,37 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local zoe_anim_instance = object({ address = 9937 })
     state.objects.zoe_anim_instance = zoe_anim_instance
     state.montage_plays = {}
-    function zoe_anim_instance:Montage_Play(montage)
+    -- 재생 규칙 검증용: 몽타주와 stop-all 플래그, 재생 중 상태를 함께
+    -- 기록한다(홀드는 stop-all 재생에 밟히면 안 된다는 계약).
+    state.montage_play_records = {}
+    state.playing_montages = {}
+    function zoe_anim_instance:Montage_Play(
+        montage,
+        _rate,
+        _return_type,
+        _start_time,
+        stop_all
+    )
+        if stop_all == true then
+            state.playing_montages = {}
+        end
         state.montage_plays[#state.montage_plays + 1] = montage
+        state.montage_play_records[#state.montage_play_records + 1] = {
+            montage = montage,
+            stop_all = stop_all == true,
+        }
+        state.playing_montages[montage] = true
         return 1.0
+    end
+    function zoe_anim_instance:Montage_IsPlaying(montage)
+        return state.playing_montages[montage] == true
+    end
+    function zoe_anim_instance:Montage_Stop(_blend_out, montage)
+        if montage ~= nil then
+            state.playing_montages[montage] = nil
+        else
+            state.playing_montages = {}
+        end
     end
     function zoe_main_mesh:GetAnimInstance()
         return zoe_anim_instance
@@ -679,9 +718,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local fire_montage_asset = object({ address = 9938 })
     local draw_montage_asset = object({ address = 9939 })
     local stow_montage_asset = object({ address = 9946 })
+    local hold_montage_asset = object({ address = 9949 })
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
     state.objects.stow_montage_asset = stow_montage_asset
+    state.objects.hold_montage_asset = hold_montage_asset
     -- 살보 보호 창 표면: 이동 컴포넌트 플래그 2종 + 피격 반응 2종 +
     -- 피해율. 전부 원상 추적 대상이라 초기값은 스톡 상태다.
     local zoe_movement = object({ address = 9941 })
@@ -766,9 +807,15 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         function component:K2_SetRelativeTransform()
             self.relative_transform_set = true
+            self.relative_transform_writes =
+                (self.relative_transform_writes or 0) + 1
         end
         function component:K2_SetWorldRotation(rotation)
             self.world_rotation = rotation
+        end
+        function component:K2_SetWorldLocation(location)
+            self.world_locations = self.world_locations or {}
+            self.world_locations[#self.world_locations + 1] = location
         end
         function component:K2_AddWorldOffset(delta)
             self.world_offsets = self.world_offsets or {}
@@ -1332,6 +1379,33 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function shooter:SetDisableShootFlag(flag, blocked)
         local name = flag and (flag.text or tostring(flag)) or "unknown"
         state.shoot_disable_flags[name] = blocked
+    end
+    -- 포즈 오버라이드 프로브 표면: 무기 타입 오버라이드와, 오버라이드에
+    -- 따라 신원이 바뀌는 현재 무기 애니메이션 세트.
+    shooter.OverrideWeaponType = 0
+    state.override_weapon_type_sets = 0
+    state.override_weapon_type_resets = 0
+    state.last_override_weapon_type = nil
+    function shooter:SetOverrideWeaponType(weapon_type)
+        state.override_weapon_type_sets =
+            state.override_weapon_type_sets + 1
+        state.last_override_weapon_type = weapon_type
+        self.OverrideWeaponType = weapon_type
+    end
+    function shooter:ResetOverrideWeaponType()
+        state.override_weapon_type_resets =
+            state.override_weapon_type_resets + 1
+        self.OverrideWeaponType = 0
+    end
+    local rifle_move_blend = object({ address = 9950 })
+    local launcher_move_blend = object({ address = 9951 })
+    state.objects.rifle_move_blend = rifle_move_blend
+    state.objects.launcher_move_blend = launcher_move_blend
+    function shooter:GetCurrentWeaponAnimationInfo()
+        return {
+            NormalMoveBlendSpace = self.OverrideWeaponType == 14
+                and launcher_move_blend or rifle_move_blend,
+        }
     end
     function shooter:CanShoot()
         state.can_shoot_requests = state.can_shoot_requests + 1
