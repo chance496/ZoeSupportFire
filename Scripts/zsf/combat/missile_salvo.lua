@@ -151,6 +151,14 @@ local RELEASE_KEY = "missile_salvo:combat_release"
 local AIM_YAW_LIMIT_DEG = 60.0
 local AIM_PITCH_MIN_DEG = -25.0
 local AIM_PITCH_MAX_DEG = 45.0
+-- 그립 정렬 오프셋(소켓 공간, X=총열 방향). 근거는 draw_launcher 의
+-- 부착 주석 참조.
+local LAUNCHER_GRIP_OFFSET_X = 20.0
+local LAUNCHER_GRIP_OFFSET_Z = -4.0
+-- 살보 종료 뒤 소총 상태 프로브 지연. 간헐 "소총 못 쏨"의 발생 시점
+-- 상태(무기·액션·틱)를 로그로 남겨 기전을 특정한다.
+local POST_RELEASE_PROBE_DELAY_MS = 3000
+local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 살보 직렬화: 런처를 든 동안 소총 사격을 게임 자체의 이름 붙은 사격
 -- 금지 플래그로 멈춘다(헬기가 탑승 중 플레이어 무기에 쓰는
 -- SetDisableShootFlag 와 동일 프리미티브). 무기·탄약·장착 상태 변이가
@@ -1221,10 +1229,12 @@ end
 
 function MissileSalvo:release_rifle_fire()
     local shooter_component = self.fire_block
-    self.fire_block = nil
-    if shooter_component == nil
-        or not self.ue:is_valid(shooter_component).ok
-    then
+    if shooter_component == nil then
+        return false
+    end
+    if not self.ue:is_valid(shooter_component).ok then
+        -- 컴포넌트가 사라지면 플래그도 함께 사라진다. 잔무 없음.
+        self.fire_block = nil
         return false
     end
     local flag = self.ue:fname(SALVO_FIRE_FLAG)
@@ -1238,7 +1248,15 @@ function MissileSalvo:release_rifle_fire()
         flag.value,
         false
     )
-    return released.ok
+    if released.ok then
+        self.fire_block = nil
+        return true
+    end
+    -- 일시적 반사 실패는 소유를 유지해 observe 안전망이 재시도하게 한다.
+    -- 종전에는 실패해도 참조를 버려 플래그가 영구히 남을 수 있었다.
+    self.root.missile_salvo.rifle_release_failures =
+        (self.root.missile_salvo.rifle_release_failures or 0) + 1
+    return false
 end
 
 -- 살보 시작: 런처 시각 컴포넌트를 소총 손 소켓에 붙이고, 소총은
@@ -1325,11 +1343,20 @@ function MissileSalvo:draw_launcher(record)
         })
         return nil
     end
+    -- 그립 정렬 오프셋. 소총과 런처 모두 그립=메시 원점 규격이지만
+    -- (2026-08-20 스켈레톤 실측), 런처는 후면 발사관 뭉치가 그립 뒤
+    -- X=-54 까지 뻗어 유휴·피격 자세에서 얼굴을 삼킨다(실게임 스크린샷
+    -- 2장). 소켓 X(총열 방향)로 +20 밀고 4 내려 후면을 머리에서 떼되
+    -- 손과의 이격은 최소로 유지한다.
     pcall(function()
         launcher:K2_SetRelativeTransform(
             {
                 Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
+                Translation = {
+                    X = LAUNCHER_GRIP_OFFSET_X,
+                    Y = 0.0,
+                    Z = LAUNCHER_GRIP_OFFSET_Z,
+                },
                 Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
             },
             false,
@@ -1782,6 +1809,85 @@ function MissileSalvo:release_protection()
     self.logger:emit("INFO", "missile_salvo_protection_released", {})
 end
 
+-- 살보 종료 +3초 소총 상태 프로브. "런처 뒤 소총 못 쏨"이 간헐 재현될
+-- 때의 실제 상태(무기·현재 액션·AI 틱·잔존 사격 잠금)를 한 줄로 남겨
+-- 기전을 특정한다. 2026-08-20 18회 살보 세션은 해제 18/18 정상이라
+-- 플래그 고착 단독으로는 설명되지 않았다.
+function MissileSalvo:schedule_post_release_probe()
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return
+    end
+    local serial = self.root.missile_salvo.salvo_serial
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    self.root.actions:schedule(
+        POST_RELEASE_PROBE_KEY,
+        POST_RELEASE_PROBE_DELAY_MS,
+        token,
+        function()
+            return self:emit_post_release_probe(serial)
+        end
+    )
+end
+
+function MissileSalvo:emit_post_release_probe(serial)
+    local zoe = self.root.missile_salvo_actor
+    if zoe == nil or not self.ue:is_valid(zoe).ok then
+        return Result.ok(false, "probe_actor_missing", "missile_salvo_probe")
+    end
+    local snapshot = self:weapon_invariant_snapshot(zoe)
+    local actions_tick = "unavailable"
+    local current_action = "unavailable"
+    pcall(function()
+        local controller = unwrap(zoe:GetController())
+        if controller == nil or not self.ue:is_valid(controller).ok then
+            return
+        end
+        local read = self.ue:member(controller, "ActionsComp", non_nil)
+        local comp = read.ok and unwrap(read.value) or nil
+        if comp ~= nil and self.ue:is_valid(comp).ok then
+            local enabled = unwrap(comp:IsComponentTickEnabled())
+            if type(enabled) == "boolean" then
+                actions_tick = enabled
+            end
+        end
+        local ai_read = self.ue:method_object(
+            controller,
+            "GetAIActionComponent"
+        )
+        if not ai_read.ok then
+            return
+        end
+        local action_read = self.ue:method_object(
+            ai_read.value,
+            "GetCurrentAction_BP"
+        )
+        if not action_read.ok then
+            current_action = "empty"
+            return
+        end
+        local named = pcall(function()
+            current_action = tostring(
+                action_read.value:GetClass():GetFullName()
+            )
+        end)
+        if not named then
+            current_action = "unreadable"
+        end
+    end)
+    self.logger:emit("INFO", "missile_salvo_post_release_probe", {
+        actions_tick_enabled = actions_tick,
+        current_action = current_action,
+        current_weapon_class = snapshot.current_weapon_class,
+        current_weapon_magazine = snapshot.current_weapon_magazine,
+        fire_block_outstanding = self.fire_block ~= nil,
+        protection_outstanding = self.protection ~= nil,
+        serial = serial,
+    })
+    return Result.ok(true, "probe_emitted", "missile_salvo_probe")
+end
+
 -- 살보 종료: 소총을 되보이고 런처 시각을 파괴한다. 어떤 종단 경로에서도
 -- 소총이 숨은 채 남지 않도록 observe 의 안전망과 함께 이중으로 닫는다.
 function MissileSalvo:stow_launcher(reason)
@@ -1791,6 +1897,10 @@ function MissileSalvo:stow_launcher(reason)
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
         self.root.actions:cancel(RELEASE_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(
+            POST_RELEASE_PROBE_KEY,
+            "missile_launcher_stow"
+        )
     end
     -- 정상 완료는 사격 잠금·보호 해제를 수납 몽타주 뒤로 미룬다.
     -- 그 외(취소·회수·헬기) 경로는 즉시 원상 복구한다.
@@ -1811,6 +1921,7 @@ function MissileSalvo:stow_launcher(reason)
                 self.logger:emit("INFO", "missile_salvo_combat_released", {
                     fire_released = released,
                 })
+                self:schedule_post_release_probe()
                 return Result.ok(
                     true,
                     "missile_salvo_combat_released",
@@ -1823,6 +1934,13 @@ function MissileSalvo:stow_launcher(reason)
     if not deferred_release then
         fire_released = self:release_rifle_fire()
         self:release_protection()
+        -- 프로브는 실제 살보 완료 뒤에만 남긴다. 정리·회수·헬기 경로의
+        -- 즉시 해제가 새 예약을 만들면 teardown 위생이 깨진다.
+        if reason ~= nil
+            and string.find(reason, "salvo_completed", 1, true) ~= nil
+        then
+            self:schedule_post_release_probe()
+        end
     end
     local rifle = self.hidden_rifle
     self.hidden_rifle = nil
@@ -2620,7 +2738,8 @@ function MissileSalvo:observe(context)
             or self.root.actions.entries[RELEASE_KEY] ~= nil)
     if (self.launcher_actor ~= nil
             or self.hidden_rifle ~= nil
-            or self.fire_block ~= nil)
+            or self.fire_block ~= nil
+            or self.protection ~= nil)
         and not stow_pending
     then
         self:stow_launcher("observe_orphan_recovery")
