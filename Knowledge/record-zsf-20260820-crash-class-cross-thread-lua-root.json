@@ -1,0 +1,36 @@
+{
+  "id": "zsf-20260820-crash-class-cross-thread-lua-root",
+  "kind": "conclusion",
+  "area": "native-bridge.stability",
+  "outcome": "pass",
+  "state": "active",
+  "confidence": "high",
+  "observed_at": "2026-08-20T23:02:00+09:00",
+  "game_build": "v1.0.3.101283",
+  "mod_version": "0.6.8",
+  "title": "The recurring combat AV crash class is the bridge's own cross-thread lua_State use, not an upstream UE4SS hook-dispatch race",
+  "symptom": "EXCEPTION_ACCESS_VIOLATION reading a small or invalid address (-1, 0x4d, 0x63, 0x18) during ground combat while Zoe takes hits, with 30-39 UE4SS.dll frames on top of the stack, two main.dll frames beneath them, and one UE4SS frame sandwiched in the Palworld frames. Seven occurrences over two days, frequency rising with combat testing density.",
+  "attempt": "Full forensic pass: a Node.js minidump parser plus a PE .pdata/UNWIND_INFO stack unwinder were built in scratch and verified against the two previously analyzed dumps (reproducing UE4SS.dll+0x950240/+0x950ed9, AV 0x4d) before parsing the newest dump. All threads of all three dumps were unwound and symbolized against UE4SS exports and main.dll .pdata boundaries with string cross-references.",
+  "result": "The faulting thread in every dump is UE4SS's mod-update thread, not the game thread: BaseThreadInitThunk -> CRT -> UE4SS update loop -> ZoeNativeDodgeBridgeMod::on_update -> pull_action_gate_context -> lua_pcall of ZSF_NativeActionGateContextV2 -> nested luaV_execute -> death inside Lua VM internals (ltable lookup, luaH_next during a traceback walk, LuaMadeSimple userdata __index dispatcher reading offset 0x18 of a null object pointer). Meanwhile the game thread was concurrently inside the SAME lua_State via the bridge's inline damage hooks (ZSF_NativeDamageRouteV2 / ZSF_NativeDamageDecisionV2), blocked on UE4SS's per-API critical section. The prior faulting RIPs resolve to statically linked Lua 5.4 ltable.c internals, not a hook dispatcher, so the earlier upstream-race attribution is disproven. The 0.6.8 fix removes every Lua call from on_update: it now only raises atomic request flags on the 250 ms cadence, and service_lua_requests_on_game_thread() at the top of the four game-thread inline hooks (damage entry, damage popup, PlayAction, PlayActionByType) performs the ready notify and gate pull there, making the game thread the only thread that ever pumps the state. New DLL sha256 E8CF7A6F...; Lua side unchanged; all mock tests and release checks pass.",
+  "mechanism": "UE4SS's Lua lock is per API call, so multi-call sequences (prepare_function_call + set_integer x4 + call_function) from two OS threads interleave inside the VM; stack top, CallInfo chains, tables under iteration, and GC state corrupt in the unlock windows, and the VM then dies at whatever internal touches the corruption first - which is why three different faulting RIPs shared one identical call-chain skeleton. The 2026-08-18 'Lua re-entry from action hooks crashed' observation that motivated moving the gate pull INTO on_update was in fact this same cross-thread race (on_update Lua already existed then); same-thread nested Lua from game-thread hooks is what the damage path has always done safely.",
+  "lesson": "The lua_State is a single-thread resource: any C++ mod callback that is not proven to run on the game thread must never call Lua, no matter how few calls or how slow the cadence. Cross-thread mailboxes must be plain atomics with the Lua work deferred to a game-thread service point. Also: 'many UE4SS frames on the stack' means ordinary Lua VM recursion, not hook-dispatch recursion - identify faulting functions before attributing crashes upstream.",
+  "retry_condition": "If the class recurs on 0.6.8+, unwind the new dump first: a game-thread-only fault would falsify this fix and point at same-thread corruption (GC or userdata lifetime) instead. Upstream note: UE4SS-RE#1372 (open, dedicated-server, same symptom shape) may be this same class in another mod; contributing our analysis upstream is optional and no longer needed for our own stability.",
+  "tags": ["zoe", "native-bridge", "crash", "lua-state", "cross-thread", "minidump", "unwinder", "action-gate", "root-cause", "0.6.8", "supersedes-upstream-race-theory"],
+  "log_events": [
+    "dump 2026-08-20 20:54: fault UE4SS.dll+0x878c8d (userdata __index dispatcher), AV read 0x18, RBX=0, on the update thread inside ZSF_NativeActionGateContextV2",
+    "dump 2026-08-19 23:14 and 2026-08-20 07:20: faults UE4SS.dll+0x950240/+0x950ed9 = Lua ltable.c/luaH_next during luaL_traceback findfield, same update-thread chain, game thread concurrently blocked in RtlEnterCriticalSection inside a lua_* API from the damage-decision path",
+    "main.dll+0x3783 = ZoeNativeDodgeBridgeMod::on_update, main.dll+0x1d31 = pull_action_gate_context return site after call_function(lua,4,8)",
+    "crash sessions all lacked salvo/probe activity at death; last events were per-hit dodge processing - the density trigger, not the cause"
+  ],
+  "source_refs": [
+    "docs/01_HELICOPTER_REGRESSION_LEDGER.md",
+    "NativeBridge/zoe_damage_bridge.cpp",
+    "C:/Users/wjdck/AppData/Local/Temp/claude/E--SteamLibrary-steamapps-common-Palworld-Mods-ModSources-ZoeSupportFire/650a0b6e-b12c-4476-b304-00d4d4d9f8ac/scratchpad/unwind.js"
+  ],
+  "assets": [],
+  "files": [
+    "NativeBridge/zoe_damage_bridge.cpp",
+    "dlls/main.dll",
+    "Tools/Build-NativeDodgeBridge.ps1"
+  ]
+}

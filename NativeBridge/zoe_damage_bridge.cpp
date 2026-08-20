@@ -67,11 +67,17 @@ namespace
     constexpr char kLuaRouteCallback[] = "ZSF_NativeDamageRouteV2";
     constexpr char kLuaDecisionCallback[] = "ZSF_NativeDamageDecisionV2";
     constexpr char kLuaReadyCallback[] = "ZSF_NativeBridgeOnReady";
-    // Optional action gate (ABI v2). The context pull runs from on_update (a
-    // safe Lua point) and caches everything the hooks need; the PlayAction
-    // hooks themselves never call Lua - re-entering the Lua runtime from
-    // inside the game's action dispatch crashed reproducibly (2026-08-18).
-    // An absent callback leaves the gate inert.
+    // Optional action gate (ABI v2). on_update only raises a pull-request
+    // flag on the 250 ms cadence; the actual Lua pull runs at a game-thread
+    // hook entry via service_lua_requests_on_game_thread() and caches
+    // everything the gating decisions need as atomics. History: the
+    // 2026-08-18 in-hook crash that motivated the old on_update pull was
+    // re-diagnosed on 2026-08-20 via full dump unwinds as the cross-thread
+    // lua_State race itself - on_update runs on UE4SS's update thread, and
+    // pumping the shared state there while the game thread ran the damage
+    // callbacks corrupted the VM. Same-thread nested Lua from hooks is what
+    // the damage path has always done safely; a second OS thread is the one
+    // forbidden ingredient. An absent callback leaves the gate inert.
     constexpr char kLuaActionGateContextCallback[] =
         "ZSF_NativeActionGateContextV2";
     // Standard UObjectBase::ClassPrivate offset. PlayActionByType creates the
@@ -387,6 +393,17 @@ namespace
     std::atomic<bool> g_bridge_operational{};
     std::atomic<bool> g_popup_hook_operational{};
     std::atomic<bool> g_ready_notified{};
+    // 2026-08-20 crash-class fix: Lua may only ever run on the game thread.
+    // Three crash dumps proved the fatal pattern was this module pumping the
+    // shared lua_State from UE4SS's update thread (the on_update gate pull /
+    // ready notify) while the game thread was concurrently inside the same
+    // state via the damage hooks. UE4SS's per-API critical section cannot
+    // make the two threads' multi-call sequences atomic, so the VM corrupts
+    // and dies at varying internals (AV reads -1 / 0x4d / 0x63). on_update
+    // now only raises these request flags; the game-thread hook entries
+    // service them right before their own Lua work.
+    std::atomic<bool> g_gate_pull_requested{};
+    std::atomic<bool> g_ready_notify_requested{};
     std::atomic<std::uint64_t> g_next_attach_attempt_ms{};
     std::atomic<std::uint64_t> g_attach_deadline_ms{};
     thread_local bool g_inside_lua_callback{};
@@ -1133,8 +1150,9 @@ namespace
     // component, mounted, launcher, step_l, step_r, melee_bare, melee_gun},
     // passing the cumulative removal counter so Lua can surface it in logs.
     // A missing callback (older Lua) clears the gate. Called only from
-    // on_update, never from inside the hook path - the hooks work purely on
-    // these cached integers.
+    // service_lua_requests_on_game_thread() at a game-thread hook entry -
+    // never from the update thread (2026-08-20 crash-class fix) - and the
+    // gating decisions themselves work purely on the cached integers.
     void pull_action_gate_context()
     {
         if (g_action_gate_faulted.load(std::memory_order_acquire))
@@ -1230,6 +1248,39 @@ namespace
         g_action_gate_melee_bare.store(melee_bare, std::memory_order_release);
         g_action_gate_melee_gun.store(melee_gun, std::memory_order_release);
         g_action_gate_active.store(true, std::memory_order_release);
+    }
+
+    // Game-thread service point for the update thread's Lua requests. Called
+    // at the top of every inline hook, i.e. on the game thread and outside
+    // any Lua callback, so the lua_State is only ever pumped from the one
+    // thread that also runs every other Lua callsite (damage route/decision,
+    // UE4SS's own Lua hooks and scheduled actions). Servicing before the
+    // hook's own work also means a pending gate refresh lands before the
+    // very action decision that needs it.
+    void service_lua_requests_on_game_thread()
+    {
+        if (g_inside_lua_callback
+            || !g_bridge_operational.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (g_ready_notify_requested.exchange(
+                false, std::memory_order_acq_rel))
+        {
+            if (!notify_lua_ready()
+                && GetTickCount64()
+                       <= g_attach_deadline_ms.load(std::memory_order_acquire))
+            {
+                // Not attachable yet: stay armed while the attach window is
+                // open so a later hook entry retries.
+                g_ready_notify_requested.store(
+                    true, std::memory_order_release);
+            }
+        }
+        if (g_gate_pull_requested.exchange(false, std::memory_order_acq_rel))
+        {
+            pull_action_gate_context();
+        }
     }
 
     // Pure cached-integer decision. No Lua, no reflection, no reads outside
@@ -1497,6 +1548,7 @@ namespace
 
     void* __fastcall play_action_hook(void* component, void* action_class)
     {
+        service_lua_requests_on_game_thread();
         void* action = g_play_action_original(component, action_class);
         if (component_is_gated(component))
         {
@@ -1519,6 +1571,7 @@ namespace
         void* action_target,
         std::uint8_t action_type)
     {
+        service_lua_requests_on_game_thread();
         void* action = g_play_action_by_type_original(
             component,
             action_target,
@@ -1604,6 +1657,7 @@ namespace
         void* damage_info,
         void* defender)
     {
+        service_lua_requests_on_game_thread();
         if (popup_manager == nullptr
             || damage_info == nullptr
             || defender == nullptr
@@ -1692,6 +1746,7 @@ namespace
 
     void __fastcall damage_entry_hook(void* reaction_component, void* damage_info)
     {
+        service_lua_requests_on_game_thread();
         if (reaction_component == nullptr
             || damage_info == nullptr
             || !is_valid_game_object(reaction_component))
@@ -2217,9 +2272,11 @@ namespace
             {
                 return;
             }
-            // Refresh the action gate on a slow cadence once Lua is attached.
-            // This runs after the ready handshake too, so it stays live for
-            // the whole session rather than only during attachment.
+            // 2026-08-20 crash-class fix: this callback runs on UE4SS's
+            // update thread, so it must never execute Lua itself. It only
+            // raises request flags on the pull cadence; the game-thread hook
+            // entries perform the actual Lua work via
+            // service_lua_requests_on_game_thread().
             if (g_ready_notified.load(std::memory_order_acquire)
                 && g_lua_instance.load(std::memory_order_acquire) != nullptr)
             {
@@ -2230,7 +2287,8 @@ namespace
                     g_action_gate_next_pull_ms.store(
                         tick + kActionGatePullIntervalMs,
                         std::memory_order_release);
-                    pull_action_gate_context();
+                    g_gate_pull_requested.store(
+                        true, std::memory_order_release);
                 }
             }
             if (g_ready_notified.load(std::memory_order_acquire))
@@ -2249,12 +2307,13 @@ namespace
                 std::memory_order_release);
             if (g_lua_instance.load(std::memory_order_acquire) == nullptr)
             {
+                // Registry lookup only; this never pumps the lua_State.
                 if (!try_attach_lua_state())
                 {
                     return;
                 }
             }
-            notify_lua_ready();
+            g_ready_notify_requested.store(true, std::memory_order_release);
         }
         virtual void on_unreal_init() {}
         virtual void on_ui_init() {}
@@ -2275,7 +2334,10 @@ namespace
             reset_lua_attach_window();
             g_lua_instance.store(lua, std::memory_order_release);
             log_event("LUA_STATE_ATTACHED");
-            notify_lua_ready();
+            // Thread unknown for this callback; defer the notify to a
+            // game-thread hook entry. Until it lands, the Lua side keeps its
+            // designed reflected fallback for the damage contract.
+            g_ready_notify_requested.store(true, std::memory_order_release);
         }
         virtual void on_lua_stop_all() {}
         virtual void on_lua_stop_self(
