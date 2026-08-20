@@ -1766,6 +1766,108 @@ do
         "duplicate registrations on retry still count as installed")
 end
 
+-- Vanilla flying mounts turn toward the camera even while hovering, so the
+-- vanilla arrow always follows the camera. The helicopter visual chases the
+-- camera only above 25 uu/s and freezes while hovering, which produced the
+-- "sometimes right, sometimes wrong" 2026-08-20 verdict. The written map
+-- heading therefore prefers ControlRotation and falls back to the visual and
+-- then the proxy actor.
+do
+    local service = (new_fixture())
+    local controller = object("player_controller")
+    local visual = object("helicopter_visual")
+    local proxy = object("controller_actor")
+    controller.GetControlRotation = function()
+        return { Yaw = 90.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    visual.K2_GetComponentRotation = function()
+        return { Yaw = 50.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    proxy.K2_GetActorRotation = function()
+        return { Yaw = 10.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    service.player_controller = controller
+    service.helicopter_visual = visual
+    service.controller_actor = proxy
+
+    local probe = {}
+    assert_equal(service:mounted_map_heading(probe), 90.0,
+        "the camera control yaw owns the mounted map heading")
+    assert_equal(probe.source, "control_rotation",
+        "the probe names the control rotation source")
+    assert_equal(probe.visual_component_yaw, 50,
+        "the probe still records the visual candidate for diagnosis")
+
+    service.player_controller = nil
+    assert_equal(service:mounted_map_heading({}), 50.0,
+        "a missing controller falls back to the visual component yaw")
+
+    service.helicopter_visual = nil
+    assert_equal(service:mounted_map_heading({}), 10.0,
+        "the proxy actor yaw is the last fallback even without a probe")
+end
+
+-- The tap-time census separates a physical no-overlap (altitude or trigger
+-- radius) from a logical registration failure, and the rider resolution
+-- probe verifies whether the stock world maps Zoe back to the player rider.
+do
+    local service = (new_fixture())
+    local player = object("player")
+    local zoe = object("zoe")
+    local capsule = object("player_capsule")
+    local statue_trigger = object("statue_trigger")
+    local statue_class = object("statue_trigger_class")
+    statue_class.GetFullName = function()
+        return "PalInteractiveObjectSphereComponent /Game/Test.Statue"
+    end
+    statue_trigger.GetClass = function()
+        return statue_class
+    end
+    local ground = object("ground_mesh")
+    local ground_class = object("ground_class")
+    ground_class.GetFullName = function()
+        return "StaticMeshComponent /Game/Test.Ground"
+    end
+    ground.GetClass = function()
+        return ground_class
+    end
+    capsule.GetOverlappingComponents = function()
+        return { statue_trigger, ground }
+    end
+    service.player = player
+    service.zoe = zoe
+    service.get_component = function(_, actor)
+        return actor == player and capsule or nil
+    end
+
+    local census = service:capsule_overlap_census(player)
+    assert_equal(census.total, 2,
+        "the census counts every overlapping primitive")
+    assert_equal(census.interactive, 1,
+        "the census recognizes the interactive trigger by class name")
+    assert_true(
+        census.first_interactive:find("PalInteractiveObjectSphere", 1, true)
+            ~= nil,
+        "the census names the first interactive overlap")
+
+    local utility = object("pal_utility")
+    local resolved = player
+    utility.FindRiderByRidingActor = function()
+        return resolved
+    end
+    service.pal_utility_default = function()
+        return utility
+    end
+    assert_equal(service:rider_resolution_probe(), "player",
+        "a stock reverse lookup that finds the rider reports player")
+    resolved = nil
+    assert_equal(service:rider_resolution_probe(), "nil",
+        "a stock reverse lookup that finds nobody reports nil")
+    resolved = object("someone_else")
+    assert_equal(service:rider_resolution_probe(), "other",
+        "a stock reverse lookup that finds another character reports other")
+end
+
 -- A second held-F request can arrive while the first proxy is returning and
 -- while post-GetOff proxy/visibility cleanup is still pending. Preserve that
 -- one intent; a pending-kill proxy left in UE's object array cannot delay the
