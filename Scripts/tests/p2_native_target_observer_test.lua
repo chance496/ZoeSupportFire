@@ -309,6 +309,173 @@ assert_equal(transient_mock:count(transient_mock.hooks), 0,
 assert_equal(transient_mock:count(transient_mock.delayed), 0,
     "transient timers removed")
 
+-- 교전 게이트: 표적의 hate 최고 대상이 우리를 향하거나 조이의 hate 가
+-- 그 표적을 향할 때만 수락한다. hate 를 읽을 수 없으면 정상 전투를 막지
+-- 않도록 통과하고, 중립 거부는 AttackForEnemy pre 파라미터를 비운다.
+do
+    local observer = root.native_target_observer
+    local function combat_actor(name, hate_target)
+        local hate = {
+            GetAddress = function() return name .. "_hate" end,
+            IsValid = function() return true end,
+            FindMostHateTarget = function() return hate_target end,
+        }
+        local controller = {
+            GetAddress = function() return name .. "_controller" end,
+            IsValid = function() return true end,
+            GetHateSystem = function() return hate end,
+        }
+        return {
+            GetAddress = function() return name end,
+            IsValid = function() return true end,
+            GetController = function() return controller end,
+        }
+    end
+    local trainer = combat_actor("gate_trainer", nil)
+    local zoe_idle = combat_actor("gate_zoe", nil)
+    local ctx = { zoe_actor = zoe_idle, trainer = trainer }
+
+    local aggro = combat_actor("gate_aggro_pal", trainer)
+    local accepted, reason = observer:target_in_combat_with_us(aggro, ctx)
+    assert_true(accepted, "a pal whose top hate is the trainer is in combat")
+    assert_equal(reason, "target_hates_us",
+        "the trainer-directed hate is the accepting reason")
+
+    local zoe_directed = combat_actor("gate_zoe_hater", zoe_idle)
+    accepted, reason = observer:target_in_combat_with_us(zoe_directed, ctx)
+    assert_true(accepted, "a pal whose top hate is Zoe is in combat")
+
+    local prey = combat_actor("gate_prey", nil)
+    local zoe_fighting = combat_actor("gate_zoe_fighting", prey)
+    accepted, reason = observer:target_in_combat_with_us(
+        prey, { zoe_actor = zoe_fighting, trainer = trainer })
+    assert_true(accepted, "a pal Zoe already hates stays engaged")
+    assert_equal(reason, "zoe_hates_target",
+        "Zoe-side hate is the accepting reason")
+
+    local neutral = combat_actor("gate_neutral", nil)
+    accepted, reason = observer:target_in_combat_with_us(neutral, ctx)
+    assert_equal(accepted, false,
+        "a readable pal with no hate anywhere is neutral")
+    assert_equal(reason, "no_active_hate",
+        "the neutral rejection names the empty hate")
+
+    local bystander = combat_actor("gate_bystander",
+        combat_actor("gate_other_pal", nil))
+    accepted, reason = observer:target_in_combat_with_us(bystander, ctx)
+    assert_equal(accepted, false,
+        "a pal fighting someone else is not our combatant")
+    assert_equal(reason, "hate_elsewhere",
+        "the bystander rejection names the foreign hate")
+
+    local opaque = {
+        GetAddress = function() return "gate_opaque" end,
+        IsValid = function() return true end,
+    }
+    accepted, reason = observer:target_in_combat_with_us(
+        opaque, { zoe_actor = opaque, trainer = trainer })
+    assert_true(accepted,
+        "an unreadable hate system fails open and never blocks combat")
+    assert_equal(reason, "hate_unreadable",
+        "the fail-open path is named for diagnostics")
+
+    local set_calls = {}
+    local param = {
+        GetAddress = function() return "gate_neutral_param" end,
+        IsValid = function() return true end,
+        set = function(_, value)
+            set_calls[#set_calls + 1] = { value = value }
+        end,
+    }
+    local before = root.missile_salvo.neutral_target_rejections or 0
+    observer:reject_neutral_target(
+        param,
+        { phase = "before", route = "otomo_controller.AttackForEnemy" },
+        "no_active_hate"
+    )
+    assert_equal(root.missile_salvo.neutral_target_rejections, before + 1,
+        "a neutral rejection is counted")
+    assert_equal(#set_calls, 1,
+        "an AttackForEnemy rejection clears the enemy parameter once")
+    assert_equal(set_calls[1].value, nil,
+        "the cleared enemy parameter is None")
+
+    observer:reject_neutral_target(param, nil, "no_active_hate")
+    assert_equal(#set_calls, 1,
+        "a probe-path rejection never touches a parameter")
+end
+
+-- 살보 정지 lease: 보호 창이 조이 controller 의 ActionsComp Tick 을
+-- 소유 규칙대로 멈추고(켜져 있던 것만), 해제가 다른 복구보다 먼저
+-- 되돌린다. 잔여 속도는 한 번의 StopMovementImmediately 로 지운다.
+do
+    local MissileSalvo = require("zsf.combat.missile_salvo")
+    local logger = { emit = function() end, result = function() end }
+    local salvo = MissileSalvo.new(root, root.native_target_observer.ue,
+        logger, function() return now end)
+    local calls = {}
+    local tick_enabled = true
+    local actions_comp = {
+        GetAddress = function() return "salvo_actions_comp" end,
+        IsValid = function() return true end,
+        IsComponentTickEnabled = function() return tick_enabled end,
+        SetComponentTickEnabled = function(_, enabled)
+            tick_enabled = enabled
+            calls[#calls + 1] = "actions_tick_" .. tostring(enabled)
+        end,
+    }
+    local controller = {
+        GetAddress = function() return "salvo_controller" end,
+        IsValid = function() return true end,
+        ActionsComp = actions_comp,
+    }
+    local movement = {
+        GetAddress = function() return "salvo_movement" end,
+        IsValid = function() return true end,
+        SetBlowVelocityDisableFlag = function(_, _, enabled)
+            calls[#calls + 1] = "blow_" .. tostring(enabled)
+        end,
+        SetLeanBackDisableFlag = function() end,
+        StopMovementImmediately = function()
+            calls[#calls + 1] = "stop_movement"
+        end,
+    }
+    local zoe = {
+        GetAddress = function() return "salvo_zoe" end,
+        IsValid = function() return true end,
+        GetCharacterMovement = function() return movement end,
+        GetController = function() return controller end,
+    }
+    salvo:acquire_protection(zoe)
+    assert_equal(tick_enabled, false,
+        "the salvo window suspends the enabled ActionsComp tick")
+    assert_true(salvo.protection.stillness ~= nil,
+        "an enabled tick is owned by the stillness lease")
+    local stopped = false
+    for _, entry in ipairs(calls) do
+        if entry == "stop_movement" then
+            stopped = true
+        end
+    end
+    assert_true(stopped, "residual velocity is cleared once at acquire")
+
+    calls = {}
+    salvo:release_protection()
+    assert_equal(tick_enabled, true,
+        "the release returns the ActionsComp tick to the stock AI")
+    assert_equal(calls[1], "actions_tick_true",
+        "the stillness lease is restored before the other releases")
+
+    -- 이미 꺼져 있던 Tick(예: 헬기 lease)은 소유하지 않는다.
+    tick_enabled = false
+    salvo:acquire_protection(zoe)
+    assert_true(salvo.protection.stillness == nil,
+        "an already-disabled tick is never owned")
+    salvo:release_protection()
+    assert_equal(tick_enabled, false,
+        "an unowned tick is never re-enabled by the release")
+end
+
 io.write(
     "P2_NATIVE_TARGET_OBSERVER_TEST PASS action_owner_filter=true ",
     "controller_owner_filter=true friendly_filter=true boundaries=3 ",
@@ -316,5 +483,6 @@ io.write(
     "unequipped_spawn_shots=4 weapon_generations=0 missile_cooldown=15 ",
     "first_shot_target_retained=true ",
     "lazy_registration=true transient_func_zero_retry=true ",
+    "neutral_target_gate=true salvo_hold_still_lease=true ",
     "final_hooks=0 final_timers=0\n"
 )

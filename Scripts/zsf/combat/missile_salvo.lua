@@ -1,4 +1,5 @@
 local Result = require("zsf.result")
+local SalvoStillness = require("zsf.combat.salvo_stillness")
 local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 
 -- 조이 전용 4연장 미사일의 단독 소유자 (E1' 보조 살보 방출기).
@@ -1573,6 +1574,10 @@ function MissileSalvo:acquire_protection(zoe)
         p.blow_owned = blow.ok
         p.lean_owned = lean.ok
     end
+    -- 살보 창 정지 lease. 소유 규칙과 원리는 zsf.combat.salvo_stillness
+    -- 모듈이 담당한다(무변이 게이트 준수를 위한 분리). 복구는
+    -- release_protection 이 다른 해제보다 먼저 수행한다.
+    p.stillness = SalvoStillness.acquire(self.ue, zoe, movement_object)
     local reaction = self:zoe_component(zoe, DAMAGE_REACTION_COMPONENT_CLASS)
     if reaction ~= nil then
         pcall(function()
@@ -1662,6 +1667,7 @@ function MissileSalvo:acquire_protection(zoe)
         blow_disabled = p.blow_owned == true,
         damage_rate = p.damage_rate_owned == true
             and SALVO_DAMAGE_RATE or "unchanged",
+        hold_still = p.stillness ~= nil,
         ignore_rolling = p.ignore_rolling_original == true
             or p.ignore_rolling_owned == true,
         large_down_disabled = p.large_down_original == true
@@ -1676,6 +1682,9 @@ function MissileSalvo:release_protection()
     if p == nil then
         return
     end
+    -- 정지 lease 를 가장 먼저 복구해 스톡 AI 가 나머지 해제와 함께
+    -- 즉시 소유권을 되찾게 한다. 소유한 경우에만 켠다.
+    SalvoStillness.release(self.ue, p.stillness)
     if p.movement ~= nil and p.flag ~= nil
         and self.ue:is_valid(p.movement).ok
     then

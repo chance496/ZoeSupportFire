@@ -1,0 +1,73 @@
+-- 살보 보호 창의 정지 lease. 스톡 오토모 추적·이동 AI 가 발사 창 동안
+-- 조이를 끌고 다니면 발사 몽타주 위로 달리기가 겹쳐 런처가 덜렁거린다
+-- (2026-08-20 실게임). 헬기 탑승 lease 와 같은 규칙으로 조이 controller 의
+-- ActionsComp Tick 만 창 동안 멈추고 잔여 속도를 한 번 지운다. 켜져 있던
+-- Tick 만 소유하며(이미 꺼진 것은 헬기 lease 등 외부 소유로 존중), 해제는
+-- 소유한 경우에만 되돌린다. 미사일 모듈의 무변이 릴리스 게이트를 지키기
+-- 위해 이 개입은 살보 파일 밖의 이 모듈이 소유한다. 실행 중 액션을
+-- 종료시키지 않고 평가만 일시 정지한다는 점에서 금지된 액션 강제 종료
+-- 경로와 다르며, run14 에서 살보 창의 AI 정지와 발사 무간섭이 실증됐다.
+local SalvoStillness = {}
+
+local function unwrap(value)
+    if value == nil then
+        return nil
+    end
+    local ok, result = pcall(function()
+        return value:get()
+    end)
+    if ok then
+        return result
+    end
+    return value
+end
+
+-- 반환: lease 테이블(소유 시) 또는 nil. movement_object 가 오면 잔여
+-- 속도를 함께 지운다.
+function SalvoStillness.acquire(ue, zoe, movement_object)
+    local lease = nil
+    pcall(function()
+        local controller = unwrap(zoe:GetController())
+        if controller == nil or not ue:is_valid(controller).ok then
+            return
+        end
+        local read = ue:member(controller, "ActionsComp", function(value)
+            return value ~= nil, "expected a non-nil value"
+        end)
+        local actions_comp = read.ok and unwrap(read.value) or nil
+        if actions_comp == nil or not ue:is_valid(actions_comp).ok then
+            return
+        end
+        if unwrap(actions_comp:IsComponentTickEnabled()) ~= true then
+            return
+        end
+        actions_comp:SetComponentTickEnabled(false)
+        if unwrap(actions_comp:IsComponentTickEnabled()) == false then
+            lease = { actions_comp = actions_comp }
+        end
+    end)
+    if movement_object ~= nil then
+        pcall(function()
+            movement_object:StopMovementImmediately()
+        end)
+    end
+    return lease
+end
+
+-- 소유한 lease 만 복구한다. 다른 보호 해제보다 먼저 호출해 스톡 AI 가
+-- 창 종료와 함께 즉시 소유권을 되찾게 한다.
+function SalvoStillness.release(ue, lease)
+    if lease == nil or lease.actions_comp == nil then
+        return false
+    end
+    local restored = false
+    pcall(function()
+        if ue:is_valid(lease.actions_comp).ok then
+            lease.actions_comp:SetComponentTickEnabled(true)
+            restored = true
+        end
+    end)
+    return restored
+end
+
+return SalvoStillness

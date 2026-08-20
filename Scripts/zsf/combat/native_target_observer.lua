@@ -354,6 +354,126 @@ function NativeTargetObserver:validate_owner(
     )
 end
 
+-- 교전 판별 게이트. 조이의 스톡 진영 판정은 중립 야생 팰도 적으로
+-- 고르므로(2026-08-20 실게임: '?' 상태 팰에게 전투 종료 후에도 살보·
+-- 사격 지속), 표적이 실제로 우리와 교전 중일 때만 — 표적의 hate 최고
+-- 대상이 조이나 트레이너를 향하거나, 조이의 hate 최고 대상이 그
+-- 표적일 때만 — 수락한다. hate 시스템 자체를 읽지 못하면 정상 전투를
+-- 막지 않도록 통과시킨다(fail-open). 반환: accepted(boolean), reason.
+function NativeTargetObserver:target_in_combat_with_us(target_value, context)
+    local target = unwrap_object(self.ue, target_value)
+    if not target.ok then
+        return true, "target_unreadable"
+    end
+    local target_actor = target.value
+    local function most_hate(actor)
+        if actor == nil then
+            return nil, false
+        end
+        local hated = nil
+        local readable = false
+        pcall(function()
+            local controller = actor:GetController()
+            local unwrapped = self.ue:unwrap_once(controller)
+            if unwrapped.ok and unwrapped.value ~= nil then
+                controller = unwrapped.value
+            end
+            if controller == nil
+                or not self.ue:is_valid(controller).ok
+            then
+                return
+            end
+            local hate = controller:GetHateSystem()
+            local hate_unwrapped = self.ue:unwrap_once(hate)
+            if hate_unwrapped.ok and hate_unwrapped.value ~= nil then
+                hate = hate_unwrapped.value
+            end
+            if hate == nil or not self.ue:is_valid(hate).ok then
+                return
+            end
+            readable = true
+            local found = hate:FindMostHateTarget()
+            local found_unwrapped = self.ue:unwrap_once(found)
+            if found_unwrapped.ok and found_unwrapped.value ~= nil then
+                found = found_unwrapped.value
+            end
+            if found ~= nil and self.ue:is_valid(found).ok then
+                hated = found
+            end
+        end)
+        return hated, readable
+    end
+    local function same(left, right)
+        if left == nil or right == nil then
+            return false
+        end
+        local first = self.ue:address(left)
+        local second = self.ue:address(right)
+        return first.ok and second.ok
+            and tostring(first.value) == tostring(second.value)
+    end
+    local target_hate, target_readable = most_hate(target_actor)
+    if target_hate ~= nil
+        and (same(target_hate, context.zoe_actor)
+            or same(target_hate, context.trainer))
+    then
+        return true, "target_hates_us"
+    end
+    local zoe_hate, zoe_readable = most_hate(context.zoe_actor)
+    if zoe_hate ~= nil and same(zoe_hate, target_actor) then
+        return true, "zoe_hates_target"
+    end
+    if not target_readable and not zoe_readable then
+        return true, "hate_unreadable"
+    end
+    return false, (target_hate == nil and zoe_hate == nil)
+        and "no_active_hate" or "hate_elsewhere"
+end
+
+-- 게이트가 거부한 표적을 기록하고(주소별 1회 INFO + 누적 카운터),
+-- AttackForEnemy pre 훅이면 적 파라미터를 비워 스톡 공격 명령까지
+-- 무효화한다. 파라미터 쓰기 실패는 관찰 전용으로 남는다.
+function NativeTargetObserver:reject_neutral_target(
+    target_parameter,
+    boundary,
+    reason
+)
+    local state = self.root.missile_salvo
+    if type(state) == "table" then
+        state.neutral_target_rejections =
+            (state.neutral_target_rejections or 0) + 1
+    end
+    local address = "unreadable"
+    local resolved = unwrap_object(self.ue, target_parameter)
+    if resolved.ok then
+        local stable = self.ue:address(resolved.value)
+        if stable.ok then
+            address = tostring(stable.value)
+        end
+    end
+    local cleared = false
+    if boundary ~= nil and boundary.phase == "before" then
+        cleared = pcall(function()
+            target_parameter:set(nil)
+        end)
+    end
+    if type(self.neutral_rejection_logged) ~= "table"
+        or self.neutral_rejection_generation ~= self.root.actor_generation
+    then
+        self.neutral_rejection_logged = {}
+        self.neutral_rejection_generation = self.root.actor_generation
+    end
+    if self.neutral_rejection_logged[address] ~= true then
+        self.neutral_rejection_logged[address] = true
+        self.logger:emit("INFO", "native_target_rejected_neutral", {
+            attack_command_cleared = cleared,
+            reason = reason,
+            route = boundary ~= nil and boundary.route or "current_action",
+            target_address = address,
+        })
+    end
+end
+
 function NativeTargetObserver:on_native_target(
     owner_parameter,
     target_parameter,
@@ -424,6 +544,13 @@ function NativeTargetObserver:on_native_target(
 
     if type(self.root.halt_target_probe) == "function" then
         self.root:halt_target_probe("native_target_event")
+    end
+
+    local in_combat, combat_reason =
+        self:target_in_combat_with_us(target_parameter, context)
+    if not in_combat then
+        self:reject_neutral_target(target_parameter, boundary, combat_reason)
+        return nil
     end
 
     local accepted = self.combat_observer:accept_native_target(
@@ -559,6 +686,17 @@ function NativeTargetObserver:probe_current_action_target(context)
     local target = self.ue:member(action.value, "TargetActor", nil)
     if not target.ok or target.value == nil then
         return Result.ok(false, "zoe_current_action_target_empty",
+            "native_target_current_action_probe")
+    end
+
+    -- 자동 살보 재수락 경로에도 같은 교전 게이트를 적용한다. 조이의
+    -- 스톡 액션이 중립 팰을 물고 있으면 이 프로브가 15초마다 살보를
+    -- 재예약하던 것이 2026-08-20 살보 3~5의 직접 경로였다.
+    local in_combat, combat_reason =
+        self:target_in_combat_with_us(target.value, context)
+    if not in_combat then
+        self:reject_neutral_target(target.value, nil, combat_reason)
+        return Result.ok(false, "native_target_neutral_rejected",
             "native_target_current_action_probe")
     end
 
