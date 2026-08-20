@@ -170,13 +170,12 @@ local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 떨어진다 - 0.6.10 허리 들림의 직접 원인).
 local AIM_SETTLE_DELAY_MS = 680
 local AIM_SETTLE_KEY = "missile_salvo:aim_settle"
--- 포즈 프로브: 살보 창 동안 슈터 컴포넌트의 무기 타입 오버라이드를
--- 미사일런처(14)로 걸어 스톡 베이스 포즈 전환이 조이에게도 통하는지
--- 계측한다. 자세의 주 메커니즘은 홀드 몽타주이고, 이 오버라이드는 판정
--- 로그(missile_salvo_pose_probe)를 남긴다. 해제는 스톡 리셋 호출이
--- protection 해제 경로에서 수행하며, CurrentWeapon/장착 상태는 건드리지
--- 않는다(경계 스냅샷 쌍이 불변을 증명).
-local OVERRIDE_WEAPON_TYPE_MISSILE_LAUNCHER = 14
+-- 무기 타입 오버라이드 프로브(0.6.11)는 첫 실행에서 게임을 죽였다:
+-- 2026-08-21 06:35 덤프(GameThread, PCallStackHash 7B6CB246...) - Lua 가
+-- 부른 UFunction 이 게임 코드 5프레임 깊이에서 AV. 그 창의 유일한 신규
+-- 호출이 TMap 다수를 값으로 반환하는 애니메이션 정보 조회였고, 이 계열
+-- (구조체-값 반환 리플렉션과 타입 오버라이드 쓰기)은 게이트 금지
+-- 토큰으로 봉인됐다. 자세는 홀드 몽타주가 단독 소유한다.
 -- 월드당 최초 표적 관측 후 첫 살보까지의 정착 지연(초). 구 15초 초기
 -- 쿨다운은 전투 중 첫 소환을 통째로 세워 두었다(2026-08-20 실측: 소환
 -- 77ms 만에 표적 확보 후 15초 완전 침묵). 소환 연출과 겹치지 않을
@@ -1437,8 +1436,7 @@ function MissileSalvo:draw_launcher(record)
     -- 직렬화: 런처를 든 동안에는 소총이 쏘지 않는다.
     local fire_blocked = self:block_rifle_fire(shooter_component)
     -- 보호 창: 슈퍼아머 + 피해 50% (회피는 이 창을 보고 스스로 양보).
-    -- 슈터 컴포넌트는 포즈 오버라이드 프로브에 쓴다.
-    self:acquire_protection(zoe, shooter_component)
+    self:acquire_protection(zoe)
     self.launcher_actor = launcher
     self.logger:emit("INFO", "missile_launcher_drawn", {
         attached = attached,
@@ -1704,83 +1702,14 @@ function MissileSalvo:zoe_component(zoe, class_path)
     return component.ok and component.value or nil
 end
 
--- 슈터가 현재 쓰는 무기 애니메이션 세트의 신원 문자열. 세트에 딸린
--- 이동 블렌드 스페이스 객체의 주소를 쓴다 - 오버라이드 전후 비교로
--- 베이스 포즈 전환 여부를 판정하기 위한 읽기 전용 프로브다.
-function MissileSalvo:read_pose_identity(shooter_component)
-    local identity = "unreadable"
-    pcall(function()
-        local info = self.ue:method(
-            shooter_component,
-            "GetCurrentWeaponAnimationInfo",
-            nil
-        )
-        if not info.ok or info.value == nil then
-            return
-        end
-        local struct = unwrap(info.value)
-        if struct == nil then
-            return
-        end
-        local blend = nil
-        pcall(function()
-            blend = unwrap(struct.NormalMoveBlendSpace)
-        end)
-        if blend ~= nil then
-            local address = self.ue:address(blend)
-            if address.ok then
-                identity = tostring(address.value)
-            end
-        end
-    end)
-    return identity
-end
-
 -- 살보 보호 창 획득: 헬기 탑승이 세션 검증한 리스와 동일한 4종 + 피해율.
 -- 각 항목은 원상을 기록하고 소유 여부를 추적한다. 실패해도 살보는
--- 계속되며(fail-open), stow 가 소유 항목만 되돌린다. 슈터 컴포넌트가
--- 오면 포즈 오버라이드 프로브도 함께 건다.
-function MissileSalvo:acquire_protection(zoe, shooter_component)
+-- 계속되며(fail-open), stow 가 소유 항목만 되돌린다.
+function MissileSalvo:acquire_protection(zoe)
     if self.protection ~= nil then
         return
     end
     local p = { flag = nil }
-    -- 포즈 오버라이드 프로브: 홀드 몽타주가 자세의 주 메커니즘이고, 이
-    -- 오버라이드는 스톡 베이스 포즈 전환이 조이의 애니 맵에서도 통하는지
-    -- 계측한다(통하면 다음 빌드가 홀드 대신 승격을 검토). protection 의
-    -- 일부라 완료·취소·클리어·고아망 네 경로 모두에서 리셋된다.
-    if shooter_component ~= nil
-        and self.ue:is_valid(shooter_component).ok
-    then
-        pcall(function()
-            local before = self:read_pose_identity(shooter_component)
-            local prior = unwrap(shooter_component.OverrideWeaponType)
-            local written = self.ue:method(
-                shooter_component,
-                "SetOverrideWeaponType",
-                nil,
-                OVERRIDE_WEAPON_TYPE_MISSILE_LAUNCHER
-            )
-            local readback = unwrap(shooter_component.OverrideWeaponType)
-            local after = self:read_pose_identity(shooter_component)
-            if written.ok then
-                p.pose = {
-                    shooter = shooter_component,
-                    override_owned = true,
-                }
-            end
-            self.logger:emit("INFO", "missile_salvo_pose_probe", {
-                anim_info_after = after,
-                anim_info_before = before,
-                anim_info_changed = before ~= "unreadable"
-                    and after ~= "unreadable"
-                    and before ~= after,
-                override_prior = tostring(prior),
-                override_readback = tostring(readback),
-                override_written = written.ok,
-            })
-        end)
-    end
     local flag = self.ue:fname(SALVO_FIRE_FLAG)
     if flag.ok then
         p.flag = flag.value
@@ -1936,20 +1865,6 @@ function MissileSalvo:release_protection()
             self.root.missile_salvo_actor,
             helicopter_owned
         )
-    -- 포즈 오버라이드 리셋: 스톡의 무인자 리셋 호출 하나로 끝난다.
-    local pose_reset = "not_owned"
-    if p.pose ~= nil and p.pose.override_owned == true then
-        pose_reset = false
-        local shooter = p.pose.shooter
-        if shooter ~= nil and self.ue:is_valid(shooter).ok then
-            local reset = self.ue:method(
-                shooter,
-                "ResetOverrideWeaponType",
-                nil
-            )
-            pose_reset = reset.ok
-        end
-    end
     if p.movement ~= nil and p.flag ~= nil
         and self.ue:is_valid(p.movement).ok
     then
@@ -1996,7 +1911,6 @@ function MissileSalvo:release_protection()
         end)
     end
     self.logger:emit("INFO", "missile_salvo_protection_released", {
-        pose_override_reset = pose_reset,
         stillness_repaired = stillness_repaired,
         stillness_restored = stillness_restored,
     })

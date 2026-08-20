@@ -828,10 +828,6 @@ foreach ($requiredMissileSalvoToken in @(
     'AM_ZoeSalvoDraw',
     'AM_ZoeSalvoStow',
     'AM_ZoeSalvoHold',
-    'SetOverrideWeaponType',
-    'ResetOverrideWeaponType',
-    'GetCurrentWeaponAnimationInfo',
-    'missile_salvo_pose_probe',
     'missile_montage_length',
     'missile_salvo_roll_deferred',
     'is_protection_window',
@@ -852,6 +848,18 @@ foreach ($forbiddenWorldWriteToken in @(
 )) {
     if ($missileSalvoText -match [regex]::Escape($forbiddenWorldWriteToken)) {
         Add-Failure "lua_missile_salvo_world_write_present token=$forbiddenWorldWriteToken"
+    }
+}
+# 슈터 무기 타입 오버라이드/애니메이션 정보 구조체-값 반환 리플렉션은
+# 0.6.11 첫 실행에서 GameThread AV 를 냈다(2026-08-21 06:35 덤프,
+# PCallStackHash 7B6CB24604FB893ECF3A5D3A7D4CE9977CCB5D6F). 재발 금지.
+foreach ($forbiddenPoseProbeToken in @(
+    'GetCurrentWeaponAnimationInfo',
+    'SetOverrideWeaponType',
+    'ResetOverrideWeaponType'
+)) {
+    if ($missileSalvoText -match [regex]::Escape($forbiddenPoseProbeToken)) {
+        Add-Failure "lua_missile_salvo_pose_probe_present token=$forbiddenPoseProbeToken"
     }
 }
 # 무기 변이 0회 불변조건. 미사일 모듈은 CurrentWeapon/Shooter/Action 상태에

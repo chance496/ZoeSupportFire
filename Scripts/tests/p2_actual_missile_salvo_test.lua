@@ -101,13 +101,10 @@ assert_equal(mock.launcher_visual_components[1].hidden, false,
     "the reveal beat shows the launcher")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
     "rifle fire must be serialized off while the launcher is held")
--- 포즈 오버라이드 프로브: 살보 시작에 정확히 1회, 미사일런처(14)로.
-assert_equal(mock.override_weapon_type_sets, 1,
-    "the pose override must be written exactly once at draw")
-assert_equal(mock.last_override_weapon_type, 14,
-    "the pose override must select the missile-launcher type")
-assert_true(contains_log("event=missile_salvo_pose_probe"),
-    "the pose probe must be logged")
+-- 포즈 오버라이드 프로브(0.6.11)는 첫 실행 GameThread AV 로 은퇴했다.
+-- 슈터의 무기 타입 오버라이드 표면은 단 한 번도 호출되지 않아야 한다.
+assert_equal(mock.override_weapon_type_sets, 0,
+    "the retired pose override must never be written")
 -- 꺼내기 몽타주가 끝나는 박자: 견착 홀드가 자세를 이어받는다.
 invoke("missile_salvo:aim_settle")
 assert_equal(mock.montage_plays[2], mock.objects.hold_montage_asset,
@@ -209,10 +206,8 @@ assert_true(root.actions.entries["missile_salvo:combat_release"] ~= nil,
 invoke("missile_salvo:combat_release")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
     "rifle fire must resume after the deferred combat release")
-assert_equal(mock.override_weapon_type_resets, 1,
-    "the pose override must be reset exactly once at combat release")
-assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
-    "the pose override must read back as cleared")
+assert_equal(mock.override_weapon_type_resets, 0,
+    "the retired pose override surface stays untouched at release")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored after the stow")
 assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,
@@ -425,10 +420,8 @@ assert_equal(mock.launcher_visual_components[2].destroyed, true,
     "quiesce destroys the drawn launcher visual")
 assert_equal(mock.shooter_weapon.bHidden, false,
     "quiesce restores rifle visibility")
-assert_equal(mock.override_weapon_type_sets, 2,
-    "the second salvo acquires its own pose override")
-assert_equal(mock.override_weapon_type_resets, 2,
-    "quiesce must reset the pose override on the cancel path")
+assert_equal(mock.override_weapon_type_sets, 0,
+    "the retired pose override stays untouched across salvos and quiesce")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")
