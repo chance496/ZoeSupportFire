@@ -258,8 +258,8 @@ local launcher_locations =
     mock.launcher_visual_components[1].world_locations or {}
 assert_equal(#launcher_locations, 0,
     "the launcher must never receive a world location write")
-assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 1,
-    "the socket-space grip transform is written exactly once at attach")
+assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 5,
+    "socket-space grip writes = one attach + one recoil kick per shot")
 
 -- 발사 연출: 꺼내기(stop-all) → 견착 홀드(겹침) → 발마다 반동(겹침) →
 -- 수납(stop-all). 홀드는 stop-all 재생에 밟히면 안 된다.

@@ -72,9 +72,10 @@ local DECISION_CACHE_SECONDS = 0.075
 -- 구르기 연출 쿨다운(초). 회피는 사격보다 우선한다(사용자 지정) - 구르기
 -- 는 현재 액션이 무엇이든 선점한다. 다만 연타 보스 상대 구르기 폭풍이
 -- 사격 재진입 창을 없애던 결함(0.6.10 실측: 10초에 5회 = 사격 기아)은
--- 이 쿨다운 하나가 구조적으로 막는다: 구르기 ~0.8초 + AI 재진입 여유를
--- 합쳐 4초당 1회 상한, 쿨다운 중 선택된 회피는 무효화만 적용된다.
-local ROLL_PRESENTATION_COOLDOWN_SECONDS = 4.0
+-- 이 쿨다운 하나가 구조적으로 막는다: 2초당 1회 상한(사용자 지정 -
+-- 구르기 ~0.8초 + 재진입 ~1.2초), 쿨다운 중 선택된 회피는 무효화만
+-- 적용된다.
+local ROLL_PRESENTATION_COOLDOWN_SECONDS = 2.0
 local PRIMITIVE_COMPONENT_CLASS = "/Script/Engine.PrimitiveComponent"
 local BULLET_COLLISION_CHANNEL = 15
 local COLLISION_RESPONSE_IGNORE = 0

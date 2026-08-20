@@ -634,11 +634,11 @@ assert_true(cadence_mock:invoke(cadence_window).ok,
 cadence_now = 41.0
 local second_hit = cadence_mock:invoke_damage()
 assert_equal(second_hit.applicable, false,
-    "the second selected hit within four seconds still nullifies")
+    "the second selected hit within two seconds still nullifies")
 assert_equal(second_hit.hp_delta, 0,
     "the rate-limited hit never reaches HP mutation")
 assert_equal(cadence_mock.roll_play_requests, 1,
-    "the roll presentation is rate-limited to one per four seconds")
+    "the roll presentation is rate-limited to one per two seconds")
 assert_equal(
     cadence_root:status().dodge_counter_rolls_skipped_cooldown,
     1,
