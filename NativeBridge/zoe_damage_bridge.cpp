@@ -177,12 +177,22 @@ namespace
             || value == static_cast<std::uint8_t>(AttackType::Mine);
     }
 
-    using DamageEntryFunction = void(__fastcall*)(void*, void*);
-    using DamagePopupFunction = void(__fastcall*)(void*, void*, void*);
+    // 후킹(디투어)된 게임 함수는 전부 4개 레지스터 인자 슬롯(rcx/rdx/
+    // r8/r9)을 선언하고 진입값 그대로 원본에 전달한다. 선언이 실제
+    // ABI 보다 좁으면 컴파일러가 미선언 휘발성 레지스터를 보존하지
+    // 않아, 훅 진입부의 Lua 펌프가 그 레지스터를 파괴한 채 원본이
+    // 실행된다 - 2026-08-21 07:23 덤프가 이를 레지스터 수준에서 실증:
+    // PlayAction 의 실제 3번째 인자(R8=액션 UClass)가 펌프 뒤 파괴돼
+    // 원본 내부 클래스 검증이 -1 을 읽고 죽었고, 올바른 값은 호출자
+    // 스택에 그대로 남아 있었다. 4-슬롯 선언·원형 전달은 진입 레지스터
+    // 보존을 컴파일러가 보장하므로 바닐라와 동일한 상태로 원본이 돈다.
+    // (호출자 입장인 ResolveOwner 는 디투어가 아니므로 실제 인자만.)
+    using DamageEntryFunction = void(__fastcall*)(void*, void*, void*, void*);
+    using DamagePopupFunction = void(__fastcall*)(void*, void*, void*, void*);
     using ResolveOwnerFunction = void*(__fastcall*)(void*);
-    using PlayActionFunction = void*(__fastcall*)(void*, void*);
-    using PlayActionByTypeFunction = void*(__fastcall*)(void*, void*, std::uint8_t);
-    using AdvanceActionQueueFunction = void(__fastcall*)(void*);
+    using PlayActionFunction = void*(__fastcall*)(void*, void*, void*, void*);
+    using PlayActionByTypeFunction = void*(__fastcall*)(void*, void*, void*, void*);
+    using AdvanceActionQueueFunction = void(__fastcall*)(void*, void*, void*, void*);
 
     using GetLuaStateByModNameFunction = void*(__fastcall*)(const char*);
     using LuaIsGlobalFunction = bool(__fastcall*)(const void*, std::string_view);
@@ -1115,7 +1125,9 @@ namespace
         }
 
         g_inside_action_promotion = true;
-        g_advance_action_queue(component);
+        // 직접 호출자로서는 실인자(component)만 의미가 있다. 나머지
+        // 세 슬롯은 어떤 바닐라 호출자든 남기는 휘발성 잔여값과 같다.
+        g_advance_action_queue(component, nullptr, nullptr, nullptr);
         g_inside_action_promotion = false;
 
         std::memcpy(
@@ -1546,15 +1558,27 @@ namespace
         return seh_read_object_class(static_cast<unsigned char*>(action));
     }
 
-    void* __fastcall play_action_hook(void* component, void* action_class)
+    void* __fastcall play_action_hook(
+        void* component,
+        void* play_request,
+        void* action_class,
+        void* r9_passthrough)
     {
         service_lua_requests_on_game_thread();
-        void* action = g_play_action_original(component, action_class);
+        void* action = g_play_action_original(
+            component,
+            play_request,
+            action_class,
+            r9_passthrough);
         if (component_is_gated(component))
         {
             g_action_gate_component_hits.fetch_add(
                 1, std::memory_order_relaxed);
-            if (action_gate_blocks_class(action_class))
+            // 클래스 판정은 생성된 액션 객체에서 직접 읽는다. 이전
+            // 구현은 RDX 슬롯 인자를 클래스로 오인해 단 한 번도
+            // 매치되지 않았다(실제 클래스는 R8 에 실려 온다 - 덤프
+            // 실증). 반환 액션의 클래스 읽기는 ABI 가정과 무관하다.
+            if (action_gate_blocks_class(action_object_class(action)))
             {
                 g_action_gate_class_matches.fetch_add(
                     1, std::memory_order_relaxed);
@@ -1569,13 +1593,15 @@ namespace
     void* __fastcall play_action_by_type_hook(
         void* component,
         void* action_target,
-        std::uint8_t action_type)
+        void* action_type_r8,
+        void* r9_passthrough)
     {
         service_lua_requests_on_game_thread();
         void* action = g_play_action_by_type_original(
             component,
             action_target,
-            action_type);
+            action_type_r8,
+            r9_passthrough);
         if (component_is_gated(component))
         {
             g_action_gate_component_hits.fetch_add(
@@ -1597,7 +1623,11 @@ namespace
     // enforcement lives here; the PlayAction hooks stay as telemetry and as
     // the earliest removal point for the routes they do see. The dodge
     // promotion path calls the trampoline directly and never re-enters.
-    void __fastcall advance_action_queue_hook(void* component)
+    void __fastcall advance_action_queue_hook(
+        void* component,
+        void* rdx_passthrough,
+        void* r8_passthrough,
+        void* r9_passthrough)
     {
         if (component_is_gated(component)
             && is_valid_game_object(component))
@@ -1617,12 +1647,18 @@ namespace
                 log_event("ACTION_GATE_FAULTED");
             }
         }
-        g_advance_action_queue(component);
+        g_advance_action_queue(
+            component,
+            rdx_passthrough,
+            r8_passthrough,
+            r9_passthrough);
     }
 
     void dispatch_mounted_damage(
         void* reaction_component,
         void* damage_info,
+        void* entry_r8,
+        void* entry_r9,
         std::int32_t native_damage,
         std::int32_t base_power)
     {
@@ -1640,7 +1676,7 @@ namespace
             &scaled_base_power,
             sizeof(scaled_base_power));
         const auto snapshot = suppress_helicopter_damage_reaction(damage_info);
-        g_damage_original(reaction_component, damage_info);
+        g_damage_original(reaction_component, damage_info, entry_r8, entry_r9);
         restore_helicopter_damage_reaction(damage_info, snapshot);
         std::memcpy(
             bytes + kNativeDamageOffset,
@@ -1655,7 +1691,8 @@ namespace
     void __fastcall damage_popup_hook(
         void* popup_manager,
         void* damage_info,
-        void* defender)
+        void* defender,
+        void* r9_passthrough)
     {
         service_lua_requests_on_game_thread();
         if (popup_manager == nullptr
@@ -1664,14 +1701,16 @@ namespace
             || !is_valid_game_object(popup_manager)
             || !is_valid_game_object(defender))
         {
-            g_damage_popup_original(popup_manager, damage_info, defender);
+            g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
             return;
         }
 
         const auto route = lua_damage_route(defender);
         if (route == DamageRoute::Foreign)
         {
-            g_damage_popup_original(popup_manager, damage_info, defender);
+            g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
             return;
         }
 
@@ -1681,7 +1720,8 @@ namespace
             || hit.attacker == defender
             || !is_valid_game_object(hit.attacker))
         {
-            g_damage_popup_original(popup_manager, damage_info, defender);
+            g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
             return;
         }
 
@@ -1704,7 +1744,8 @@ namespace
                 notify_popup_event(PopupEvent::Suppressed);
                 return;
             }
-            g_damage_popup_original(popup_manager, damage_info, defender);
+            g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
             return;
         }
         notify_popup_event(PopupEvent::Expired, expired);
@@ -1715,7 +1756,8 @@ namespace
                 hit,
                 DamageDecision::Mounted);
             notify_popup_event(PopupEvent::Expired, replaced);
-            g_damage_popup_original(popup_manager, damage_info, defender);
+            g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
             return;
         }
 
@@ -1741,17 +1783,23 @@ namespace
 
         const auto replaced = store_damage_token(hit, DamageDecision::Pass);
         notify_popup_event(PopupEvent::Expired, replaced);
-        g_damage_popup_original(popup_manager, damage_info, defender);
+        g_damage_popup_original(
+                popup_manager, damage_info, defender, r9_passthrough);
     }
 
-    void __fastcall damage_entry_hook(void* reaction_component, void* damage_info)
+    void __fastcall damage_entry_hook(
+        void* reaction_component,
+        void* damage_info,
+        void* entry_r8,
+        void* entry_r9)
     {
         service_lua_requests_on_game_thread();
         if (reaction_component == nullptr
             || damage_info == nullptr
             || !is_valid_game_object(reaction_component))
         {
-            g_damage_original(reaction_component, damage_info);
+            g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
             return;
         }
 
@@ -1779,7 +1827,8 @@ namespace
             : DamageRoute::Foreign;
         if (route == DamageRoute::Foreign)
         {
-            g_damage_original(reaction_component, damage_info);
+            g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
             return;
         }
         void* attacker{};
@@ -1814,6 +1863,8 @@ namespace
             dispatch_mounted_damage(
                 reaction_component,
                 damage_info,
+                entry_r8,
+                entry_r9,
                 native_damage,
                 base_power);
             return;
@@ -1821,7 +1872,8 @@ namespace
 
         if (!is_direct_attack(attack_type))
         {
-            g_damage_original(reaction_component, damage_info);
+            g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
             return;
         }
         if (attacker == nullptr
@@ -1829,7 +1881,8 @@ namespace
             || !is_valid_game_object(attacker)
             || !is_valid_game_object(defender))
         {
-            g_damage_original(reaction_component, damage_info);
+            g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
             return;
         }
 
@@ -1864,11 +1917,14 @@ namespace
                     dispatch_mounted_damage(
                         reaction_component,
                         damage_info,
+                        entry_r8,
+                        entry_r9,
                         native_damage,
                         base_power);
                     return;
                 }
-                g_damage_original(reaction_component, damage_info);
+                g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
                 return;
             }
             notify_popup_event(PopupEvent::Expired, expired);
@@ -1921,7 +1977,8 @@ namespace
                 DamageDecision::Pass);
             notify_popup_event(PopupEvent::Expired, replaced);
         }
-        g_damage_original(reaction_component, damage_info);
+        g_damage_original(
+                reaction_component, damage_info, entry_r8, entry_r9);
     }
 
     bool write_absolute_jump(
