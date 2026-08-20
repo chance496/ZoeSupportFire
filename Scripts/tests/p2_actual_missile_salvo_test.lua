@@ -62,13 +62,30 @@ for _ = 1, 6 do
 end
 assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
--- 첫 적대 관측 즉시 무장한다(사용자 지정: 소환 즉시 교전). 구 15초
--- 초기 쿨다운과 그 후속 2초 정착은 전투 중 첫 소환을 세워 두던
--- 원인이라 삭제됐다. 살보 간 페이싱은 완료 쿨다운이 갖는다.
+-- 첫 적대 관측은 5초 정착만 시작한다(사용자 지정 0.6.16: 소환 직후엔
+-- 소총 교전이 먼저, 첫 살보는 5초 뒤).
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
-assert_true(root.missile_salvo.action_id ~= nil,
-    "the first hostile observation must arm the salvo immediately")
+assert_equal(root.missile_salvo.state, "IDLE",
+    "first hostile observation must only arm the settle delay")
+assert_true(root.missile_salvo.missile_ready_at > now,
+    "the settle delay was not started")
+assert_true(root.missile_salvo.missile_ready_at - now <= 5,
+    "the first-hostile settle must be at most five seconds")
+assert_true(contains_log("FIRST_HOSTILE_SETTLE"),
+    "the settle delay must be attributed as FIRST_HOSTILE_SETTLE")
+assert_equal(root.actions.entries[SHOT_KEY], nil,
+    "no shot may be scheduled during the settle delay")
+
+-- 정착 경과 후의 관찰(쿨다운 wake -> observe 연쇄와 동일 경로)이
+-- 살보를 예약한다.
+now = now + 6
+local reserved = root:observe_weapon_service(
+    root.observation_context,
+    "test_settle_elapsed"
+)
+assert_true(reserved.ok, "salvo reservation observation")
+assert_true(root.missile_salvo.action_id ~= nil, "salvo reservation")
 assert_true(contains_log("event=missile_salvo_start"),
     "salvo_start invariant log missing")
 assert_equal(#mock.launcher_visual_components, 1,
@@ -258,8 +275,8 @@ local launcher_locations =
     mock.launcher_visual_components[1].world_locations or {}
 assert_equal(#launcher_locations, 0,
     "the launcher must never receive a world location write")
-assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 5,
-    "socket-space grip writes = one attach + one recoil kick per shot")
+assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 1,
+    "the socket-space grip transform is written exactly once at attach")
 
 -- 발사 연출: 꺼내기(stop-all) → 견착 홀드(겹침) → 발마다 반동(겹침) →
 -- 수납(stop-all). 홀드는 stop-all 재생에 밟히면 안 된다.
@@ -271,6 +288,8 @@ assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
     "the aim settle must play the full-body shoulder-hold montage")
 assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
     "every shot must play the heavy-weapon fire montage")
+assert_equal(mock.montage_plays[4], mock.objects.pump_montage_asset,
+    "every shot must follow with the launcher pump motion")
 for _, play in ipairs(mock.montage_play_records) do
     if play.montage == mock.objects.draw_montage_asset
         or play.montage == mock.objects.stow_montage_asset

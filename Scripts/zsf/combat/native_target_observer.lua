@@ -753,6 +753,24 @@ function NativeTargetObserver:nudge_native_engagement(reason)
     if target == nil or not self.ue:is_valid(target).ok then
         return false
     end
+    -- 살아 있는 교전에만 재점화한다. 표적이 이미 우리와 싸우지 않으면
+    -- (전투 종료·이탈) 재주입은 낡은 표적을 향한 전투 보행을 강제해
+    -- "안 뛰고 걸어만 다님"을 만들 수 있다(0.6.15 사용자 보고의 유력
+    -- 기전). 이 경로는 예약된 게임 스레드라 hate 판독이 허용된다.
+    local combat_context = {
+        trainer = type(self.root.observation_context) == "table"
+            and self.root.observation_context.trainer or nil,
+        zoe_actor = zoe,
+    }
+    local in_combat, combat_reason =
+        self:target_in_combat_with_us(target, combat_context)
+    if not in_combat then
+        self.logger:emit("INFO", "native_reengage_skipped", {
+            combat_reason = combat_reason,
+            reason = reason,
+        })
+        return false
+    end
     local controller = self.ue:method_object(zoe, "GetController")
     if not controller.ok then
         return false

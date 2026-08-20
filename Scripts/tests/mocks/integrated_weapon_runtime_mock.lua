@@ -82,6 +82,8 @@ local HOLD_MONTAGE_OBJECT =
 local HOLD_FULL_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoHoldFull"
     .. ".AM_ZoeSalvoHoldFull"
+local PUMP_MONTAGE_OBJECT =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoPump.AM_ZoeSalvoPump"
 
 local function object(fields)
     local value = fields or {}
@@ -395,6 +397,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         if path == HOLD_FULL_MONTAGE_OBJECT then
             return state.objects.hold_full_montage_asset
+        end
+        if path == PUMP_MONTAGE_OBJECT then
+            return state.objects.pump_montage_asset
         end
         if path == "/Script/Pal.PalDamageReactionComponent" then
             return state.objects.damage_reaction_class
@@ -726,11 +731,13 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local stow_montage_asset = object({ address = 9946 })
     local hold_montage_asset = object({ address = 9949 })
     local hold_full_montage_asset = object({ address = 9952 })
+    local pump_montage_asset = object({ address = 9953 })
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
     state.objects.stow_montage_asset = stow_montage_asset
     state.objects.hold_montage_asset = hold_montage_asset
     state.objects.hold_full_montage_asset = hold_full_montage_asset
+    state.objects.pump_montage_asset = pump_montage_asset
     -- 살보 보호 창 표면: 이동 컴포넌트 플래그 2종 + 피격 반응 2종 +
     -- 피해율. 전부 원상 추적 대상이라 초기값은 스톡 상태다.
     local zoe_movement = object({ address = 9941 })
