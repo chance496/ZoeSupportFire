@@ -796,7 +796,31 @@ function MissileSalvo:reserve_automatic_missile(context)
     -- 창은 런처 캐릭터 애니 선로드의 최적 슬롯이기도 하다(첫 장착
     -- 동결 방지 - 무기 BP·투사체는 월드 웜업 헬퍼가 이미 담당).
     if state.missile_ready_at == 0 then
-        self:prewarm_launcher_animations()
+        -- 선로드는 반드시 예약 콜백에서. 이 분기는 AttackForEnemy
+        -- pre 훅의 직접 예약 경로로도 진입한다 - 네이티브 훅 콜스택
+        -- 안의 동기 LoadAsset 이 2026-08-22 08:53 게임 정지(행)의
+        -- 실범이다(로그가 hook_validated ALLOW 에서 종단, 정착·선로드
+        -- 로그 0). "변이는 예약 콜백으로" 법칙은 애셋 로드에도 똑같이
+        -- 적용된다.
+        if self.root.actions ~= nil
+            and type(self.root.actions.schedule_unique) == "function"
+        then
+            local prewarm_token =
+                self.root:make_actor_token(self.root:next_action_id())
+            self.root.actions:schedule_unique(
+                "missile_salvo:anim_prewarm",
+                0,
+                prewarm_token,
+                function()
+                    self:prewarm_launcher_animations()
+                    return Result.ok(
+                        true,
+                        "missile_salvo_anim_prewarm",
+                        "missile_salvo_prewarm"
+                    )
+                end
+            )
+        end
         local initial = self:start_cooldown(
             clock.value,
             "FIRST_HOSTILE_SETTLE",
@@ -963,6 +987,9 @@ end
 -- 살보만 "모션이 굳어서 안움직였어", 이후 정상 = 캐시 효과). 확정
 -- 경로 3종(ZoeSalvoAnimations README 실증) + 추정 2종 - 로드 실패는
 -- 계수만 하고 치명적이지 않다.
+-- 확정 경로 3종만 로드한다(ZoeSalvoAnimations README 실증). 존재
+-- 미확인 추정 경로 로드는 2026-08-22 08:53 게임 정지의 공범 후보라
+-- 영구 제거 - LoadAsset 은 실존 실증 경로에만.
 local PREWARM_ANIM_ROOT =
     "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
 local PREWARM_ANIM_ASSETS = {
@@ -970,17 +997,11 @@ local PREWARM_ANIM_ASSETS = {
         .. "AS_Player_Female_Aim_MissileLauncher"
         .. ".AS_Player_Female_Aim_MissileLauncher",
     PREWARM_ANIM_ROOT
-        .. "AS_Player_Female_Idle_MissileLauncher"
-        .. ".AS_Player_Female_Idle_MissileLauncher",
-    PREWARM_ANIM_ROOT
         .. "AM_Player_Female_Draw_MissileLauncher"
         .. ".AM_Player_Female_Draw_MissileLauncher",
     PREWARM_ANIM_ROOT
         .. "AM_Player_Female_Reload_MultiGuidedMissileLauncher"
         .. ".AM_Player_Female_Reload_MultiGuidedMissileLauncher",
-    PREWARM_ANIM_ROOT
-        .. "AS_Player_Female_Fire_MultiGuidedMissileLauncher"
-        .. ".AS_Player_Female_Fire_MultiGuidedMissileLauncher",
 }
 
 function MissileSalvo:prewarm_launcher_animations()
