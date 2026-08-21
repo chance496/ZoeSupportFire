@@ -111,11 +111,11 @@ assert_equal(mock.last_override_weapon_type, 14,
     "the override must select the missile-launcher type")
 assert_equal(mock.objects.shooter.OverrideWeaponType, 14,
     "the override must read back active")
--- 오버라이드가 확인된 상태의 정착: 네이티브 런처 베이스 포즈가 자세의
--- 주인이므로 홀드 몽타주를 틀지 않는다.
+-- 정착: 견착 조준 홀드가 항상 자세의 주인이다(네이티브 베이스의
+-- 비조준 허리 운반 포즈를 덮는다 - 0.6.22 실게임 판정).
 invoke("missile_salvo:aim_settle")
-assert_equal(#mock.montage_plays, 1,
-    "with the native pose active the settle must not start a hold montage")
+assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
+    "the settle must force the approved shoulder-aim hold montage")
 
 -- 살보 보호 창: 슈퍼아머(피격 반응 4종 잠금) + 피해 50% + 회피 양보.
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], true,
@@ -291,13 +291,13 @@ assert_equal(#launcher_locations, 0,
 assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 1,
     "the socket-space grip transform is written exactly once at attach")
 
--- 발사 연출: 꺼내기(stop-all) → 네이티브 베이스 포즈(몽타주 아님) →
--- 발마다 가산 반동(겹침) → 수납(stop-all).
-assert_true(#mock.montage_plays >= 6,
-    "Zoe must play draw, four fires and the stow")
+-- 발사 연출: 꺼내기(stop-all) → 견착 조준 홀드(전신, 항상) → 발마다
+-- 가산 반동(겹침) → 수납(stop-all).
+assert_true(#mock.montage_plays >= 7,
+    "Zoe must play draw, hold, four fires and the stow")
 assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
-assert_equal(mock.montage_plays[2], mock.objects.fire_montage_asset,
+assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
     "every shot must layer the additive recoil montage over the hold")
 assert_equal(mock.muzzle_smoke_spawns, 4,
     "every shot must spawn the launcher muzzle smoke")

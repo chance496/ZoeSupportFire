@@ -979,16 +979,14 @@ function MissileSalvo:arm_salvo(context, target, now)
             AIM_SETTLE_DELAY_MS,
             record.token,
             function()
-                -- 꺼내기 몽타주가 끝나는 시점. 오버라이드가 확인되면
-                -- 네이티브 런처 베이스 포즈가 자세의 주인이므로 홀드를
-                -- 틀지 않는다(틀면 네이티브와 싸운다). 미확인이면 홀드
-                -- 몽타주 폴백이 자세를 이어받는다.
+                -- 꺼내기 몽타주가 끝나는 시점: 견착 조준 홀드가 자세의
+                -- 주인이 된다. 오버라이드의 네이티브 베이스는 조준
+                -- 상태가 아니면 허리 운반 포즈를 고르므로(0.6.22 실게임
+                -- 스크린샷), 합격받은 어깨 견착은 홀드 몽타주가 항상
+                -- 강제한다 - 오버라이드는 그 아래에서 발사 기계장치를
+                -- 담당한다.
                 if self.record == record then
-                    local native_pose = self.protection ~= nil
-                        and self.protection.pose_active == true
-                    if not native_pose then
-                        self:play_hold_animation(record.zoe_actor)
-                    end
+                    self:play_hold_animation(record.zoe_actor)
                 end
                 return Result.ok(
                     true,
