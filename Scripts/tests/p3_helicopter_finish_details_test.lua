@@ -220,15 +220,38 @@ assert_true(
     map_icon_source:find("mounted_map_heading_regime", 1, true) ~= nil,
     "the applied heading source must be recorded as the regime gate"
 )
--- 금지: 폰 회전을 쓰거나(SetActorRotation/SetControlRotation) Lua 가
--- 위젯 각도를 직접 쓰는 것(SetRenderTransformAngle — 서비스 전체 금지).
-for _, forbidden in ipairs({
-    "SetActorRotation",
-    "SetControlRotation",
-}) do
-    assert_equal(map_icon_source:find(forbidden, 1, true), nil,
-        "map icon alignment must not write pawn rotation: " .. forbidden)
-end
+-- 교리 전환(0.8.0, 2d5df8a 선례 절차): 과거의 "폰 회전 쓰기 금지"는
+-- 두 겹이었다. 읽기 금지는 "폰 요가 틀린 값"이라는 측정이었고, 쓰기
+-- 금지는 비지도 계보(0.4.1 100ms 덮어쓰기·P2 조준 스냅)의 상속
+-- 예방이었다 - 지도 캠페인에서 폰 회전 쓰기가 실패한 적은 없다(git
+-- 실증). 소스 수준 수리는 폰 요가 체제 게이트 방향을 실도록 써서
+-- 금지의 전제 자체를 바꾼다. 범위 계약: 요만·MOUNTED 만·검증 재판독·
+-- 자가비활성(네이티브 기록자와의 싸움 금지).
+assert_true(
+    map_icon_source:find(
+        "function HelicopterService:sync_mounted_pawn_heading", 1, true
+    ) ~= nil,
+    "the source-level pawn heading sync must exist in the map section"
+)
+assert_true(
+    map_icon_source:find("K2_SetActorRotation", 1, true) ~= nil,
+    "the sync must write the pawn yaw through the actor rotation surface"
+)
+assert_true(
+    map_icon_source:find("PAWN_HEADING_MAX_VERIFY_FAILURES", 1, true) ~= nil
+        and map_icon_source:find("helicopter_pawn_heading_sync_disabled",
+            1, true) ~= nil,
+    "the sync must self-disable instead of fighting a live native writer"
+)
+assert_true(
+    map_icon_source:find("Pitch = before_pitch", 1, true) ~= nil
+        and map_icon_source:find("Roll = before_roll", 1, true) ~= nil,
+    "the sync must preserve pitch and roll - yaw only"
+)
+-- SetControlRotation 은 영구 금지: 카메라·조준 입력이자 정지 체제의
+-- 판독 소스라 쓰는 순간 둘 다 오염된다. 위젯 각도 직접 쓰기도 금지.
+assert_equal(map_icon_source:find("SetControlRotation", 1, true), nil,
+    "map icon alignment must never write the control rotation")
 assert_equal(
     service_source:find("SetRenderTransformAngle", 1, true),
     nil,

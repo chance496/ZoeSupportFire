@@ -8755,6 +8755,14 @@ end
 local MAP_HEADING_VELOCITY_ENTER = 30.0
 local MAP_HEADING_VELOCITY_EXIT = 20.0
 
+local function shortest_arc_delta(from_yaw, to_yaw)
+    local delta = (to_yaw - from_yaw) % 360.0
+    if delta > 180.0 then
+        delta = delta - 360.0
+    end
+    return delta
+end
+
 function HelicopterService:mounted_map_heading(probe)
     local heading_yaw = nil
     local heading_source = nil
@@ -8870,8 +8878,163 @@ function HelicopterService:mounted_map_heading(probe)
                     math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
             end
         end)
+        -- 소유자 판별(0.8.0): 폰 요가 조이 루트를 상수 오프셋으로
+        -- 따르면 부착 합성(쓰기 소유 안전), 카메라를 표본마다 따르면
+        -- 살아있는 기록자(억제 필요), 무상관이면 자유(최안전).
+        pcall(function()
+            if self:is_valid(self.zoe) then
+                local rotation = self.zoe:K2_GetActorRotation()
+                probe.zoe_root_yaw =
+                    math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+            end
+        end)
+        pcall(function()
+            if self:is_valid(self.ride_marker) then
+                local rotation = self.ride_marker:K2_GetComponentRotation()
+                probe.marker_component_yaw =
+                    math.floor((tonumber(rotation.Yaw) or 0) + 0.5)
+            end
+        end)
+        if type(probe.player_actor_yaw) == "number"
+            and type(probe.zoe_root_yaw) == "number"
+        then
+            probe.pawn_vs_zoe_delta = math.floor(
+                shortest_arc_delta(
+                    probe.zoe_root_yaw,
+                    probe.player_actor_yaw
+                ) + 0.5
+            )
+        end
     end
     return heading_yaw
+end
+
+-- 소스 수준 방향 수리(0.8.0, 사용자 지시 "덮어씌우는 방식 말고 현재
+-- 방향을 읽을 수 있게"): 탑승 중 로컬 폰의 ActorRotation 요 자체가
+-- 체제 게이트 방향(이동=속도/정지=카메라)을 실도록 매 틱 쓴다. 스톡
+-- 지도 위젯의 로컬 분기(SelectRotator 의 폰 ActorRotation)가 훅 없이
+-- 진실을 그리게 하는 유일한 길이다. 과거의 "폰 회전 쓰기 금지"는
+-- 두 겹이었다: 읽기 금지는 "폰 요가 틀린 값"이라는 측정(이 수리가
+-- 그 전제 자체를 바꾼다), 쓰기 금지는 비지도 계보(0.4.1 100ms 덮어
+-- 쓰기·P2 조준 스냅)의 상속 예방이며 2d5df8a 선례가 범위 한정
+-- 해제의 적법 절차를 확립했다. 안전 계약: 요만(피치·롤 보존), MOUNTED
+-- 동안만(이탈 즉시 구조적 정지), 검증 재판독, 그리고 네이티브 기록자
+-- 와의 싸움 금지 - 되돌림·검증실패가 누적되면 세션 내 자가비활성
+-- 하고 기존 훅 벨트(이번 릴리스 유지)가 화살표를 계속 담당한다.
+-- 컨트롤 회전 쓰기는 여전히 영구 금지(카메라 입력이자 정지 체제의
+-- 판독 소스 - 원장이 토큰으로 봉인).
+local PAWN_HEADING_CONVERGED_DEGREES = 1.5
+local PAWN_HEADING_VERIFY_DEGREES = 2.0
+local PAWN_HEADING_REVERT_DEGREES = 15.0
+local PAWN_HEADING_MAX_VERIFY_FAILURES = 5
+local PAWN_HEADING_MAX_REVERTS = 10
+
+function HelicopterService:sync_mounted_pawn_heading(now)
+    if not self.active
+        or self.state ~= HelicopterService.STATES.MOUNTED
+        or not self:is_valid(self.player)
+    then
+        return
+    end
+    local sync = self.pawn_heading_sync
+    if sync == nil then
+        sync = {
+            converged = 0,
+            disabled = false,
+            last_written_yaw = nil,
+            next_probe_at = 0.0,
+            reverts = 0,
+            verify_failures = 0,
+            writes = 0,
+        }
+        self.pawn_heading_sync = sync
+    end
+    if sync.disabled then
+        return
+    end
+    local heading = self:mounted_map_heading(nil)
+    if heading == nil then
+        return
+    end
+    local read_ok, before = pcall(function()
+        return self.player:K2_GetActorRotation()
+    end)
+    if not read_ok or before == nil then
+        return
+    end
+    local before_yaw = tonumber(unwrap(before.Yaw))
+    local before_pitch = tonumber(unwrap(before.Pitch)) or 0.0
+    local before_roll = tonumber(unwrap(before.Roll)) or 0.0
+    if before_yaw == nil then
+        return
+    end
+    -- 되돌림 감지: 직전 검증 쓰기와 현재 판독의 괴리가 크면 살아있는
+    -- 네이티브 기록자가 사이에서 되돌린 것이다(싸움 금지 - 누적 시
+    -- 자가비활성, 다음 수선은 억제 스위치 증거 기반으로).
+    if sync.last_written_yaw ~= nil
+        and math.abs(shortest_arc_delta(sync.last_written_yaw, before_yaw))
+            > PAWN_HEADING_REVERT_DEGREES
+    then
+        sync.reverts = sync.reverts + 1
+    end
+    local probe_now = self:clock_now()
+    local emit_probe = probe_now >= (sync.next_probe_at or 0.0)
+    if emit_probe then
+        sync.next_probe_at = probe_now + 1.0
+    end
+    local delta = shortest_arc_delta(before_yaw, heading)
+    local after_yaw = before_yaw
+    if math.abs(delta) <= PAWN_HEADING_CONVERGED_DEGREES then
+        sync.converged = sync.converged + 1
+    else
+        local wrote = pcall(function()
+            self.player:K2_SetActorRotation({
+                Pitch = before_pitch,
+                Yaw = heading,
+                Roll = before_roll,
+            }, false)
+        end)
+        -- 검증 재판독(반환값 불신 - 이 빌드의 래퍼 선례).
+        local verify_ok, after = pcall(function()
+            return self.player:K2_GetActorRotation()
+        end)
+        after_yaw = verify_ok and after ~= nil
+            and tonumber(unwrap(after.Yaw)) or nil
+        if wrote and after_yaw ~= nil
+            and math.abs(shortest_arc_delta(after_yaw, heading))
+                <= PAWN_HEADING_VERIFY_DEGREES
+        then
+            sync.writes = sync.writes + 1
+            sync.last_written_yaw = after_yaw
+        else
+            sync.verify_failures = sync.verify_failures + 1
+            after_yaw = after_yaw or before_yaw
+        end
+    end
+    if not sync.disabled
+        and (sync.verify_failures >= PAWN_HEADING_MAX_VERIFY_FAILURES
+            or sync.reverts >= PAWN_HEADING_MAX_REVERTS)
+    then
+        sync.disabled = true
+        self.logger:emit("WARN", "helicopter_pawn_heading_sync_disabled", {
+            reverts = sync.reverts,
+            verify_failures = sync.verify_failures,
+        })
+    end
+    if emit_probe then
+        self.logger:emit("INFO", "helicopter_pawn_heading_sync", {
+            converged = sync.converged,
+            delta_after = after_yaw ~= nil
+                and math.floor(
+                    shortest_arc_delta(after_yaw, heading) + 0.5)
+                or "unreadable",
+            pawn_yaw_before = math.floor(before_yaw + 0.5),
+            reverts = sync.reverts,
+            target_yaw = math.floor(heading + 0.5),
+            verify_failures = sync.verify_failures,
+            writes = sync.writes,
+        })
+    end
 end
 
 -- 지도 데이터 소스 교정. 탑승 중 GetPlayerInfoForMap 의 반환 Transform
@@ -11657,6 +11820,8 @@ function HelicopterService:confirm_boarding(now)
     self.pending_boarding = nil
     self.native_ride_lost_since = nil
     self:set_bp_state(HelicopterService.STATES.MOUNTED, "native_pal_ride")
+    -- 첫 위젯 표본이 이미 참 방향을 읽도록 탑승 확정 즉시 1회 동기화.
+    self:sync_mounted_pawn_heading(self:clock_now())
     local zoe_mesh_tick_suspended =
         self:suspend_mounted_zoe_mesh_tick()
     if not zoe_mesh_tick_suspended then
@@ -13017,6 +13182,7 @@ function HelicopterService:tick()
             self:enforce_mounted_ai_action_component_tick(
                 "mounted_fast_guard"
             )
+            self:sync_mounted_pawn_heading(now)
             if now >= (
                 self.next_mounted_ai_action_context_check_at or 0.0
             ) then
