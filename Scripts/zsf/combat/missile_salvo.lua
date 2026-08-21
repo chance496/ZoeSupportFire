@@ -149,6 +149,19 @@ local MUZZLE_SMOKE_ASSET =
     "/Game/Pal/Effect/Weapon/RocketLauncher/NS_RocketLauncher_Smoke"
 local MUZZLE_SMOKE_OBJECT = MUZZLE_SMOKE_ASSET .. ".NS_RocketLauncher_Smoke"
 local NIAGARA_LIBRARY_CDO = "/Script/Niagara.Default__NiagaraFunctionLibrary"
+-- 발사관 반동 킥(소켓 공간): 그녀의 AnimBP 는 가산 반동 레이어를
+-- 소비하지 않는 것으로 최종 판정됐다(몽타주 재생은 성공하나 슬롯
+-- 노드 부재 - 0.6.19 실게임에서도 반동 무). 몸 반동이 닿지 않으므로
+-- 발사관 자체가 뒤로 밀리며 위로 들리는 회전 킥이 반동을 판다.
+-- 0.6.15 의 킥 기각은 "킥 혼자"였을 때의 판정 - 지금은 견착 자세와
+-- 총구 연막 위에 얹히는 보조 채널이다. 소켓 자식 상대 변환만 쓴다.
+local RECOIL_KICK_X = -8.0
+local RECOIL_KICK_Z = 1.0
+-- 피치 업 회전(Y축 쿼터니언): 약 5도.
+local RECOIL_KICK_QUAT_Y = 0.0436
+local RECOIL_KICK_QUAT_W = 0.999
+local RECOIL_RESET_MS = 110
+local RECOIL_KEY = "missile_salvo:recoil_reset"
 -- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
 -- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
 local STOW_MONTAGE_ASSET =
@@ -1130,6 +1143,7 @@ function MissileSalvo:fire_next_shot(record)
     local fire_played, fire_length =
         self:play_fire_animation(record.zoe_actor)
     local smoke_spawned = self:spawn_muzzle_smoke(record)
+    self:kick_launcher_recoil(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
@@ -1655,6 +1669,71 @@ function MissileSalvo:play_fire_animation(zoe_actor)
         "fire_heavy_weapon",
         false
     )
+end
+
+-- 그립 상대 변환(소켓 공간). 부착 기본값과 반동 킥이 공유한다.
+function MissileSalvo:apply_grip_transform(x_offset, z_offset, quat_y, quat_w)
+    local launcher = self.launcher_actor
+    if launcher == nil or not self.ue:is_valid(launcher).ok then
+        return false
+    end
+    local applied = pcall(function()
+        launcher:K2_SetRelativeTransform(
+            {
+                Rotation = {
+                    X = 0.0,
+                    Y = quat_y or 0.0,
+                    Z = 0.0,
+                    W = quat_w or 1.0,
+                },
+                Translation = {
+                    X = LAUNCHER_GRIP_OFFSET_X + (x_offset or 0.0),
+                    Y = 0.0,
+                    Z = LAUNCHER_GRIP_OFFSET_Z + (z_offset or 0.0),
+                },
+                Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+            },
+            false,
+            {},
+            true
+        )
+    end)
+    return applied
+end
+
+-- 발사 반동 킥: 발사관이 뒤로 밀리며 살짝 들렸다가 되돌아온다.
+function MissileSalvo:kick_launcher_recoil(record)
+    if not self:apply_grip_transform(
+        RECOIL_KICK_X,
+        RECOIL_KICK_Z,
+        RECOIL_KICK_QUAT_Y,
+        RECOIL_KICK_QUAT_W
+    ) then
+        return false
+    end
+    if self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        self.root.actions:cancel(RECOIL_KEY, "missile_salvo_recoil")
+        local scheduled = self.root.actions:schedule(
+            RECOIL_KEY,
+            RECOIL_RESET_MS,
+            record.token,
+            function()
+                self:apply_grip_transform(0.0, 0.0)
+                return Result.ok(
+                    true,
+                    "missile_recoil_reset",
+                    "missile_salvo_recoil"
+                )
+            end
+        )
+        if scheduled.ok then
+            return true
+        end
+    end
+    self:apply_grip_transform(0.0, 0.0)
+    return false
 end
 
 -- 총구 연막: 런처 BP 가 참조하는 스톡 나이아가라를 발사구 위치에
@@ -2269,8 +2348,26 @@ function MissileSalvo:emit_post_release_probe(serial)
             current_action = "unreadable"
         end
     end)
+    -- "조준만 하고 발사 체인 미시작" 상태(0.6.19 첫 살보 실측:
+    -- Combat_Standard + tick 정상 + is_shooting=false - 재점화 1회로
+    -- 안 풀린 사례)를 감지하면 그 자리에서 재점화를 1회 더 쏜다.
+    local retry_nudged = false
+    if actions_tick == true
+        and shooter_is_shooting == false
+        and type(current_action) == "string"
+        and current_action:find("PalAIActionCombat", 1, true) ~= nil
+    then
+        local observer = self.root.native_target_observer
+        if type(observer) == "table"
+            and type(observer.nudge_native_engagement) == "function"
+        then
+            retry_nudged =
+                observer:nudge_native_engagement("post_release_probe_retry")
+        end
+    end
     self.logger:emit("INFO", "missile_salvo_post_release_probe", {
         actions_tick_enabled = actions_tick,
+        retry_nudged = retry_nudged,
         current_action = current_action,
         current_weapon_class = snapshot.current_weapon_class,
         current_weapon_magazine = snapshot.current_weapon_magazine,
@@ -2295,6 +2392,7 @@ function MissileSalvo:stow_launcher(reason)
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(AIM_SETTLE_KEY, "missile_launcher_stow")
+        self.root.actions:cancel(RECOIL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
         self.root.actions:cancel(RELEASE_KEY, "missile_launcher_stow")
         self.root.actions:cancel(
