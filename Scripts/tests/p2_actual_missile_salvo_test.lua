@@ -154,6 +154,9 @@ assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
 assert_true(mock.objects.generator.WeaponActorBP == mock.shooter_weapon,
     "the generator pointer returns to the reattached rifle - otherwise "
         .. "native default equip re-draws the launcher on re-engagement")
+assert_equal(mock.destroyed_weapons, 1,
+    "the retired launcher actor is destroyed - a hidden survivor stays in "
+        .. "the owned-weapon roster and native selection re-draws it")
 assert_true(contains_log("rifle_class_stable=true"),
     "the finish log must certify rifle class stability")
 assert_true(contains_log("restore_mode=verified"),

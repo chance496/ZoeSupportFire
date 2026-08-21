@@ -1754,6 +1754,19 @@ function MissileSalvo:restore_verify(record)
         if is_rifle(shooter_class) then
             rifle_bound = true
             record.restore_weapon_class = shooter_class
+            -- 은퇴 런처를 파괴한다. 숨기기만 하면 소유 무기 목록에
+            -- 공격력 1600 런처가 남아 네이티브 무기 선택이 그걸 다시
+            -- 꺼내 든다(2026-08-22 07:55 실게임: 재부착·포인터 복원
+            -- 성공 후에도 런처 재장착 + 탑승 복구 8회 무력 + "계속
+            -- 꺼내는 행동 반복"). 재생성 경로는 생성기 스폰이 이전
+            -- 무기를 정리하므로 명시 파괴가 그 종말 상태를 재현한다.
+            if record.launcher ~= nil
+                and self.ue:is_valid(record.launcher).ok
+            then
+                pcall(function()
+                    record.launcher:K2_DestroyActor()
+                end)
+            end
         end
     else
         local class_name, rifle_actor =
@@ -1792,7 +1805,16 @@ function MissileSalvo:restore_verify(record)
             record.restore_retry = record.restore_retry + 1
             record.restore_samples = 0
             -- 재시도는 언제나 재생성 경로다(재부착 실패 = 원본 사면).
+            -- 이 경로에선 생성기 포인터가 이미 소총이라 스폰 정리가
+            -- 런처를 못 치우므로 잔존 런처를 직접 파괴한다.
             record.restore_route = "regenerated"
+            if record.launcher ~= nil
+                and self.ue:is_valid(record.launcher).ok
+            then
+                pcall(function()
+                    record.launcher:K2_DestroyActor()
+                end)
+            end
             local generator = record.generator
             if generator ~= nil then
                 self.ue:method(

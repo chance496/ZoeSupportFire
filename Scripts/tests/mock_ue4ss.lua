@@ -228,6 +228,10 @@ function MockUE4SS.new(options)
             state.missile_visual_visibility[#state.missile_visual_visibility + 1] =
                 self.bHidden
         end
+        function weapon:K2_DestroyActor()
+            self.destroyed = true
+            state.destroyed_weapons = (state.destroyed_weapons or 0) + 1
+        end
         weapon.visual_mesh = visual_mesh
         weapon.IsOverrideTargetRayCastMaxDegree = false
         weapon.OverrideTargetRayCastMaxDegree = 3.0

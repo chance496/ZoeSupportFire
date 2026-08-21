@@ -7872,6 +7872,24 @@ function HelicopterService:boarding_machinegun_ready(now)
             true
         )
         local equipped = self.ue:method(generator, "EquipWeapon", nil)
+        -- 잔존 살보 런처 자가치유: 우리 런처가 손에 남아 있으면 파괴
+        -- 한다 - 살려두면 네이티브 무기 선택이 이 복구 직후 도로 꺼내
+        -- 들어 8회 디스패치가 전부 무력했다(2026-08-22 07:55 실게임).
+        if self:is_valid(weapon) then
+            local held_class = object_full_name(weapon)
+            if type(held_class) == "string"
+                and held_class:find(
+                    "ZoeMultiGuidedMissileLauncher_Salvo", 1, true)
+            then
+                local destroyed = pcall(function()
+                    weapon:K2_DestroyActor()
+                end)
+                self.logger:emit("INFO",
+                    "helicopter_boarding_stray_launcher_destroyed", {
+                        destroyed = destroyed,
+                    })
+            end
+        end
         self.logger:emit((changed.ok or equipped.ok) and "INFO" or "WARN",
             "helicopter_boarding_rifle_recovery_requested", {
                 candidate_address = candidate_address or "unavailable",

@@ -870,7 +870,8 @@ foreach ($requiredMissileSalvoToken in @(
     'start_weapon',
     'target_in_combat_with_us',
     'missile_salvo_ghost_target_cleared',
-    'missile_salvo_generator_pointer_restore_failed'
+    'missile_salvo_generator_pointer_restore_failed',
+    'K2_DestroyActor'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
