@@ -679,6 +679,40 @@ function NativeTargetObserver:melee_watchdog_tick()
             class_name = tostring(action_class:GetFullName())
         end
     end)
+    -- 액션 클래스 인구조사(0.7.6): 0.7.5 실게임에서 주먹질이 육안으로
+    -- 계속되는데 preempt 0건 - 이 판독이 근접을 못 본다는 뜻이다(원장
+    -- 08-19 run13: 근접의 실서식지는 컨트롤러 AI 트리일 수 있음). 30초
+    -- 마다 관측된 클래스 분포를 이벤트로 남겨 실제 주먹질 클래스명을
+    -- 다음 세션이 특정하게 한다.
+    if type(class_name) == "string" then
+        self.action_class_counts = self.action_class_counts or {}
+        self.action_class_counts[class_name] =
+            (self.action_class_counts[class_name] or 0) + 1
+    end
+    local census_now = os.time()
+    if census_now >= (self.next_action_census_at or 0)
+        and self.action_class_counts ~= nil
+    then
+        self.next_action_census_at = census_now + 30.0
+        local parts = {}
+        for name, count in pairs(self.action_class_counts) do
+            parts[#parts + 1] = { name = name, count = count }
+        end
+        table.sort(parts, function(a, b)
+            return a.count > b.count
+        end)
+        local top = {}
+        for index = 1, math.min(5, #parts) do
+            top[#top + 1] = parts[index].name
+                .. " x" .. tostring(parts[index].count)
+        end
+        if #top > 0 then
+            self.logger:emit("INFO", "zoe_action_census", {
+                top_classes = table.concat(top, " / "),
+            })
+        end
+        self.action_class_counts = {}
+    end
     if type(class_name) ~= "string"
         or class_name:find(MELEE_CLASS_FRAGMENT, 1, true) == nil
     then

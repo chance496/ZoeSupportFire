@@ -140,10 +140,10 @@ assert_equal(root.missile_salvo.last_terminal, "COMPLETED",
     "salvo completion terminal")
 assert_true(mock.missile_release_requests >= 1,
     "the trigger must be released at the terminal")
-assert_equal(mock.weapon_generation_requests, 2,
-    "mutations stay paired: one launcher generate + one rifle restore")
-assert_equal(mock.weapon_change_requests, 1,
-    "exactly one explicit weapon change into the launcher")
+assert_equal(mock.weapon_generation_requests, 1,
+    "one launcher generate only - the restore reattaches the original rifle")
+assert_equal(mock.weapon_change_requests, 2,
+    "paired explicit changes: into the launcher, then the rifle reattach")
 assert_equal(mock.weapon_equip_requests, 1,
     "exactly one explicit equip dispatch")
 

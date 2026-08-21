@@ -596,7 +596,8 @@ function MissileSalvo:weapon_invariant_snapshot(zoe_actor)
             snapshot.current_weapon_magazine = count
         end
     end
-    return snapshot
+    -- 둘째 반환: 무기 액터 객체(재부착 복원용).
+    return snapshot, weapon.value
 end
 
 -- 슈터 컴포넌트/생성기 판독 헬퍼.
@@ -736,6 +737,45 @@ function MissileSalvo:reserve_automatic_missile(context)
             "missile_salvo_reserve"
         )
     end
+    -- hate 게이트(0.7.6): 표적 캐시는 네이티브 훅이 갱신하는 값이라
+    -- 전투가 끝나도 남는다. 2026-08-22 07:2x 실게임: AI 가 Follow/
+    -- Standby 로 떠난 뒤에도 쿨다운마다 유령 표적에 살보 발사("허공에
+    -- 발사") + 복원 넛지가 죽은 교전을 되살려 맨손 전투 자세를 고착.
+    -- 재점화 넛지와 같은 hate 검사로 무장 자체를 막고 유령을 청산한다.
+    local observer = self.root.native_target_observer
+    if type(observer) == "table"
+        and type(observer.target_in_combat_with_us) == "function"
+    then
+        local combat = self.root.combat
+        local target_object = type(combat) == "table"
+            and combat.selected_target_object or nil
+        if target_object ~= nil and self.ue:is_valid(target_object).ok then
+            local in_combat, combat_reason = observer:target_in_combat_with_us(
+                target_object,
+                {
+                    trainer = context.trainer,
+                    zoe_actor = context.zoe_actor,
+                }
+            )
+            if not in_combat then
+                -- 유령 청산: 표적 캐시를 비워 이 순환(무장 -> 발사 ->
+                -- 넛지)의 연료를 끊는다. 다음 실제 교전은 네이티브
+                -- 훅이 새로 채운다.
+                combat.selected_target_object = nil
+                combat.selected_target_address = nil
+                combat.selected_target_route = nil
+                self.logger:emit("INFO", "missile_salvo_ghost_target_cleared", {
+                    combat_reason = combat_reason,
+                    target_address = target.target_address,
+                })
+                return Result.ok(
+                    false,
+                    "missile_salvo_target_not_in_combat",
+                    "missile_salvo_reserve"
+                )
+            end
+        end
+    end
     if target.distance_m ~= nil
         and target.distance_m > MAX_TARGET_DISTANCE_M
     then
@@ -796,6 +836,8 @@ function MissileSalvo:arm_salvo(context, target, now)
     state.state = S.ARMED
     state.last_terminal = "NONE"
     state.last_failure_reason = nil
+    local start_snapshot, start_weapon =
+        self:weapon_invariant_snapshot(context.zoe_actor)
     local record = {
         action_id = state.action_id,
         defer_count = 0,
@@ -807,7 +849,8 @@ function MissileSalvo:arm_salvo(context, target, now)
         serial = state.salvo_serial,
         shots_fired = 0,
         started_at = now,
-        start_snapshot = self:weapon_invariant_snapshot(context.zoe_actor),
+        start_snapshot = start_snapshot,
+        start_weapon = start_weapon,
         target_address = target.target_address,
         target_presence_epoch = target.target_presence_epoch,
         token = self.root:make_actor_token(state.action_id),
@@ -1556,10 +1599,56 @@ function MissileSalvo:restore_begin(record)
     if record.weapon_mutated ~= true then
         return self:restore_end(record, "no_mutation")
     end
-    local generator = record.generator or self:get_generator(record.zoe_actor)
-    if generator ~= nil then
-        record.generator = generator
-        self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
+    -- 재부착 우선(0.7.6): 살보 전에 쥐고 있던 원본 소총 액터가
+    -- 살아있으면 파괴 재생성 없이 그대로 되돌린다. 재생성은 매 살보
+    -- 신품 교체 룰렛이라 AI 무기 핸들과 어긋나는 순간 조준 정체가
+    -- 고착된다(2026-08-22 07:25 serial 3 이후 shooter_is_shooting=false
+    -- 영구화 실증). 원본이 소멸했을 때만 재생성 폴백.
+    record.restore_route = "regenerated"
+    local reattached = false
+    if record.start_weapon ~= nil
+        and self.ue:is_valid(record.start_weapon).ok
+    then
+        local shooter = record.shooter or self:get_shooter(record.zoe_actor)
+        record.shooter = shooter
+        if shooter ~= nil then
+            local changed = self.ue:method(
+                shooter,
+                "ChangeWeapon",
+                nil,
+                record.start_weapon,
+                true
+            )
+            if changed.ok then
+                reattached = true
+                record.restore_route = "reattached"
+                -- 주의: 여기서 생성기 EquipWeapon 을 부르면 안 된다 -
+                -- 생성기의 EquipWeapon 은 자기 WeaponActorBP(=런처)를
+                -- 장착시켜 방금 되돌린 소총을 도로 덮는다.
+                -- 은퇴한 런처 액터가 등짐 슬롯에 보이지 않게 숨긴다.
+                if record.launcher ~= nil
+                    and self.ue:is_valid(record.launcher).ok
+                then
+                    pcall(function()
+                        record.launcher:SetActorHiddenInGame(true)
+                    end)
+                end
+            end
+        end
+    end
+    if not reattached then
+        local generator = record.generator
+            or self:get_generator(record.zoe_actor)
+        if generator ~= nil then
+            record.generator = generator
+            self.ue:method(
+                generator,
+                "GenerateWeapn",
+                nil,
+                RIFLE_WEAPON_TYPE,
+                false
+            )
+        end
     end
     record.restore_samples = 0
     local scheduled = Result.ok(false)
@@ -1617,32 +1706,49 @@ function MissileSalvo:restore_verify(record)
             "missile_salvo_restore"
         )
     end
-    local class_name, rifle_actor = self:generator_weapon_class_name(record)
-    local rifle_bound = class_name ~= nil
-        and (class_name == record.start_snapshot.current_weapon_class
-            or class_name:find(RIFLE_CLASS_FRAGMENT, 1, true) ~= nil)
+    local function is_rifle(name)
+        return type(name) == "string"
+            and (name == record.start_snapshot.current_weapon_class
+                or name:find(RIFLE_CLASS_FRAGMENT, 1, true) ~= nil)
+    end
+    -- 경로별 검증 표면: 재부착은 명시 ChangeWeapon 이 즉시 반영되는
+    -- 슈터 슬롯을, 재생성은 조준 상태 무관한 생성기 소유권을 본다.
+    local rifle_bound = false
+    if record.restore_route == "reattached" then
+        local shooter_class = self:current_weapon_class_name(record.shooter)
+        if is_rifle(shooter_class) then
+            rifle_bound = true
+            record.restore_weapon_class = shooter_class
+        end
+    else
+        local class_name, rifle_actor =
+            self:generator_weapon_class_name(record)
+        if is_rifle(class_name) then
+            rifle_bound = true
+            record.restore_weapon_class = class_name
+            -- 즉시 재장착: 빈 탄창 런처의 장전 모션을 선점하고 소총을
+            -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
+            -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가
+            -- 장전을 다 돌 때까지 손에 남는다.
+            if rifle_actor ~= nil and record.shooter ~= nil
+                and self.ue:is_valid(record.shooter).ok
+            then
+                self.ue:method(
+                    record.shooter,
+                    "ChangeWeapon",
+                    nil,
+                    rifle_actor,
+                    true
+                )
+            end
+            if record.generator ~= nil
+                and self.ue:is_valid(record.generator).ok
+            then
+                self.ue:method(record.generator, "EquipWeapon", nil)
+            end
+        end
+    end
     if rifle_bound then
-        record.restore_weapon_class = class_name
-        -- 즉시 재장착: 빈 탄창 런처의 장전 모션을 선점하고 소총을
-        -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
-        -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가 장전을
-        -- 다 돌 때까지 손에 남는다("한참 있다가 무기가 바껴").
-        if rifle_actor ~= nil and record.shooter ~= nil
-            and self.ue:is_valid(record.shooter).ok
-        then
-            self.ue:method(
-                record.shooter,
-                "ChangeWeapon",
-                nil,
-                rifle_actor,
-                true
-            )
-        end
-        if record.generator ~= nil
-            and self.ue:is_valid(record.generator).ok
-        then
-            self.ue:method(record.generator, "EquipWeapon", nil)
-        end
         return self:restore_end(record, "verified")
     end
     record.restore_samples = record.restore_samples + 1
@@ -1650,6 +1756,8 @@ function MissileSalvo:restore_verify(record)
         if record.restore_retry < RESTORE_MAX_RETRIES then
             record.restore_retry = record.restore_retry + 1
             record.restore_samples = 0
+            -- 재시도는 언제나 재생성 경로다(재부착 실패 = 원본 사면).
+            record.restore_route = "regenerated"
             local generator = record.generator
             if generator ~= nil then
                 self.ue:method(
@@ -1664,7 +1772,8 @@ function MissileSalvo:restore_verify(record)
             -- 종말 폴백: 어떤 무기든 장착된 채로 끝낸다(맨손 금지).
             -- 생성기의 네이티브 기본 장착이 재생성 무기를 받아 물므로
             -- (원장 08-18 실증) 이 지점의 무기는 소총 아니면 런처다.
-            record.restore_weapon_class = class_name or "unreadable"
+            record.restore_weapon_class =
+                self:generator_weapon_class_name(record) or "unreadable"
             return self:restore_end(record, "degraded")
         end
     end
@@ -1742,6 +1851,7 @@ function MissileSalvo:restore_end(record, restore_mode)
         reason = record.terminal_reason or "unspecified",
         restore_mode = restore_mode,
         restore_retry = record.restore_retry,
+        restore_route = record.restore_route or "none",
         restore_samples = record.restore_samples,
         rifle_class_stable = rifle_class_stable,
         serial = record.serial,

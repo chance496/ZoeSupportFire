@@ -182,8 +182,8 @@ assert_true(restore_entry ~= nil, "the restore verification is scheduled")
 assert_true(mock:invoke(restore_entry.handle).ok, "the restore verifies")
 assert_equal(mock.spawn_bullet_requests, 0,
     "the retired unequipped bullet-creator route stays unused")
-assert_equal(#mock.generated_weapon_types, 2,
-    "mutations stay paired: launcher generate + rifle restore")
+assert_equal(#mock.generated_weapon_types, 1,
+    "one launcher generate only - the restore reattaches the original rifle")
 assert_equal(mock.weapon_reload_requests, 0,
     "the salvo never requests a reload")
 assert_equal(mock.aim_requests, 0,
