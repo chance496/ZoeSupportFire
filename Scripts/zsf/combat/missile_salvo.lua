@@ -162,6 +162,15 @@ local RECOIL_KICK_QUAT_Y = 0.0436
 local RECOIL_KICK_QUAT_W = 0.999
 local RECOIL_RESET_MS = 110
 local RECOIL_KEY = "missile_salvo:recoil_reset"
+-- 몸 반동(사용자 지정: 반동은 몸으로 받는다): 메시 컴포넌트를 부모
+-- (캡슐=액터) 공간에서 뒤로 젖혔다가 되돌린다. 메시의 상대 회전은
+-- 살보 시작에 원본을 읽어 lease 로 보존하고, 젖힘은 액터 공간 피치
+-- 선곱(new = Δpitch * 원본)이라 메시 자체의 축 배치와 무관하게 정확히
+-- "몸이 뒤로 기우는" 회전이 된다. 애니메이션 채널(가산 슬롯)은 그녀의
+-- AnimBP 가 소비하지 않음이 실증돼, 이 컴포넌트 채널이 몸 반동의
+-- 유일한 통로다. 창 종료 시 protection 해제가 원본을 복원한다.
+local BODY_RECOIL_PITCH_DEG = 7.0
+local BODY_RECOIL_BACK = 5.0
 -- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
 -- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
 local STOW_MONTAGE_ASSET =
@@ -1143,8 +1152,9 @@ function MissileSalvo:fire_next_shot(record)
     local fire_played, fire_length =
         self:play_fire_animation(record.zoe_actor)
     local smoke_spawned = self:spawn_muzzle_smoke(record)
-    self:kick_launcher_recoil(record)
+    local body_recoiled = self:kick_launcher_recoil(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
+        body_recoil = body_recoiled,
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
         fire_animation = fire_played,
@@ -1671,6 +1681,22 @@ function MissileSalvo:play_fire_animation(zoe_actor)
     )
 end
 
+-- 해밀턴 쿼터니언 곱. 몸 반동의 "부모 공간 피치 선곱"에 쓴다.
+local function quat_mul(a, b)
+    return {
+        X = a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
+        Y = a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+        Z = a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W,
+        W = a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
+    }
+end
+
+-- 부모(액터) 공간 Y축 피치 쿼터니언. 양의 피치 = 상체가 뒤로 기움.
+local function pitch_quat(degrees)
+    local half = math.rad(degrees) * 0.5
+    return { X = 0.0, Y = math.sin(half), Z = 0.0, W = math.cos(half) }
+end
+
 -- 그립 상대 변환(소켓 공간). 부착 기본값과 반동 킥이 공유한다.
 function MissileSalvo:apply_grip_transform(x_offset, z_offset, quat_y, quat_w)
     local launcher = self.launcher_actor
@@ -1701,14 +1727,51 @@ function MissileSalvo:apply_grip_transform(x_offset, z_offset, quat_y, quat_w)
     return applied
 end
 
--- 발사 반동 킥: 발사관이 뒤로 밀리며 살짝 들렸다가 되돌아온다.
+-- 몸 젖힘 적용/복원. 원본 자세는 protection lease 가 보존한다.
+function MissileSalvo:apply_body_recoil(kicked)
+    local p = self.protection
+    if p == nil or p.mesh == nil or p.mesh_pose == nil
+        or not self.ue:is_valid(p.mesh).ok
+    then
+        return false
+    end
+    local pose = p.mesh_pose
+    local rotation = pose.rotation
+    local translation = pose.translation
+    if kicked then
+        rotation = quat_mul(pitch_quat(BODY_RECOIL_PITCH_DEG), pose.rotation)
+        translation = {
+            X = pose.translation.X - BODY_RECOIL_BACK,
+            Y = pose.translation.Y,
+            Z = pose.translation.Z,
+        }
+    end
+    local applied = pcall(function()
+        p.mesh:K2_SetRelativeTransform(
+            {
+                Rotation = rotation,
+                Translation = translation,
+                Scale3D = pose.scale,
+            },
+            false,
+            {},
+            true
+        )
+    end)
+    return applied
+end
+
+-- 발사 반동 킥: 몸이 뒤로 젖혀지고(주 채널) 발사관이 함께 밀렸다가
+-- 한 박자 뒤 동시에 되돌아온다.
 function MissileSalvo:kick_launcher_recoil(record)
-    if not self:apply_grip_transform(
+    local body_kicked = self:apply_body_recoil(true)
+    local tube_kicked = self:apply_grip_transform(
         RECOIL_KICK_X,
         RECOIL_KICK_Z,
         RECOIL_KICK_QUAT_Y,
         RECOIL_KICK_QUAT_W
-    ) then
+    )
+    if not body_kicked and not tube_kicked then
         return false
     end
     if self.root.actions ~= nil
@@ -1720,6 +1783,7 @@ function MissileSalvo:kick_launcher_recoil(record)
             RECOIL_RESET_MS,
             record.token,
             function()
+                self:apply_body_recoil(false)
                 self:apply_grip_transform(0.0, 0.0)
                 return Result.ok(
                     true,
@@ -1729,9 +1793,10 @@ function MissileSalvo:kick_launcher_recoil(record)
             end
         )
         if scheduled.ok then
-            return true
+            return body_kicked
         end
     end
+    self:apply_body_recoil(false)
     self:apply_grip_transform(0.0, 0.0)
     return false
 end
@@ -2101,6 +2166,49 @@ function MissileSalvo:acquire_protection(zoe)
             end
         end)
     end
+    -- 몸 반동 lease: 메시 상대 트랜스폼 원본(쿼터니언 직접 판독 -
+    -- 회전자 변환 규약 리스크 없음)을 보존한다. 반동 킥이 이 원본에
+    -- 액터 공간 피치를 선곱해 "뒤로 젖힘"을 만들고, 복원은 항상 이
+    -- 원본으로 돌아온다(protection 4개 해제 경로 공유).
+    pcall(function()
+        local mesh = self.ue:method_object(zoe, "GetMainMesh")
+        if not mesh.ok then
+            return
+        end
+        local transform = self.ue:method(
+            mesh.value,
+            "GetRelativeTransform",
+            nil
+        )
+        if not transform.ok or transform.value == nil then
+            return
+        end
+        local value = unwrap(transform.value)
+        local read_ok, pose = pcall(function()
+            return {
+                rotation = {
+                    X = value.Rotation.X,
+                    Y = value.Rotation.Y,
+                    Z = value.Rotation.Z,
+                    W = value.Rotation.W,
+                },
+                translation = {
+                    X = value.Translation.X,
+                    Y = value.Translation.Y,
+                    Z = value.Translation.Z,
+                },
+                scale = {
+                    X = value.Scale3D.X,
+                    Y = value.Scale3D.Y,
+                    Z = value.Scale3D.Z,
+                },
+            }
+        end)
+        if read_ok then
+            p.mesh = mesh.value
+            p.mesh_pose = pose
+        end
+    end)
     self.protection = p
     self.logger:emit("INFO", "missile_salvo_protection_acquired", {
         blow_disabled = p.blow_owned == true,
@@ -2178,6 +2286,23 @@ function MissileSalvo:release_protection()
         pcall(function()
             p.parameter.AdditionalEnemyReceiveDamageRate =
                 p.damage_rate_original
+        end)
+    end
+    -- 몸 반동 원상 복원: 창이 어떤 경로로 닫혀도 메시는 원본으로.
+    if p.mesh ~= nil and p.mesh_pose ~= nil
+        and self.ue:is_valid(p.mesh).ok
+    then
+        pcall(function()
+            p.mesh:K2_SetRelativeTransform(
+                {
+                    Rotation = p.mesh_pose.rotation,
+                    Translation = p.mesh_pose.translation,
+                    Scale3D = p.mesh_pose.scale,
+                },
+                false,
+                {},
+                true
+            )
         end)
     end
     self.logger:emit("INFO", "missile_salvo_protection_released", {

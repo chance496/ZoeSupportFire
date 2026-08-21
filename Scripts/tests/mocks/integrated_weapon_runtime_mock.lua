@@ -694,6 +694,19 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         local name = socket and (socket.text or tostring(socket)) or ""
         return name == "Socket_Weapon_L" or name == "Socket_Weapon_R"
     end
+    -- 몸 반동 lease 표면: 상대 트랜스폼 판독과 젖힘/복원 기록.
+    function zoe_main_mesh:GetRelativeTransform()
+        return {
+            Rotation = { X = 0.0, Y = 0.0, Z = -0.7071, W = 0.7071 },
+            Translation = { X = 0.0, Y = 0.0, Z = -86.0 },
+            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+        }
+    end
+    function zoe_main_mesh:K2_SetRelativeTransform(transform)
+        self.relative_transform_writes =
+            (self.relative_transform_writes or 0) + 1
+        self.last_relative_transform = transform
+    end
     state.socket_transform_reads = 0
     function zoe_main_mesh:GetSocketTransform(_socket_name, _space)
         state.socket_transform_reads = state.socket_transform_reads + 1
