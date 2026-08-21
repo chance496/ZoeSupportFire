@@ -88,13 +88,10 @@ local LAUNCHER_MATERIAL_ASSET =
     .. "/Materials/MI_ZoeMultiGuidedMissileLauncher"
     .. ".MI_ZoeMultiGuidedMissileLauncher"
 local LAUNCHER_MUZZLE_SOCKET = "Muzzle"
--- 견착 부착 소켓: 게임의 에그런처(발사 모션의 원본 리그)가 쓰는 왼손
--- 소켓. 발사 모션은 왼팔이 발사관을 어깨에 받치고 오른손이 치는
--- 구조라, 오른손(소총) 소켓에 붙이면 발사기가 치는 손을 따라 어깨
--- 뒤로 돈다(0.6.17 실게임 스크린샷). BP_EggLauncher 의 장착 소켓
--- 바이트코드와 SK_PalHuman_Skeleton 소켓 목록(조이 메시 공유)으로
--- 실증. 소켓 부재 시 소총 소켓 폴백.
-local LAUNCHER_PREFERRED_SOCKET = "Socket_Weapon_L"
+-- 부착은 소총과 같은 오른손 소켓(사용자 합격 견착 자세의 리그). 왼손
+-- 소켓 이주(0.6.18)는 에그런처 발사 리그를 따라간 실험이었으나 그
+-- 리그는 허리 파지라 견착 요구와 어긋나 회귀했다. 발사감은 게임이 이
+-- 런처에 실제로 쓰는 조합(가산 반동 + 총구 연막)이 만든다.
 -- 소총 부착 소켓을 읽지 못했을 때의 폴백.
 local FALLBACK_HAND_SOCKET = "Socket_Weapon_R"
 local FALLBACK_MUZZLE_SOCKET = "spine_03"
@@ -139,17 +136,19 @@ local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
 local DRAW_MONTAGE_ASSET =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw"
 local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET .. ".AM_ZoeSalvoDraw"
--- 발사 모션: 게임 유일의 비가산 견착 발사 애니메이션(에그런처 파트너
--- 스킬 발사, 1.333초)의 DefaultSlot 클론. 구 발사 몽타주(HeavyWeapon
--- Fire)는 가산 전용(AAT_RotationOffsetMeshSpace) 델타라 단독으론 절대
--- 보이지 않는 데이터였고(0.6.14~16 "반동 없음"의 정체), 리로드 펌프는
--- "장전 모션" 판정으로 은퇴했다. 배속 2.2 = 0.6초 - 발사 간격(0.5초)
--- 안에서 다음 발이 꼬리를 이어받아 슬롯 공백이 없다.
-local FIRE_FULL_MONTAGE_ASSET =
-    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFireFull"
-local FIRE_FULL_MONTAGE_OBJECT =
-    FIRE_FULL_MONTAGE_ASSET .. ".AM_ZoeSalvoFireFull"
-local FIRE_FULL_PLAY_RATE = 2.2
+-- 발사 연출: 게임이 이 런처를 쏠 때 쓰는 조합 그대로 - 가산 반동
+-- 몽타주(AdditiveSlot=AdditiveGroup, 홀드의 DefaultGroup 과 다른
+-- 그룹이라 동시 재생 합법 - 스켈레톤 SlotGroups 실증) + 총구 연막
+-- (런처 BP 가 참조하는 NS_RocketLauncher_Smoke). 에그런처 발사 클론
+-- (0.6.17)은 허리 파지 리그라 견착과 어긋나 은퇴, 리로드 펌프(0.6.16)
+-- 는 "장전 모션" 판정으로 은퇴 - 두 에셋은 pak 에만 남는다.
+local FIRE_MONTAGE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire"
+local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET .. ".AM_ZoeSalvoFire"
+local MUZZLE_SMOKE_ASSET =
+    "/Game/Pal/Effect/Weapon/RocketLauncher/NS_RocketLauncher_Smoke"
+local MUZZLE_SMOKE_OBJECT = MUZZLE_SMOKE_ASSET .. ".NS_RocketLauncher_Smoke"
+local NIAGARA_LIBRARY_CDO = "/Script/Niagara.Default__NiagaraFunctionLibrary"
 -- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
 -- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
 local STOW_MONTAGE_ASSET =
@@ -340,7 +339,7 @@ function MissileSalvo.new(root, ue, logger, clock)
         draw_montage = nil,
         explosion_class = nil,
         fire_block = nil,
-        fire_full_montage = nil,
+        fire_montage = nil,
         hold_montage = nil,
         hold_full_montage = nil,
         hold_active_montage = nil,
@@ -1126,11 +1125,11 @@ function MissileSalvo:fire_next_shot(record)
     if self.root.missile_salvo.state ~= S.FIRING then
         self.root.missile_salvo.state = S.FIRING
     end
-    -- 발사마다 진짜 견착 발사 모션 하나만 재생한다. 배속 2.2 라 다음
-    -- 발이 꼬리를 이어받고, 몽타주 교대 churn(0.6.16 "2발째 떨림"의
-    -- 유력 원인)이 없다.
+    -- 발사감 = 가산 반동(홀드 위에 겹침) + 총구 연막. 게임이 이
+    -- 런처의 발사를 보여주는 그 조합이다.
     local fire_played, fire_length =
-        self:play_fire_full_animation(record.zoe_actor)
+        self:play_fire_animation(record.zoe_actor)
+    local smoke_spawned = self:spawn_muzzle_smoke(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
@@ -1139,6 +1138,7 @@ function MissileSalvo:fire_next_shot(record)
             and "unreadable" or fire_length,
         fuse_armed = spawned.value.fuse_armed,
         launch_speed = spawned.value.launch_speed,
+        muzzle_smoke = smoke_spawned,
         serial = record.serial,
         shot = record.shots_fired,
         shots_required = SHOTS_REQUIRED,
@@ -1468,23 +1468,6 @@ function MissileSalvo:draw_launcher(record)
     local attach_socket_label = "rifle_socket"
     local attached = false
     local main_mesh = self.ue:method_object(zoe, "GetMainMesh")
-    -- 왼손(에그런처 규격) 소켓을 우선한다. 오른손 소켓은 발사 모션의
-    -- 치는 손이라 발사기가 함께 휘둘린다.
-    if main_mesh.ok then
-        local preferred = self.ue:fname(LAUNCHER_PREFERRED_SOCKET)
-        if preferred.ok then
-            local exists = self.ue:method(
-                main_mesh.value,
-                "DoesSocketExist",
-                nil,
-                preferred.value
-            )
-            if exists.ok and unwrap(exists.value) == true then
-                socket_name = preferred.value
-                attach_socket_label = LAUNCHER_PREFERRED_SOCKET
-            end
-        end
-    end
     if main_mesh.ok and socket_name ~= nil then
         pcall(function()
             attached = launcher:K2_AttachToComponent(
@@ -1658,18 +1641,52 @@ function MissileSalvo:play_zoe_montage(
     return played.ok, length
 end
 
-function MissileSalvo:play_fire_full_animation(zoe_actor)
+-- 가산 반동. 홀드(DefaultGroup)와 다른 그룹(AdditiveGroup)이라 홀드를
+-- 밟지 않고 위에 겹친다 - 멀티플레이 3인칭에서 다른 플레이어의 런처
+-- 발사가 보이는 바로 그 조합의 반동 성분이다.
+function MissileSalvo:play_fire_animation(zoe_actor)
     return self:play_zoe_montage(
         zoe_actor,
         self:ensure_montage(
-            "fire_full_montage",
-            FIRE_FULL_MONTAGE_ASSET,
-            FIRE_FULL_MONTAGE_OBJECT
+            "fire_montage",
+            FIRE_MONTAGE_ASSET,
+            FIRE_MONTAGE_OBJECT
         ),
-        "fire_full_missile_launcher",
-        false,
-        FIRE_FULL_PLAY_RATE
+        "fire_heavy_weapon",
+        false
     )
+end
+
+-- 총구 연막: 런처 BP 가 참조하는 스톡 나이아가라를 발사구 위치에
+-- 스폰한다. 발사감의 주 성분(멀티 3인칭에서도 이것이 "발사"를 만든다).
+function MissileSalvo:spawn_muzzle_smoke(record)
+    local system = self:load_render_asset(MUZZLE_SMOKE_OBJECT)
+    if system == nil then
+        return false
+    end
+    local library = self.ue:static_find(NIAGARA_LIBRARY_CDO)
+    if not library.ok then
+        return false
+    end
+    local muzzle = self:muzzle_location(record)
+    if muzzle == nil then
+        return false
+    end
+    local spawned = self.ue:method(
+        library.value,
+        "SpawnSystemAtLocation",
+        nil,
+        record.zoe_actor,
+        system,
+        { X = muzzle.X, Y = muzzle.Y, Z = muzzle.Z },
+        { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 },
+        { X = 1.0, Y = 1.0, Z = 1.0 },
+        true,
+        true,
+        0,
+        true
+    )
+    return spawned.ok
 end
 
 function MissileSalvo:play_draw_animation(zoe_actor)
@@ -3212,7 +3229,7 @@ function MissileSalvo:clear(reason)
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
     self.explosion_class = nil
-    self.fire_full_montage = nil
+    self.fire_montage = nil
     self.draw_montage = nil
     self.stow_montage = nil
     self.hold_montage = nil

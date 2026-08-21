@@ -174,8 +174,8 @@ end
 assert_equal(#mock.launcher_visual_components, 1,
     "exactly one launcher visual is drawn for the salvo")
 local launcher = mock.launcher_visual_components[1]
-assert_equal(launcher.attached_socket, "Socket_Weapon_L",
-    "the launcher rides the egg-launcher carry socket, not the slap hand")
+assert_equal(launcher.attached_socket, "Socket_Weapon_R",
+    "the launcher rides the approved shoulder-stance hand socket")
 assert_equal(launcher.skeletal_mesh, mock.objects.launcher_mesh_asset,
     "the stock launcher body mesh is applied")
 assert_equal(launcher.materials[1], mock.objects.custom_missile_material,
@@ -292,8 +292,10 @@ assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
 assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
     "the aim settle must play the full-body shoulder-hold montage")
-assert_equal(mock.montage_plays[3], mock.objects.fire_full_montage_asset,
-    "every shot must play the real shoulder-launcher firing montage")
+assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
+    "every shot must layer the additive recoil montage over the hold")
+assert_equal(mock.muzzle_smoke_spawns, 4,
+    "every shot must spawn the launcher muzzle smoke")
 for _, play in ipairs(mock.montage_play_records) do
     if play.montage == mock.objects.draw_montage_asset
         or play.montage == mock.objects.stow_montage_asset

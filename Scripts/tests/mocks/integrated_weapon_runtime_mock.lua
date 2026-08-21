@@ -87,6 +87,10 @@ local PUMP_MONTAGE_OBJECT =
 local FIRE_FULL_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFireFull"
     .. ".AM_ZoeSalvoFireFull"
+local MUZZLE_SMOKE_OBJECT =
+    "/Game/Pal/Effect/Weapon/RocketLauncher/NS_RocketLauncher_Smoke"
+    .. ".NS_RocketLauncher_Smoke"
+local NIAGARA_LIBRARY_CDO = "/Script/Niagara.Default__NiagaraFunctionLibrary"
 
 local function object(fields)
     local value = fields or {}
@@ -406,6 +410,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         if path == FIRE_FULL_MONTAGE_OBJECT then
             return state.objects.fire_full_montage_asset
+        end
+        if path == MUZZLE_SMOKE_OBJECT then
+            return state.objects.muzzle_smoke_asset
+        end
+        if path == NIAGARA_LIBRARY_CDO then
+            return state.objects.niagara_library
         end
         if path == "/Script/Pal.PalDamageReactionComponent" then
             return state.objects.damage_reaction_class
@@ -746,6 +756,15 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local pump_montage_asset = object({ address = 9953 })
     local fire_full_montage_asset = object({ address = 9954 })
     state.objects.fire_full_montage_asset = fire_full_montage_asset
+    local muzzle_smoke_asset = object({ address = 9955 })
+    state.objects.muzzle_smoke_asset = muzzle_smoke_asset
+    local niagara_library = object({ address = 9956 })
+    state.objects.niagara_library = niagara_library
+    state.muzzle_smoke_spawns = 0
+    function niagara_library:SpawnSystemAtLocation()
+        state.muzzle_smoke_spawns = state.muzzle_smoke_spawns + 1
+        return object({ address = 9960 + state.muzzle_smoke_spawns })
+    end
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
     state.objects.stow_montage_asset = stow_montage_asset
