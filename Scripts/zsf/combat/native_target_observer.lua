@@ -273,6 +273,7 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
     if event.active == true then
         self.context = event.context
         self.context_actor_generation = self.root.actor_generation
+        self:ensure_melee_watchdog()
         local hooks = self:ensure_hooks()
         if not hooks.ok then
             self.logger:result(
@@ -616,7 +617,86 @@ function NativeTargetObserver:start()
         return Result.ok(false, "already_started", "native_target_start")
     end
     self.active = true
+    self:ensure_melee_watchdog()
     return self:ensure_hooks()
+end
+
+-- 근접 억제 감시견(0.7.5, 2026-08-19 19:03 실증 구현의 상시판). 근접
+-- 액션의 진입로는 여러 갈래임이 실측으로 확정됐다(run12~14: 캐릭터 RVA
+-- 3곳 훅·AI 틱 정지를 각각 우회하는 개체 존재). 마지막 보장선은 규칙
+-- 집행이다 - "조이가 총을 든 채 근접 클래스가 캐릭터의 현재 액션으로
+-- 150ms 이상 살아남을 수 없다". 취소는 실증된 CancelAllAction, 구르기
+-- 등 다른 클래스는 무접촉. 비용은 150ms 당 판독 한 번.
+local MELEE_WATCHDOG_KEY = "zsf_zoe_melee_suppressor"
+local MELEE_WATCHDOG_MS = 150
+local MELEE_CLASS_FRAGMENT = "BP_Action_NPC_MeleeAttack"
+
+function NativeTargetObserver:ensure_melee_watchdog()
+    if self.active ~= true
+        or self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+    then
+        return
+    end
+    -- 상시 사슬이므로 런타임 세대 토큰을 쓴다. 액터 세대 토큰은 소환
+    -- 세대가 바뀔 때 청소기에 걸려 사슬이 조용히 끊긴다(런타임 종료
+    -- 시에는 registry teardown 이 키째 회수).
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    self.root.actions:schedule_unique(
+        MELEE_WATCHDOG_KEY,
+        MELEE_WATCHDOG_MS,
+        token,
+        function()
+            return self:melee_watchdog_tick()
+        end
+    )
+end
+
+function NativeTargetObserver:melee_watchdog_tick()
+    if self.active ~= true or self.root.active ~= true then
+        return Result.ok(false, "melee_watchdog_idle", "melee_watchdog")
+    end
+    -- 사슬을 먼저 잇는다 - 아래 판독이 어떤 이유로 실패해도 감시는
+    -- 계속된다.
+    self:ensure_melee_watchdog()
+    local zoe = self.root.missile_salvo_actor
+    if zoe == nil or not self.ue:is_valid(zoe).ok then
+        return Result.ok(false, "melee_watchdog_no_actor", "melee_watchdog")
+    end
+    local component = self.ue:method_object(zoe, "GetActionComponent")
+    if not component.ok then
+        return Result.ok(false, "melee_watchdog_no_component",
+            "melee_watchdog")
+    end
+    local current = self.ue:method_object(component.value, "GetCurrentAction")
+    if not current.ok then
+        return Result.ok(false, "melee_watchdog_no_action", "melee_watchdog")
+    end
+    local class_name = nil
+    pcall(function()
+        local action_class = current.value:GetClass()
+        if action_class ~= nil then
+            class_name = tostring(action_class:GetFullName())
+        end
+    end)
+    if type(class_name) ~= "string"
+        or class_name:find(MELEE_CLASS_FRAGMENT, 1, true) == nil
+    then
+        return Result.ok(false, "melee_watchdog_clear", "melee_watchdog")
+    end
+    local cancelled = self.ue:method(component.value, "CancelAllAction", nil)
+    local combat = self.root.combat
+    if type(combat) == "table" then
+        combat.melee_preempts = (combat.melee_preempts or 0) + 1
+    end
+    if self.melee_logged_generation ~= self.root.actor_generation then
+        self.melee_logged_generation = self.root.actor_generation
+        self.logger:emit("INFO", "zoe_melee_preempted", {
+            action = class_name,
+            cancelled = cancelled.ok == true,
+        })
+    end
+    return Result.ok(true, "melee_watchdog_preempted", "melee_watchdog")
 end
 
 function NativeTargetObserver:probe_current_action_target(context)

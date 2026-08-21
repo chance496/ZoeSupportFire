@@ -513,6 +513,26 @@ local function reflected_value_text(value)
     return stringified and fallback or "<unprintable>"
 end
 
+-- 신원 비교용 평문 판독. 래퍼 문자열(RemoteUnrealParam·유저데이터
+-- 주소·FString 래퍼)은 비교 불능이므로 nil 로 강등한다 - 0.7.4
+-- 실게임에서 PlayerName 판독이 래퍼 문자열로 나와 로컬 지도 아이콘을
+-- 원격으로 오판했다(outcome=remote_icon 실증, TMap Find 의 ToString
+-- 결함과 동족).
+local function comparable_text(value)
+    local text = reflected_value_text(value)
+    if type(text) ~= "string"
+        or text == ""
+        or text == "<nil>"
+        or text == "<unprintable>"
+        or text:find("RemoteUnrealParam", 1, true) ~= nil
+        or text:find("userdata", 1, true) ~= nil
+        or text:find("FString", 1, true) ~= nil
+    then
+        return nil
+    end
+    return text
+end
+
 local function reflected_call(object, method_name, ...)
     local arguments = table.pack(...)
     local dispatched = table.pack(pcall(function()
@@ -583,6 +603,8 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         player = nil,
         player_controller = nil,
         player_interact_component = nil,
+        zoe_interact_component = nil,
+        zoe_interact_component_created = false,
         zoe = nil,
         player_parameter = nil,
         zoe_parameter = nil,
@@ -6774,7 +6796,30 @@ end
 
 function HelicopterService:dispatch_mounted_interact(cycle)
     local helicopter = self.root.helicopter
-    local component = self.player_interact_component
+    -- 디스패치 표적: 후보를 실제로 쥔 컴포넌트가 우선이다. 바닐라
+    -- 탑승 의미론상 후보는 탈것(조이) 쪽 컴포넌트로 모이고, 플레이어
+    -- 쪽은 폴백이다.
+    local component = nil
+    local dispatch_target = "none"
+    local zoe_component = self.zoe_interact_component
+    if self:is_valid(zoe_component) then
+        local zoe_probe = self:mounted_interact_probe(zoe_component)
+        if type(zoe_probe.candidates) == "number"
+            and zoe_probe.candidates > 0
+        then
+            component = zoe_component
+            dispatch_target = "ride_actor"
+        end
+    end
+    if component == nil and self:is_valid(self.player_interact_component) then
+        component = self.player_interact_component
+        dispatch_target = "player"
+    end
+    if component == nil and self:is_valid(zoe_component) then
+        component = zoe_component
+        dispatch_target = "ride_actor_fallback"
+    end
+    self.last_mounted_interact_dispatch_target = dispatch_target
     if not self:is_valid(component) then
         helicopter.mounted_interact_dispatch_failures =
             helicopter.mounted_interact_dispatch_failures + 1
@@ -6816,6 +6861,7 @@ function HelicopterService:dispatch_mounted_interact(cycle)
     local zoe_census = self:capsule_overlap_census(self.zoe)
     self.logger:emit("INFO", "helicopter_mounted_interact_dispatched", {
         candidates = probe.candidates,
+        dispatch_target = self.last_mounted_interact_dispatch_target,
         interact_enabled = probe.interact_enabled,
         disable_flags = probe.disable_flags,
         player_capsule_profile = probe.player_capsule_profile,
@@ -7062,7 +7108,23 @@ function HelicopterService:capsule_overlap_census(actor)
         if not self:is_valid(capsule) then
             return
         end
-        local overlaps = unwrap(capsule:GetOverlappingComponents())
+        -- 반환 형태 관용(0.7.4 라이브: 단일 unwrap 은 unavailable 로
+        -- 죽었다). out 배열이 첫 반환·둘째 반환·래퍼 어느 형태로 와도
+        -- 받는다.
+        local returns = table.pack(
+            pcall(capsule.GetOverlappingComponents, capsule)
+        )
+        if returns[1] ~= true then
+            return
+        end
+        local overlaps = nil
+        for index = 2, returns.n do
+            local candidate = unwrap(returns[index])
+            if candidate ~= nil then
+                overlaps = candidate
+                break
+            end
+        end
         if overlaps == nil then
             return
         end
@@ -7086,17 +7148,34 @@ function HelicopterService:capsule_overlap_census(actor)
                 end
             end
         end
+        local counted = false
         if type(overlaps) == "table"
             and type(overlaps.ForEach) ~= "function"
         then
             for _, component in ipairs(overlaps) do
                 visit(component)
             end
+            counted = true
         elseif type(overlaps.ForEach) == "function" then
             overlaps:ForEach(function(_, component)
                 visit(component)
             end)
+            counted = true
         else
+            -- TArray 유저데이터: 길이·색인 프로토콜로 순회한다.
+            local length_ok, length = pcall(function()
+                return #overlaps
+            end)
+            if length_ok and type(length) == "number" then
+                for index = 1, length do
+                    pcall(function()
+                        visit(overlaps[index])
+                    end)
+                end
+                counted = true
+            end
+        end
+        if not counted then
             return
         end
         census.total = total
@@ -7161,6 +7240,16 @@ function HelicopterService:emit_mounted_interact_census()
         fields.interact_enabled = probe.interact_enabled
         fields.player_capsule_profile = probe.player_capsule_profile
         fields.zoe_capsule_profile = probe.zoe_capsule_profile
+    end
+    -- 탈것(조이) 쪽 컴포넌트가 바닐라 탑승 상호작용의 실제 표면이다.
+    fields.zoe_interact_candidates = "absent"
+    fields.zoe_interact_enabled = "absent"
+    if self:is_valid(self.zoe_interact_component) then
+        local zoe_probe = self:mounted_interact_probe(
+            self.zoe_interact_component
+        )
+        fields.zoe_interact_candidates = zoe_probe.candidates
+        fields.zoe_interact_enabled = zoe_probe.interact_enabled
     end
     local player_census = self:capsule_overlap_census(self.player)
     fields.player_overlaps = player_census.total
@@ -8502,13 +8591,14 @@ function HelicopterService:on_map_icon_update_begin(
     pcall(function()
         local info = unwrap(map_info_parameter)
         if info ~= nil then
-            local raw = unwrap(info.PlayerName)
-            if raw ~= nil then
-                info_name = tostring(raw)
-            end
+            info_name = comparable_text(info.PlayerName)
         end
     end)
-    local local_name = self.mounted_player_name
+    -- 깨끗한 문자열 불일치만 원격이다. 어느 쪽이든 래퍼 문자열로만
+    -- 읽히면 판별 불가 = 로컬로 진행한다(0.7.4 실게임: 이 판독이
+    -- 래퍼로 나와 로컬 아이콘을 원격으로 오판, 보정 전면 스킵). 협동
+    -- 원격 보호는 네이티브 훅의 로컬 확정 게이트가 담당한다.
+    local local_name = comparable_text(self.mounted_player_name)
     if type(local_name) == "string" and local_name ~= ""
         and type(info_name) == "string" and info_name ~= ""
         and info_name ~= local_name
@@ -10398,7 +10488,83 @@ function HelicopterService:ride_components()
     self.static_parameter = self:is_valid(self.static_parameter)
         and self.static_parameter
         or self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
+    self:create_session_ride_interact_component()
     return self.rider_component, self.ride_marker, self.static_parameter
+end
+
+-- 탑승 상호작용의 바닐라 의미론 복원(0.7.5). 탑승이 시작되면 스톡
+-- 인디케이터 캔버스 OnRide 가 "탈것 액터"의 PalInteractComponent 에
+-- 델리게이트를 바인딩한다(위젯 해독 L379002-05: GetComponentByClass
+-- pc=PalInteractComponent on RideActor). 조이는 NPC 라 그 컴포넌트가
+-- 없어 바인딩이 비었고, 탑승 중 상호작용 후보 수집이 구조적으로 0
+-- 이었다(0.7.4 인구조사: 플레이어 쪽 enabled=true 인데 candidates=0
+-- 지속). 탈것에 컴포넌트를 달아 스톡 경로가 스스로 바인딩하게 한다.
+function HelicopterService:create_session_ride_interact_component()
+    if not self:is_valid(self.zoe) then
+        return nil
+    end
+    if self:is_valid(self.zoe_interact_component) then
+        return self.zoe_interact_component
+    end
+    local existing = self:get_component(self.zoe, INTERACT_COMPONENT_CLASS)
+    if self:is_valid(existing) then
+        self.zoe_interact_component = existing
+        self.zoe_interact_component_created = false
+        self.logger:emit("INFO", "helicopter_ride_interact_component_ready", {
+            created = false,
+        })
+        return existing
+    end
+    local component_class = self:get_component_class(INTERACT_COMPONENT_CLASS)
+    if component_class == nil then
+        self.logger:emit(
+            "ERROR",
+            "helicopter_ride_interact_class_unavailable",
+            {}
+        )
+        return nil
+    end
+    local created = self.ue:method_object(
+        self.zoe,
+        "AddComponentByClass",
+        component_class,
+        false,
+        spawn_transform(
+            { X = 0.0, Y = 0.0, Z = 0.0 },
+            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+        ),
+        false
+    )
+    if not created.ok or not self:is_valid(created.value) then
+        self.logger:result(
+            "ERROR",
+            "helicopter_ride_interact_create_failed",
+            created
+        )
+        return nil
+    end
+    self.zoe_interact_component = created.value
+    self.zoe_interact_component_created = true
+    self.logger:emit("INFO", "helicopter_ride_interact_component_ready", {
+        created = true,
+    })
+    return created.value
+end
+
+-- 탈것 쪽 컴포넌트 활성 유지(0.5초 감시견 경로). 스톡 재잠금은 침묵
+-- 없이 인구조사가 잡는다.
+function HelicopterService:ensure_ride_interact_enabled()
+    local component = self.zoe_interact_component
+    if not self:is_valid(component) then
+        return
+    end
+    local ok, enabled = reflected_call(component, "IsEnableInteract")
+    if ok and unwrap(enabled) == true then
+        return
+    end
+    pcall(function()
+        component:SetEnableInteract(true, false)
+    end)
 end
 
 function HelicopterService:snapshot_zoe_flight(movement, static_parameter)
@@ -11468,10 +11634,9 @@ function HelicopterService:confirm_boarding(now)
     pcall(function()
         local state = unwrap(self.player_controller.PlayerState)
         if state ~= nil then
-            local name = unwrap(state:GetPlayerName())
-            if name ~= nil then
-                self.mounted_player_name = tostring(name)
-            end
+            -- 비교측과 같은 형태 관용 판독으로 정규화한다(래퍼 문자열
+            -- 이 잡히면 nil - 비교가 판별 불가로 처리).
+            self.mounted_player_name = comparable_text(state:GetPlayerName())
         end
     end)
     self:clear_mounted_interact_disable_flags("boarding_confirmed")
@@ -12792,6 +12957,7 @@ function HelicopterService:tick()
                 -- a re-set entry flag is also re-cleared on a slow watchdog.
                 self.next_mounted_interact_enable_check_at = now + 0.5
                 self:clear_mounted_interact_disable_flags("mounted_watchdog")
+                self:ensure_ride_interact_enabled()
             end
             if now >= (self.next_mounted_interact_census_at or 0.0) then
                 -- 1 Hz 인구조사: 지난 세 세션이 못 받은 판정 탭 없이도
@@ -13119,6 +13285,8 @@ function HelicopterService:clear(reason)
     self.player = nil
     self.player_controller = nil
     self.player_interact_component = nil
+    self.zoe_interact_component = nil
+    self.zoe_interact_component_created = false
     self.zoe = nil
     self.player_parameter = nil
     self.zoe_parameter = nil

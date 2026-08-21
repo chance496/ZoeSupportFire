@@ -62,8 +62,11 @@ local function observer_tick()
     assert_true(mock:invoke(entry.handle).ok, "observer action callback")
 end
 
+-- 배치 루프는 관찰 키를 직접 겨눈다. "가장 최근 예약" 헬퍼(tick)는
+-- 근접 억제 감시견(150ms 자가 재예약 사슬)이 항상 최신이 되면서 관찰
+-- 루프를 굶긴다.
 for _ = 1, 6 do
-    tick()
+    observer_tick()
     if root.zoe.state == "PARTY_ZOE_DEPLOYED" then
         break
     end
@@ -243,6 +246,28 @@ assert_equal(
     nil,
     "expired cooldown treats an invalid current-action target as absent"
 )
+
+-- 근접 억제 감시견(0.7.5): 총 든 채 근접 액션이 캐릭터의 현재 액션이면
+-- 150ms 사슬이 실증된 CancelAllAction 으로 제거하고, 다른 클래스는
+-- 건드리지 않는다.
+local suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
+assert_true(suppressor ~= nil, "the melee suppressor chain is armed")
+assert_equal(suppressor.delay_ms, 150,
+    "the suppressor holds the proven 150ms cadence")
+mock:force_current_action(
+    "BlueprintGeneratedClass /Game/Pal/Blueprint/Action/NPC/"
+        .. "BP_Action_NPC_MeleeAttackWithGun.BP_Action_NPC_MeleeAttackWithGun_C"
+)
+local preempts_before = mock.owner_action_preempt_requests
+assert_true(mock:invoke(suppressor.handle).ok, "the suppressor tick runs")
+assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
+    "a gun-holding melee action is cancelled")
+assert_equal(root.combat.melee_preempts, 1, "the preempt is counted")
+suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
+assert_true(suppressor ~= nil, "the suppressor chain re-arms itself")
+assert_true(mock:invoke(suppressor.handle).ok, "a clear tick passes")
+assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
+    "non-melee actions are untouched")
 
 assert_true(root:teardown("native_target_test").ok, "teardown")
 assert_equal(mock:count(mock.hooks), 1,

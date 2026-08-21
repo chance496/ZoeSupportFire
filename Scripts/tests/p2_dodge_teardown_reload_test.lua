@@ -17,10 +17,11 @@ local function assert_true(value, message)
 end
 
 local function deploy(root, mock)
+    -- 관찰 키를 직접 겨눈다(150ms 근접 억제 사슬이 최소 지연을 독점).
     for _ = 1, 3 do
-        local handle = mock:current_action()
-        assert_true(handle ~= nil, "observer action")
-        assert_true(mock:invoke(handle).ok, "observer tick")
+        local entry = root.actions.entries[root.observation_key]
+        assert_true(entry ~= nil, "observer action")
+        assert_true(mock:invoke(entry.handle).ok, "observer tick")
         if root.zoe.deployment_active == true then
             break
         end

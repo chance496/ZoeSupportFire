@@ -34,7 +34,9 @@ for cycle = 1, reloads do
     assert_equal(root.hooks:count("hook"), 4, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")
-    assert_equal(mock:count(mock.delayed), 1, "observer timer count")
+    -- 관찰 루프 + 근접 억제 감시견(0.7.5, 150ms 상시)의 둘이 정상이다.
+    assert_equal(mock:count(mock.delayed), 2,
+        "observer plus melee suppressor timer count")
 end
 
 assert_true(root:teardown("integrated_reload_final").ok, "final teardown")

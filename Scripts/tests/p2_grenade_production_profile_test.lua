@@ -36,9 +36,11 @@ local root = started.value
 local fallback = root.actions.entries.p2_dodge_counter_native_fallback
 assert_true(fallback ~= nil and mock:invoke(fallback.handle).ok,
     "damage fallback activation")
+-- 관찰 키를 직접 겨눈다(150ms 근접 억제 사슬이 최소 지연을 독점).
 for _ = 1, 3 do
-    local handle = mock:current_action()
-    assert_true(handle ~= nil and mock:invoke(handle).ok, "deployment scan")
+    local entry = root.actions.entries[root.observation_key]
+    assert_true(entry ~= nil and mock:invoke(entry.handle).ok,
+        "deployment scan")
     if root.zoe.deployment_active == true then
         break
     end

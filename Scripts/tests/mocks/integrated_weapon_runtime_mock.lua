@@ -581,6 +581,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return action
     end
     function action_component:GetCurrentAction()
+        if state.forced_current_action ~= nil then
+            return state.forced_current_action
+        end
         if state.roll_active == true
             and state.current_roll_action ~= nil
             and state.current_roll_action.ended ~= true
@@ -599,6 +602,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function action_component:CancelAllAction()
         state.owner_action_preempt_requests =
             state.owner_action_preempt_requests + 1
+        state.forced_current_action = nil
         owner_action.ended = true
         state.owner_action_busy = false
         if state.current_roll_action ~= nil then
@@ -607,6 +611,28 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         state.roll_active = false
         return true
+    end
+    -- 근접 억제 감시견 테스트용: 임의 클래스명을 가진 현재 액션 주입.
+    function state:force_current_action(class_full_name)
+        if class_full_name == nil then
+            self.forced_current_action = nil
+            return
+        end
+        local action_class = { name = class_full_name }
+        function action_class:GetFullName()
+            return self.name
+        end
+        local forced = { class = action_class }
+        function forced:GetClass()
+            return self.class
+        end
+        function forced:IsValid()
+            return true
+        end
+        function forced:GetAddress()
+            return 9901
+        end
+        self.forced_current_action = forced
     end
     function action_component:CancelAction(action)
         state.roll_cancel_requests = state.roll_cancel_requests + 1

@@ -40,10 +40,12 @@ local function count_event(logs, event)
 end
 
 local function deploy(root, mock)
+    -- 관찰 키를 직접 겨눈다. 최소 지연 헬퍼(current_action)는 150ms
+    -- 근접 억제 사슬이 항상 이기면서 배치 루프를 굶긴다.
     for _ = 1, 3 do
-        local observer_handle = mock:current_action()
-        assert_true(observer_handle ~= nil, "initial observer action")
-        assert_true(mock:invoke(observer_handle).ok, "initial observer tick")
+        local entry = root.actions.entries[root.observation_key]
+        assert_true(entry ~= nil, "initial observer action")
+        assert_true(mock:invoke(entry.handle).ok, "initial observer tick")
         if root.zoe.deployment_active == true then
             break
         end
