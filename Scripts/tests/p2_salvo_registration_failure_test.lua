@@ -287,10 +287,46 @@ run_shape_leg("opaque_value", {
         "opaque value: end-to-end completion")
 end)
 
+-- 5부: 버스트 정체(2026-08-22 라이브: 4발 중 3발 후 4번째 무산).
+-- 마지막 탄 후 1.6초 정체 감시견이 부분 버스트를 성공으로 닫고, 복귀
+-- 검증이 소총을 명시 재장착해 장전 모션 꼬리를 선점한다.
+run_shape_leg("burst_stall", {
+    generate_immediately = true,
+    generation_native_equips = true,
+    missile_burst_shots = 3,
+}, function(root_n, mock_n, invoke_n)
+    assert_equal(root_n.missile_salvo.shots_fired_total, 3,
+        "burst stall: only three shots are observed")
+    assert_equal(root_n.missile_salvo.last_terminal, "NONE",
+        "burst stall: the salvo stays open awaiting the stall verdict")
+    local watchdog = root_n.actions.entries["missile_salvo:burst_watchdog"]
+    assert_true(watchdog ~= nil, "burst stall: the stall watchdog is armed")
+    assert_equal(watchdog.delay_ms, 1600,
+        "burst stall: the per-shot watchdog uses the stall timeout")
+    assert_true(mock_n:invoke(watchdog.handle).ok,
+        "burst stall: the stall watchdog fires")
+    assert_equal(root_n.missile_salvo.last_terminal, "COMPLETED",
+        "burst stall: a partial burst closes as a success")
+    local changes_before_restore = mock_n.weapon_change_requests
+    invoke_n("missile_salvo:restore_step")
+    assert_true(contains_log("reason=burst_stalled"),
+        "burst stall: the finish names the stall verdict")
+    assert_equal(mock_n.weapon_change_requests, changes_before_restore + 1,
+        "burst stall: the restore explicitly changes back to the rifle")
+    assert_true(mock_n.weapon_equip_requests >= 2,
+        "burst stall: the restore dispatches the explicit equip")
+    local restored = mock_n.shooter_weapon:GetClass():GetFullName()
+    assert_true(tostring(restored):find("AssaultRifle", 1, true) ~= nil,
+        "burst stall: the rifle is back in the shooter slot")
+    assert_true(contains_log("restore_mode=verified"),
+        "burst stall: the restore verifies")
+end)
+
 print(
     "P2_SALVO_REGISTRATION_FAILURE_TEST PASS "
         .. "no_mutation_cancel=zero_weapon_touch "
         .. "registration_diagnostics=error_strings_preserved "
         .. "verify_first=preexisting_map_passes_without_add "
-        .. "value_shapes=plain_string+opaque_tolerated"
+        .. "value_shapes=plain_string+opaque_tolerated "
+        .. "burst_stall=partial_success_fast_restore"
 )

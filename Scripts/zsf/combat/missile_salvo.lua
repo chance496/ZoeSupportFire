@@ -64,6 +64,11 @@ local EQUIP_MAX_SAMPLES = 20
 -- 첫 발 관측 시 재무장한다(BP 지연 0.5초 x4 를 넉넉히 덮는다).
 local BURST_WATCHDOG_KEY = "missile_salvo:burst_watchdog"
 local BURST_WATCHDOG_MS = 5000
+-- 발사 간격은 ~0.65초다. 마지막 탄 후 이 시간 안에 다음 탄이 없으면
+-- 버스트는 정체된 것(탄창 고갈로 지연 발사 무산)이다 - 5초 감시견을
+-- 통째로 기다리며 장전 모션을 재생하지 않는다(2026-08-22 라이브:
+-- 살보 4회 중 3회가 3발 후 정체, 매번 5.1초 동결 꼬리).
+local BURST_STALL_MS = 1600
 local SHOT_OBSERVER_KEY = "missile_salvo_burst"
 -- 복귀 꼬리: 소총 재생성 후 재바인드를 유계 폴링으로 검증한다.
 local RESTORE_STEP_KEY = "missile_salvo:restore_step"
@@ -747,8 +752,11 @@ function MissileSalvo:reserve_automatic_missile(context)
     end
     self:update_cooldowns(clock.value)
     -- 첫 적대 관측은 5초 정착만 시작한다. 정착이 끝나면 쿨다운 웨이크
-    -- 연쇄가 관찰-예약을 다시 열어 자동으로 첫 살보가 나간다.
+    -- 연쇄가 관찰-예약을 다시 열어 자동으로 첫 살보가 나간다. 정착
+    -- 창은 런처 캐릭터 애니 선로드의 최적 슬롯이기도 하다(첫 장착
+    -- 동결 방지 - 무기 BP·투사체는 월드 웜업 헬퍼가 이미 담당).
     if state.missile_ready_at == 0 then
+        self:prewarm_launcher_animations()
         local initial = self:start_cooldown(
             clock.value,
             "FIRST_HOSTILE_SETTLE",
@@ -907,6 +915,52 @@ function MissileSalvo:step_quiet_gate(record)
         end)
     end
     return self:step_generate(record)
+end
+
+-- 첫 살보 동결 방지: 무기 타입 14 최초 장착이 캐릭터 런처 애니
+-- 소프트 참조를 동기 로드하며 히치를 만든다(2026-08-22 라이브: 첫
+-- 살보만 "모션이 굳어서 안움직였어", 이후 정상 = 캐시 효과). 확정
+-- 경로 3종(ZoeSalvoAnimations README 실증) + 추정 2종 - 로드 실패는
+-- 계수만 하고 치명적이지 않다.
+local PREWARM_ANIM_ROOT =
+    "/Game/Pal/Animation/Character/Player/Female/MissileLauncher/"
+local PREWARM_ANIM_ASSETS = {
+    PREWARM_ANIM_ROOT
+        .. "AS_Player_Female_Aim_MissileLauncher"
+        .. ".AS_Player_Female_Aim_MissileLauncher",
+    PREWARM_ANIM_ROOT
+        .. "AS_Player_Female_Idle_MissileLauncher"
+        .. ".AS_Player_Female_Idle_MissileLauncher",
+    PREWARM_ANIM_ROOT
+        .. "AM_Player_Female_Draw_MissileLauncher"
+        .. ".AM_Player_Female_Draw_MissileLauncher",
+    PREWARM_ANIM_ROOT
+        .. "AM_Player_Female_Reload_MultiGuidedMissileLauncher"
+        .. ".AM_Player_Female_Reload_MultiGuidedMissileLauncher",
+    PREWARM_ANIM_ROOT
+        .. "AS_Player_Female_Fire_MultiGuidedMissileLauncher"
+        .. ".AS_Player_Female_Fire_MultiGuidedMissileLauncher",
+}
+
+function MissileSalvo:prewarm_launcher_animations()
+    if self.anim_prewarm_generation == self.root.actor_generation then
+        return
+    end
+    self.anim_prewarm_generation = self.root.actor_generation
+    local loaded = 0
+    local failed = 0
+    for _, path in ipairs(PREWARM_ANIM_ASSETS) do
+        local result = self.ue:load_asset(path)
+        if result.ok then
+            loaded = loaded + 1
+        else
+            failed = failed + 1
+        end
+    end
+    self.logger:emit("INFO", "missile_salvo_anim_prewarm", {
+        assets_failed = failed,
+        assets_loaded = loaded,
+    })
 end
 
 -- 등록 사슬(생성기 인스턴스당 1회, 멱등): 생성기는 네이티브
@@ -1255,8 +1309,27 @@ function MissileSalvo:step_verify_equip(record)
             return self:step_verify_equip(record)
         end)
     end
+    -- 탄창 프로브: 아이템 정의가 두 곳(PalSchema JSON vs 쿡드 DT 행)에
+    -- 있어 어느 값이 이기는지 라이브만 안다. 3발 정체의 판정 근거.
+    local magazine_remaining = "unreadable"
+    local magazine_max = "unreadable"
+    local weapon = self.ue:method_object(shooter, "GetHasWeapon")
+    if weapon.ok then
+        local remaining = self.ue:method(
+            weapon.value, "GetRemainBulletCount", nil)
+        if remaining.ok and tonumber(unwrap(remaining.value)) ~= nil then
+            magazine_remaining = tonumber(unwrap(remaining.value))
+        end
+        local maximum = self.ue:method(
+            weapon.value, "GetMaxMagazineSize", nil)
+        if maximum.ok and tonumber(unwrap(maximum.value)) ~= nil then
+            magazine_max = tonumber(unwrap(maximum.value))
+        end
+    end
     self.logger:emit("INFO", "missile_salvo_equipped", {
         equip_samples = record.equip_samples,
+        launcher_magazine = magazine_remaining,
+        launcher_magazine_max = magazine_max,
         serial = record.serial,
         weapon_class = class_name,
     })
@@ -1320,9 +1393,12 @@ function MissileSalvo:step_trigger(record)
         )
     end
     -- 트리거 전에 관측 상태를 연다: 쿡드 BP 가 첫 발을 동기 발사해도
-    -- 릴레이가 받는다.
+    -- 릴레이가 받는다. 감시견도 풀 이전에 무장한다 - 풀이 동기로
+    -- 버스트를 완주(종결)한 뒤에 무장하면 종결된 기록 위로 감시견이
+    -- 되살아나고, 발마다 재무장한 정체 창(1.6초)을 5초로 되덮는다.
     record.triggered = true
     self.root.missile_salvo.state = S.FIRING
+    self:arm_burst_watchdog(record)
     local pulled = self.ue:method(weapon, "OnPullTrigger", nil)
     self.logger:emit("INFO", "missile_salvo_triggered", {
         fields_verified = fields_ok,
@@ -1332,11 +1408,10 @@ function MissileSalvo:step_trigger(record)
     if not pulled.ok then
         return self:finish_salvo(record, "CANCELLED", "pull_trigger_failed")
     end
-    self:arm_burst_watchdog(record)
     return Result.ok(true, "missile_salvo_triggered", "missile_salvo_trigger")
 end
 
-function MissileSalvo:arm_burst_watchdog(record)
+function MissileSalvo:arm_burst_watchdog(record, delay_ms)
     if self.root.actions == nil
         or type(self.root.actions.schedule) ~= "function"
     then
@@ -1345,7 +1420,7 @@ function MissileSalvo:arm_burst_watchdog(record)
     self.root.actions:cancel(BURST_WATCHDOG_KEY, "missile_salvo_watchdog")
     self.root.actions:schedule(
         BURST_WATCHDOG_KEY,
-        BURST_WATCHDOG_MS,
+        delay_ms or BURST_WATCHDOG_MS,
         record.token,
         function()
             if self.record ~= record then
@@ -1354,6 +1429,12 @@ function MissileSalvo:arm_burst_watchdog(record)
                     "missile_salvo_watchdog_stale",
                     "missile_salvo_watchdog"
                 )
+            end
+            -- 정체 종단: 탄이 하나라도 나갔으면 부분 버스트를 성공으로
+            -- 닫고 즉시 소총 복귀로 넘어간다. 트리거 후 무발사만이
+            -- 취소다.
+            if record.shots_fired >= 1 then
+                return self:finish_salvo(record, "COMPLETED", "burst_stalled")
             end
             return self:finish_salvo(record, "CANCELLED", "burst_watchdog")
         end
@@ -1390,7 +1471,7 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
     if record.shots_fired >= SHOTS_REQUIRED then
         self:finish_salvo(record, "COMPLETED", "all_shots_fired")
     else
-        self:arm_burst_watchdog(record)
+        self:arm_burst_watchdog(record, BURST_STALL_MS)
     end
     return true
 end
@@ -1525,7 +1606,7 @@ function MissileSalvo:generator_weapon_class_name(record)
     if not name.ok then
         return nil
     end
-    return tostring(unwrap(name.value))
+    return tostring(unwrap(name.value)), weapon
 end
 
 function MissileSalvo:restore_verify(record)
@@ -1536,12 +1617,32 @@ function MissileSalvo:restore_verify(record)
             "missile_salvo_restore"
         )
     end
-    local class_name = self:generator_weapon_class_name(record)
+    local class_name, rifle_actor = self:generator_weapon_class_name(record)
     local rifle_bound = class_name ~= nil
         and (class_name == record.start_snapshot.current_weapon_class
             or class_name:find(RIFLE_CLASS_FRAGMENT, 1, true) ~= nil)
     if rifle_bound then
         record.restore_weapon_class = class_name
+        -- 즉시 재장착: 빈 탄창 런처의 장전 모션을 선점하고 소총을
+        -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
+        -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가 장전을
+        -- 다 돌 때까지 손에 남는다("한참 있다가 무기가 바껴").
+        if rifle_actor ~= nil and record.shooter ~= nil
+            and self.ue:is_valid(record.shooter).ok
+        then
+            self.ue:method(
+                record.shooter,
+                "ChangeWeapon",
+                nil,
+                rifle_actor,
+                true
+            )
+        end
+        if record.generator ~= nil
+            and self.ue:is_valid(record.generator).ok
+        then
+            self.ue:method(record.generator, "EquipWeapon", nil)
+        end
         return self:restore_end(record, "verified")
     end
     record.restore_samples = record.restore_samples + 1
