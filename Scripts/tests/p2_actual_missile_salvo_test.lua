@@ -151,6 +151,9 @@ assert_equal(mock.weapon_equip_requests, 1,
 invoke(RESTORE_STEP_KEY)
 assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
     "the shooter must rebind to the rifle class after the salvo")
+assert_true(mock.objects.generator.WeaponActorBP == mock.shooter_weapon,
+    "the generator pointer returns to the reattached rifle - otherwise "
+        .. "native default equip re-draws the launcher on re-engagement")
 assert_true(contains_log("rifle_class_stable=true"),
     "the finish log must certify rifle class stability")
 assert_true(contains_log("restore_mode=verified"),

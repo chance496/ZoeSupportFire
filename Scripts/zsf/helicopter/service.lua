@@ -262,6 +262,10 @@ local CONFIG = {
     mounted_combat_context_timeout_seconds = 2.0,
     mounted_combat_context_refresh_seconds = 0.5,
     mounted_weapon_recovery_redispatch_seconds = 1.0,
+    -- 탑승 중 상호작용/수집 도달 반경(언리얼 단위, 700=7m). 아이템
+    -- 트리거가 이 구체와 겹치면 탈것 상호작용 컴포넌트에 후보로
+    -- 등록된다(2026-08-22 사용자: "수집 반경은 좀 늘려야").
+    mounted_pickup_sphere_radius = 700.0,
     mounted_player_shoot_guard_seconds = 0.5,
     mounted_ai_action_context_check_seconds = 0.5,
     mounted_control_observe_seconds = 0.5,
@@ -1343,6 +1347,7 @@ function HelicopterService:create_session_ride_marker()
 end
 
 function HelicopterService:destroy_session_ride_marker()
+    self:destroy_session_ride_pickup_sphere()
     local marker = self.ride_marker
     local created = self.ride_marker_created == true
     self.ride_marker = nil
@@ -7825,12 +7830,18 @@ function HelicopterService:boarding_machinegun_ready(now)
     local weapon, route = self:read_mounted_shooter_weapon(shooter)
     if self:is_valid(weapon) then
         local identity, reason = self:observe_machinegun_weapon(weapon)
-        return reason == "exact_assault_rifle", reason, {
-            identity = identity,
-            route = route,
-            shooter = shooter,
-            weapon = weapon,
-        }
+        if reason == "exact_assault_rifle" then
+            return true, reason, {
+                identity = identity,
+                route = route,
+                shooter = shooter,
+                weapon = weapon,
+            }
+        end
+        -- 소총이 아닌 무기(예: 살보 런처)를 든 채 탑승이 시작돼도
+        -- 여기서 멈추지 않는다 - 생성기에 소총 후보가 있으면 아래
+        -- 복구 경로가 교체를 시도한다(2026-08-22 07:45 실게임:
+        -- MISSILE_LAUNCHER 로 clearance 20회 루프).
     end
 
     local generator, candidate, identity, candidate_reason =
@@ -10489,6 +10500,7 @@ function HelicopterService:ride_components()
         and self.static_parameter
         or self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
     self:create_session_ride_interact_component()
+    self:create_session_ride_pickup_sphere()
     return self.rider_component, self.ride_marker, self.static_parameter
 end
 
@@ -10549,6 +10561,79 @@ function HelicopterService:create_session_ride_interact_component()
         created = true,
     })
     return created.value
+end
+
+-- 탑승 수집 반경 확장(0.7.7): 조이에게 광역 오버랩 구체를 달아 아이템
+-- 트리거가 멀리서도 그녀의 상호작용 컴포넌트에 등록되게 한다. 세션
+-- 종료 시 파괴(상시 부착이면 도보 전투 중에도 등록이 쌓인다).
+function HelicopterService:create_session_ride_pickup_sphere()
+    if not self:is_valid(self.zoe) then
+        return nil
+    end
+    if self:is_valid(self.ride_pickup_sphere) then
+        return self.ride_pickup_sphere
+    end
+    local sphere_class = self:get_component_class(
+        "/Script/Engine.SphereComponent"
+    )
+    if sphere_class == nil then
+        self.logger:emit(
+            "WARN",
+            "helicopter_ride_pickup_sphere_class_unavailable",
+            {}
+        )
+        return nil
+    end
+    local created = self.ue:method_object(
+        self.zoe,
+        "AddComponentByClass",
+        sphere_class,
+        false,
+        spawn_transform(
+            { X = 0.0, Y = 0.0, Z = 0.0 },
+            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+        ),
+        false
+    )
+    if not created.ok or not self:is_valid(created.value) then
+        self.logger:result(
+            "WARN",
+            "helicopter_ride_pickup_sphere_create_failed",
+            created
+        )
+        return nil
+    end
+    local sphere = created.value
+    local radius = CONFIG.mounted_pickup_sphere_radius
+    local configured = pcall(function()
+        sphere:SetSphereRadius(radius, true)
+    end)
+    pcall(function()
+        local profile = self.ue:fname("OverlapAllDynamic")
+        if profile.ok then
+            sphere:SetCollisionProfileName(profile.value, true)
+        end
+    end)
+    pcall(function()
+        sphere:SetGenerateOverlapEvents(true)
+    end)
+    self.ride_pickup_sphere = sphere
+    self.logger:emit("INFO", "helicopter_ride_pickup_sphere_ready", {
+        configured = configured,
+        radius = radius,
+    })
+    return sphere
+end
+
+function HelicopterService:destroy_session_ride_pickup_sphere()
+    local sphere = self.ride_pickup_sphere
+    self.ride_pickup_sphere = nil
+    if self:is_valid(sphere) then
+        pcall(function()
+            sphere:K2_DetachFromComponent(1, 1, 1, false)
+        end)
+        pcall(function() sphere:K2_DestroyComponent(sphere) end)
+    end
 end
 
 -- 탈것 쪽 컴포넌트 활성 유지(0.5초 감시견 경로). 스톡 재잠금은 침묵

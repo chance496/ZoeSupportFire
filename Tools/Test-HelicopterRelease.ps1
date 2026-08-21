@@ -716,6 +716,9 @@ foreach ($requiredInputGuard in @(
     'ensure_ride_interact_enabled',
     'zoe_interact_candidates',
     'dispatch_target',
+    'mounted_pickup_sphere_radius',
+    'helicopter_ride_pickup_sphere_ready',
+    'destroy_session_ride_pickup_sphere',
     'partner_hold_seconds = 0.65',
     'update_partner_hold_adapter',
     'human_partner_guarded_hold',
@@ -866,7 +869,8 @@ foreach ($requiredMissileSalvoToken in @(
     'reattached',
     'start_weapon',
     'target_in_combat_with_us',
-    'missile_salvo_ghost_target_cleared'
+    'missile_salvo_ghost_target_cleared',
+    'missile_salvo_generator_pointer_restore_failed'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

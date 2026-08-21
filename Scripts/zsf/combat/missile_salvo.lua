@@ -1611,7 +1611,42 @@ function MissileSalvo:restore_begin(record)
     then
         local shooter = record.shooter or self:get_shooter(record.zoe_actor)
         record.shooter = shooter
-        if shooter ~= nil then
+        -- 생성기 소유 무기부터 원본 소총으로 되돌린다. 이걸 빼먹으면
+        -- AI 재교전 시 네이티브 기본 장착이 생성기의 무기(런처)를 도로
+        -- 꺼내 들고("미사일런처만 계속 쏴"), 탑승 게이트(exact_assault_
+        -- rifle + 생성기 후보 복구)도 영원히 막힌다(2026-08-22 07:45
+        -- 실게임: 복원 3초 뒤 magazine_size=8 = 런처 재장착 + 탑승
+        -- clearance 20회 루프 실증). 포인터 복원이 실패하면 재생성
+        -- 폴백이 생성기를 재구축한다.
+        local pointer_ok = false
+        if record.generator ~= nil
+            and self.ue:is_valid(record.generator).ok
+        then
+            local expected = self.ue:address(record.start_weapon)
+            local expected_address = expected.ok
+                and tostring(expected.value) or nil
+            local pointer = self.ue:set_member(
+                record.generator,
+                "WeaponActorBP",
+                record.start_weapon,
+                function(observed)
+                    observed = unwrap(observed)
+                    local address = self.ue:address(observed)
+                    return address.ok and expected_address ~= nil
+                        and tostring(address.value) == expected_address,
+                        "generator weapon pointer readback differs"
+                end
+            )
+            pointer_ok = pointer.ok
+            if not pointer.ok then
+                self.logger:result(
+                    "WARN",
+                    "missile_salvo_generator_pointer_restore_failed",
+                    pointer
+                )
+            end
+        end
+        if pointer_ok and shooter ~= nil then
             local changed = self.ue:method(
                 shooter,
                 "ChangeWeapon",
@@ -1622,9 +1657,9 @@ function MissileSalvo:restore_begin(record)
             if changed.ok then
                 reattached = true
                 record.restore_route = "reattached"
-                -- 주의: 여기서 생성기 EquipWeapon 을 부르면 안 된다 -
-                -- 생성기의 EquipWeapon 은 자기 WeaponActorBP(=런처)를
-                -- 장착시켜 방금 되돌린 소총을 도로 덮는다.
+                -- 주의: 여기서 생성기 EquipWeapon 은 불필요하다 - 명시
+                -- ChangeWeapon 이 슬롯을 채웠고 생성기 포인터도 이미
+                -- 소총이다.
                 -- 은퇴한 런처 액터가 등짐 슬롯에 보이지 않게 숨긴다.
                 if record.launcher ~= nil
                     and self.ue:is_valid(record.launcher).ok
