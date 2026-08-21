@@ -262,10 +262,11 @@ local CONFIG = {
     mounted_combat_context_timeout_seconds = 2.0,
     mounted_combat_context_refresh_seconds = 0.5,
     mounted_weapon_recovery_redispatch_seconds = 1.0,
-    -- 탑승 중 상호작용/수집 도달 반경(언리얼 단위, 700=7m). 아이템
+    -- 탑승 중 상호작용/수집 도달 반경(언리얼 단위, 1500=15m). 아이템
     -- 트리거가 이 구체와 겹치면 탈것 상호작용 컴포넌트에 후보로
-    -- 등록된다(2026-08-22 사용자: "수집 반경은 좀 늘려야").
-    mounted_pickup_sphere_radius = 700.0,
+    -- 등록된다(2026-08-22 사용자: 호버링 고도 정도 거리에서 상호작용
+    -- 가능해야 - 스크린샷 기준 700 은 부족).
+    mounted_pickup_sphere_radius = 1500.0,
     mounted_player_shoot_guard_seconds = 0.5,
     mounted_ai_action_context_check_seconds = 0.5,
     mounted_control_observe_seconds = 0.5,
