@@ -834,6 +834,8 @@ foreach ($requiredMissileSalvoToken in @(
     'AM_ZoeSalvoFire',
     'NS_RocketLauncher_Smoke',
     'SpawnSystemAtLocation',
+    'SetOverrideWeaponType',
+    'ResetOverrideWeaponType',
     'AM_ZoeSalvoDraw',
     'AM_ZoeSalvoStow',
     'AM_ZoeSalvoHold',
@@ -860,13 +862,12 @@ foreach ($forbiddenWorldWriteToken in @(
         Add-Failure "lua_missile_salvo_world_write_present token=$forbiddenWorldWriteToken"
     }
 }
-# 슈터 무기 타입 오버라이드/애니메이션 정보 구조체-값 반환 리플렉션은
-# 0.6.11 첫 실행에서 GameThread AV 를 냈다(2026-08-21 06:35 덤프,
-# PCallStackHash 7B6CB24604FB893ECF3A5D3A7D4CE9977CCB5D6F). 재발 금지.
+# 구조체-값 반환 리플렉션(GetCurrentWeaponAnimationInfo)은 0.6.11 첫
+# 실행 GameThread AV 의 실범으로 영구 금지(2026-08-21 06:35 덤프,
+# PCallStackHash 7B6CB24604FB893ECF3A5D3A7D4CE9977CCB5D6F). 함께 묶여
+# 금지됐던 단순 세터/리셋은 0.6.22 에서 격리 재개됐다(필수 토큰 참조).
 foreach ($forbiddenPoseProbeToken in @(
-    'GetCurrentWeaponAnimationInfo',
-    'SetOverrideWeaponType',
-    'ResetOverrideWeaponType'
+    'GetCurrentWeaponAnimationInfo'
 )) {
     if ($missileSalvoText -match [regex]::Escape($forbiddenPoseProbeToken)) {
         Add-Failure "lua_missile_salvo_pose_probe_present token=$forbiddenPoseProbeToken"

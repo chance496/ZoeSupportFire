@@ -103,14 +103,19 @@ assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
 -- 재노출 방어 - 0.6.16 실게임 판정).
 assert_equal(mock.attach_hide_flags["ZSFMissileSalvo"], true,
     "the stock attach-weapon hide flag must be set while the launcher is held")
--- 포즈 오버라이드 프로브(0.6.11)는 첫 실행 GameThread AV 로 은퇴했다.
--- 슈터의 무기 타입 오버라이드 표면은 단 한 번도 호출되지 않아야 한다.
-assert_equal(mock.override_weapon_type_sets, 0,
-    "the retired pose override must never be written")
--- 꺼내기 몽타주가 끝나는 박자: 전신 견착 홀드가 자세를 이어받는다.
+-- 무기 타입 오버라이드(0.6.22 재개): 등장에서 정확히 1회, 미사일런처
+-- 타입으로. 이것이 NPC 로켓병의 런처 조준·발사 기계장치를 켠다.
+assert_equal(mock.override_weapon_type_sets, 1,
+    "the weapon-type override must be written exactly once at reveal")
+assert_equal(mock.last_override_weapon_type, 14,
+    "the override must select the missile-launcher type")
+assert_equal(mock.objects.shooter.OverrideWeaponType, 14,
+    "the override must read back active")
+-- 오버라이드가 확인된 상태의 정착: 네이티브 런처 베이스 포즈가 자세의
+-- 주인이므로 홀드 몽타주를 틀지 않는다.
 invoke("missile_salvo:aim_settle")
-assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
-    "the aim settle must start the full-body shoulder-hold montage")
+assert_equal(#mock.montage_plays, 1,
+    "with the native pose active the settle must not start a hold montage")
 
 -- 살보 보호 창: 슈퍼아머(피격 반응 4종 잠금) + 피해 50% + 회피 양보.
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], true,
@@ -210,8 +215,10 @@ assert_true(root.actions.entries["missile_salvo:combat_release"] ~= nil,
 invoke("missile_salvo:combat_release")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], false,
     "rifle fire must resume after the deferred combat release")
-assert_equal(mock.override_weapon_type_resets, 0,
-    "the retired pose override surface stays untouched at release")
+assert_equal(mock.override_weapon_type_resets, 1,
+    "the weapon-type override must be reset exactly once at combat release")
+assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
+    "the override must read back cleared after release")
 -- 창이 닫히면 네이티브 사격 사슬을 재점화한다(검증된 2026-08-09 경로).
 assert_true(mock.native_attack_requests >= 1,
     "the combat release must re-engage the native attack chain")
@@ -281,18 +288,16 @@ local launcher_locations =
     mock.launcher_visual_components[1].world_locations or {}
 assert_equal(#launcher_locations, 0,
     "the launcher must never receive a world location write")
-assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 5,
-    "socket-space grip writes = one attach + one recoil kick per shot")
+assert_equal(mock.launcher_visual_components[1].relative_transform_writes, 1,
+    "the socket-space grip transform is written exactly once at attach")
 
--- 발사 연출: 꺼내기(stop-all) → 견착 홀드(겹침) → 발마다 반동(겹침) →
--- 수납(stop-all). 홀드는 stop-all 재생에 밟히면 안 된다.
-assert_true(#mock.montage_plays >= 7,
-    "Zoe must play draw, hold, four fires and the stow")
+-- 발사 연출: 꺼내기(stop-all) → 네이티브 베이스 포즈(몽타주 아님) →
+-- 발마다 가산 반동(겹침) → 수납(stop-all).
+assert_true(#mock.montage_plays >= 6,
+    "Zoe must play draw, four fires and the stow")
 assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
-assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
-    "the aim settle must play the full-body shoulder-hold montage")
-assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
+assert_equal(mock.montage_plays[2], mock.objects.fire_montage_asset,
     "every shot must layer the additive recoil montage over the hold")
 assert_equal(mock.muzzle_smoke_spawns, 4,
     "every shot must spawn the launcher muzzle smoke")
@@ -431,8 +436,14 @@ assert_equal(mock.launcher_visual_components[2].destroyed, true,
     "quiesce destroys the drawn launcher visual")
 assert_equal(mock.shooter_weapon.bHidden, false,
     "quiesce restores rifle visibility")
-assert_equal(mock.override_weapon_type_sets, 0,
-    "the retired pose override stays untouched across salvos and quiesce")
+-- 두 번째 살보는 이 흐름에서 등장 콜백 전에 회수되므로 오버라이드를
+-- 걸지 않았고, 리셋도 첫 살보의 1회만 남는다(짝 균형).
+assert_equal(mock.override_weapon_type_sets, 1,
+    "an unrevealed salvo must not write the override")
+assert_equal(mock.override_weapon_type_resets, 1,
+    "override set/reset stays balanced across the cancel path")
+assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
+    "the override must remain cleared after quiesce")
 assert_equal(mock.native_attack_requests, 1,
     "cancel paths must not fire the re-engagement nudge")
 

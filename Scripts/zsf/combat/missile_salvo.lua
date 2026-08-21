@@ -155,22 +155,18 @@ local NIAGARA_LIBRARY_CDO = "/Script/Niagara.Default__NiagaraFunctionLibrary"
 -- 발사관 자체가 뒤로 밀리며 위로 들리는 회전 킥이 반동을 판다.
 -- 0.6.15 의 킥 기각은 "킥 혼자"였을 때의 판정 - 지금은 견착 자세와
 -- 총구 연막 위에 얹히는 보조 채널이다. 소켓 자식 상대 변환만 쓴다.
-local RECOIL_KICK_X = -8.0
-local RECOIL_KICK_Z = 1.0
--- 피치 업 회전(Y축 쿼터니언): 약 5도.
-local RECOIL_KICK_QUAT_Y = 0.0436
-local RECOIL_KICK_QUAT_W = 0.999
-local RECOIL_RESET_MS = 110
-local RECOIL_KEY = "missile_salvo:recoil_reset"
--- 몸 반동(사용자 지정: 반동은 몸으로 받는다): 메시 컴포넌트를 부모
--- (캡슐=액터) 공간에서 뒤로 젖혔다가 되돌린다. 메시의 상대 회전은
--- 살보 시작에 원본을 읽어 lease 로 보존하고, 젖힘은 액터 공간 피치
--- 선곱(new = Δpitch * 원본)이라 메시 자체의 축 배치와 무관하게 정확히
--- "몸이 뒤로 기우는" 회전이 된다. 애니메이션 채널(가산 슬롯)은 그녀의
--- AnimBP 가 소비하지 않음이 실증돼, 이 컴포넌트 채널이 몸 반동의
--- 유일한 통로다. 창 종료 시 protection 해제가 원본을 복원한다.
-local BODY_RECOIL_PITCH_DEG = 7.0
-local BODY_RECOIL_BACK = 5.0
+-- 무기 타입 오버라이드(0.6.22 재개): NPC 표준 인간 데이터셋 - 조이가
+-- 상속 - 이 EPalWeaponType::MissileLauncher(14) 에 다연장 미사일런처
+-- 전용 NPC 애니 세트(BP_NPC_ShooterAnime_MultiGuidedMissileLauncher)를
+-- 매핑함을 덤프로 실증했다. 이 스위치가 켜지면 조준 베이스 포즈(다리
+-- 지지 포함)와 발사 반동 소비까지 NPC 로켓병과 동일한 기계장치가
+-- 몸을 움직인다. 0.6.11 의 크래시는 함께 묶였던 구조체-반환 판독
+-- (무기 애니메이션 정보 조회 - 영구 금지 유지)의 것으로 국소화됐고
+-- (덤프: UFunction 5프레임 심부 - 단순 열거형 세터와 불일치), 세터·
+-- 리셋만 예약 경로(등장 콜백)에서 재개한다(AGENTS.md:17). readback 이
+-- 확인되지 않으면 홀드 몽타주 폴백이 그대로 산다. 기계적 킥(발사관·
+-- 통짜 몸 기울이기)은 밀랍인형 판정으로 전부 은퇴했다.
+local OVERRIDE_WEAPON_TYPE_MISSILE_LAUNCHER = 14
 -- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
 -- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
 local STOW_MONTAGE_ASSET =
@@ -983,10 +979,16 @@ function MissileSalvo:arm_salvo(context, target, now)
             AIM_SETTLE_DELAY_MS,
             record.token,
             function()
-                -- 꺼내기 몽타주가 끝나는 시점: 견착 홀드가 팔 자세를
-                -- 이어받는다. 발사 반동은 발마다 이 위에 겹친다.
+                -- 꺼내기 몽타주가 끝나는 시점. 오버라이드가 확인되면
+                -- 네이티브 런처 베이스 포즈가 자세의 주인이므로 홀드를
+                -- 틀지 않는다(틀면 네이티브와 싸운다). 미확인이면 홀드
+                -- 몽타주 폴백이 자세를 이어받는다.
                 if self.record == record then
-                    self:play_hold_animation(record.zoe_actor)
+                    local native_pose = self.protection ~= nil
+                        and self.protection.pose_active == true
+                    if not native_pose then
+                        self:play_hold_animation(record.zoe_actor)
+                    end
                 end
                 return Result.ok(
                     true,
@@ -1152,9 +1154,7 @@ function MissileSalvo:fire_next_shot(record)
     local fire_played, fire_length =
         self:play_fire_animation(record.zoe_actor)
     local smoke_spawned = self:spawn_muzzle_smoke(record)
-    local body_recoiled = self:kick_launcher_recoil(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
-        body_recoil = body_recoiled,
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
         fire_animation = fire_played,
@@ -1681,126 +1681,6 @@ function MissileSalvo:play_fire_animation(zoe_actor)
     )
 end
 
--- 해밀턴 쿼터니언 곱. 몸 반동의 "부모 공간 피치 선곱"에 쓴다.
-local function quat_mul(a, b)
-    return {
-        X = a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
-        Y = a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
-        Z = a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W,
-        W = a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
-    }
-end
-
--- 부모(액터) 공간 Y축 피치 쿼터니언. 양의 피치 = 상체가 뒤로 기움.
-local function pitch_quat(degrees)
-    local half = math.rad(degrees) * 0.5
-    return { X = 0.0, Y = math.sin(half), Z = 0.0, W = math.cos(half) }
-end
-
--- 그립 상대 변환(소켓 공간). 부착 기본값과 반동 킥이 공유한다.
-function MissileSalvo:apply_grip_transform(x_offset, z_offset, quat_y, quat_w)
-    local launcher = self.launcher_actor
-    if launcher == nil or not self.ue:is_valid(launcher).ok then
-        return false
-    end
-    local applied = pcall(function()
-        launcher:K2_SetRelativeTransform(
-            {
-                Rotation = {
-                    X = 0.0,
-                    Y = quat_y or 0.0,
-                    Z = 0.0,
-                    W = quat_w or 1.0,
-                },
-                Translation = {
-                    X = LAUNCHER_GRIP_OFFSET_X + (x_offset or 0.0),
-                    Y = 0.0,
-                    Z = LAUNCHER_GRIP_OFFSET_Z + (z_offset or 0.0),
-                },
-                Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-            },
-            false,
-            {},
-            true
-        )
-    end)
-    return applied
-end
-
--- 몸 젖힘 적용/복원. 원본 자세는 protection lease 가 보존한다.
-function MissileSalvo:apply_body_recoil(kicked)
-    local p = self.protection
-    if p == nil or p.mesh == nil or p.mesh_pose == nil
-        or not self.ue:is_valid(p.mesh).ok
-    then
-        return false
-    end
-    local pose = p.mesh_pose
-    local rotation = pose.rotation
-    local translation = pose.translation
-    if kicked then
-        rotation = quat_mul(pitch_quat(BODY_RECOIL_PITCH_DEG), pose.rotation)
-        translation = {
-            X = pose.translation.X - BODY_RECOIL_BACK,
-            Y = pose.translation.Y,
-            Z = pose.translation.Z,
-        }
-    end
-    local applied = pcall(function()
-        p.mesh:K2_SetRelativeTransform(
-            {
-                Rotation = rotation,
-                Translation = translation,
-                Scale3D = pose.scale,
-            },
-            false,
-            {},
-            true
-        )
-    end)
-    return applied
-end
-
--- 발사 반동 킥: 몸이 뒤로 젖혀지고(주 채널) 발사관이 함께 밀렸다가
--- 한 박자 뒤 동시에 되돌아온다.
-function MissileSalvo:kick_launcher_recoil(record)
-    local body_kicked = self:apply_body_recoil(true)
-    local tube_kicked = self:apply_grip_transform(
-        RECOIL_KICK_X,
-        RECOIL_KICK_Z,
-        RECOIL_KICK_QUAT_Y,
-        RECOIL_KICK_QUAT_W
-    )
-    if not body_kicked and not tube_kicked then
-        return false
-    end
-    if self.root.actions ~= nil
-        and type(self.root.actions.schedule) == "function"
-    then
-        self.root.actions:cancel(RECOIL_KEY, "missile_salvo_recoil")
-        local scheduled = self.root.actions:schedule(
-            RECOIL_KEY,
-            RECOIL_RESET_MS,
-            record.token,
-            function()
-                self:apply_body_recoil(false)
-                self:apply_grip_transform(0.0, 0.0)
-                return Result.ok(
-                    true,
-                    "missile_recoil_reset",
-                    "missile_salvo_recoil"
-                )
-            end
-        )
-        if scheduled.ok then
-            return body_kicked
-        end
-    end
-    self:apply_body_recoil(false)
-    self:apply_grip_transform(0.0, 0.0)
-    return false
-end
-
 -- 총구 연막: 런처 BP 가 참조하는 스톡 나이아가라를 발사구 위치에
 -- 스폰한다. 발사감의 주 성분(멀티 3인칭에서도 이것이 "발사"를 만든다).
 function MissileSalvo:spawn_muzzle_smoke(record)
@@ -2002,6 +1882,32 @@ function MissileSalvo:reveal_launcher(record)
     end
     -- 늦게 스폰된 소총이 있으면 등장과 함께 마저 숨긴다(스폰 경합 방어).
     self:ensure_rifle_hidden(record.zoe_actor)
+    -- 무기 타입 오버라이드: NPC 로켓병의 런처 조준·발사 기계장치를 켠다.
+    -- 이 콜백은 예약 경로다. protection lease 로 소유하고 해제가 리셋한다.
+    local pose_active = false
+    if self.protection ~= nil and self.protection.pose == nil then
+        local shooter = self.fire_block or self.attach_hide
+        if shooter ~= nil and self.ue:is_valid(shooter).ok then
+            local written = self.ue:method(
+                shooter,
+                "SetOverrideWeaponType",
+                nil,
+                OVERRIDE_WEAPON_TYPE_MISSILE_LAUNCHER
+            )
+            if written.ok then
+                self.protection.pose = { shooter = shooter }
+                local readback = nil
+                pcall(function()
+                    readback = unwrap(shooter.OverrideWeaponType)
+                end)
+                pose_active = tonumber(readback)
+                    == OVERRIDE_WEAPON_TYPE_MISSILE_LAUNCHER
+                self.protection.pose_active = pose_active
+            end
+        end
+    elseif self.protection ~= nil then
+        pose_active = self.protection.pose_active == true
+    end
     -- 꺼내는 순간 그녀의 스톡 "미사일런처 꺼내기" 몽타주를 재생한다.
     -- 위치는 손 소켓 부착이 책임진다 - 별도 배치는 없다.
     local draw_played, draw_length = self:play_draw_animation(record.zoe_actor)
@@ -2009,6 +1915,7 @@ function MissileSalvo:reveal_launcher(record)
         draw_animation = draw_played,
         draw_animation_length = draw_length == nil
             and "unreadable" or draw_length,
+        pose_override = pose_active,
         revealed = revealed,
         serial = record.serial,
     })
@@ -2166,49 +2073,6 @@ function MissileSalvo:acquire_protection(zoe)
             end
         end)
     end
-    -- 몸 반동 lease: 메시 상대 트랜스폼 원본(쿼터니언 직접 판독 -
-    -- 회전자 변환 규약 리스크 없음)을 보존한다. 반동 킥이 이 원본에
-    -- 액터 공간 피치를 선곱해 "뒤로 젖힘"을 만들고, 복원은 항상 이
-    -- 원본으로 돌아온다(protection 4개 해제 경로 공유).
-    pcall(function()
-        local mesh = self.ue:method_object(zoe, "GetMainMesh")
-        if not mesh.ok then
-            return
-        end
-        local transform = self.ue:method(
-            mesh.value,
-            "GetRelativeTransform",
-            nil
-        )
-        if not transform.ok or transform.value == nil then
-            return
-        end
-        local value = unwrap(transform.value)
-        local read_ok, pose = pcall(function()
-            return {
-                rotation = {
-                    X = value.Rotation.X,
-                    Y = value.Rotation.Y,
-                    Z = value.Rotation.Z,
-                    W = value.Rotation.W,
-                },
-                translation = {
-                    X = value.Translation.X,
-                    Y = value.Translation.Y,
-                    Z = value.Translation.Z,
-                },
-                scale = {
-                    X = value.Scale3D.X,
-                    Y = value.Scale3D.Y,
-                    Z = value.Scale3D.Z,
-                },
-            }
-        end)
-        if read_ok then
-            p.mesh = mesh.value
-            p.mesh_pose = pose
-        end
-    end)
     self.protection = p
     self.logger:emit("INFO", "missile_salvo_protection_acquired", {
         blow_disabled = p.blow_owned == true,
@@ -2288,24 +2152,22 @@ function MissileSalvo:release_protection()
                 p.damage_rate_original
         end)
     end
-    -- 몸 반동 원상 복원: 창이 어떤 경로로 닫혀도 메시는 원본으로.
-    if p.mesh ~= nil and p.mesh_pose ~= nil
-        and self.ue:is_valid(p.mesh).ok
-    then
-        pcall(function()
-            p.mesh:K2_SetRelativeTransform(
-                {
-                    Rotation = p.mesh_pose.rotation,
-                    Translation = p.mesh_pose.translation,
-                    Scale3D = p.mesh_pose.scale,
-                },
-                false,
-                {},
-                true
+    -- 포즈 오버라이드 리셋: 스톡의 무인자 리셋 호출. 창이 어떤 경로로
+    -- 닫혀도 무기 타입은 원상으로 돌아간다.
+    local pose_reset = "not_owned"
+    if p.pose ~= nil and p.pose.shooter ~= nil then
+        pose_reset = false
+        if self.ue:is_valid(p.pose.shooter).ok then
+            local reset = self.ue:method(
+                p.pose.shooter,
+                "ResetOverrideWeaponType",
+                nil
             )
-        end)
+            pose_reset = reset.ok
+        end
     end
     self.logger:emit("INFO", "missile_salvo_protection_released", {
+        pose_override_reset = pose_reset,
         stillness_repaired = stillness_repaired,
         stillness_restored = stillness_restored,
     })
@@ -2517,7 +2379,6 @@ function MissileSalvo:stow_launcher(reason)
     then
         self.root.actions:cancel(REVEAL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(AIM_SETTLE_KEY, "missile_launcher_stow")
-        self.root.actions:cancel(RECOIL_KEY, "missile_launcher_stow")
         self.root.actions:cancel(STOW_KEY, "missile_launcher_stow")
         self.root.actions:cancel(RELEASE_KEY, "missile_launcher_stow")
         self.root.actions:cancel(
