@@ -842,7 +842,9 @@ foreach ($requiredMissileSalvoToken in @(
     'add_err',
     'generator_class',
     'WeaponActorBP',
-    'generator_weapon_class'
+    'generator_weapon_class',
+    'fname_text',
+    'patched_unverified_text'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

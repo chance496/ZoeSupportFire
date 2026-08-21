@@ -264,6 +264,25 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local map_settings = settings.weapon or {}
     local function weapon_map()
         local values = {}
+        -- weapon_map_value_shape: 라이브 UE4SS 계열별 Find 반환 형태.
+        --   nil(기본)          -> ToString 을 가진 FName 유저데이터
+        --   "plain_string"     -> 평문 문자열(2026-08-22 라이브 실증)
+        --   "no_tostring_userdata" -> ToString 없는 불투명 값(문자열
+        --                             복원 불가 - 관용 통과 경로 검증)
+        local function stored_value(value)
+            if map_settings.weapon_map_value_shape == "plain_string" then
+                if type(value) == "table" and value.text ~= nil then
+                    return value.text
+                end
+                return tostring(value)
+            end
+            if map_settings.weapon_map_value_shape
+                == "no_tostring_userdata"
+            then
+                return { opaque = true }
+            end
+            return value
+        end
         if map_settings.weapon_map_prepatched == true then
             -- 쿡드 생성기 CDO 오버라이드 모사: 맵이 이미 14 -> 런처
             -- 아이템을 담은 채 태어난다(verify-first 통과 경로).
@@ -273,7 +292,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             function prepatched:ToString()
                 return self.text
             end
-            values[14] = prepatched
+            values[14] = stored_value(prepatched)
         end
         local map = object()
         function map:Add(key, value)
@@ -281,7 +300,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             if map_settings.weapon_map_add_throws == true then
                 error("mock TMap Add rejected: unsupported key type")
             end
-            values[key] = value
+            values[key] = stored_value(value)
         end
         function map:Find(key)
             state.weapon_map_find_calls = state.weapon_map_find_calls + 1

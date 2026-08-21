@@ -197,9 +197,100 @@ assert_true(contains_log("weapon_mutated=true"),
 
 assert_true(root2:teardown("registration_failure_part2").ok, "teardown 2")
 
+-- 공용 러너: 3부/4부는 맵 값 형태만 다르고 절차가 같다.
+local function run_shape_leg(name, weapon_overrides, checks)
+    now = 1000
+    logs = {}
+    local api_n, mock_n = Mock.new({
+        combat = {
+            candidate_sources = { zoe_native_action = true },
+            target_present = false,
+        },
+        distance_m = 250,
+        weapon = weapon_overrides,
+    })
+    local started_n = Bootstrap.start({
+        api = api_n,
+        clock = function() return now end,
+        environment = {},
+        sink = function(line) logs[#logs + 1] = line end,
+    })
+    assert_true(started_n.ok, name .. ": runtime starts")
+    local root_n = started_n.value
+    local function invoke_n(key)
+        local entry = root_n.actions.entries[key]
+        assert_true(entry ~= nil, name .. ": missing action: " .. tostring(key))
+        assert_true(mock_n:invoke(entry.handle).ok,
+            name .. ": action failed: " .. tostring(key))
+    end
+    for _ = 1, 6 do
+        invoke_n(root_n.observation_key)
+        if root_n.zoe.state == "PARTY_ZOE_DEPLOYED" then
+            break
+        end
+    end
+    assert_equal(root_n.zoe.state, "PARTY_ZOE_DEPLOYED",
+        name .. ": Zoe deployment")
+    mock_n:set_target_present(true)
+    mock_n:invoke_native_target("otomo_controller.AttackForEnemy")
+    now = now + 6
+    assert_true(root_n:observe_weapon_service(
+        root_n.observation_context,
+        "test_settle_elapsed"
+    ).ok, name .. ": salvo reservation")
+    invoke_n(EQUIP_STEP_KEY)
+    checks(root_n, mock_n, invoke_n)
+    assert_true(root_n:teardown("registration_shape_" .. name).ok,
+        name .. ": teardown")
+end
+
+-- 3부: 라이브 빌드 거울 - Find 가 평문 문자열을 돌려주고(2026-08-22
+-- 06:03 실증) 쿡드 CDO 가 이미 정답을 담고 있다. Add 없이 preexisting
+-- 으로 통과해 발사까지 완주해야 한다.
+run_shape_leg("live_mirror", {
+    generate_immediately = true,
+    generation_native_equips = true,
+    weapon_map_add_throws = true,
+    weapon_map_find_throws_on_absent = true,
+    weapon_map_prepatched = true,
+    weapon_map_value_shape = "plain_string",
+}, function(root_n, mock_n, invoke_n)
+    assert_equal(mock_n.weapon_map_add_calls, 0,
+        "live mirror: the prepatched plain-string map is never written")
+    assert_true(contains_log("normal_route=preexisting"),
+        "live mirror: the plain-string readback resolves preexisting")
+    assert_equal(mock_n.missile_pull_requests, 1,
+        "live mirror: the salvo fires")
+    assert_equal(root_n.missile_salvo.shots_fired_total, 4,
+        "live mirror: the packaged burst completes")
+    invoke_n("missile_salvo:restore_step")
+    assert_equal(root_n.missile_salvo.last_terminal, "COMPLETED",
+        "live mirror: end-to-end completion")
+end)
+
+-- 4부: 값 문자열 복원이 불가능한 형태(ToString 없는 불투명 값). Add 가
+-- 성공하고 키가 존재하면 관용 통과(patched_unverified_text) - 오항목
+-- 방어는 하류 생성 검증이 담당한다.
+run_shape_leg("opaque_value", {
+    generate_immediately = true,
+    generation_native_equips = true,
+    weapon_map_value_shape = "no_tostring_userdata",
+}, function(root_n, mock_n, invoke_n)
+    assert_true(contains_log("normal_route=patched_unverified_text"),
+        "opaque value: the tolerant route verdict is logged")
+    assert_equal(mock_n.missile_pull_requests, 1,
+        "opaque value: the salvo fires through the tolerant registration")
+    assert_equal(root_n.missile_salvo.shots_fired_total, 4,
+        "opaque value: the packaged burst completes")
+    invoke_n("missile_salvo:restore_step")
+    assert_equal(root_n.missile_salvo.last_terminal, "COMPLETED",
+        "opaque value: end-to-end completion")
+end)
+
 print(
     "P2_SALVO_REGISTRATION_FAILURE_TEST PASS "
         .. "no_mutation_cancel=zero_weapon_touch "
         .. "registration_diagnostics=error_strings_preserved "
-        .. "verify_first=preexisting_map_passes_without_add"
+        .. "verify_first=preexisting_map_passes_without_add "
+        .. "value_shapes=plain_string+opaque_tolerated"
 )

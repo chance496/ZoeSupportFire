@@ -153,6 +153,27 @@ local function truncate_error(message)
     return text
 end
 
+-- 맵 값 판독(형태 관용). 라이브 2026-08-22 06:03 실증: 이 UE4SS 계열의
+-- TMap Find 는 NameProperty 값을 FName 유저데이터가 아니라 평문
+-- 문자열로 돌려줄 수 있다(:ToString() 부재로 attempt to call a nil
+-- value). 문자열 -> ToString -> tostring 순으로 시도한다.
+local function fname_text(value)
+    value = unwrap(value)
+    if value == nil then
+        return nil
+    end
+    if type(value) == "string" then
+        return value
+    end
+    local ok, text = pcall(function()
+        return value:ToString()
+    end)
+    if ok and text ~= nil then
+        return tostring(text)
+    end
+    return tostring(value)
+end
+
 function MissileSalvo.new(root, ue, logger, clock)
     root.missile_salvo = {
         action_id = nil,
@@ -965,7 +986,7 @@ function MissileSalvo:ensure_registration(record)
                     if found == nil then
                         return "absent"
                     end
-                    return tostring(found:ToString())
+                    return fname_text(found) or "unreadable"
                 end
             )
             local pre_value = find_pre.ok and tostring(find_pre.value) or nil
@@ -994,7 +1015,7 @@ function MissileSalvo:ensure_registration(record)
                         if found == nil then
                             return "absent"
                         end
-                        return tostring(found:ToString())
+                        return fname_text(found) or "unreadable"
                     end
                 )
                 local post_value = find_post.ok
@@ -1003,6 +1024,18 @@ function MissileSalvo:ensure_registration(record)
                     or ("ERR " .. truncate_error(find_post.message))
                 if post_value == LAUNCHER_ITEM_NAME then
                     route = "patched"
+                    patched = patched + 1
+                elseif added.ok
+                    and post_value ~= nil
+                    and post_value ~= "absent"
+                then
+                    -- 키는 존재하고 Add 도 던지지 않았지만 값 문자열을
+                    -- 정확히 복원하지 못한 경우. 등록은 통과시킨다 -
+                    -- 문자열 판독은 하드 게이트가 아니다. 진짜 게이트는
+                    -- 하류의 생성 검증(생성된 무기 클래스가 우리 런처
+                    -- BP 인지)이고, 잘못된 항목이면 그쪽에서
+                    -- generate_verify_timeout 으로 끝난다.
+                    route = "patched_unverified_text"
                     patched = patched + 1
                 else
                     route = "patch_failed"
