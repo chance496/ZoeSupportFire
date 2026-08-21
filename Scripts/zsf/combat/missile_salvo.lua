@@ -145,6 +145,14 @@ local function unwrap(value)
     return value
 end
 
+local function truncate_error(message)
+    local text = tostring(message or "")
+    if #text > 160 then
+        return text:sub(1, 160)
+    end
+    return text
+end
+
 function MissileSalvo.new(root, ue, logger, clock)
     root.missile_salvo = {
         action_id = nil,
@@ -776,6 +784,7 @@ function MissileSalvo:arm_salvo(context, target, now)
         token = self.root:make_actor_token(state.action_id),
         trainer = context.trainer,
         triggered = false,
+        weapon_mutated = false,
         zoe_actor = context.zoe_actor,
     }
     self.record = record
@@ -879,20 +888,30 @@ function MissileSalvo:step_quiet_gate(record)
     return self:step_generate(record)
 end
 
--- 등록 사슬(세대당 1회, 멱등): 클래스 확인 + 아이템 확인 + 생성기 무기
--- 맵 패치(양쪽 맵, 재판독 검증).
+-- 등록 사슬(생성기 인스턴스당 1회, 멱등): 생성기는 네이티브
+-- CreateWeapon 이 재생성 때마다 새로 스폰하는 일회용 객체라
+-- (BP_NPC_Base_C:CreateWeapon -> SpawnObject) 메모는 인스턴스 주소로
+-- 잠근다. 맵 패치는 verify-first: 쿡드 GrassBoss 생성기 CDO 가 이미
+-- 14 -> 런처 아이템을 굽고 있으면 Add 없이 통과한다. 모든 실패
+-- 문자열을 이벤트에 남긴다 - 라이브 판정 근거가 이 이벤트 하나다.
 function MissileSalvo:ensure_registration(record)
-    if self.registration ~= nil
-        and self.registration.generation == self.root.actor_generation
-        and self.registration.ok == true
-    then
-        return true
-    end
     local generator = self:get_generator(record.zoe_actor)
     if generator == nil then
         return false, "generator_unavailable"
     end
     record.generator = generator
+    local generator_address = "unknown"
+    local address = self.ue:address(generator)
+    if address.ok then
+        generator_address = tostring(address.value)
+    end
+    if self.registration ~= nil
+        and self.registration.generation == self.root.actor_generation
+        and self.registration.generator_address == generator_address
+        and self.registration.ok == true
+    then
+        return true
+    end
     -- 클래스 선탐침은 진단용이다(생성 자체는 생성기 -> 아이템 ->
     -- PalSchema actorClass 경로가 해석한다). 실패는 기록만 한다.
     local class_found = self.ue:static_find(LAUNCHER_CLASS_OBJECT)
@@ -909,36 +928,98 @@ function MissileSalvo:ensure_registration(record)
     if not item_name.ok then
         return false, "launcher_item_name_unavailable"
     end
-    local patched = 0
-    for _, map_name in ipairs({ "WeaponIDMap", "WeaponIDMap_Otomo" }) do
-        local read = self.ue:member(generator, map_name, non_nil)
-        local map = read.ok and unwrap(read.value) or nil
-        if map ~= nil then
-            local added = pcall(function()
-                map:Add(LAUNCHER_WEAPON_TYPE, item_name.value)
-            end)
-            local verified = false
-            pcall(function()
-                local found = map:Find(LAUNCHER_WEAPON_TYPE)
-                verified = found ~= nil
-                    and tostring(found:ToString()) == LAUNCHER_ITEM_NAME
-            end)
-            if added and verified then
-                patched = patched + 1
-            end
+    local generator_class = "unreadable"
+    local gclass = self.ue:method_object(generator, "GetClass")
+    if gclass.ok then
+        local gname = self.ue:method(gclass.value, "GetFullName", nil)
+        if gname.ok then
+            generator_class = tostring(unwrap(gname.value))
         end
     end
+    local patched = 0
+    local fields = {
+        generator_address = generator_address,
+        generator_class = generator_class,
+        launcher_class = class_found.ok,
+        serial = record.serial,
+    }
+    local prefixes = {
+        WeaponIDMap = "normal",
+        WeaponIDMap_Otomo = "otomo",
+    }
+    for _, map_name in ipairs({ "WeaponIDMap", "WeaponIDMap_Otomo" }) do
+        local prefix = prefixes[map_name]
+        local route = "map_unreadable"
+        local read = self.ue:member(generator, map_name, non_nil)
+        local map = read.ok and unwrap(read.value) or nil
+        if not read.ok then
+            fields[prefix .. "_read_err"] = truncate_error(read.message)
+        end
+        if map ~= nil then
+            -- 선판독. 이 UE4SS 계열의 Find 는 부재 키에서 던질 수
+            -- 있다 - 던짐과 부재를 구분해 기록한다.
+            local find_pre = Result.call(
+                "map_find_pre:" .. map_name,
+                function()
+                    local found = map:Find(LAUNCHER_WEAPON_TYPE)
+                    if found == nil then
+                        return "absent"
+                    end
+                    return tostring(found:ToString())
+                end
+            )
+            local pre_value = find_pre.ok and tostring(find_pre.value) or nil
+            fields[prefix .. "_find_pre"] = pre_value
+                or ("ERR " .. truncate_error(find_pre.message))
+            if pre_value == LAUNCHER_ITEM_NAME then
+                route = "preexisting"
+                patched = patched + 1
+            else
+                local added = Result.call(
+                    "map_add:" .. map_name,
+                    function()
+                        map:Add(LAUNCHER_WEAPON_TYPE, item_name.value)
+                        return true
+                    end
+                )
+                fields[prefix .. "_add_ok"] = added.ok
+                if not added.ok then
+                    fields[prefix .. "_add_err"] =
+                        truncate_error(added.message)
+                end
+                local find_post = Result.call(
+                    "map_find_post:" .. map_name,
+                    function()
+                        local found = map:Find(LAUNCHER_WEAPON_TYPE)
+                        if found == nil then
+                            return "absent"
+                        end
+                        return tostring(found:ToString())
+                    end
+                )
+                local post_value = find_post.ok
+                    and tostring(find_post.value) or nil
+                fields[prefix .. "_find_post"] = post_value
+                    or ("ERR " .. truncate_error(find_post.message))
+                if post_value == LAUNCHER_ITEM_NAME then
+                    route = "patched"
+                    patched = patched + 1
+                else
+                    route = "patch_failed"
+                end
+            end
+        end
+        fields[prefix .. "_route"] = route
+    end
     local ok = patched >= 1
+    fields.maps_patched = patched
+    fields.ok = ok
     self.registration = {
         generation = self.root.actor_generation,
+        generator_address = generator_address,
         ok = ok,
     }
-    self.logger:emit("INFO", "missile_salvo_registration", {
-        launcher_class = class_found.ok,
-        maps_patched = patched,
-        ok = ok,
-        serial = record.serial,
-    })
+    self.logger:emit("INFO", "missile_salvo_registration", fields)
     if not ok then
         return false, "weapon_map_patch_failed"
     end
@@ -957,6 +1038,9 @@ function MissileSalvo:step_generate(record)
         return self:finish_salvo(record, "CANCELLED", "generator_unavailable")
     end
     record.generator = generator
+    -- 변이 추적: 여기서부터 무기 시스템을 건드린다. 디스패치 실패도
+    -- 보수적으로 변이로 센다.
+    record.weapon_mutated = true
     local generated = self.ue:method(
         generator,
         "GenerateWeapn",
@@ -1352,6 +1436,12 @@ end
 -- 복귀 꼬리 1: 소총 재생성. 생성기 경로는 항상 새 인스턴스를 만든다 -
 -- 클래스 동일성이 계약이다.
 function MissileSalvo:restore_begin(record)
+    -- 변이 게이트: 이 살보가 무기 변이를 시작한 적이 없으면(등록 실패
+    -- 등의 조기 취소) 살아있는 소총을 건드릴 이유가 없다. 재생성도
+    -- 폴링도 없이 즉시 종료 꼬리로 간다.
+    if record.weapon_mutated ~= true then
+        return self:restore_end(record, "no_mutation")
+    end
     local generator = record.generator or self:get_generator(record.zoe_actor)
     if generator ~= nil then
         record.generator = generator
@@ -1379,6 +1469,32 @@ function MissileSalvo:restore_begin(record)
     return Result.ok(true, "missile_salvo_restoring", "missile_salvo_restore")
 end
 
+-- 복귀 검증 표면: 생성기 소유권(WeaponActorBP). 슈터의 GetHasWeapon 은
+-- AI 가 재교전으로 무기를 다시 들 때까지 비어 있어(비조준 운반) 복귀
+-- 게이트로 쓰면 구조적으로 타임아웃한다 - 그 값은 +3초 프로브가 잰다.
+function MissileSalvo:generator_weapon_class_name(record)
+    local generator = record.generator
+    if generator == nil or not self.ue:is_valid(generator).ok then
+        return nil
+    end
+    local weapon = nil
+    pcall(function()
+        weapon = unwrap(generator.WeaponActorBP)
+    end)
+    if weapon == nil or not self.ue:is_valid(weapon).ok then
+        return nil
+    end
+    local class = self.ue:method_object(weapon, "GetClass")
+    if not class.ok then
+        return nil
+    end
+    local name = self.ue:method(class.value, "GetFullName", nil)
+    if not name.ok then
+        return nil
+    end
+    return tostring(unwrap(name.value))
+end
+
 function MissileSalvo:restore_verify(record)
     if self.record ~= record then
         return Result.ok(
@@ -1387,9 +1503,7 @@ function MissileSalvo:restore_verify(record)
             "missile_salvo_restore"
         )
     end
-    local shooter = record.shooter or self:get_shooter(record.zoe_actor)
-    record.shooter = shooter
-    local class_name = self:current_weapon_class_name(shooter)
+    local class_name = self:generator_weapon_class_name(record)
     local rifle_bound = class_name ~= nil
         and (class_name == record.start_snapshot.current_weapon_class
             or class_name:find(RIFLE_CLASS_FRAGMENT, 1, true) ~= nil)
@@ -1469,18 +1583,27 @@ function MissileSalvo:restore_end(record, restore_mode)
     end
     local finish_snapshot = self:weapon_invariant_snapshot(record.zoe_actor)
     local start_snapshot = record.start_snapshot or {}
-    local rifle_class_stable =
-        finish_snapshot.current_weapon_class ~= "unreadable"
-        and (finish_snapshot.current_weapon_class
-                == start_snapshot.current_weapon_class
-            or (type(finish_snapshot.current_weapon_class) == "string"
-                and finish_snapshot.current_weapon_class:find(
-                    RIFLE_CLASS_FRAGMENT, 1, true) ~= nil))
+    local generator_weapon_class = self:generator_weapon_class_name(record)
+    -- 판정 표면 분리: 생성기 소유권이 복귀 계약의 주인이고, 슈터
+    -- 스냅샷(current_weapon_*)은 넛지 직후라 비어 있는 게 정상이다
+    -- (AI 가 실제로 다시 들었는지는 +3초 프로브가 잰다).
+    local rifle_class_stable
+    if restore_mode == "no_mutation" then
+        rifle_class_stable =
+            start_snapshot.current_weapon_class ~= "unreadable"
+    else
+        local verified_class = record.restore_weapon_class
+            or generator_weapon_class
+        rifle_class_stable = type(verified_class) == "string"
+            and (verified_class == start_snapshot.current_weapon_class
+                or verified_class:find(RIFLE_CLASS_FRAGMENT, 1, true) ~= nil)
+    end
     self.logger:emit("INFO", "missile_salvo_finish", {
         action_id = record.action_id,
         current_weapon_address = finish_snapshot.current_weapon_address,
         current_weapon_class = finish_snapshot.current_weapon_class,
         current_weapon_magazine = finish_snapshot.current_weapon_magazine,
+        generator_weapon_class = generator_weapon_class or "unreadable",
         nudged = nudged,
         reason = record.terminal_reason or "unspecified",
         restore_mode = restore_mode,
@@ -1491,6 +1614,7 @@ function MissileSalvo:restore_end(record, restore_mode)
         shots_fired = record.shots_fired,
         start_weapon_class = start_snapshot.current_weapon_class,
         status = status,
+        weapon_mutated = record.weapon_mutated == true,
     })
     self.record = nil
     state.action_id = nil
@@ -1950,7 +2074,7 @@ function MissileSalvo:quiesce_for_helicopter(reason)
         self.ue:method(record.launcher, "OnReleaseTrigger", nil)
     end
     local generator = record.generator or self:get_generator(record.zoe_actor)
-    if generator ~= nil then
+    if record.weapon_mutated == true and generator ~= nil then
         self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
     end
     record.terminal_status = "CANCELLED"
@@ -2062,7 +2186,9 @@ function MissileSalvo:clear(reason)
             self.ue:method(record.launcher, "OnReleaseTrigger", nil)
         end
         local generator = record.generator
-        if generator ~= nil and self.ue:is_valid(generator).ok then
+        if record.weapon_mutated == true
+            and generator ~= nil and self.ue:is_valid(generator).ok
+        then
             self.ue:method(
                 generator,
                 "GenerateWeapn",

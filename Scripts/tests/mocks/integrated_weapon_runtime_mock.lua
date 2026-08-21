@@ -261,15 +261,35 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     state.weapon_map_add_calls = 0
     state.weapon_map_find_calls = 0
+    local map_settings = settings.weapon or {}
     local function weapon_map()
         local values = {}
+        if map_settings.weapon_map_prepatched == true then
+            -- 쿡드 생성기 CDO 오버라이드 모사: 맵이 이미 14 -> 런처
+            -- 아이템을 담은 채 태어난다(verify-first 통과 경로).
+            local prepatched = object({
+                text = "ZoeMultiGuidedMissileLauncher_NPC",
+            })
+            function prepatched:ToString()
+                return self.text
+            end
+            values[14] = prepatched
+        end
         local map = object()
         function map:Add(key, value)
             state.weapon_map_add_calls = state.weapon_map_add_calls + 1
+            if map_settings.weapon_map_add_throws == true then
+                error("mock TMap Add rejected: unsupported key type")
+            end
             values[key] = value
         end
         function map:Find(key)
             state.weapon_map_find_calls = state.weapon_map_find_calls + 1
+            if map_settings.weapon_map_find_throws_on_absent == true
+                and values[key] == nil
+            then
+                error("Map key not found.")
+            end
             return values[key]
         end
         return map

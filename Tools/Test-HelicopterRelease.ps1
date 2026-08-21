@@ -835,7 +835,14 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_roll_deferred',
     'is_protection_window',
     'SetBlowVelocityDisableFlag',
-    'AdditionalEnemyReceiveDamageRate'
+    'AdditionalEnemyReceiveDamageRate',
+    'weapon_mutated',
+    'no_mutation',
+    'find_pre',
+    'add_err',
+    'generator_class',
+    'WeaponActorBP',
+    'generator_weapon_class'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

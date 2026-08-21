@@ -2,7 +2,12 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$StageRoot,
-    [string]$GameRoot = 'E:\SteamLibrary\steamapps\common\Palworld'
+    [string]$GameRoot = 'E:\SteamLibrary\steamapps\common\Palworld',
+    # 스테이지 main.lua 는 log_level="OFF" 로 출하된다. 진단 세션은 이
+    # 스위치로 배포 직후 모든 설치본을 원자적으로 재기록한다(수동
+    # 재활성 단계의 근본 대체).
+    [ValidateSet('', 'ERROR', 'WARN', 'INFO', 'DEBUG')]
+    [string]$LogLevel = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -378,6 +383,28 @@ foreach ($mapping in $mappings) {
         throw "Deployed hash mismatch: $target"
     }
     Write-Output "HELICOPTER_DEPLOY PASS name=$($mapping.Name) sha256=$actualHash path=$target"
+}
+
+if ($LogLevel -ne '') {
+    $mainLuaTargets = @(
+        $mappings |
+            Where-Object { $_.Target -like '*\Scripts\main.lua' } |
+            ForEach-Object { [IO.Path]::GetFullPath($_.Target) }
+    )
+    if ($mainLuaTargets.Count -eq 0) {
+        throw 'LogLevel was requested but no deployed main.lua was found.'
+    }
+    foreach ($mainLua in $mainLuaTargets) {
+        $content = [IO.File]::ReadAllText($mainLua)
+        $updated = $content -replace 'log_level = "OFF"',
+            ('log_level = "' + $LogLevel + '"')
+        if ($updated -eq $content -and
+            $content -notmatch ('log_level = "' + $LogLevel + '"')) {
+            throw "log_level line was not found in: $mainLua"
+        }
+        [IO.File]::WriteAllText($mainLua, $updated)
+        Write-Output "HELICOPTER_DEPLOY log_level=$LogLevel path=$mainLua"
+    }
 }
 
 Write-Output "HELICOPTER_DEPLOY backup=$backupRoot files=$($mappings.Count)"
