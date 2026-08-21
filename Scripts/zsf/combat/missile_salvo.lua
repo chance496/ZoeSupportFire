@@ -132,9 +132,17 @@ local FUSE_KEY_PREFIX = "missile_salvo:fuse:"
 local DRAW_MONTAGE_ASSET =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw"
 local DRAW_MONTAGE_OBJECT = DRAW_MONTAGE_ASSET .. ".AM_ZoeSalvoDraw"
-local FIRE_MONTAGE_ASSET =
-    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire"
-local FIRE_MONTAGE_OBJECT = FIRE_MONTAGE_ASSET .. ".AM_ZoeSalvoFire"
+-- 발사 모션: 게임 유일의 비가산 견착 발사 애니메이션(에그런처 파트너
+-- 스킬 발사, 1.333초)의 DefaultSlot 클론. 구 발사 몽타주(HeavyWeapon
+-- Fire)는 가산 전용(AAT_RotationOffsetMeshSpace) 델타라 단독으론 절대
+-- 보이지 않는 데이터였고(0.6.14~16 "반동 없음"의 정체), 리로드 펌프는
+-- "장전 모션" 판정으로 은퇴했다. 배속 2.2 = 0.6초 - 발사 간격(0.5초)
+-- 안에서 다음 발이 꼬리를 이어받아 슬롯 공백이 없다.
+local FIRE_FULL_MONTAGE_ASSET =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFireFull"
+local FIRE_FULL_MONTAGE_OBJECT =
+    FIRE_FULL_MONTAGE_ASSET .. ".AM_ZoeSalvoFireFull"
+local FIRE_FULL_PLAY_RATE = 2.2
 -- 수납 모션: 소총 꺼내기 몽타주 클론. 정상 완료의 지연 수납에서만
 -- 재생한다(취소·회수·헬기 소환 계열은 즉시 원상 복구가 우선).
 local STOW_MONTAGE_ASSET =
@@ -178,21 +186,8 @@ local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 꺼내기가 끝난 뒤에만 시작한다. 첫 발(1050ms)의 재확인이 안전망이다.
 local AIM_SETTLE_DELAY_MS = 1000
 local AIM_SETTLE_KEY = "missile_salvo:aim_settle"
--- 발사 연출: 무기 고유의 재장전 펌프 몽타주(스톡 다연장 런처 리로드의
--- 노티파이 제거 클론, DefaultSlot)를 발사 순간 배속 재생한다. 소켓
--- 킥(0.6.15)은 "무기만 까딱거려 어색" 판정으로 은퇴 - 이 펌프가 게임이
--- 만든 진짜 발사 후 동작이다. 재생이 끝나면 다음 발의 재확인이 견착
--- 홀드를 되살린다.
-local PUMP_MONTAGE_ASSET =
-    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoPump"
-local PUMP_MONTAGE_OBJECT = PUMP_MONTAGE_ASSET .. ".AM_ZoeSalvoPump"
--- 원본 리로드는 길이 3.33초 + RateScale 0.6 = 실재생 약 5.6초라 발사
--- 간격(500ms)에 통째로 넣을 수 없다. 에셋의 ReloadBullet 마커(2.33초
--- 지점)가 실제 장전 동작의 위치이므로, 그 직전(1.9초)부터 배속 2.0
--- (실효 1.2배)으로 재생해 발사마다 "레버를 당기는" 구간만 보여준다.
--- 다음 발이 같은 지점에서 재시작하고, 수납 stop-all 이 꼬리를 끊는다.
-local PUMP_PLAY_RATE = 2.0
-local PUMP_START_SECONDS = 1.9
+-- (리로드 펌프 클론 AM_ZoeSalvoPump 은 pak 에 남아 있으나 발사 연출
+-- 로는 은퇴 - "사격이 왜 장전 모션이냐" 판정. 발사는 FireFull 이 맡는다.)
 -- 무기 타입 오버라이드 프로브(0.6.11)는 첫 실행에서 게임을 죽였다:
 -- 2026-08-21 06:35 덤프(GameThread, PCallStackHash 7B6CB246...) - Lua 가
 -- 부른 UFunction 이 게임 코드 5프레임 깊이에서 AV. 그 창의 유일한 신규
@@ -333,15 +328,15 @@ function MissileSalvo.new(root, ue, logger, clock)
         active = false,
         bullet_creator = nil,
         clock = clock or os.time,
+        attach_hide = nil,
         defaults_cache = nil,
         draw_montage = nil,
         explosion_class = nil,
         fire_block = nil,
-        fire_montage = nil,
+        fire_full_montage = nil,
         hold_montage = nil,
         hold_full_montage = nil,
         hold_active_montage = nil,
-        pump_montage = nil,
         montage_length_logged = {},
         flights = {},
         protection = nil,
@@ -1111,9 +1106,6 @@ function MissileSalvo:fire_next_shot(record)
             )
         end)
     end
-    -- 발마다 홀드 자세가 살아 있는지 확인한다. 블렌드 아웃·외부 stop-all
-    -- 에 밀렸으면 되살려, 반동이 유휴 자세 위에 얹히는 일이 없게 한다.
-    self:ensure_hold_pose(record.zoe_actor)
     local spawned = self:spawn_one_missile(record, target_result.value.target)
     if not spawned.ok then
         self.root.missile_salvo.spawn_failures =
@@ -1127,8 +1119,11 @@ function MissileSalvo:fire_next_shot(record)
     if self.root.missile_salvo.state ~= S.FIRING then
         self.root.missile_salvo.state = S.FIRING
     end
-    local fire_played, fire_length = self:play_fire_animation(record.zoe_actor)
-    self:play_pump_animation(record.zoe_actor)
+    -- 발사마다 진짜 견착 발사 모션 하나만 재생한다. 배속 2.2 라 다음
+    -- 발이 꼬리를 이어받고, 몽타주 교대 churn(0.6.16 "2발째 떨림"의
+    -- 유력 원인)이 없다.
+    local fire_played, fire_length =
+        self:play_fire_full_animation(record.zoe_actor)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
         bullet_address = spawned.value.bullet_address,
@@ -1312,6 +1307,62 @@ function MissileSalvo:block_rifle_fire(shooter_component)
     return false
 end
 
+-- 게임 자체의 부착 무기 숨김(이름 붙은 플래그). 액터 숨김만으로는 사격
+-- 중인 소총을 게임 가시성 로직이 되살린다(0.6.16 실게임: 소환 직후
+-- 소총 사격 도중 살보가 시작되면 소총·런처 동시 노출). 스톡 벌목·채광
+-- 액션이 쓰는 프리미티브라 게임이 스스로 존중하며, 수납이 해제한다.
+function MissileSalvo:hide_attached_rifle(shooter_component)
+    if shooter_component == nil
+        or not self.ue:is_valid(shooter_component).ok
+    then
+        return false
+    end
+    local flag = self.ue:fname(SALVO_FIRE_FLAG)
+    if not flag.ok then
+        return false
+    end
+    local hidden = self.ue:method(
+        shooter_component,
+        "SetHiddenAttachWeapon",
+        nil,
+        flag.value,
+        true
+    )
+    if hidden.ok then
+        self.attach_hide = shooter_component
+        return true
+    end
+    return false
+end
+
+function MissileSalvo:release_attached_rifle_hide()
+    local shooter_component = self.attach_hide
+    if shooter_component == nil then
+        return false
+    end
+    if not self.ue:is_valid(shooter_component).ok then
+        self.attach_hide = nil
+        return false
+    end
+    local flag = self.ue:fname(SALVO_FIRE_FLAG)
+    if not flag.ok then
+        return false
+    end
+    local released = self.ue:method(
+        shooter_component,
+        "SetHiddenAttachWeapon",
+        nil,
+        flag.value,
+        false
+    )
+    if released.ok then
+        self.attach_hide = nil
+        return true
+    end
+    -- 반사 실패는 소유를 유지해 observe 안전망이 재시도하게 한다.
+    return false
+end
+
 function MissileSalvo:release_rifle_fire()
     local shooter_component = self.fire_block
     if shooter_component == nil then
@@ -1464,10 +1515,13 @@ function MissileSalvo:draw_launcher(record)
     end
     -- 직렬화: 런처를 든 동안에는 소총이 쏘지 않는다.
     local fire_blocked = self:block_rifle_fire(shooter_component)
+    -- 게임 자체의 부착 무기 숨김 플래그도 함께 건다(사격 중 재노출 방어).
+    local attach_hidden = self:hide_attached_rifle(shooter_component)
     -- 보호 창: 슈퍼아머 + 피해 50% (회피는 이 창을 보고 스스로 양보).
     self:acquire_protection(zoe)
     self.launcher_actor = launcher
     self.logger:emit("INFO", "missile_launcher_drawn", {
+        attach_hidden = attach_hidden,
         attached = attached,
         fire_blocked = fire_blocked,
         rifle_hidden = self.hidden_rifle ~= nil,
@@ -1578,16 +1632,17 @@ function MissileSalvo:play_zoe_montage(
     return played.ok, length
 end
 
-function MissileSalvo:play_fire_animation(zoe_actor)
+function MissileSalvo:play_fire_full_animation(zoe_actor)
     return self:play_zoe_montage(
         zoe_actor,
         self:ensure_montage(
-            "fire_montage",
-            FIRE_MONTAGE_ASSET,
-            FIRE_MONTAGE_OBJECT
+            "fire_full_montage",
+            FIRE_FULL_MONTAGE_ASSET,
+            FIRE_FULL_MONTAGE_OBJECT
         ),
-        "fire_heavy_weapon",
-        false
+        "fire_full_missile_launcher",
+        false,
+        FIRE_FULL_PLAY_RATE
     )
 end
 
@@ -1654,32 +1709,6 @@ function MissileSalvo:play_hold_animation(zoe_actor)
     return played, length
 end
 
--- 홀드가 아직 재생 중인지 확인하고 죽었으면 되살린다. 루프 섹션이라
--- 자연 종료는 없지만, 블렌드 아웃·외부 간섭의 안전망이다. 재시작은
--- 정지 자세라 시각적으로 이어진다.
-function MissileSalvo:ensure_hold_pose(zoe_actor)
-    local montage = self.hold_active_montage
-    if montage == nil then
-        return self:play_hold_animation(zoe_actor)
-    end
-    local mesh = self.ue:method_object(zoe_actor, "GetMainMesh")
-    if mesh.ok then
-        local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
-        if anim.ok then
-            local playing = self.ue:method(
-                anim.value,
-                "Montage_IsPlaying",
-                nil,
-                montage
-            )
-            if playing.ok and unwrap(playing.value) == true then
-                return true
-            end
-        end
-    end
-    return self:play_hold_animation(zoe_actor)
-end
-
 -- 루프 홀드를 명시적으로 끝낸다. 정상 완료는 수납 직전 0.1초 블렌드로
 -- 잘라 하체 로코모션을 즉시 되찾고(전신 홀드 잔존이 소총 복귀 후
 -- "잠깐 미끄러짐"을 만들었다 - 0.6.14 실게임 판정), 취소 계열은 기본
@@ -1709,44 +1738,36 @@ function MissileSalvo:stop_hold_pose(zoe_actor, blend_seconds)
     return stopped.ok
 end
 
--- 발사 순간의 무기 고유 펌프 모션. 견착 홀드와 같은 전신 슬롯을 쓰므로
--- 재생 동안 홀드를 자연히 대체하고, 끝나면 다음 발의 재확인이 홀드를
--- 되살린다.
-function MissileSalvo:play_pump_animation(zoe_actor)
-    return self:play_zoe_montage(
-        zoe_actor,
-        self:ensure_montage(
-            "pump_montage",
-            PUMP_MONTAGE_ASSET,
-            PUMP_MONTAGE_OBJECT
-        ),
-        "pump_missile_launcher",
-        false,
-        PUMP_PLAY_RATE,
-        PUMP_START_SECONDS
-    )
-end
-
 -- 소총 숨김 재시도: 소환 직후 무장에서는 소총 액터가 draw 시점에 아직
 -- 스폰되지 않았을 수 있다(0.6.15 실게임: 첫 살보에 소총·런처 동시
 -- 노출). 등장·첫 발 시점에 재확인해 늦게 온 소총을 마저 숨기고 사격
 -- 잠금도 마저 건다.
 function MissileSalvo:ensure_rifle_hidden(zoe)
-    if self.hidden_rifle ~= nil then
+    if self.hidden_rifle ~= nil and self.attach_hide ~= nil then
         return true
     end
     local rifle, _, shooter_component = self:read_rifle_and_socket(zoe)
+    if self.attach_hide == nil then
+        self:hide_attached_rifle(shooter_component)
+    end
     if rifle == nil then
         return false
     end
-    local hidden = self.ue:method(rifle, "SetActorHiddenInGame", nil, true)
-    if hidden.ok then
-        self.hidden_rifle = rifle
+    if self.hidden_rifle == nil then
+        local hidden = self.ue:method(
+            rifle,
+            "SetActorHiddenInGame",
+            nil,
+            true
+        )
+        if hidden.ok then
+            self.hidden_rifle = rifle
+        end
     end
     if self.fire_block == nil then
         self:block_rifle_fire(shooter_component)
     end
-    return hidden.ok
+    return self.hidden_rifle ~= nil
 end
 
 -- 홀스터 다음 박자: 숨겨 두었던 런처를 드러낸다.
@@ -1812,6 +1833,7 @@ function MissileSalvo:is_protection_window()
     return self.record ~= nil
         or self.hidden_rifle ~= nil
         or self.fire_block ~= nil
+        or self.attach_hide ~= nil
         or self.protection ~= nil
 end
 
@@ -2079,21 +2101,49 @@ function MissileSalvo:emit_post_release_probe(serial)
     -- 이동속도 프로브: "느려진 기분" 보고(0.6.14)의 실측. 우리 lease 는
     -- 속도를 건드리지 않으므로 값이 기준과 다르면 외부 원인이다.
     local max_walk_speed = "unreadable"
+    local speed_probe_route = "movement_unavailable"
     pcall(function()
         local movement = self.ue:method_object(zoe, "GetCharacterMovement")
-        if not movement.ok then
+        local movement_object = movement.ok and movement.value or nil
+        if movement_object == nil then
+            local member_read = self.ue:member(
+                zoe,
+                "CharacterMovement",
+                non_nil
+            )
+            movement_object = member_read.ok
+                and unwrap(member_read.value) or nil
+        end
+        if movement_object == nil then
             return
         end
-        local read = self.ue:member(movement.value, "MaxWalkSpeed", nil)
+        speed_probe_route = "member_max_walk_speed"
+        local read = self.ue:member(movement_object, "MaxWalkSpeed", nil)
         local speed = read.ok and tonumber(unwrap(read.value)) or nil
         if speed == nil then
+            speed_probe_route = "get_max_speed"
             local method_read = self.ue:method(
-                movement.value,
+                movement_object,
                 "GetMaxSpeed",
                 nil
             )
             speed = method_read.ok
                 and tonumber(unwrap(method_read.value)) or nil
+        end
+        if speed == nil then
+            -- 최후 폴백: 순간 실속도. 최대 속도 판독이 전부 막히면
+            -- 이 값의 표본이라도 "걷기 고착" 여부를 가른다.
+            speed_probe_route = "velocity_magnitude"
+            local velocity = self.ue:method(zoe, "GetVelocity", nil)
+            if velocity.ok and velocity.value ~= nil then
+                local ok, magnitude = pcall(function()
+                    local v = velocity.value
+                    return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+                end)
+                if ok and tonumber(magnitude) ~= nil then
+                    speed = magnitude
+                end
+            end
         end
         if speed ~= nil then
             max_walk_speed = speed
@@ -2181,6 +2231,7 @@ function MissileSalvo:emit_post_release_probe(serial)
         current_action = current_action,
         current_weapon_class = snapshot.current_weapon_class,
         current_weapon_magazine = snapshot.current_weapon_magazine,
+        attach_hide_outstanding = self.attach_hide ~= nil,
         fire_block_outstanding = self.fire_block ~= nil,
         inventory_bullets = inventory_bullets,
         magazine_size = magazine_size,
@@ -2188,6 +2239,7 @@ function MissileSalvo:emit_post_release_probe(serial)
         protection_outstanding = self.protection ~= nil,
         serial = serial,
         shooter_is_shooting = shooter_is_shooting,
+        speed_probe_route = speed_probe_route,
     })
     return Result.ok(true, "probe_emitted", "missile_salvo_probe")
 end
@@ -2268,6 +2320,9 @@ function MissileSalvo:stow_launcher(reason)
     then
         self:stop_hold_pose(self.root.missile_salvo_actor)
     end
+    -- 부착 무기 숨김 플래그를 먼저 풀어야 액터 재표시가 게임 로직과
+    -- 싸우지 않는다.
+    self:release_attached_rifle_hide()
     local rifle = self.hidden_rifle
     self.hidden_rifle = nil
     if rifle ~= nil and self.ue:is_valid(rifle).ok then
@@ -3065,6 +3120,7 @@ function MissileSalvo:observe(context)
     if (self.launcher_actor ~= nil
             or self.hidden_rifle ~= nil
             or self.fire_block ~= nil
+            or self.attach_hide ~= nil
             or self.protection ~= nil)
         and not stow_pending
     then
@@ -3130,13 +3186,12 @@ function MissileSalvo:clear(reason)
     self.bullet_creator = nil
     self.launcher_defaults_cdo = nil
     self.explosion_class = nil
-    self.fire_montage = nil
+    self.fire_full_montage = nil
     self.draw_montage = nil
     self.stow_montage = nil
     self.hold_montage = nil
     self.hold_full_montage = nil
     self.hold_active_montage = nil
-    self.pump_montage = nil
     self.montage_length_logged = {}
     self.defaults_cache = nil
     self.aggro_cut_generation = nil

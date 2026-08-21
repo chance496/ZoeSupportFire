@@ -84,6 +84,9 @@ local HOLD_FULL_MONTAGE_OBJECT =
     .. ".AM_ZoeSalvoHoldFull"
 local PUMP_MONTAGE_OBJECT =
     "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoPump.AM_ZoeSalvoPump"
+local FIRE_FULL_MONTAGE_OBJECT =
+    "/Game/Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFireFull"
+    .. ".AM_ZoeSalvoFireFull"
 
 local function object(fields)
     local value = fields or {}
@@ -400,6 +403,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         if path == PUMP_MONTAGE_OBJECT then
             return state.objects.pump_montage_asset
+        end
+        if path == FIRE_FULL_MONTAGE_OBJECT then
+            return state.objects.fire_full_montage_asset
         end
         if path == "/Script/Pal.PalDamageReactionComponent" then
             return state.objects.damage_reaction_class
@@ -732,6 +738,8 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     local hold_montage_asset = object({ address = 9949 })
     local hold_full_montage_asset = object({ address = 9952 })
     local pump_montage_asset = object({ address = 9953 })
+    local fire_full_montage_asset = object({ address = 9954 })
+    state.objects.fire_full_montage_asset = fire_full_montage_asset
     state.objects.fire_montage_asset = fire_montage_asset
     state.objects.draw_montage_asset = draw_montage_asset
     state.objects.stow_montage_asset = stow_montage_asset
@@ -1394,6 +1402,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function shooter:SetDisableShootFlag(flag, blocked)
         local name = flag and (flag.text or tostring(flag)) or "unknown"
         state.shoot_disable_flags[name] = blocked
+    end
+    state.attach_hide_flags = {}
+    function shooter:SetHiddenAttachWeapon(flag, hidden)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.attach_hide_flags[name] = hidden
     end
     -- 포즈 오버라이드 프로브 표면: 무기 타입 오버라이드와, 오버라이드에
     -- 따라 신원이 바뀌는 현재 무기 애니메이션 세트.

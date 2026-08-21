@@ -99,6 +99,10 @@ assert_equal(mock.launcher_visual_components[1].hidden, false,
     "the reveal beat shows the launcher")
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
     "rifle fire must be serialized off while the launcher is held")
+-- 게임 자체의 부착 무기 숨김 플래그도 함께 걸려야 한다(사격 중 소총
+-- 재노출 방어 - 0.6.16 실게임 판정).
+assert_equal(mock.attach_hide_flags["ZSFMissileSalvo"], true,
+    "the stock attach-weapon hide flag must be set while the launcher is held")
 -- 포즈 오버라이드 프로브(0.6.11)는 첫 실행 GameThread AV 로 은퇴했다.
 -- 슈터의 무기 타입 오버라이드 표면은 단 한 번도 호출되지 않아야 한다.
 assert_equal(mock.override_weapon_type_sets, 0,
@@ -195,6 +199,8 @@ assert_equal(mock.montage_plays[#mock.montage_plays],
 local rifle = mock.shooter_weapon
 assert_equal(rifle.bHidden, false,
     "the rifle is visible again after the delayed stow")
+assert_equal(mock.attach_hide_flags["ZSFMissileSalvo"], false,
+    "the stock attach-weapon hide flag must be released by the stow")
 -- 사격 잠금·보호 해제는 수납 몽타주(0.667초) 뒤의 combat_release 가
 -- 수행한다 - 수납 직후에는 아직 잠겨 있어야 한다.
 assert_equal(mock.shoot_disable_flags["ZSFMissileSalvo"], true,
@@ -286,10 +292,8 @@ assert_equal(mock.montage_plays[1], mock.objects.draw_montage_asset,
     "the reveal beat must play the missile-launcher draw montage")
 assert_equal(mock.montage_plays[2], mock.objects.hold_full_montage_asset,
     "the aim settle must play the full-body shoulder-hold montage")
-assert_equal(mock.montage_plays[3], mock.objects.fire_montage_asset,
-    "every shot must play the heavy-weapon fire montage")
-assert_equal(mock.montage_plays[4], mock.objects.pump_montage_asset,
-    "every shot must follow with the launcher pump motion")
+assert_equal(mock.montage_plays[3], mock.objects.fire_full_montage_asset,
+    "every shot must play the real shoulder-launcher firing montage")
 for _, play in ipairs(mock.montage_play_records) do
     if play.montage == mock.objects.draw_montage_asset
         or play.montage == mock.objects.stow_montage_asset
