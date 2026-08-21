@@ -45,8 +45,8 @@ local first = start_runtime(api, environment)
 local shot_path = Mock.SHOT_PATH
 assert_equal(#mock.load_map_pre_hooks, 1, "one pre-load hook")
 assert_equal(#mock.load_map_post_hooks, 1, "one post-load hook")
-assert_equal(mock.hook_registration_counts[shot_path], nil,
-    "the shot boundary stays uninstalled without the helicopter consumer")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "the salvo burst consumer installs the shot boundary exactly once")
 assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
     "helicopter startup never hooks or blocks native active skills")
 invoke_observer(first, mock)
@@ -68,8 +68,8 @@ assert_equal(first.dodge_counter.active, false,
     "native damage callback is inactive while loading")
 assert_equal(first.missile_salvo_service.active, false,
     "missile salvo is inactive while loading")
-assert_equal(mock.hook_registration_counts[shot_path], nil,
-    "map-pre never installs the unused shot boundary")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "map-pre never re-installs the process-lifetime shot boundary")
 assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
     "map travel leaves native active skills entirely game-owned")
 local refused = first:schedule_observation(0)
@@ -86,8 +86,8 @@ assert_true(first.actions.entries[first.observation_key] ~= nil,
     "bounded recovery restarts only after LoadMap returns")
 assert_true(first.dodge_counter.active,
     "native damage callback is restored after the map loads")
-assert_equal(mock.hook_registration_counts[shot_path], nil,
-    "map-post never installs the unused shot boundary")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "map-post never re-installs the process-lifetime shot boundary")
 
 -- Load-map callbacks are process-lifetime bridges. Hot reload retargets the
 -- same pair instead of accumulating one stale closure per generation.
@@ -99,8 +99,8 @@ assert_equal(#mock.load_map_post_hooks, 1,
     "hot reload reuses the process-lifetime post-load bridge")
 assert_equal(environment.ZoeSupportFireMapLifecycleBridgeV1.root, second,
     "the map bridge targets only the replacement runtime")
-assert_equal(mock.hook_registration_counts[shot_path], nil,
-    "hot reload still leaves the unused shot boundary uninstalled")
+assert_equal(mock.hook_registration_counts[shot_path], 1,
+    "hot reload retargets the shot bridge instead of re-hooking")
 assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
     "hot reload does not introduce an active-skill hook")
 
@@ -123,10 +123,10 @@ assert_true(second.actions.entries[second.observation_key] ~= nil,
     "hot-reloaded recovery resumes once")
 assert_true(second:teardown("map_lifecycle_test").ok,
     "current runtime teardown succeeds")
-assert_equal(mock.hooks[shot_path], nil,
-    "no shot boundary was ever installed without the helicopter consumer")
-assert_equal(environment.ZoeSupportFireWeaponShotBridgeV1, nil,
-    "no shot bridge state is published without the helicopter consumer")
+assert_true(mock.hooks[shot_path] ~= nil,
+    "the process-lifetime shot bridge survives teardown by design")
+assert_true(environment.ZoeSupportFireWeaponShotBridgeV1 ~= nil,
+    "the shot bridge state is published for hot-reload retargeting")
 assert_equal(mock.hooks["/Script/Pal.PalActiveSkillSlot:CanUse"], nil,
     "teardown still leaves native active skills unhooked")
 assert_equal(environment.ZoeSupportFireActiveSkillCanUseBridgeV1, nil,

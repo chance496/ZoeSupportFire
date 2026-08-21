@@ -1,9 +1,11 @@
 -- P1B 무기 준비(장착 인계) 하니스의 퇴역 감시.
 --
--- 2026-08-19 E1' 재설계로 무기 인계 상태공간 자체가 삭제됐다: 소총과
--- CurrentWeapon 은 바닐라 AI 가 영구 단독 소유하고, 미사일은 비장착
--- 직접 생성(zsf.combat.missile_salvo)으로 발사된다. 이 파일은 과거
--- 준비 상태 기계가 배포 경로에 되살아나지 않았음을 검증한다.
+-- 2026-08-19 E1' 재설계가 22-상태 무기 인계 기계를 삭제했고, 2026-08-21
+-- E2 재설계(0.7)는 장착 자체를 복권하되 **상태기계 없는** 직선 시퀀스
+-- (장착 -> 트리거 1회 -> 복귀 꼬리)로만 허용한다. 이 파일은 과거 준비
+-- 상태 기계 모듈이 배포 경로에 되살아나지 않았음을 검증한다. 장착
+-- 호출 자체(GenerateWeapn 등)는 missile_salvo.lua 의 살보 창 한정으로
+-- 합법이며, 그 짝 맞춤 계약은 릴리스 게이트와 살보 테스트가 집행한다.
 -- (run_p1c0.lua 의 퇴역 감시 선례를 따른다.)
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
@@ -48,6 +50,8 @@ for _, path in ipairs(removed_modules) do
     )
 end
 
+-- 상태 기계 모듈 임포트는 어디에도 없어야 한다. 무기 변이 호출은
+-- missile_salvo.lua 밖(main/bootstrap/runtime)에는 없어야 한다.
 for _, path in ipairs({
     "main.lua",
     "zsf/bootstrap.lua",
@@ -60,9 +64,6 @@ for _, path in ipairs({
         "zsf.combat.weapon_state",
         "zsf.combat.weapon_action",
         "zsf.combat.weapon_director",
-        "GenerateWeapn",
-        "EquipWeapon",
-        "ChangeWeapon",
     }) do
         assert_equal(
             content:find(token, 1, true),
@@ -72,9 +73,29 @@ for _, path in ipairs({
     end
 end
 
+for _, path in ipairs({
+    "main.lua",
+    "zsf/bootstrap.lua",
+    "zsf/runtime.lua",
+}) do
+    local content = read_file(path)
+    for _, token in ipairs({
+        "GenerateWeapn",
+        "EquipWeapon",
+        "ChangeWeapon",
+    }) do
+        assert_equal(
+            content:find(token, 1, true),
+            nil,
+            "weapon mutation outside the salvo window: "
+                .. path .. ":" .. token
+        )
+    end
+end
+
 io.write(
     "P1B_OBSOLETE_SENTINEL PASS ",
     "weapon_handoff_removed=true removed_modules_absent=4 ",
     "production_imports_absent=true rifle_owner=native_ai ",
-    "missile_route=unequipped_spawn\n"
+    "missile_route=equipped_salvo_window\n"
 )

@@ -31,17 +31,17 @@ for cycle = 1, reloads do
     local native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
     assert_true(type(native_ready) == "function" and native_ready() == true,
         "native bridge readiness " .. tostring(cycle))
-    assert_equal(root.hooks:count("hook"), 3, "steady integrated hook count")
+    assert_equal(root.hooks:count("hook"), 4, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")
     assert_equal(mock:count(mock.delayed), 1, "observer timer count")
 end
 
 assert_true(root:teardown("integrated_reload_final").ok, "final teardown")
-assert_equal(mock:count(mock.hooks), 0,
-    "no hook survives teardown; the shot boundary is helicopter-only now")
-assert_equal(environment.ZoeSupportFireWeaponShotBridgeV1, nil,
-    "no shot bridge state is published without the helicopter consumer")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the process-lifetime shot bridge survives teardown")
+assert_true(environment.ZoeSupportFireWeaponShotBridgeV1 ~= nil,
+    "the shot bridge state persists for hot-reload retargeting")
 assert_equal(mock:count(mock.delayed), 0, "final timers")
 assert_equal(root:status().missile_salvo_action_id, "none",
     "final missile salvo owner")

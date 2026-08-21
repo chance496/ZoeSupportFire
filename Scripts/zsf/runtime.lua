@@ -255,9 +255,10 @@ local function new_root(generation, logger)
         self.features.voice_event_only = voice_event_only
         self.features.weapon_control_enabled = false
         self.features.missile_salvo_enabled = missile_enabled
-        -- 헬기 보너스 로켓 판정만 OnShootBullet 경계를 소비한다. 미사일
-        -- 살보는 직접 생성이라 탄환 관측이 필요 없다.
+        -- OnShootBullet 경계 소비자: 헬기 보너스 로켓 판정 + 장착 살보의
+        -- 버스트 발 관측(0.7 - 트리거 1회 후 무기 BP 의 4연발을 센다).
         self.features.shot_observer_enabled = helicopter_enabled
+            or missile_enabled
         self.features.dodge_counter_enabled = dodge_enabled == true
         self.features.weapon_fire_enabled = missile_enabled
         self.party_watchdog_profile = watchdog_profile

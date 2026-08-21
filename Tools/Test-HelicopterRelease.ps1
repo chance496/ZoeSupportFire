@@ -806,41 +806,32 @@ if ($runtimeText -notmatch [regex]::Escape(
         'weapon_service_suspended_for_helicopter')) {
     Add-Failure 'runtime_helicopter_weapon_service_gate_missing'
 }
-# E1' 미사일 살보의 핵심 계약. 발사 경로는 비장착 직접 생성이어야 하고,
-# 살보 경계 불변조건 로그가 존재해야 하며, 연출 계약(살보 동안 런처
-# 메시를 소총 손 소켓에 꺼내 들고, 견착 홀드 몽타주가 파지 자세를
-# 만들며, 그 발사구에서 표적 유도 발사)이 유지되어야 한다.
+# E2 장착 살보의 핵심 계약(0.7): 살보 창 동안 패키지 런처를 게임 장착
+# 파이프라인으로 실장착하고, 트리거 1회로 무기 BP 가 4연발을 스스로
+# 발사하며, 복귀 꼬리(소총 재생성 -> 재바인드 검증 -> 재점화 -> 프로브)
+# 가 모든 종단 경로에서 실행되어야 한다.
 foreach ($requiredMissileSalvoToken in @(
-    'BULLET_CREATOR_SPAWN_UNEQUIPPED',
-    'BP_ZoeMultiGuidedMissileProjectile_C',
-    'BP_PalBulletCreator',
-    'SpawnBullet',
+    'EQUIPPED_SALVO_WINDOW',
     'missile_salvo_start',
     'missile_salvo_finish',
-    'RegisterIgnoreActor',
-    'SetSkeletalMeshAsset',
-    'GetAttachSocketName',
-    'missile_launcher_drawn',
-    'missile_launcher_revealed',
-    'missile_launcher_stowed',
-    'bInitialVelocityInLocalSpace',
-    'BP_ZoeWazaExplosion_C',
-    'SetPower',
-    'missile_detonated',
-    'SetDisableShootFlag',
-    'SetHiddenAttachWeapon',
-    'closest_approach',
-    'Montage_Play',
-    'AM_ZoeSalvoFire',
-    'NS_RocketLauncher_Smoke',
-    'SpawnSystemAtLocation',
-    'SetOverrideWeaponType',
-    'ResetOverrideWeaponType',
-    'AM_ZoeSalvoDraw',
-    'AM_ZoeSalvoStow',
-    'AM_ZoeSalvoHold',
-    'AM_ZoeSalvoHoldFull',
-    'missile_montage_length',
+    'GenerateWeapn',
+    'LAUNCHER_WEAPON_TYPE',
+    'RIFLE_WEAPON_TYPE',
+    'WeaponIDMap',
+    'WeaponIDMap_Otomo',
+    'ZoeMultiGuidedMissileLauncher_NPC',
+    'BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC',
+    'ChangeWeapon',
+    'EquipWeapon',
+    'OnPullTrigger',
+    'OnReleaseTrigger',
+    'bSalvoActive_Zoe',
+    'SalvoRemaining_Zoe',
+    'ElapsedTimeSinceWeaponChange',
+    'restore_verify',
+    'rifle_class_stable',
+    'restore_retry',
+    'nudge_native_engagement',
     'missile_salvo_roll_deferred',
     'is_protection_window',
     'SetBlowVelocityDisableFlag',
@@ -873,21 +864,15 @@ foreach ($forbiddenPoseProbeToken in @(
         Add-Failure "lua_missile_salvo_pose_probe_present token=$forbiddenPoseProbeToken"
     }
 }
-# 무기 변이 0회 불변조건. 미사일 모듈은 CurrentWeapon/Shooter/Action 상태에
-# 단 한 줄도 쓰지 않는다. 이 게이트가 무기 인계 재도입을 구조적으로 막는다.
+# 축소된 변이 금지(0.7 개정): 무기 변이는 살보 창 한정·짝 맞춤으로
+# 허용된다(위의 필수 토큰 + 살보 테스트의 짝 계약이 집행). 재장전
+# 요청(NPC 탄창 표시는 코스메틱 - 유령 추적 재발 방지), 액션 강제
+# 종료, AI 틱 정지(정지는 salvo_stillness 모듈 소유)는 계속 금지한다.
 foreach ($forbiddenMissileSalvoToken in @(
-    'OnPullTrigger',
-    'ReleaseTrigger',
-    'ChangeWeapon',
-    'EquipWeapon',
-    'GenerateWeapn',
     'ReloadWeapon',
     'ReloadWeaponImmediate_ToServer',
-    'CancelAllAction',
-    'SetComponentTickEnabled',
     'TerminateCurrentActionByClass',
-    'WeaponIDMap',
-    'ChangeIsShooting'
+    'SetComponentTickEnabled'
 )) {
     if ($missileSalvoText -match [regex]::Escape($forbiddenMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_weapon_mutation_present token=$forbiddenMissileSalvoToken"

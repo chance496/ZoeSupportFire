@@ -101,8 +101,8 @@ assert_equal(
 )
 
 assert_true(root:teardown("redeploy_target_wake_test").ok, "teardown")
-assert_equal(mock:count(mock.hooks), 0,
-    "no hook survives teardown; the shot boundary is helicopter-only now")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the process-lifetime shot bridge survives teardown")
 assert_equal(mock:count(mock.delayed), 0, "all timers removed")
 
 io.write(

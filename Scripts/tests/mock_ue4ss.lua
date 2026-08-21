@@ -120,6 +120,7 @@ function MockUE4SS.new(options)
         weapon_reload_requests = 0,
         missile_actual_shots = 0,
         missile_pull_requests = 0,
+        missile_release_requests = 0,
         missile_target_positions = {},
         missile_visual_material_sets = 0,
         missile_visual_visibility = {},
@@ -284,6 +285,10 @@ function MockUE4SS.new(options)
             return weapon_settings.cool_down_remaining or 0.0
         end
         if weapon_type == 14 then
+            function weapon:OnReleaseTrigger()
+                state.missile_release_requests =
+                    state.missile_release_requests + 1
+            end
             function weapon:OnPullTrigger()
                 state.missile_pull_requests =
                     state.missile_pull_requests + 1
@@ -322,11 +327,20 @@ function MockUE4SS.new(options)
                         }
                         state.missile_actual_shots =
                             state.missile_actual_shots + 1
-                        state:invoke_hook(
-                            "/Script/Pal.PalShooterComponent:OnShootBullet",
-                            "after",
-                            state.objects.shooter
-                        )
+                        -- 실게임처럼 발마다 OnShootBullet 경계가 발화하되,
+                        -- 관측자가 없는 구성(경계 미등록)도 허용한다.
+                        local shoot_boundary = state.hooks[
+                            "/Script/Pal.PalShooterComponent:OnShootBullet"
+                        ]
+                        if shoot_boundary ~= nil
+                            and shoot_boundary.after ~= nil
+                        then
+                            state:invoke_hook(
+                                "/Script/Pal.PalShooterComponent:OnShootBullet",
+                                "after",
+                                state.objects.shooter
+                            )
+                        end
                         if shoot_hook ~= nil and shoot_hook.after ~= nil then
                             shoot_hook.after(wrapped_parameter(self))
                         end
@@ -528,9 +542,13 @@ function MockUE4SS.new(options)
             )
             state.generator_weapon = generated
             self.WeaponActorBP = generated
-            if default_equip == true
-                and weapon_settings.generation_auto_equips == true
+            if (default_equip == true
+                    and weapon_settings.generation_auto_equips == true)
+                or weapon_settings.generation_native_equips == true
             then
+                -- generation_native_equips: 실게임의 네이티브 기본
+                -- 장착(원장 08-18: 명시 디스패치 0회로도 재생성 무기가
+                -- 장착됨)을 모사한다.
                 state.shooter_weapon = generated
                 apply_weapon_change_evidence(generated)
                 if weapon_settings.shooter_member_route == true then

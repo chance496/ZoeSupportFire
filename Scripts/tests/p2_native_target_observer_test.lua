@@ -25,6 +25,10 @@ local api, mock = Mock.new({
     auto_shot = true,
     auto_shots_per_pull = 1,
     distance_m = 250,
+    weapon = {
+        generate_immediately = true,
+        generation_native_equips = true,
+    },
 })
 local started = Bootstrap.start({
     api = api,
@@ -154,23 +158,29 @@ assert_equal(
     "merged target events do not cancel and re-register the wake"
 )
 
--- 4발이 전부 비장착 직접 생성으로 나간다. 발사 중에도 트리거·무기·AI 는
--- 무접촉이다.
-for shot = 1, 4 do
-    local shot_entry = root.actions.entries["missile_salvo:next_shot"]
-    assert_true(shot_entry ~= nil,
-        "shot " .. tostring(shot) .. " is scheduled")
-    assert_true(mock:invoke(shot_entry.handle).ok,
-        "shot " .. tostring(shot) .. " fires")
-end
-assert_equal(mock.spawn_bullet_requests, 4,
-    "four missiles spawn through the unequipped bullet-creator route")
-assert_equal(#mock.generated_weapon_types, 0,
-    "the salvo never generates a weapon")
+-- 장착 사슬. 소총이 사격 중이므로 첫 표본은 조용 게이트가 트리거를
+-- 내리고 재관측만 한다. 두 번째 표본이 생성 -> 장착 -> 검증 -> 트리거
+-- 1회로 이어지고, 쿡드 BP 모사가 4발을 발사한다.
+local release_before = mock.release_requests
+local equip_entry = root.actions.entries["missile_salvo:equip_step"]
+assert_true(equip_entry ~= nil, "the equip chain is scheduled")
+assert_true(mock:invoke(equip_entry.handle).ok, "the quiet gate samples")
 assert_equal(mock.missile_pull_requests, 0,
-    "the launcher OnPullTrigger path is retired")
-assert_equal(mock.release_requests, 0,
-    "the salvo never touches the native trigger")
+    "no trigger pull while the rifle is still shooting")
+assert_true(mock.release_requests > release_before,
+    "the quiet gate lowers the rifle trigger before any weapon mutation")
+equip_entry = root.actions.entries["missile_salvo:equip_step"]
+assert_true(equip_entry ~= nil, "the quiet gate rescheduled itself")
+assert_true(mock:invoke(equip_entry.handle).ok, "the equip chain runs")
+assert_equal(mock.missile_pull_requests, 1,
+    "exactly one trigger pull per salvo")
+local restore_entry = root.actions.entries["missile_salvo:restore_step"]
+assert_true(restore_entry ~= nil, "the restore verification is scheduled")
+assert_true(mock:invoke(restore_entry.handle).ok, "the restore verifies")
+assert_equal(mock.spawn_bullet_requests, 0,
+    "the retired unequipped bullet-creator route stays unused")
+assert_equal(#mock.generated_weapon_types, 2,
+    "mutations stay paired: launcher generate + rifle restore")
 assert_equal(mock.weapon_reload_requests, 0,
     "the salvo never requests a reload")
 assert_equal(mock.aim_requests, 0,
@@ -235,8 +245,8 @@ assert_equal(
 )
 
 assert_true(root:teardown("native_target_test").ok, "teardown")
-assert_equal(mock:count(mock.hooks), 0,
-    "no hook survives teardown; the shot boundary is helicopter-only now")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the process-lifetime shot bridge survives teardown")
 assert_equal(mock:count(mock.delayed), 0, "all delayed actions removed")
 
 local lazy_api, lazy_mock = Mock.new({
@@ -267,8 +277,8 @@ for _, boundary in ipairs(Mock.BOUNDARIES) do
 end
 assert_true(lazy_started.value:teardown("lazy_boundary_test").ok,
     "lazy teardown")
-assert_equal(lazy_mock:count(lazy_mock.hooks), 0,
-    "lazy runtime leaves no hooks")
+assert_equal(lazy_mock:count(lazy_mock.hooks), 1,
+    "lazy runtime leaves only the process-lifetime shot bridge")
 assert_equal(lazy_mock:count(lazy_mock.delayed), 0, "lazy timers removed")
 
 local transient_api, transient_mock = Mock.new({
@@ -304,8 +314,8 @@ for _, boundary in ipairs(Mock.BOUNDARIES) do
 end
 assert_true(transient_started.value:teardown("transient_boundary_test").ok,
     "transient teardown")
-assert_equal(transient_mock:count(transient_mock.hooks), 0,
-    "transient runtime leaves no hooks")
+assert_equal(transient_mock:count(transient_mock.hooks), 1,
+    "transient runtime leaves only the process-lifetime shot bridge")
 assert_equal(transient_mock:count(transient_mock.delayed), 0,
     "transient timers removed")
 
@@ -516,9 +526,9 @@ io.write(
     "P2_NATIVE_TARGET_OBSERVER_TEST PASS action_owner_filter=true ",
     "controller_owner_filter=true friendly_filter=true boundaries=3 ",
     "opening_target_reserved_without_weapon_mutation=true ",
-    "unequipped_spawn_shots=4 weapon_generations=0 missile_cooldown=15 ",
-    "first_shot_target_retained=true ",
+    "equipped_salvo_shots=4 weapon_mutations=paired missile_cooldown=15 ",
+    "quiet_gate_release_first=true first_shot_target_retained=true ",
     "lazy_registration=true transient_func_zero_retry=true ",
     "neutral_target_gate=true salvo_hold_still_lease=true ",
-    "final_hooks=0 final_timers=0\n"
+    "surviving_hooks=shot_bridge_only final_timers=0\n"
 )

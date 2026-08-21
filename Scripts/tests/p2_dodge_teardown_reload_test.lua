@@ -139,9 +139,10 @@ end
 assert_true(root:teardown("dodge_reload_final").ok, "final teardown")
 assert_true(root:teardown("dodge_reload_idempotent").ok,
     "idempotent teardown")
-assert_equal(mock:count(mock.hooks), 0, "no final hooks remain")
-assert_equal(environment.ZoeSupportFireWeaponShotBridgeV1, nil,
-    "no shot bridge state is published without the helicopter consumer")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the process-lifetime shot bridge survives teardown")
+assert_true(environment.ZoeSupportFireWeaponShotBridgeV1 ~= nil,
+    "the process-lifetime shot bridge is published for the salvo consumer")
 assert_equal(mock:count(mock.delayed), 0, "final timers")
 assert_equal(root:status().dodge_counter_owner_count, 0, "final owner")
 assert_equal(stale_callback_noops, cycles - 1, "stale callback count")
@@ -152,6 +153,6 @@ io.write(
     "P2_DODGE_TEARDOWN_RELOAD_TEST PASS cycles=", tostring(cycles),
     " stale_callback_noops=", tostring(stale_callback_noops),
     " applicability_hook=1 grenade_diagnostics=off ",
-    "add_hp_hook=0 final_hooks=0 final_timers=0 ",
+    "add_hp_hook=0 surviving_hooks=shot_bridge_only final_timers=0 ",
     "final_owner=0\n"
 )

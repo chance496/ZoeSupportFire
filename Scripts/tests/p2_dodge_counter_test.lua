@@ -517,8 +517,8 @@ assert_equal(count_event(logs, "dodge_grenade_scheduled_after_hit_rejection"), 1
     "one grenade schedule event")
 
 assert_true(root:teardown("dodge_counter_test").ok, "dodge teardown")
-assert_equal(mock:count(mock.hooks), 0,
-    "no hook survives teardown; the shot boundary is helicopter-only now")
+assert_equal(mock:count(mock.hooks), 1,
+    "only the process-lifetime shot bridge survives teardown")
 assert_equal(mock:count(mock.delayed), 0, "all delayed actions removed")
 
 local source_now = 40.0
