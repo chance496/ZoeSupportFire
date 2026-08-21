@@ -866,12 +866,11 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_anim_prewarm',
     'launcher_magazine',
     'restore_route',
-    'reattached',
-    'start_weapon',
     'target_in_combat_with_us',
     'missile_salvo_ghost_target_cleared',
-    'missile_salvo_generator_pointer_restore_failed',
-    'K2_DestroyActor'
+    'restart_zoe_ai_actions',
+    'AllCancelAction_Logic_HardScript_Reaction',
+    'ai_actions_restarted'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

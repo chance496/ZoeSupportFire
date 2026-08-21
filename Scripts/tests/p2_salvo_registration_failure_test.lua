@@ -307,14 +307,13 @@ run_shape_leg("burst_stall", {
         "burst stall: the stall watchdog fires")
     assert_equal(root_n.missile_salvo.last_terminal, "COMPLETED",
         "burst stall: a partial burst closes as a success")
-    -- 재부착 ChangeWeapon 은 정체 감시견의 종결 안에서 동기 실행된다.
-    assert_true(mock_n.weapon_change_requests >= 2,
-        "burst stall: the reattach change is dispatched at the terminal")
     invoke_n("missile_salvo:restore_step")
     assert_true(contains_log("reason=burst_stalled"),
         "burst stall: the finish names the stall verdict")
-    assert_true(contains_log("restore_route=reattached"),
-        "burst stall: the restore reattaches the original rifle")
+    assert_true(contains_log("restore_route=regenerated"),
+        "burst stall: the restore regenerates the rifle")
+    assert_true(contains_log("ai_actions_restarted=true"),
+        "burst stall: the AI tree is rebuilt for the fresh rifle handle")
     local restored = mock_n.shooter_weapon:GetClass():GetFullName()
     assert_true(tostring(restored):find("AssaultRifle", 1, true) ~= nil,
         "burst stall: the rifle is back in the shooter slot")

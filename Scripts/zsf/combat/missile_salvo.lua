@@ -836,8 +836,7 @@ function MissileSalvo:arm_salvo(context, target, now)
     state.state = S.ARMED
     state.last_terminal = "NONE"
     state.last_failure_reason = nil
-    local start_snapshot, start_weapon =
-        self:weapon_invariant_snapshot(context.zoe_actor)
+    local start_snapshot = self:weapon_invariant_snapshot(context.zoe_actor)
     local record = {
         action_id = state.action_id,
         defer_count = 0,
@@ -850,7 +849,6 @@ function MissileSalvo:arm_salvo(context, target, now)
         shots_fired = 0,
         started_at = now,
         start_snapshot = start_snapshot,
-        start_weapon = start_weapon,
         target_address = target.target_address,
         target_presence_epoch = target.target_presence_epoch,
         token = self.root:make_actor_token(state.action_id),
@@ -1599,91 +1597,18 @@ function MissileSalvo:restore_begin(record)
     if record.weapon_mutated ~= true then
         return self:restore_end(record, "no_mutation")
     end
-    -- 재부착 우선(0.7.6): 살보 전에 쥐고 있던 원본 소총 액터가
-    -- 살아있으면 파괴 재생성 없이 그대로 되돌린다. 재생성은 매 살보
-    -- 신품 교체 룰렛이라 AI 무기 핸들과 어긋나는 순간 조준 정체가
-    -- 고착된다(2026-08-22 07:25 serial 3 이후 shooter_is_shooting=false
-    -- 영구화 실증). 원본이 소멸했을 때만 재생성 폴백.
+    -- 재생성 확정(0.7.9): 재부착은 3세션 라이브로 폐기됐다 - 원본
+    -- 소총은 런처 생성 시점에 네이티브 정리로 파괴되며(지연 소멸),
+    -- 재부착 검증은 죽어가는 액터를 잡는다(2026-08-22 08:0x: finish
+    -- 판독 정상 -> +3초 프로브 current_weapon=unreadable -> 맨손 질주).
+    -- 재생성의 진짜 결함(신품 소총과 기존 전투 트리의 AI 무기 핸들
+    -- 어긋남 = 조준 정체 룰렛, 0.7.5 serial 3 실증)은 복귀 꼬리의
+    -- AI 액션 재시작이 맡는다.
     record.restore_route = "regenerated"
-    local reattached = false
-    if record.start_weapon ~= nil
-        and self.ue:is_valid(record.start_weapon).ok
-    then
-        local shooter = record.shooter or self:get_shooter(record.zoe_actor)
-        record.shooter = shooter
-        -- 생성기 소유 무기부터 원본 소총으로 되돌린다. 이걸 빼먹으면
-        -- AI 재교전 시 네이티브 기본 장착이 생성기의 무기(런처)를 도로
-        -- 꺼내 들고("미사일런처만 계속 쏴"), 탑승 게이트(exact_assault_
-        -- rifle + 생성기 후보 복구)도 영원히 막힌다(2026-08-22 07:45
-        -- 실게임: 복원 3초 뒤 magazine_size=8 = 런처 재장착 + 탑승
-        -- clearance 20회 루프 실증). 포인터 복원이 실패하면 재생성
-        -- 폴백이 생성기를 재구축한다.
-        local pointer_ok = false
-        if record.generator ~= nil
-            and self.ue:is_valid(record.generator).ok
-        then
-            local expected = self.ue:address(record.start_weapon)
-            local expected_address = expected.ok
-                and tostring(expected.value) or nil
-            local pointer = self.ue:set_member(
-                record.generator,
-                "WeaponActorBP",
-                record.start_weapon,
-                function(observed)
-                    observed = unwrap(observed)
-                    local address = self.ue:address(observed)
-                    return address.ok and expected_address ~= nil
-                        and tostring(address.value) == expected_address,
-                        "generator weapon pointer readback differs"
-                end
-            )
-            pointer_ok = pointer.ok
-            if not pointer.ok then
-                self.logger:result(
-                    "WARN",
-                    "missile_salvo_generator_pointer_restore_failed",
-                    pointer
-                )
-            end
-        end
-        if pointer_ok and shooter ~= nil then
-            local changed = self.ue:method(
-                shooter,
-                "ChangeWeapon",
-                nil,
-                record.start_weapon,
-                true
-            )
-            if changed.ok then
-                reattached = true
-                record.restore_route = "reattached"
-                -- 주의: 여기서 생성기 EquipWeapon 은 불필요하다 - 명시
-                -- ChangeWeapon 이 슬롯을 채웠고 생성기 포인터도 이미
-                -- 소총이다.
-                -- 은퇴한 런처 액터가 등짐 슬롯에 보이지 않게 숨긴다.
-                if record.launcher ~= nil
-                    and self.ue:is_valid(record.launcher).ok
-                then
-                    pcall(function()
-                        record.launcher:SetActorHiddenInGame(true)
-                    end)
-                end
-            end
-        end
-    end
-    if not reattached then
-        local generator = record.generator
-            or self:get_generator(record.zoe_actor)
-        if generator ~= nil then
-            record.generator = generator
-            self.ue:method(
-                generator,
-                "GenerateWeapn",
-                nil,
-                RIFLE_WEAPON_TYPE,
-                false
-            )
-        end
+    local generator = record.generator or self:get_generator(record.zoe_actor)
+    if generator ~= nil then
+        record.generator = generator
+        self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
     end
     record.restore_samples = 0
     local scheduled = Result.ok(false)
@@ -1705,6 +1630,48 @@ function MissileSalvo:restore_begin(record)
         return self:restore_end(record, "restore_unscheduled")
     end
     return Result.ok(true, "missile_salvo_restoring", "missile_salvo_restore")
+end
+
+-- AI 전투 트리 재구축. 두 AllCancel 함수 모두 Instigator(Object) 인자를
+-- 요구한다(2026-08-18 실증: 인자 없이 부르면 매 호출 예외). 취소된
+-- 트리는 네이티브가 즉시 재구축하며, 그때 무기 핸들이 현재 무기(방금
+-- 재생성한 소총)에 새로 물린다.
+function MissileSalvo:restart_zoe_ai_actions(record)
+    local restarted = false
+    pcall(function()
+        local controller = unwrap(record.zoe_actor:GetController())
+        if controller == nil or not self.ue:is_valid(controller).ok then
+            return
+        end
+        local component = nil
+        local accessor = self.ue:method_object(
+            controller,
+            "GetAIActionComponent"
+        )
+        if accessor.ok then
+            component = accessor.value
+        else
+            local read = self.ue:member(controller, "ActionsComp", non_nil)
+            component = read.ok and unwrap(read.value) or nil
+        end
+        if component == nil or not self.ue:is_valid(component).ok then
+            return
+        end
+        local dispatched = pcall(function()
+            component:AllCancelAction_Logic_HardScript_Reaction(
+                record.zoe_actor
+            )
+        end)
+        if not dispatched then
+            dispatched = pcall(function()
+                component:AllCancelActionPriorThanSoftScript(
+                    record.zoe_actor
+                )
+            end)
+        end
+        restarted = dispatched
+    end)
+    return restarted
 end
 
 -- 복귀 검증 표면: 생성기 소유권(WeaponActorBP). 슈터의 GetHasWeapon 은
@@ -1749,51 +1716,29 @@ function MissileSalvo:restore_verify(record)
     -- 경로별 검증 표면: 재부착은 명시 ChangeWeapon 이 즉시 반영되는
     -- 슈터 슬롯을, 재생성은 조준 상태 무관한 생성기 소유권을 본다.
     local rifle_bound = false
-    if record.restore_route == "reattached" then
-        local shooter_class = self:current_weapon_class_name(record.shooter)
-        if is_rifle(shooter_class) then
-            rifle_bound = true
-            record.restore_weapon_class = shooter_class
-            -- 은퇴 런처를 파괴한다. 숨기기만 하면 소유 무기 목록에
-            -- 공격력 1600 런처가 남아 네이티브 무기 선택이 그걸 다시
-            -- 꺼내 든다(2026-08-22 07:55 실게임: 재부착·포인터 복원
-            -- 성공 후에도 런처 재장착 + 탑승 복구 8회 무력 + "계속
-            -- 꺼내는 행동 반복"). 재생성 경로는 생성기 스폰이 이전
-            -- 무기를 정리하므로 명시 파괴가 그 종말 상태를 재현한다.
-            if record.launcher ~= nil
-                and self.ue:is_valid(record.launcher).ok
-            then
-                pcall(function()
-                    record.launcher:K2_DestroyActor()
-                end)
-            end
+    local class_name, rifle_actor = self:generator_weapon_class_name(record)
+    if is_rifle(class_name) then
+        rifle_bound = true
+        record.restore_weapon_class = class_name
+        -- 즉시 재장착: 빈 탄창 런처의 장전 모션을 선점하고 소총을
+        -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
+        -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가 장전을
+        -- 다 돌 때까지 손에 남는다.
+        if rifle_actor ~= nil and record.shooter ~= nil
+            and self.ue:is_valid(record.shooter).ok
+        then
+            self.ue:method(
+                record.shooter,
+                "ChangeWeapon",
+                nil,
+                rifle_actor,
+                true
+            )
         end
-    else
-        local class_name, rifle_actor =
-            self:generator_weapon_class_name(record)
-        if is_rifle(class_name) then
-            rifle_bound = true
-            record.restore_weapon_class = class_name
-            -- 즉시 재장착: 빈 탄창 런처의 장전 모션을 선점하고 소총을
-            -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
-            -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가
-            -- 장전을 다 돌 때까지 손에 남는다.
-            if rifle_actor ~= nil and record.shooter ~= nil
-                and self.ue:is_valid(record.shooter).ok
-            then
-                self.ue:method(
-                    record.shooter,
-                    "ChangeWeapon",
-                    nil,
-                    rifle_actor,
-                    true
-                )
-            end
-            if record.generator ~= nil
-                and self.ue:is_valid(record.generator).ok
-            then
-                self.ue:method(record.generator, "EquipWeapon", nil)
-            end
+        if record.generator ~= nil
+            and self.ue:is_valid(record.generator).ok
+        then
+            self.ue:method(record.generator, "EquipWeapon", nil)
         end
     end
     if rifle_bound then
@@ -1804,17 +1749,6 @@ function MissileSalvo:restore_verify(record)
         if record.restore_retry < RESTORE_MAX_RETRIES then
             record.restore_retry = record.restore_retry + 1
             record.restore_samples = 0
-            -- 재시도는 언제나 재생성 경로다(재부착 실패 = 원본 사면).
-            -- 이 경로에선 생성기 포인터가 이미 소총이라 스폰 정리가
-            -- 런처를 못 치우므로 잔존 런처를 직접 파괴한다.
-            record.restore_route = "regenerated"
-            if record.launcher ~= nil
-                and self.ue:is_valid(record.launcher).ok
-            then
-                pcall(function()
-                    record.launcher:K2_DestroyActor()
-                end)
-            end
             local generator = record.generator
             if generator ~= nil then
                 self.ue:method(
@@ -1871,7 +1805,18 @@ function MissileSalvo:restore_end(record, restore_mode)
     -- AI 재점화: 정상 완료·워치독 종단에서만. 회수(헬기)·클리어 계열은
     -- 그쪽 소유자가 이어받는다.
     local nudged = false
+    local ai_actions_restarted = false
     if restore_mode ~= "quiesced" then
+        -- AI 액션 재시작(0.7.9): 재생성된 신품 소총은 기존 Combat_
+        -- Standard 의 무기 핸들과 어긋날 수 있고, 어긋나면 조준만 하고
+        -- 발사가 없는 정체가 세션 끝까지 고착된다(0.7.5 serial 3 실증;
+        -- 소프트 넛지 SetTargetAndNextAction 은 기존 트리를 재사용해
+        -- 무효). 실증된 AllCancel(Instigator=조이) 로 트리를 재구축하면
+        -- 핸들이 새 소총에 다시 물린다(2026-08-18 하차 실증 경로).
+        -- 취소 직후의 재점화 넛지가 새 트리를 표적에 다시 건다.
+        if record.weapon_mutated == true then
+            ai_actions_restarted = self:restart_zoe_ai_actions(record)
+        end
         local target_observer = self.root.native_target_observer
         if type(target_observer) == "table"
             and type(target_observer.nudge_native_engagement) == "function"
@@ -1907,6 +1852,7 @@ function MissileSalvo:restore_end(record, restore_mode)
         nudged = nudged,
         reason = record.terminal_reason or "unspecified",
         restore_mode = restore_mode,
+        ai_actions_restarted = ai_actions_restarted,
         restore_retry = record.restore_retry,
         restore_route = record.restore_route or "none",
         restore_samples = record.restore_samples,

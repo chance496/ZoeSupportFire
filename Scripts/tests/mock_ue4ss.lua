@@ -1219,6 +1219,13 @@ function MockUE4SS.new(options)
         function component:GetCurrentTopParentAction_BP()
             return top
         end
+        function component:AllCancelAction_Logic_HardScript_Reaction(
+            instigator
+        )
+            state.ai_all_cancel_requests =
+                (state.ai_all_cancel_requests or 0) + 1
+            state.last_ai_all_cancel_instigator = instigator
+        end
         owner_actions[source] = {
             current_action = current,
             top_action = top,

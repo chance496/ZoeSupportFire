@@ -140,10 +140,10 @@ assert_equal(root.missile_salvo.last_terminal, "COMPLETED",
     "salvo completion terminal")
 assert_true(mock.missile_release_requests >= 1,
     "the trigger must be released at the terminal")
-assert_equal(mock.weapon_generation_requests, 1,
-    "one launcher generate only - the restore reattaches the original rifle")
-assert_equal(mock.weapon_change_requests, 2,
-    "paired explicit changes: into the launcher, then the rifle reattach")
+assert_equal(mock.weapon_generation_requests, 2,
+    "mutations stay paired: one launcher generate + one rifle regeneration")
+assert_equal(mock.weapon_change_requests, 1,
+    "exactly one explicit weapon change into the launcher")
 assert_equal(mock.weapon_equip_requests, 1,
     "exactly one explicit equip dispatch")
 
@@ -154,9 +154,9 @@ assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
 assert_true(mock.objects.generator.WeaponActorBP == mock.shooter_weapon,
     "the generator pointer returns to the reattached rifle - otherwise "
         .. "native default equip re-draws the launcher on re-engagement")
-assert_equal(mock.destroyed_weapons, 1,
-    "the retired launcher actor is destroyed - a hidden survivor stays in "
-        .. "the owned-weapon roster and native selection re-draws it")
+assert_true(contains_log("ai_actions_restarted=true"),
+    "the restore tail rebuilds the AI action tree so the weapon handle "
+        .. "rebinds to the regenerated rifle")
 assert_true(contains_log("rifle_class_stable=true"),
     "the finish log must certify rifle class stability")
 assert_true(contains_log("restore_mode=verified"),
