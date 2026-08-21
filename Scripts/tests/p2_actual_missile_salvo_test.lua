@@ -174,8 +174,8 @@ end
 assert_equal(#mock.launcher_visual_components, 1,
     "exactly one launcher visual is drawn for the salvo")
 local launcher = mock.launcher_visual_components[1]
-assert_equal(launcher.attached_socket, "Socket_Weapon_R",
-    "the launcher is held at the rifle's own hand socket")
+assert_equal(launcher.attached_socket, "Socket_Weapon_L",
+    "the launcher rides the egg-launcher carry socket, not the slap hand")
 assert_equal(launcher.skeletal_mesh, mock.objects.launcher_mesh_asset,
     "the stock launcher body mesh is applied")
 assert_equal(launcher.materials[1], mock.objects.custom_missile_material,

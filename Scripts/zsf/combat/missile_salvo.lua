@@ -88,6 +88,13 @@ local LAUNCHER_MATERIAL_ASSET =
     .. "/Materials/MI_ZoeMultiGuidedMissileLauncher"
     .. ".MI_ZoeMultiGuidedMissileLauncher"
 local LAUNCHER_MUZZLE_SOCKET = "Muzzle"
+-- 견착 부착 소켓: 게임의 에그런처(발사 모션의 원본 리그)가 쓰는 왼손
+-- 소켓. 발사 모션은 왼팔이 발사관을 어깨에 받치고 오른손이 치는
+-- 구조라, 오른손(소총) 소켓에 붙이면 발사기가 치는 손을 따라 어깨
+-- 뒤로 돈다(0.6.17 실게임 스크린샷). BP_EggLauncher 의 장착 소켓
+-- 바이트코드와 SK_PalHuman_Skeleton 소켓 목록(조이 메시 공유)으로
+-- 실증. 소켓 부재 시 소총 소켓 폴백.
+local LAUNCHER_PREFERRED_SOCKET = "Socket_Weapon_L"
 -- 소총 부착 소켓을 읽지 못했을 때의 폴백.
 local FALLBACK_HAND_SOCKET = "Socket_Weapon_R"
 local FALLBACK_MUZZLE_SOCKET = "spine_03"
@@ -1458,8 +1465,26 @@ function MissileSalvo:draw_launcher(record)
 
     local rifle, socket_name, shooter_component =
         self:read_rifle_and_socket(zoe)
+    local attach_socket_label = "rifle_socket"
     local attached = false
     local main_mesh = self.ue:method_object(zoe, "GetMainMesh")
+    -- 왼손(에그런처 규격) 소켓을 우선한다. 오른손 소켓은 발사 모션의
+    -- 치는 손이라 발사기가 함께 휘둘린다.
+    if main_mesh.ok then
+        local preferred = self.ue:fname(LAUNCHER_PREFERRED_SOCKET)
+        if preferred.ok then
+            local exists = self.ue:method(
+                main_mesh.value,
+                "DoesSocketExist",
+                nil,
+                preferred.value
+            )
+            if exists.ok and unwrap(exists.value) == true then
+                socket_name = preferred.value
+                attach_socket_label = LAUNCHER_PREFERRED_SOCKET
+            end
+        end
+    end
     if main_mesh.ok and socket_name ~= nil then
         pcall(function()
             attached = launcher:K2_AttachToComponent(
@@ -1522,6 +1547,7 @@ function MissileSalvo:draw_launcher(record)
     self.launcher_actor = launcher
     self.logger:emit("INFO", "missile_launcher_drawn", {
         attach_hidden = attach_hidden,
+        attach_socket = attach_socket_label,
         attached = attached,
         fire_blocked = fire_blocked,
         rifle_hidden = self.hidden_rifle ~= nil,

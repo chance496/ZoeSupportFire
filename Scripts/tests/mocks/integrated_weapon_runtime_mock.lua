@@ -678,6 +678,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return { X = 100.0, Y = 200.0, Z = 300.0 }
     end
     local zoe_main_mesh = object({ address = 9933 })
+    -- 스켈레톤 공유 소켓: 견착 부착이 왼손(에그런처 규격) 소켓을
+    -- 우선 선택하는 계약을 검증한다.
+    function zoe_main_mesh:DoesSocketExist(socket)
+        local name = socket and (socket.text or tostring(socket)) or ""
+        return name == "Socket_Weapon_L" or name == "Socket_Weapon_R"
+    end
     state.socket_transform_reads = 0
     function zoe_main_mesh:GetSocketTransform(_socket_name, _space)
         state.socket_transform_reads = state.socket_transform_reads + 1

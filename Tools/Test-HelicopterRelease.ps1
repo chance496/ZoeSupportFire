@@ -820,6 +820,7 @@ foreach ($requiredMissileSalvoToken in @(
     'RegisterIgnoreActor',
     'SetSkeletalMeshAsset',
     'GetAttachSocketName',
+    'Socket_Weapon_L',
     'missile_launcher_drawn',
     'missile_launcher_revealed',
     'missile_launcher_stowed',
