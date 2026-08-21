@@ -703,6 +703,13 @@ foreach ($forbidden in @(
 foreach ($requiredInputGuard in @(
     '/Script/Pal.PalInteractComponent:StartTriggerInteract',
     'GetInputKeyTimeDown',
+    'MAP_HEADING_VELOCITY_ENTER',
+    'mounted_map_heading_regime',
+    'helicopter_map_info_heading_probe',
+    'helicopter_map_icon_widget_hook_silent',
+    'helicopter_mounted_interact_still_disabled',
+    'helicopter_mounted_interact_census',
+    'emit_mounted_interact_census',
     'partner_hold_seconds = 0.65',
     'update_partner_hold_adapter',
     'human_partner_guarded_hold',

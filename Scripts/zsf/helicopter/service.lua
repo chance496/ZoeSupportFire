@@ -6748,6 +6748,12 @@ function HelicopterService:update_mounted_interact_adapter(now)
         end
         return false
     end
+    -- 릴리스 에지: 마지막 표본과 릴리스 사이에 도착한 네이티브 전달을
+    -- 사이클에 접은 뒤에 상태를 지운다 - 안 접으면 스톡 전달이 살아나는
+    -- 날 이중 디스패치가 된다.
+    if self.mounted_native_interact_seen == true and cycle ~= nil then
+        cycle.native_seen = true
+    end
     self.mounted_interact_cycle = nil
     self.mounted_native_interact_seen = false
     if cycle == nil then
@@ -6932,9 +6938,14 @@ function HelicopterService:clear_mounted_interact_disable_flags(reason)
     local default_slot_used = false
     local after_ok, after_value = reflected_call(component, "IsEnableInteract")
     local after = after_ok and unwrap(after_value) == true
-    if not after and #cleared == 0 and first_call then
-        -- 이름 있는 차단자가 관찰되지 않는데도 비활성이면 기본 슬롯
-        -- 해제를 한 번만 시도한다.
+    if not after and #cleared == 0 then
+        -- 이름 있는 차단자가 관찰되지 않는데도 비활성이면 기본 슬롯을
+        -- 해제한다. 0.6.2 실게임이 차단자가 바로 이 무명 기본 슬롯임을
+        -- 증명했으므로(TMap 에 안 보임), 첫 호출 1회 제한은 스톡이
+        -- 탑승 후 그 슬롯을 다시 잠그면 조용히 영구 비활성이 되는
+        -- 구조적 구멍이었다 - 호출 케이던스는 호출자(탑승 확정·탭·
+        -- 0.5초 감시견)가 이미 묶고, 이미 활성이면 위의 조기 반환이
+        -- 스팸을 막는다.
         default_slot_used = pcall(function()
             component:SetEnableInteract(true, false)
         end)
@@ -6952,6 +6963,17 @@ function HelicopterService:clear_mounted_interact_disable_flags(reason)
                 and table.concat(cleared, ",") or "none",
             default_slot_used = default_slot_used,
             interact_enabled_after = after == true,
+        })
+    end
+    if not after then
+        -- 침묵 금지: 해제가 끝났는데도 비활성이면 그 자체가 다음
+        -- 수선의 결정 근거다.
+        self.logger:emit("WARN", "helicopter_mounted_interact_still_disabled", {
+            cleared_count = #cleared,
+            default_slot_used = default_slot_used,
+            first_call = first_call,
+            flags_before = self:interact_disable_flags_text(flags),
+            reason = reason or "unspecified",
         })
     end
     return after == true
@@ -7114,6 +7136,41 @@ function HelicopterService:rider_resolution_probe()
         end
     end)
     return resolution
+end
+
+-- 1 Hz 탑승 인구조사. 기존 프로브 3종을 한 이벤트로 묶는다 - 탭 없이도
+-- 후보 0 의 원인 가지(물리 미중첩/등록 차단/재비활성/조이 쪽 수집)가
+-- 다음 탑승 로그만으로 갈리게 한다.
+function HelicopterService:emit_mounted_interact_census()
+    local helicopter = self.root.helicopter
+    local component = self.player_interact_component
+    local fields = {
+        candidates = "unavailable",
+        disable_flags = "unavailable",
+        dispatch_failures = helicopter.mounted_interact_dispatch_failures or 0,
+        dispatches = helicopter.mounted_interact_dispatches or 0,
+        flag_clears = helicopter.mounted_interact_flag_clears or 0,
+        interact_enabled = "unavailable",
+        native_cycles = helicopter.mounted_interact_native_cycles or 0,
+        rider_resolution = self:rider_resolution_probe(),
+    }
+    if self:is_valid(component) then
+        local probe = self:mounted_interact_probe(component)
+        fields.candidates = probe.candidates
+        fields.disable_flags = probe.disable_flags
+        fields.interact_enabled = probe.interact_enabled
+        fields.player_capsule_profile = probe.player_capsule_profile
+        fields.zoe_capsule_profile = probe.zoe_capsule_profile
+    end
+    local player_census = self:capsule_overlap_census(self.player)
+    fields.player_overlaps = player_census.total
+    fields.player_interact_overlaps = player_census.interactive
+    fields.player_first_interactive = player_census.first_interactive
+    local zoe_census = self:capsule_overlap_census(self.zoe)
+    fields.zoe_overlaps = zoe_census.total
+    fields.zoe_interact_overlaps = zoe_census.interactive
+    fields.zoe_first_interactive = zoe_census.first_interactive
+    self.logger:emit("INFO", "helicopter_mounted_interact_census", fields)
 end
 
 function HelicopterService:on_otomo_active_changed(
@@ -8426,6 +8483,9 @@ function HelicopterService:on_map_icon_update_begin(
         self:record_map_icon_probe("not_mounted")
         return nil
     end
+    -- 생존 신고: 네이티브 쪽 1 Hz 프로브가 이 시각의 정체(>3초)를
+    -- "위젯 훅 조용히 사망" 서명으로 승격한다.
+    self.map_icon_widget_hook_last_fired_at = self:clock_now()
     local widget = unwrap(widget_parameter)
     if widget == nil or not self:is_valid(widget) then
         self:record_map_icon_probe("widget_missing")
@@ -8570,9 +8630,60 @@ end
 -- 판정이라 무효다(둘 다 훅된 지금은 기록값이 그대로 그려짐을 프로브로
 -- 확인). 컨트롤러가 없으면 기체 시각, 그다음 프록시 액터 yaw 로
 -- 폴백한다. probe 테이블이 오면 후보 각도들을 채워 진단에 쓴다.
+-- 이동 판정 히스테리시스. 시각 기체는 수평 속도 25 이상에서만 카메라를
+-- 쫓으므로 그 경계를 감싸는 진입 30 / 이탈 20 으로 화살표 소스가
+-- 경계에서 깜빡이지 않게 한다.
+local MAP_HEADING_VELOCITY_ENTER = 30.0
+local MAP_HEADING_VELOCITY_EXIT = 20.0
+
 function HelicopterService:mounted_map_heading(probe)
     local heading_yaw = nil
     local heading_source = nil
+    -- 이동 중에는 화살표가 실제 비행 방향(속도 벡터)이어야 한다. 이
+    -- 기체는 바닐라 비행 탈것과 달리 정지 중 카메라로 기수를 돌리지
+    -- 않고(속도 25 미만 무추적 + 이중 보간 지연) 카메라는 자유 궤도라,
+    -- 카메라 요를 쓰면 "보는 방향"이지 "가는 방향"이 아니다(0.6.3 의
+    -- 미판정 결함). 정지 중에만 바닐라 의미론대로 카메라 요를 쓴다.
+    pcall(function()
+        local velocity_pawn = nil
+        if self:is_valid(self.player) then
+            velocity_pawn = self.player
+        elseif self:is_valid(self.zoe) then
+            velocity_pawn = self.zoe
+        end
+        if velocity_pawn == nil then
+            return
+        end
+        local called, velocity = reflected_call(velocity_pawn, "GetVelocity")
+        velocity = unwrap(velocity)
+        if not called or velocity == nil then
+            return
+        end
+        local vx = tonumber(unwrap(velocity.X))
+        local vy = tonumber(unwrap(velocity.Y))
+        if vx == nil or vy == nil then
+            return
+        end
+        local horizontal_speed = math.sqrt(vx * vx + vy * vy)
+        if probe ~= nil then
+            probe.horizontal_speed = math.floor(horizontal_speed + 0.5)
+        end
+        local moving = self.map_heading_regime == "velocity"
+        if moving then
+            moving = horizontal_speed >= MAP_HEADING_VELOCITY_EXIT
+        else
+            moving = horizontal_speed >= MAP_HEADING_VELOCITY_ENTER
+        end
+        self.map_heading_regime = moving and "velocity" or "stationary"
+        if moving then
+            local velocity_yaw = math.deg(math.atan(vy, vx))
+            if probe ~= nil then
+                probe.velocity_yaw = math.floor(velocity_yaw + 0.5)
+            end
+            heading_yaw = velocity_yaw
+            heading_source = "velocity"
+        end
+    end)
     pcall(function()
         if self:is_valid(self.player_controller) then
             local called, control = reflected_call(
@@ -8585,7 +8696,7 @@ function HelicopterService:mounted_map_heading(probe)
                 if probe ~= nil and control_yaw ~= nil then
                     probe.control_yaw = math.floor(control_yaw + 0.5)
                 end
-                if control_yaw ~= nil then
+                if control_yaw ~= nil and heading_yaw == nil then
                     heading_yaw = control_yaw
                     heading_source = "control_rotation"
                 end
@@ -8658,7 +8769,11 @@ function HelicopterService:on_player_map_info(
     then
         return nil
     end
-    local remote = false
+    -- 로컬 확정일 때만 덮어쓴다. 원격 PlayerState 는 컨트롤러가 무효로
+    -- 읽히므로 과거의 "유효하고 다르면 원격" 검사는 협동에서 원격
+    -- 아이콘까지 로컬 기수로 덮었다. 판별 불가는 건드리지 않는다 -
+    -- 로컬 아이콘은 위젯 경로의 PlayerName 판별이 이중으로 잡는다.
+    local local_confirmed = false
     pcall(function()
         local state = unwrap(state_parameter)
         if state == nil or not self:is_valid(self.player_controller) then
@@ -8668,15 +8783,44 @@ function HelicopterService:on_player_map_info(
             return unwrap(state:GetPlayerController())
         end)
         if called and self:is_valid(owner)
-            and not self:is_same(owner, self.player_controller)
+            and self:is_same(owner, self.player_controller)
         then
-            remote = true
+            local_confirmed = true
         end
     end)
-    if remote then
+    if not local_confirmed then
+        self:record_map_icon_probe("info_not_local_confirmed")
         return nil
     end
-    local heading_yaw = self:mounted_map_heading(nil)
+    -- 1 Hz 프로브 미러 + 위젯 훅 생존 감시: 위젯 훅이 클래스 재인스턴스
+    -- 등으로 조용히 죽으면(R2) 네이티브 프로브만 남는다 - 그 서명을
+    -- WARN 으로 승격해 다음 수선의 결정 근거로 만든다.
+    local now_clock = self:clock_now()
+    local probe = nil
+    if now_clock ~= nil
+        and now_clock >= (self.next_map_info_probe_at or 0)
+    then
+        self.next_map_info_probe_at = now_clock + 1.0
+        probe = {}
+    end
+    local heading_yaw = self:mounted_map_heading(probe)
+    if probe ~= nil then
+        probe.written_yaw = heading_yaw ~= nil
+            and math.floor(heading_yaw + 0.5) or "unavailable"
+        self.logger:emit("INFO", "helicopter_map_info_heading_probe", probe)
+        local widget_last = self.map_icon_widget_hook_last_fired_at
+        local mount_serial = self.root.helicopter.mount_count
+        if widget_last ~= nil
+            and now_clock - widget_last > 3.0
+            and self.map_icon_widget_silence_warned_at ~= mount_serial
+        then
+            self.map_icon_widget_silence_warned_at = mount_serial
+            self.logger:emit("WARN", "helicopter_map_icon_widget_hook_silent", {
+                seconds_since_widget_hook = math.floor(
+                    now_clock - widget_last + 0.5),
+            })
+        end
+    end
     if heading_yaw == nil then
         return nil
     end
@@ -8716,7 +8860,7 @@ function HelicopterService:on_player_map_info(
             self.logger:emit("INFO",
                 "helicopter_map_info_rotation_overridden", {
                     applied_yaw = math.floor(heading_yaw + 0.5),
-                    source = "player_control_rotation_yaw",
+                    source = "mounted_map_heading_regime",
                 })
         end
     else
@@ -8793,8 +8937,11 @@ function HelicopterService:ensure_map_icon_hook()
             { gameplay_continues = true }
         )
     end
+    -- 네이티브 소스 훅도 설치 플래그에 포함한다. 빠지면 한 번의 등록
+    -- 실패가 WARN 한 줄로 끝나고 재시도가 영원히 오지 않았다.
     self.map_icon_hook_installed = accepted(registered)
         and accepted(state_registered)
+        and accepted(info_hook)
     if not accepted(registered) then
         self.logger:result(
             "WARN",
@@ -12645,6 +12792,13 @@ function HelicopterService:tick()
                 -- a re-set entry flag is also re-cleared on a slow watchdog.
                 self.next_mounted_interact_enable_check_at = now + 0.5
                 self:clear_mounted_interact_disable_flags("mounted_watchdog")
+            end
+            if now >= (self.next_mounted_interact_census_at or 0.0) then
+                -- 1 Hz 인구조사: 지난 세 세션이 못 받은 판정 탭 없이도
+                -- 다음 탑승 로그만으로 후보 0 의 원인(물리적 미중첩 vs
+                -- 등록 차단 vs 재비활성 vs 조이 쪽 수집 사면)이 갈린다.
+                self.next_mounted_interact_census_at = now + 1.0
+                self:emit_mounted_interact_census()
             end
             local alive = true
             if now >= (self.next_health_check_at or 0.0) then

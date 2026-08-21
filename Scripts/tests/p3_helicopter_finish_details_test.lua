@@ -200,15 +200,25 @@ assert_true(
     map_icon_source:find('widget["Is Local"] = true', 1, true) ~= nil,
     "the flip must be restored by the scheduled follow-up"
 )
--- 적용 소스는 플레이어 ControlRotation yaw(카메라·조준 방향)여야 한다.
--- 이것은 VisualProxy 에도 쓰는 소스이며 폰 ActorRotation 이 아니다.
+-- 적용 소스는 체제 게이트다(0.7.4): 이동 중엔 속도 벡터 방향(실제
+-- 비행 방향 - 이 기체는 정지 중 카메라로 기수를 돌리지 않아 카메라
+-- 단독 소스는 궤도 회전 시 어긋난다), 정지 중엔 ControlRotation yaw
+-- (바닐라 의미론). 폰 ActorRotation 은 소스가 아니다.
 assert_true(
-    map_icon_source:find("GetControlRotation", 1, true) ~= nil,
-    "map icon heading must come from the player control rotation"
+    map_icon_source:find("GetVelocity", 1, true) ~= nil,
+    "map icon heading must read the travel direction while moving"
 )
 assert_true(
-    map_icon_source:find("player_control_rotation_yaw", 1, true) ~= nil,
-    "the applied heading source must be recorded as control rotation"
+    map_icon_source:find("GetControlRotation", 1, true) ~= nil,
+    "map icon heading must fall back to control rotation when stationary"
+)
+assert_true(
+    map_icon_source:find("MAP_HEADING_VELOCITY_ENTER", 1, true) ~= nil,
+    "the moving regime must be hysteresis-gated"
+)
+assert_true(
+    map_icon_source:find("mounted_map_heading_regime", 1, true) ~= nil,
+    "the applied heading source must be recorded as the regime gate"
 )
 -- 금지: 폰 회전을 쓰거나(SetActorRotation/SetControlRotation) Lua 가
 -- 위젯 각도를 직접 쓰는 것(SetRenderTransformAngle — 서비스 전체 금지).
