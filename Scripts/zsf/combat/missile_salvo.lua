@@ -1470,6 +1470,28 @@ function MissileSalvo:step_trigger(record)
     if not pulled.ok then
         return self:finish_salvo(record, "CANCELLED", "pull_trigger_failed")
     end
+    -- 조준 추적 복원(0.8.3): 트리거가 당겨진 순간 정지 리스를 조기
+    -- 해제한다. 정지는 장착 창의 액션 경합 방지용인데 버스트까지
+    -- 유지하면 컨트롤러 ActionsComp 틱과 함께 네이티브 조준 갱신도
+    -- 얼어, 표적이 튕겨나가면 조준이 따라가지 못한다(2026-08-22 사용자
+    -- 보고). 슈퍼아머·회피 양보·피해 감산 등 나머지 보호 창은 복원
+    -- 완료까지 유지된다.
+    if self.protection ~= nil and self.protection.stillness ~= nil then
+        local helicopter_owned =
+            type(self.root.is_helicopter_session_active) == "function"
+            and self.root:is_helicopter_session_active() == true
+        local stillness_restored = SalvoStillness.release_and_repair(
+            self.ue,
+            self.protection.stillness,
+            record.zoe_actor,
+            helicopter_owned
+        )
+        self.protection.stillness = nil
+        self.logger:emit("INFO", "missile_salvo_stillness_released_early", {
+            restored = stillness_restored == true,
+            serial = record.serial,
+        })
+    end
     return Result.ok(true, "missile_salvo_triggered", "missile_salvo_trigger")
 end
 

@@ -652,6 +652,57 @@ function NativeTargetObserver:ensure_melee_watchdog()
     )
 end
 
+-- 몽타주 층 억제(0.8.1, 0.8.3에서 액션 판독과 분리): 주먹질은 캐릭터
+-- 현재 액션에 안 나타난다(인구조사 실증). 액션이 무엇이든 재생 중인
+-- 몽타주가 근접 계열이면 그 자리에서 정지한다. GetMainMesh->
+-- GetAnimInstance 는 0.6.x 라이브 실증 경로, Montage_Stop·
+-- GetCurrentActiveMontage 는 덤프 실증(L22687·L22887).
+function NativeTargetObserver:suppress_melee_montage(zoe)
+    pcall(function()
+        local mesh = self.ue:method_object(zoe, "GetMainMesh")
+        if not mesh.ok then
+            return
+        end
+        local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
+        if not anim.ok then
+            return
+        end
+        local montage = self.ue:method_object(
+            anim.value,
+            "GetCurrentActiveMontage"
+        )
+        if not montage.ok then
+            return
+        end
+        local montage_name = nil
+        pcall(function()
+            montage_name = tostring(montage.value:GetFullName())
+        end)
+        if type(montage_name) ~= "string" then
+            return
+        end
+        self.montage_class_counts = self.montage_class_counts or {}
+        self.montage_class_counts[montage_name] =
+            (self.montage_class_counts[montage_name] or 0) + 1
+        if montage_name:find("_Melee", 1, true) == nil then
+            return
+        end
+        self.ue:method(anim.value, "Montage_Stop", nil, 0.1, montage.value)
+        local combat = self.root.combat
+        if type(combat) == "table" then
+            combat.melee_montage_stops = (combat.melee_montage_stops or 0) + 1
+        end
+        if self.melee_montage_logged_generation
+            ~= self.root.actor_generation
+        then
+            self.melee_montage_logged_generation = self.root.actor_generation
+            self.logger:emit("INFO", "zoe_melee_montage_stopped", {
+                montage = montage_name,
+            })
+        end
+    end)
+end
+
 function NativeTargetObserver:melee_watchdog_tick()
     if self.active ~= true or self.root.active ~= true then
         return Result.ok(false, "melee_watchdog_idle", "melee_watchdog")
@@ -663,6 +714,11 @@ function NativeTargetObserver:melee_watchdog_tick()
     if zoe == nil or not self.ue:is_valid(zoe).ok then
         return Result.ok(false, "melee_watchdog_no_actor", "melee_watchdog")
     end
+    -- 몽타주 층 억제는 액션 판독과 독립으로 매 틱 실행한다. 종전
+    -- 배치(현재 액션 판독 뒤)는 전투 종료 후 액션 슬롯이 비면 조기
+    -- 반환(no_action)에 잘려 정확히 그 창의 주먹질(2026-08-22 사용자
+    -- 보고 + 인구조사: 관측 자체가 0)을 놓쳤다.
+    self:suppress_melee_montage(zoe)
     local component = self.ue:method_object(zoe, "GetActionComponent")
     if not component.ok then
         return Result.ok(false, "melee_watchdog_no_component",
@@ -729,56 +785,6 @@ function NativeTargetObserver:melee_watchdog_tick()
         self.action_class_counts = {}
         self.montage_class_counts = {}
     end
-    -- 몽타주 층 억제(0.8.1): 주먹질은 캐릭터 현재 액션에 안 나타난다
-    -- (0.8.0 실게임 인구조사 2회: 근접 클래스 0, WeaponUse 지배 -
-    -- 육안 주먹질과 동시). 액션이 무엇이든 재생 중인 몽타주가 근접
-    -- 계열(AM_NPC_NormalAttack_Melee 등)이면 그 자리에서 정지한다.
-    -- GetMainMesh->GetAnimInstance 는 0.6.x 몽타주 재생의 라이브 실증
-    -- 경로, Montage_Stop(블렌드,몽타주)·GetCurrentActiveMontage 는
-    -- 덤프 실증(L22687·L22887).
-    pcall(function()
-        local mesh = self.ue:method_object(zoe, "GetMainMesh")
-        if not mesh.ok then
-            return
-        end
-        local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
-        if not anim.ok then
-            return
-        end
-        local montage = self.ue:method_object(
-            anim.value,
-            "GetCurrentActiveMontage"
-        )
-        if not montage.ok then
-            return
-        end
-        local montage_name = nil
-        pcall(function()
-            montage_name = tostring(montage.value:GetFullName())
-        end)
-        if type(montage_name) ~= "string" then
-            return
-        end
-        self.montage_class_counts = self.montage_class_counts or {}
-        self.montage_class_counts[montage_name] =
-            (self.montage_class_counts[montage_name] or 0) + 1
-        if montage_name:find("_Melee", 1, true) == nil then
-            return
-        end
-        self.ue:method(anim.value, "Montage_Stop", nil, 0.1, montage.value)
-        local combat = self.root.combat
-        if type(combat) == "table" then
-            combat.melee_montage_stops = (combat.melee_montage_stops or 0) + 1
-        end
-        if self.melee_montage_logged_generation
-            ~= self.root.actor_generation
-        then
-            self.melee_montage_logged_generation = self.root.actor_generation
-            self.logger:emit("INFO", "zoe_melee_montage_stopped", {
-                montage = montage_name,
-            })
-        end
-    end)
     if type(class_name) ~= "string"
         or class_name:find(MELEE_CLASS_FRAGMENT, 1, true) == nil
     then

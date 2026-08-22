@@ -875,7 +875,8 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_ghost_target_cleared',
     'restart_zoe_ai_actions',
     'AllCancelAction_Logic_HardScript_Reaction',
-    'ai_actions_restarted'
+    'ai_actions_restarted',
+    'missile_salvo_stillness_released_early'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
