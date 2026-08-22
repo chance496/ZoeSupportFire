@@ -178,6 +178,12 @@ assert_equal(mock.override_weapon_type_sets, mock.override_weapon_type_resets,
     "override set/reset must pair")
 assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
     "the override must be cleared after restore")
+assert_true(contains_log("missile_salvo_trigger_released"),
+    "every terminal must run the pull/release pair")
+assert_true(contains_log("shooter_released=true"),
+    "the shooter-level trigger release must succeed, not just the weapon")
+assert_equal(mock.objects.shooter.bIsShooting, false,
+    "the shooter must not be left firing after the salvo retires")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored")
 assert_equal(mock.objects.ai_damage_reaction.IsIgnoreDamageRolling, false,

@@ -886,7 +886,10 @@ foreach ($requiredMissileSalvoToken in @(
     'SetOverrideWeaponType',
     'ResetOverrideWeaponType',
     'pose_override_verified',
-    'pose_override_reset'
+    'pose_override_reset',
+    'release_trigger_chain',
+    'missile_salvo_trigger_released',
+    'trigger_repair'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

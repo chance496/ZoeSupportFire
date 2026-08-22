@@ -1566,6 +1566,44 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
     return true
 end
 
+-- 트리거 해제 사슬: 당김의 짝. 0.8.10 실게임이 근원을 자백했다 -
+-- 무기 레벨 OnReleaseTrigger 가 ok 를 돌려줘도 슈터 컴포넌트의
+-- bIsShooting 류 플래그는 별개 상태라 그대로 걸린 채 남고, 전투가
+-- 끝나도 무기 없는 사격(맨손 PullTrigger = 주먹질 루프)이 영구
+-- 지속된다(+3초 프로브 shooter_is_shooting=true 실증). 그래서 해제는
+-- 폴백이 아니라 무기·슈터 양쪽 무조건 쌍으로 간다.
+function MissileSalvo:release_trigger_chain(record)
+    local weapon_released = false
+    if record.launcher ~= nil and self.ue:is_valid(record.launcher).ok then
+        weapon_released = self.ue:method(
+            record.launcher,
+            "OnReleaseTrigger",
+            nil
+        ).ok
+        pcall(function()
+            record.launcher[BP_FIELD_ACTIVE] = false
+            record.launcher[BP_FIELD_AWAITING] = false
+        end)
+    end
+    local shooter = record.shooter
+    if shooter == nil or not self.ue:is_valid(shooter).ok then
+        shooter = self:get_shooter(record.zoe_actor)
+    end
+    local shooter_released = false
+    if shooter ~= nil then
+        shooter_released = self.ue:method(shooter, "ReleaseTrigger", nil).ok
+        if not shooter_released then
+            self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
+        end
+    end
+    self.logger:emit("INFO", "missile_salvo_trigger_released", {
+        serial = record.serial,
+        shooter_released = shooter_released,
+        weapon_released = weapon_released,
+    })
+    return weapon_released, shooter_released
+end
+
 -- 종단: 트리거 해제 사슬 + 복귀 꼬리. 모든 종단 경로가 이 함수를
 -- 통과하며, 복귀 꼬리는 무조건 실행된다.
 function MissileSalvo:finish_salvo(record, status, reason)
@@ -1589,40 +1627,8 @@ function MissileSalvo:finish_salvo(record, status, reason)
     then
         observer:remove_shot_observer(SHOT_OBSERVER_KEY)
     end
-    -- 트리거 해제 사슬(유계 폴백): 무기 -> 슈터 -> 강제 플래그.
     if record.triggered then
-        local released = false
-        if record.launcher ~= nil
-            and self.ue:is_valid(record.launcher).ok
-        then
-            released = self.ue:method(
-                record.launcher,
-                "OnReleaseTrigger",
-                nil
-            ).ok
-            pcall(function()
-                record.launcher[BP_FIELD_ACTIVE] = false
-                record.launcher[BP_FIELD_AWAITING] = false
-            end)
-        end
-        if not released and record.shooter ~= nil
-            and self.ue:is_valid(record.shooter).ok
-        then
-            released = self.ue:method(
-                record.shooter,
-                "ReleaseTrigger",
-                nil
-            ).ok
-            if not released then
-                self.ue:method(
-                    record.shooter,
-                    "ChangeIsShooting",
-                    nil,
-                    false,
-                    false
-                )
-            end
-        end
+        self:release_trigger_chain(record)
     end
     record.terminal_status = status
     record.terminal_reason = reason
@@ -2340,6 +2346,28 @@ function MissileSalvo:emit_post_release_probe(serial)
             current_action = "unreadable"
         end
     end)
+    -- 무기 없는 사격 잔류의 일회성 수리(0.8.11): 슈터가 아직 쏘는
+    -- 중인데 손에 무기가 없으면(맨손 PullTrigger = 주먹질 루프 +
+    -- 파괴된 무기 참조로 헛도는 사격 파이프라인) 이 예약 프로브에서
+    -- 즉시 트리거를 해제한다. 틱 감시가 아니라 +3초 일회 실행이며,
+    -- 무기를 든 정상 사격(current_weapon_class 판독 가능)은 건드리지
+    -- 않는다.
+    local trigger_repair = false
+    if shooter_is_shooting == true
+        and snapshot.current_weapon_class == "unreadable"
+    then
+        pcall(function()
+            local shooter = self:get_shooter(zoe)
+            if shooter == nil then
+                return
+            end
+            local released = self.ue:method(shooter, "ReleaseTrigger", nil)
+            if not released.ok then
+                self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
+            end
+            trigger_repair = true
+        end)
+    end
     -- "조준만 하고 발사 체인 미시작" 상태를 감지하면 그 자리에서
     -- 재점화를 1회 더 쏜다.
     local retry_nudged = false
@@ -2369,6 +2397,7 @@ function MissileSalvo:emit_post_release_probe(serial)
         serial = serial,
         shooter_is_shooting = shooter_is_shooting,
         speed_probe_route = speed_probe_route,
+        trigger_repair = trigger_repair,
     })
     return Result.ok(true, "probe_emitted", "missile_salvo_probe")
 end
@@ -2400,10 +2429,8 @@ function MissileSalvo:quiesce_for_helicopter(reason)
     then
         observer:remove_shot_observer(SHOT_OBSERVER_KEY)
     end
-    if record.triggered and record.launcher ~= nil
-        and self.ue:is_valid(record.launcher).ok
-    then
-        self.ue:method(record.launcher, "OnReleaseTrigger", nil)
+    if record.triggered then
+        self:release_trigger_chain(record)
     end
     local generator = record.generator or self:get_generator(record.zoe_actor)
     if record.weapon_mutated == true and generator ~= nil then
@@ -2512,10 +2539,8 @@ function MissileSalvo:clear(reason)
     local state = self.root.missile_salvo
     if record ~= nil then
         -- 월드 소멸 중의 회수: 동기 최선 복귀(폴링 없음).
-        if record.triggered and record.launcher ~= nil
-            and self.ue:is_valid(record.launcher).ok
-        then
-            self.ue:method(record.launcher, "OnReleaseTrigger", nil)
+        if record.triggered then
+            self:release_trigger_chain(record)
         end
         local generator = record.generator
         if record.weapon_mutated == true
