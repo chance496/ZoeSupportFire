@@ -1,0 +1,24 @@
+{
+  "ZoeAssaultRifle_NPC": {
+    "Name": "Zoe Assault Rifle",
+    "Description": "Zoe-only assault rifle with a doubled base damage coefficient.",
+    "Type": "Weapon",
+    "TypeA": "Weapon",
+    "TypeB": "WeaponAssaultRifle",
+    "Rank": 99,
+    "Rarity": 0,
+    "Price": 1,
+    "MaxStackCount": 1,
+    "SortId": 9998,
+    "Weight": 99999.0,
+    "Durability": 0.0,
+    "MagazineSize": 15,
+    "AttackValue": 280,
+    "DefenseValue": 0,
+    "SneakAttackRate": 1.0,
+    "bNotConsumed": false,
+    "bNotAvailableInPVP": false,
+    "bLegalInGame": false,
+    "actorClass": "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.BP_AssaultRifle_NPC_GrassBoss"
+  }
+}

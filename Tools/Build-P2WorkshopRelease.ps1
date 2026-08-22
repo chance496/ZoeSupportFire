@@ -22,8 +22,8 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne '조이 강화 모드') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.8.20') {
-    throw "This Workshop release builder only accepts version 0.8.20; found $($info.Version)"
+if ($info.Version -ne '0.8.21') {
+    throw "This Workshop release builder only accepts version 0.8.21; found $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
@@ -250,8 +250,8 @@ Copy-Item `
 $sourcePalSchema = Join-Path $repoRoot 'PalSchema'
 $stagePalSchema = Join-Path $stageRoot 'PalSchema'
 $palSchemaFiles = @(Get-ChildItem -LiteralPath $sourcePalSchema -Recurse -File)
-if ($palSchemaFiles.Count -ne 12) {
-    throw "Expected exactly 12 ZoeSupportFire PalSchema files; found $($palSchemaFiles.Count)"
+if ($palSchemaFiles.Count -ne 13) {
+    throw "Expected exactly 13 ZoeSupportFire PalSchema files; found $($palSchemaFiles.Count)"
 }
 foreach ($file in $palSchemaFiles) {
     $relativePath = $file.FullName.Substring($sourcePalSchema.Length + 1)
@@ -315,6 +315,7 @@ $requiredFiles = @(
     'dlls\main.dll',
     'LogicMods\ZoeSupportFire.pak',
     'Paks\ZoeSupportFire_Native_P.pak',
+    'PalSchema\items\zoe_assault_rifle.json',
     'PalSchema\items\zoe_multi_guided_missile_launcher.json',
     'PalSchema\raw\human_parameter.json',
     'PalSchema\raw\partner_skill.json',

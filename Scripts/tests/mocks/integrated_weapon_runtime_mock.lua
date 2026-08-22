@@ -293,6 +293,15 @@ function IntegratedWeaponRuntimeMock.new(overrides)
                 return self.text
             end
             values[14] = stored_value(prepatched)
+            -- 0.8.21: 소총 아이템(3 -> 2배 계수)도 선등록 상태를 모사해
+            -- "선패치 맵 무기입" 계약이 두 키 모두에 성립하게 한다.
+            local prepatched_rifle = object({
+                text = "ZoeAssaultRifle_NPC",
+            })
+            function prepatched_rifle:ToString()
+                return self.text
+            end
+            values[3] = stored_value(prepatched_rifle)
         end
         local map = object()
         function map:Add(key, value)

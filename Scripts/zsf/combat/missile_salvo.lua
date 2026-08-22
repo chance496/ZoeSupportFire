@@ -121,6 +121,11 @@ local SALVO_DAMAGE_RATE = 0.50
 local LAUNCHER_WEAPON_TYPE = 14
 local RIFLE_WEAPON_TYPE = 3
 local LAUNCHER_ITEM_NAME = "ZoeMultiGuidedMissileLauncher_NPC"
+-- 조이 전용 소총 아이템(0.8.21): 기저 계수 2배(280 = 스톡 140 x2),
+-- actorClass 는 스톡 소총 BP 그대로라 외형·동작·정체 검사 불변.
+-- 트윈 탄환 스폰(크래시 실증)을 대체하는 데이터 레벨 화력 2배.
+-- PalSchema/items/zoe_assault_rifle.json 과 쌍.
+local RIFLE_ITEM_NAME = "ZoeAssaultRifle_NPC"
 local LAUNCHER_CLASS_PACKAGE =
     "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
     .. "/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
@@ -1392,6 +1397,48 @@ function MissileSalvo:ensure_registration(record)
             end
         end
         fields[prefix .. "_route"] = route
+    end
+    -- 소총 아이템 교체(0.8.21): 실패해도 스톡 소총이 남으므로
+    -- fail-open(등록 성패와 무관). 같은 관용 패턴, 판정은 로그로.
+    local rifle_item = self.ue:fname(RIFLE_ITEM_NAME)
+    if rifle_item.ok then
+        for _, map_name in ipairs({ "WeaponIDMap", "WeaponIDMap_Otomo" }) do
+            local prefix = prefixes[map_name] .. "_rifle"
+            local route = "map_unreadable"
+            local read = self.ue:member(generator, map_name, non_nil)
+            local map = read.ok and unwrap(read.value) or nil
+            if map ~= nil then
+                local find_pre = Result.call(
+                    "map_find_pre_rifle:" .. map_name,
+                    function()
+                        local found = map:Find(RIFLE_WEAPON_TYPE)
+                        if found == nil then
+                            return "absent"
+                        end
+                        return fname_text(found) or "unreadable"
+                    end
+                )
+                local pre_value = find_pre.ok
+                    and tostring(find_pre.value) or nil
+                if pre_value == RIFLE_ITEM_NAME then
+                    route = "preexisting"
+                else
+                    local added = Result.call(
+                        "map_add_rifle:" .. map_name,
+                        function()
+                            map:Add(RIFLE_WEAPON_TYPE, rifle_item.value)
+                            return true
+                        end
+                    )
+                    route = added.ok and "patched" or "patch_failed"
+                    if not added.ok then
+                        fields[prefix .. "_add_err"] =
+                            truncate_error(added.message)
+                    end
+                end
+            end
+            fields[prefix .. "_route"] = route
+        end
     end
     local ok = patched >= 1
     fields.maps_patched = patched

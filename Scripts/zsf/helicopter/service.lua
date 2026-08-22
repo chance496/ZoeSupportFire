@@ -194,15 +194,6 @@ local ROCKET_PROJECTILE_PACKAGE =
 local ROCKET_PROJECTILE_CLASS_NAME = "BP_RocketBullet_NPC_C"
 local ROCKET_PROJECTILE_CLASS = ROCKET_PROJECTILE_PACKAGE
     .. "." .. ROCKET_PROJECTILE_CLASS_NAME
--- 트윈 소총탄 클래스(0.8.19): 무기의 GetBulletClass 는 BP 정의 함수라
--- CDO/리플렉션 호출이 인자 불일치로 실패한다(0.8.18 실게임 실증 -
--- 로켓의 동일 한계 주석 참조). NPC 소총 표준탄을 직접 해석한다
--- (라이브 덤프 실증 경로).
-local TWIN_BULLET_PACKAGE =
-    "/Game/Pal/Blueprint/Weapon/Bullet/BP_NormalBullet_NPC"
-local TWIN_BULLET_CLASS_NAME = "BP_NormalBullet_NPC_C"
-local TWIN_BULLET_CLASS = TWIN_BULLET_PACKAGE
-    .. "." .. TWIN_BULLET_CLASS_NAME
 local ROCKET_WEAPON_PACKAGE =
     "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_RocketLauncher_NPC"
 local ROCKET_WEAPON_CLASS_NAME = "BP_RocketLauncher_NPC_C"
@@ -8268,73 +8259,6 @@ function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
     return bullets, true
 end
 
--- 탑승 기관총 투사체 2배(0.8.18): 연사 배속 리스(OverrideAnimRateScale)
--- 는 적용돼도 무효과였다(0.8.17 실게임 applied=true·체감 불변 - 연사
--- 원천이 애니 배속이 아님, 사용자 지시로 원복). 대신 검증된 보너스
--- 로켓 스폰 프리미티브로 발당 소총탄 1발을 추가 스폰해 투사체 수로
--- 2배를 만든다. 피해·계수는 실장착 소총(아이템 초기화 완료)에서 복사.
-function HelicopterService:spawn_machinegun_twin_bullet(context)
-    local rifle = context.weapon
-    if not self:is_valid(rifle) then
-        return Result.err(
-            "twin_bullet_weapon_invalid",
-            "the mounted rifle is unavailable",
-            "helicopter_twin_bullet"
-        )
-    end
-    local projectile = self:load_twin_bullet_class()
-    if not self:is_valid(projectile) then
-        return Result.err(
-            "twin_bullet_class_unavailable",
-            TWIN_BULLET_CLASS,
-            "helicopter_twin_bullet"
-        )
-    end
-    local creator = self:get_bullet_creator()
-    local muzzle = self:rocket_muzzle_location()
-    if not self:is_valid(creator) or muzzle == nil
-        or not self:is_valid(self.zoe)
-    then
-        return Result.err(
-            "twin_bullet_dependency_unavailable",
-            "creator, muzzle, or Zoe is unavailable",
-            "helicopter_twin_bullet"
-        )
-    end
-    local launch_location = add(
-        muzzle,
-        scaled(context.direction, ROCKET_MUZZLE_CLEARANCE)
-    )
-    local bullet = self.ue:method_object(
-        creator,
-        "SpawnBullet",
-        self.zoe,
-        projectile,
-        direction_transform(launch_location, context.direction),
-        1,
-        self.zoe,
-        self.zoe
-    )
-    if not bullet.ok then
-        return bullet
-    end
-    local defaults = self:apply_stock_rocket_defaults(
-        bullet.value,
-        rifle,
-        "weapon"
-    )
-    if not defaults.ok then
-        self.ue:method(bullet.value, "K2_DestroyActor", nil)
-        return defaults
-    end
-    for _, actor in ipairs({ self.zoe, self.player, self.controller_actor }) do
-        if self:is_valid(actor) then
-            self.ue:method(bullet.value, "RegisterIgnoreActor", nil, actor)
-        end
-    end
-    return Result.ok(true, "twin_bullet_spawned", "helicopter_twin_bullet")
-end
-
 function HelicopterService:cache_mounted_combat_context(
     marker,
     now,
@@ -9617,18 +9541,6 @@ function HelicopterService:load_runtime_class(
     return self:is_valid(loaded) and loaded or nil
 end
 
-function HelicopterService:load_twin_bullet_class()
-    if self:is_valid(self.twin_bullet_class) then
-        return self.twin_bullet_class
-    end
-    self.twin_bullet_class = self:load_runtime_class(
-        TWIN_BULLET_PACKAGE,
-        TWIN_BULLET_CLASS_NAME,
-        TWIN_BULLET_CLASS
-    )
-    return self.twin_bullet_class
-end
-
 function HelicopterService:load_rocket_projectile_class()
     if self:is_valid(self.rocket_projectile_class) then
         return self.rocket_projectile_class
@@ -9785,11 +9697,7 @@ function HelicopterService:rocket_muzzle_location()
     return ok and translation or nil
 end
 
-function HelicopterService:apply_stock_rocket_defaults(
-    bullet,
-    weapon,
-    damage_source
-)
+function HelicopterService:apply_stock_rocket_defaults(bullet, weapon)
     if not self:is_valid(bullet) or not self:is_valid(weapon) then
         return Result.err(
             "bonus_rocket_stock_defaults_invalid",
@@ -9803,22 +9711,9 @@ function HelicopterService:apply_stock_rocket_defaults(
     -- primitive below, so mirror the stock launcher's scalar combat defaults
     -- without reintroducing that trace from a class-default weapon at world
     -- origin. Explosion type and lifetime remain native to BP_RocketBullet_NPC.
-    -- 피해 기저(0.8.16 사용자 지정): 로켓은 조이 살보 미사일의 아이템
-    -- 기저 계수와 동일값(PalSchema json AttackValue 1600 과 쌍 유지).
-    -- 트윈 소총탄(damage_source="weapon")은 실장착 소총의 실값을 복사.
+    -- 피해 기저(0.8.16 사용자 지정): 조이 살보 미사일의 아이템 기저
+    -- 계수와 동일값(PalSchema json AttackValue 1600 과 쌍 유지).
     local damage = CONFIG.bonus_rocket_damage
-    if damage_source == "weapon" then
-        local damage_read = self.ue:method(weapon, "GetWeaponDamage", nil)
-        damage = damage_read.ok
-            and tonumber(unwrap(damage_read.value)) or nil
-        if damage == nil then
-            return Result.err(
-                "twin_bullet_damage_unavailable",
-                "the mounted rifle damage could not be read",
-                "helicopter_bonus_rocket_stock_defaults"
-            )
-        end
-    end
     local damage_set = self.ue:method(
         bullet,
         "SetWeaponDamage",
@@ -10562,26 +10457,6 @@ function HelicopterService:process_pending_machinegun_shots()
             local context = self:mounted_machinegun_context(shooter)
             if context ~= nil then
                 processed = processed + 1
-                -- 투사체 2배(0.8.18): 관측된 발마다 소총탄 1발 추가.
-                local twin = self:spawn_machinegun_twin_bullet(context)
-                if twin.ok then
-                    self.root.helicopter.twin_bullets =
-                        (self.root.helicopter.twin_bullets or 0) + 1
-                else
-                    self.root.helicopter.twin_bullet_failures =
-                        (self.root.helicopter.twin_bullet_failures or 0) + 1
-                    -- 연사 중 발마다 트레이스백 WARN 을 찍으면 로그가
-                    -- 범람한다(0.8.18 실게임) - 최초 1회만 상세 보고.
-                    if self.twin_bullet_failure_logged ~= true then
-                        self.twin_bullet_failure_logged = true
-                        self.logger:result(
-                            "WARN",
-                            "helicopter_twin_bullet_failed",
-                            twin,
-                            {}
-                        )
-                    end
-                end
                 self.root.helicopter.rocket_trials =
                     self.root.helicopter.rocket_trials + 1
                 local sample = self:random_sample()
