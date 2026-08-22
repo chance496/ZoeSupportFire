@@ -168,6 +168,16 @@ assert_true(mock.native_attack_requests >= 1,
 assert_equal(root.missile_salvo.record, nil, "record retired")
 assert_equal(root.missile_salvo_service:is_protection_window(), false,
     "the protection window must close with the restore")
+assert_true(contains_log("pose_override_verified=true"),
+    "acquire must verify the weapon-type override readback")
+assert_true(contains_log("pose_override_reset=true"),
+    "release must reset the weapon-type override")
+assert_true(mock.override_weapon_type_sets >= 1,
+    "the salvo must own the weapon-type override")
+assert_equal(mock.override_weapon_type_sets, mock.override_weapon_type_resets,
+    "override set/reset must pair")
+assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
+    "the override must be cleared after restore")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
     "blow velocity must be restored")
 assert_equal(mock.objects.ai_damage_reaction.IsIgnoreDamageRolling, false,

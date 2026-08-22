@@ -882,7 +882,11 @@ foreach ($requiredMissileSalvoToken in @(
     'restart_zoe_ai_actions',
     'AllCancelAction_Logic_HardScript_Reaction',
     'ai_actions_restarted',
-    'missile_salvo_stillness_released_early'
+    'missile_salvo_stillness_released_early',
+    'SetOverrideWeaponType',
+    'ResetOverrideWeaponType',
+    'pose_override_verified',
+    'pose_override_reset'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

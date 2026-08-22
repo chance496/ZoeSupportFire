@@ -43,6 +43,12 @@ local OWNER = "MISSILE_SALVO"
 MissileSalvo.OWNER = OWNER
 
 local SHOTS_REQUIRED = 4
+-- None 창 제거 리스: 무기 교체·재생성 사이 슈터의 애니 무기 타입이
+-- None 으로 풀리면 맨손 세트(주먹 자세·잽)가 사격을 그린다. 보호 획득
+-- 시 타입을 런처(EPalWeaponType 14)로 고정하고 해제 시 스톡
+-- ResetOverrideWeaponType 로 돌려준다. 근거:
+-- NativeAssets/ZoeShooterAnimeNoPunch/README.md
+local POSE_OVERRIDE_WEAPON_TYPE = 14
 -- 구르기 중 살보 유예: 구르기 종료를 300ms 간격으로 살피고(최대 8회 =
 -- 2.4초 - 구르기 창 800ms 를 넉넉히 덮는다) 끝나는 즉시 무장한다.
 local ROLL_WAIT_MS = 300
@@ -2072,6 +2078,27 @@ function MissileSalvo:acquire_protection(zoe)
             end
         end)
     end
+    local shooter = self:get_shooter(zoe)
+    if shooter ~= nil then
+        local set = self.ue:method(
+            shooter,
+            "SetOverrideWeaponType",
+            nil,
+            POSE_OVERRIDE_WEAPON_TYPE
+        )
+        -- 리셋 짝은 디스패치 성공에 묶는다. 리드백은 검증 정보일 뿐
+        -- 리드백 실패가 리셋 생략(타입 고착)으로 이어지면 안 된다.
+        p.pose_override_owned = set.ok
+        p.shooter = shooter
+        local readback = "unreadable"
+        pcall(function()
+            readback = tostring(unwrap(shooter.OverrideWeaponType))
+        end)
+        p.pose_override_readback = readback
+        p.pose_override_verified =
+            tonumber(readback) == POSE_OVERRIDE_WEAPON_TYPE
+            or readback:find("MissileLauncher", 1, true) ~= nil
+    end
     self.protection = p
     self.logger:emit("INFO", "missile_salvo_protection_acquired", {
         blow_disabled = p.blow_owned == true,
@@ -2082,6 +2109,9 @@ function MissileSalvo:acquire_protection(zoe)
         large_down_disabled = p.large_down_original == true
             or p.large_down_owned == true,
         lean_disabled = p.lean_owned == true,
+        pose_override = p.pose_override_owned == true,
+        pose_override_readback = p.pose_override_readback,
+        pose_override_verified = p.pose_override_verified == true,
     })
 end
 
@@ -2148,7 +2178,19 @@ function MissileSalvo:release_protection()
                 p.damage_rate_original
         end)
     end
+    local pose_override_reset = false
+    if p.pose_override_owned and p.shooter ~= nil
+        and self.ue:is_valid(p.shooter).ok
+    then
+        local reset = self.ue:method(
+            p.shooter,
+            "ResetOverrideWeaponType",
+            nil
+        )
+        pose_override_reset = reset.ok
+    end
     self.logger:emit("INFO", "missile_salvo_protection_released", {
+        pose_override_reset = pose_override_reset,
         stillness_repaired = stillness_repaired,
         stillness_restored = stillness_restored,
     })

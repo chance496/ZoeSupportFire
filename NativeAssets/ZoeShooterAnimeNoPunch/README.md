@@ -1,5 +1,30 @@
 # ZoeShooterAnimeNoPunch — 주먹질 연출의 데이터 소스킬 (0.8.9)
 
+## 0.8.10 정정 — 이 패치는 표적을 빗나갔다
+
+0.8.9 실게임에서 런처 뽑는 순간의 주먹질이 잔존했다. 재조사(쿡드
+BP_NPC_GrassBoss 판독 + 라이브 열거형 덤프 대조)로 확정된 사실:
+
+- 쿡드 BP_NPC_GrassBoss 의 PalShooter 컴포넌트 템플릿은
+  `DefaultWeaponAnimeAssetBPSoftClassMap` 에 단 한 엔트리
+  **`EPalWeaponType::LaserMiningTool`(v=20) → BP_NPC_GrassBoss_ShooterAnime_None_C**
+  만 가진다. NameMap 에 리터럴 FName 으로 존재하므로 표시 오류가 아니다.
+  즉 이 자산은 **None(v=0) 타입에 연결돼 있지 않다.**
+- BP_NPC_Base 템플릿은 None 포함 10 키를 전부 null 로 비운다. 그녀의
+  실제 None(맨손) 폴백은 표준 세트(성별 파라미터 경유, 플레이어 여성
+  None 세트 계열)로 해석된다 — 플레이어 자산 패치는 스코프 위반이라
+  손대지 않는다.
+- 따라서 주먹질의 실살처리는 **살보 보호 리스의 무기 타입 오버라이드**
+  (`PalShooterComponent:SetOverrideWeaponType(14)` 획득 시 /
+  `ResetOverrideWeaponType` 해제 시)다. None 창 자체가 사라지므로 어떤
+  None 세트가 선택되든 잽·권투 자세 모두 나올 수 없다. 세터 실효는
+  0.6.22 실게임에서 이미 실증(오버라이드 발동 + 무크래시), 함수 실재는
+  덤프 L57891/L57939, 리드백 프로퍼티 OverrideWeaponType o:B9C.
+
+이 패치본(GrassBoss_None 잽 무력화)은 LaserMiningTool 타입이나 향후
+재배선을 대비한 무해한 보험으로 팩에 유지한다. 아래 0.8.9 서술의
+"조이 전용 맨손 세트" 규정은 위 정정으로 대체된다.
+
 ## 무엇이 주먹질이었나 (0.8.8 세션 판정)
 
 주먹질은 근접 공격이 아니다. 같은 세션의 계측이 세 가지를 동시에 증언했다:
