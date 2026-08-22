@@ -507,6 +507,9 @@ function NativeTargetObserver:on_native_target(
     if self.active ~= true or self.root.active ~= true then
         return nil
     end
+    -- 네이티브 전투 증거가 새로 들어왔다 - 재시도 스트릭을 되돌려
+    -- 다음 프로브 사슬이 새 수명을 받게 한다.
+    self.probe_retry_streak = 0
 
     local context = self.context
     local context_current = self:validate_context(context)
@@ -1199,9 +1202,15 @@ end
 
 -- 프로브 재시도(0.8.29): 쿨다운 만료 후 프로브가 일과성 사유로
 -- 실패하면 다음 시도 없이 다음 AttackForEnemy 까지 살보가 침묵했다
--- (66~115초 실측). 3초 재시도 쿨다운을 걸어 검증된 웨이크 사슬로
--- 순환한다. 평시(비배치·액션 부재·표적 부재)엔 재시도를 걸지 않아
--- 자연 소멸한다 - 상시 폴링 아님.
+-- (66~115초 실측). 3.5초 재시도 쿨다운을 걸어 검증된 웨이크 사슬로
+-- 순환한다(3.0초는 수류탄 3000ms 안전신관과 지연 서명이 겹친다).
+-- 상시 폴링이 되지 않게 두 게이트를 둔다: 살보 기계가 이번 세대에
+-- 한 번도 교전하지 않았으면(missile_ready_at==0 - 평시 오토모 기본
+-- 액션도 무표적이라 여기 걸린다) 재시도하지 않고, 연속 재시도는
+-- 4회에서 소멸한다(예약 성공이 스트릭을 되돌린다).
+NativeTargetObserver.PROBE_RETRY_SECONDS = 3.5
+NativeTargetObserver.PROBE_RETRY_STREAK_LIMIT = 4
+
 function NativeTargetObserver:arm_probe_retry(reason)
     local salvo_service = self.missile_salvo
     if type(salvo_service) ~= "table"
@@ -1209,14 +1218,23 @@ function NativeTargetObserver:arm_probe_retry(reason)
     then
         return
     end
+    local salvo = self.root.missile_salvo
+    if type(salvo) ~= "table" or salvo.missile_ready_at == 0 then
+        return
+    end
+    local streak = self.probe_retry_streak or 0
+    if streak >= NativeTargetObserver.PROBE_RETRY_STREAK_LIMIT then
+        return
+    end
     local clock = salvo_service:current_time()
     if not clock.ok then
         return
     end
+    self.probe_retry_streak = streak + 1
     salvo_service:start_cooldown(
         clock.value,
         "probe_retry:" .. tostring(reason),
-        3.0
+        NativeTargetObserver.PROBE_RETRY_SECONDS
     )
 end
 
@@ -1226,8 +1244,15 @@ function NativeTargetObserver:probe_current_action_target(context)
     if not has_deployed_zoe(self.root, context)
         or type(salvo) ~= "table"
         or salvo.action_id ~= nil
-        or (type(dodge) == "table" and dodge.owner_count ~= 0)
     then
+        -- 조이 부재 = 평시 종료(무재시도), 살보 진행 중 = 종단이
+        -- 스스로 쿨다운을 재무장하므로 역시 무재시도.
+        return Result.ok(false, "current_action_probe_not_ready",
+            "native_target_current_action_probe")
+    end
+    if type(dodge) == "table" and dodge.owner_count ~= 0 then
+        -- 구르기 창은 짧다 - 사슬을 죽이지 말고 재시도(0.8.30).
+        self:arm_probe_retry("dodge_busy")
         return Result.ok(false, "current_action_probe_not_ready",
             "native_target_current_action_probe")
     end
@@ -1277,6 +1302,21 @@ function NativeTargetObserver:probe_current_action_target(context)
     end
     local target = self.ue:member(action.value, "TargetActor", nil)
     if not target.ok or target.value == nil then
+        -- 무표적 순간(0.8.30): 난전에선 회피·경직 등 무표적 리액션이
+        -- 잦아 이 출구가 사슬을 죽이는 주범이었다. 평시 액션(Standby/
+        -- Follow)이 아니면 전투가 살아있는 것이므로 재시도한다 -
+        -- 평시엔 재시도를 걸지 않아 자연 소멸(상시 폴링 아님).
+        local action_class = ""
+        pcall(function()
+            action_class = tostring(
+                self.ue:describe_object(action.value).class
+            )
+        end)
+        if action_class:find("Standby", 1, true) == nil
+            and action_class:find("Follow", 1, true) == nil
+        then
+            self:arm_probe_retry("target_empty")
+        end
         return Result.ok(false, "zoe_current_action_target_empty",
             "native_target_current_action_probe")
     end
@@ -1329,11 +1369,17 @@ function NativeTargetObserver:probe_current_action_target(context)
     -- reserve 자체가 쿨다운·action_id 로 걸러낸다.
     local reserved = self.missile_salvo:reserve_automatic_missile(context)
     if reserved.ok and reserved.value ~= false then
+        self.probe_retry_streak = 0
         self.logger:emit("INFO", "current_action_target_missile_reservation", {
             route = "current_action.TargetActor",
             target_address = accepted.value.target_address,
             missile_salvo_state = salvo.state,
         })
+    elseif reserved.ok and reserved.value == false then
+        -- 예약 거부(유예·재표적·게이트)도 일과성이다 - 사슬 유지
+        -- (0.8.30). 쿨다운 게이트는 이미 통과했으므로 실쿨다운을
+        -- 자르지 않는다.
+        self:arm_probe_retry(tostring(reserved.code))
     end
     return reserved
 end
