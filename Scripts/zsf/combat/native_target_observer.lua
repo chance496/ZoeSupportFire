@@ -657,6 +657,17 @@ end
 -- 몽타주가 근접 계열이면 그 자리에서 정지한다. GetMainMesh->
 -- GetAnimInstance 는 0.6.x 라이브 실증 경로, Montage_Stop·
 -- GetCurrentActiveMontage 는 덤프 실증(L22687·L22887).
+-- 표적 지목 근접 몽타주(0.8.4): GetCurrentActiveMontage 는 몽타주
+-- 하나만 돌려줘 사격 루프(AimFireLoop x47 실측)와 동시에 도는 근접
+-- 몽타주를 가린다 - 알려진 자산을 직접 Montage_IsPlaying 으로 묻는다
+-- (덤프 L22733, 경로는 덤프 실증).
+local MELEE_MONTAGE_ASSETS = {
+    "/Game/Pal/Animation/Character/NPC/Female/Melee/"
+        .. "AM_NPC_NormalAttack_Melee.AM_NPC_NormalAttack_Melee",
+    "/Game/Pal/Animation/Character/NPC/Female/Melee/"
+        .. "AM_NPC_JumpAttack_Melee.AM_NPC_JumpAttack_Melee",
+}
+
 function NativeTargetObserver:suppress_melee_montage(zoe)
     pcall(function()
         local mesh = self.ue:method_object(zoe, "GetMainMesh")
@@ -667,6 +678,49 @@ function NativeTargetObserver:suppress_melee_montage(zoe)
         if not anim.ok then
             return
         end
+        local function stop_montage(montage_object, montage_name, counter)
+            self.ue:method(
+                anim.value,
+                "Montage_Stop",
+                nil,
+                0.1,
+                montage_object
+            )
+            local combat = self.root.combat
+            if type(combat) == "table" then
+                combat[counter] = (combat[counter] or 0) + 1
+            end
+            if self.melee_montage_logged_generation
+                ~= self.root.actor_generation
+            then
+                self.melee_montage_logged_generation =
+                    self.root.actor_generation
+                self.logger:emit("INFO", "zoe_melee_montage_stopped", {
+                    montage = montage_name,
+                    route = counter,
+                })
+            end
+        end
+        -- 1층: 알려진 근접 몽타주 자산을 직접 조회(가림 무관).
+        for _, asset_path in ipairs(MELEE_MONTAGE_ASSETS) do
+            local asset = self.ue:static_find(asset_path)
+            if asset.ok then
+                local playing = self.ue:method(
+                    anim.value,
+                    "Montage_IsPlaying",
+                    nil,
+                    asset.value
+                )
+                if playing.ok and unwrap(playing.value) == true then
+                    stop_montage(
+                        asset.value,
+                        asset_path,
+                        "melee_montage_stops"
+                    )
+                end
+            end
+        end
+        -- 2층(벨트): 현재 활성 몽타주의 _Melee 파편 + 인구조사.
         local montage = self.ue:method_object(
             anim.value,
             "GetCurrentActiveMontage"
@@ -684,22 +738,27 @@ function NativeTargetObserver:suppress_melee_montage(zoe)
         self.montage_class_counts = self.montage_class_counts or {}
         self.montage_class_counts[montage_name] =
             (self.montage_class_counts[montage_name] or 0) + 1
+        -- 3층: 고착 루프 절단 - 0.8.3 실게임에서 AM_NPC_Female_Hit 이
+        -- 30초 창에 218연속(약 33초 연속 재생) 관측. 정상 피격은 1초
+        -- 미만 단발이므로 같은 몽타주 2초(14틱) 연속이면 병리다.
+        if montage_name == self.last_observed_montage then
+            self.same_montage_ticks = (self.same_montage_ticks or 0) + 1
+        else
+            self.last_observed_montage = montage_name
+            self.same_montage_ticks = 1
+        end
+        local stuck_hit =
+            montage_name:find("AM_NPC_Female_Hit", 1, true) ~= nil
+            and (self.same_montage_ticks or 0) >= 14
+        if stuck_hit then
+            self.same_montage_ticks = 0
+            stop_montage(montage.value, montage_name, "stuck_hit_stops")
+            return
+        end
         if montage_name:find("_Melee", 1, true) == nil then
             return
         end
-        self.ue:method(anim.value, "Montage_Stop", nil, 0.1, montage.value)
-        local combat = self.root.combat
-        if type(combat) == "table" then
-            combat.melee_montage_stops = (combat.melee_montage_stops or 0) + 1
-        end
-        if self.melee_montage_logged_generation
-            ~= self.root.actor_generation
-        then
-            self.melee_montage_logged_generation = self.root.actor_generation
-            self.logger:emit("INFO", "zoe_melee_montage_stopped", {
-                montage = montage_name,
-            })
-        end
+        stop_montage(montage.value, montage_name, "melee_montage_stops")
     end)
 end
 

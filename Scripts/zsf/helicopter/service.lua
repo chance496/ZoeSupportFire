@@ -262,11 +262,11 @@ local CONFIG = {
     mounted_combat_context_timeout_seconds = 2.0,
     mounted_combat_context_refresh_seconds = 0.5,
     mounted_weapon_recovery_redispatch_seconds = 1.0,
-    -- 탑승 중 상호작용/수집 도달 반경(언리얼 단위, 1500=15m). 아이템
+    -- 탑승 중 상호작용/수집 도달 반경(언리얼 단위, 2500=25m). 아이템
     -- 트리거가 이 구체와 겹치면 탈것 상호작용 컴포넌트에 후보로
     -- 등록된다(2026-08-22 사용자: 호버링 고도 정도 거리에서 상호작용
     -- 가능해야 - 스크린샷 기준 700 은 부족).
-    mounted_pickup_sphere_radius = 1500.0,
+    mounted_pickup_sphere_radius = 2500.0,
     mounted_player_shoot_guard_seconds = 0.5,
     mounted_ai_action_context_check_seconds = 0.5,
     mounted_control_observe_seconds = 0.5,
@@ -8929,6 +8929,10 @@ local PAWN_HEADING_VERIFY_DEGREES = 2.0
 local PAWN_HEADING_REVERT_DEGREES = 15.0
 local PAWN_HEADING_MAX_VERIFY_FAILURES = 5
 local PAWN_HEADING_MAX_REVERTS = 10
+-- 틱당 최대 회전(도). 체제 전환(속도<->카메라)의 급반전을 완만하게
+-- 만든다(2026-08-22 사용자: "방향이 확확 바뀌네" - 10Hz x30도 =
+-- 300도/초, 180도 반전에 0.6초).
+local PAWN_HEADING_SLEW_DEGREES = 30.0
 
 function HelicopterService:sync_mounted_pawn_heading(now)
     if not self.active
@@ -8988,10 +8992,18 @@ function HelicopterService:sync_mounted_pawn_heading(now)
     if math.abs(delta) <= PAWN_HEADING_CONVERGED_DEGREES then
         sync.converged = sync.converged + 1
     else
+        -- 슬루 제한: 목표를 향해 틱당 최대 30도씩만 돈다.
+        local step = delta
+        if step > PAWN_HEADING_SLEW_DEGREES then
+            step = PAWN_HEADING_SLEW_DEGREES
+        elseif step < -PAWN_HEADING_SLEW_DEGREES then
+            step = -PAWN_HEADING_SLEW_DEGREES
+        end
+        local target_step_yaw = before_yaw + step
         local wrote = pcall(function()
             self.player:K2_SetActorRotation({
                 Pitch = before_pitch,
-                Yaw = heading,
+                Yaw = target_step_yaw,
                 Roll = before_roll,
             }, false)
         end)
@@ -9002,7 +9014,7 @@ function HelicopterService:sync_mounted_pawn_heading(now)
         after_yaw = verify_ok and after ~= nil
             and tonumber(unwrap(after.Yaw)) or nil
         if wrote and after_yaw ~= nil
-            and math.abs(shortest_arc_delta(after_yaw, heading))
+            and math.abs(shortest_arc_delta(after_yaw, target_step_yaw))
                 <= PAWN_HEADING_VERIFY_DEGREES
         then
             sync.writes = sync.writes + 1
