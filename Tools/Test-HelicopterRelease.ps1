@@ -1003,7 +1003,7 @@ foreach ($requiredRocketToken in @(
     '/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_RocketLauncher_NPC',
     '/Game/Pal/Blueprint/System/BP_PalBulletCreator',
     'Mzl1_R',
-    'bonus_rocket_chance = 0.05',
+    'bonus_rocket_chance = 0.10',
     'ROCKET_INITIAL_SPEED = 6000.0',
     'ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER = 750.0',
     '{ "ProjectileComp", "ProjectileMovement" }',
