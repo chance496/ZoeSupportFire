@@ -776,13 +776,67 @@ function MissileSalvo:reserve_automatic_missile(context)
         local target_object = type(combat) == "table"
             and combat.selected_target_object or nil
         if target_object ~= nil and self.ue:is_valid(target_object).ok then
-            local in_combat, combat_reason = observer:target_in_combat_with_us(
-                target_object,
-                {
-                    trainer = context.trainer,
-                    zoe_actor = context.zoe_actor,
-                }
-            )
+            local in_combat, combat_reason, hate_target =
+                observer:target_in_combat_with_us(
+                    target_object,
+                    {
+                        trainer = context.trainer,
+                        zoe_actor = context.zoe_actor,
+                    }
+                )
+            -- 재표적(0.8.28): 난전에서 헤이트 초점은 계속 이동하는데
+            -- 살보 표적은 드문 AttackForEnemy 검증에만 갱신돼, 폐기
+            -- 시 표적 가뭄(실측 24~115초)이 생겨 긴 전투에서 런처가
+            -- 침묵했다. hate_elsewhere = 전투 중이므로, 폐기 대신
+            -- 그녀의 현재 최고 헤이트 대상으로 갈아탄다(안전 평가
+            -- ALLOW 한정 - 사망·아군 검증 유지). 무장은 다음 관측이
+            -- 새 표적으로 게이트를 재통과하며 이뤄진다.
+            if not in_combat
+                and hate_target ~= nil
+                and self.ue:is_valid(hate_target).ok
+            then
+                local address = self.ue:address(hate_target)
+                local safety = type(self.root.combat_observer) == "table"
+                    and self.root.combat_observer.safety or nil
+                local allowed = false
+                if address.ok and safety ~= nil then
+                    local evaluated = safety:evaluate(
+                        {
+                            target = hate_target,
+                            target_address = tostring(address.value),
+                        },
+                        {
+                            trainer = context.trainer,
+                            zoe_actor = context.zoe_actor,
+                        }
+                    )
+                    allowed = evaluated.ok
+                        and type(evaluated.value) == "table"
+                        and evaluated.value.verdict == "ALLOW"
+                end
+                if allowed then
+                    local old_address = target.target_address
+                    combat.selected_target_object = hate_target
+                    combat.selected_target_address =
+                        tostring(address.value)
+                    combat.selected_target_route = "hate_retarget"
+                    combat.selected_target_source = "zoe_hate_system"
+                    self.logger:emit(
+                        "INFO",
+                        "missile_salvo_target_retargeted",
+                        {
+                            combat_reason = combat_reason,
+                            new_target_address = tostring(address.value),
+                            old_target_address = old_address,
+                        }
+                    )
+                    return Result.ok(
+                        false,
+                        "missile_salvo_retargeted",
+                        "missile_salvo_reserve"
+                    )
+                end
+            end
             -- AllCancel 유예(0.8.27): 복원·정체수리의 AllCancel 은
             -- 헤이트 상태를 초기화한다. 그 직후의 no_active_hate 는
             -- "전투 종료"가 아니라 우리 재구축의 잔향이라, 표적을

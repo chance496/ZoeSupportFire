@@ -438,8 +438,10 @@ function NativeTargetObserver:target_in_combat_with_us(target_value, context)
     if not target_readable and not zoe_readable then
         return true, "hate_unreadable"
     end
+    -- 세 번째 반환(0.8.28): 조이의 현재 최고 헤이트 대상. hate_elsewhere
+    -- 판정 시 호출자가 표적을 폐기하는 대신 이 대상으로 갈아탈 수 있다.
     return false, (target_hate == nil and zoe_hate == nil)
-        and "no_active_hate" or "hate_elsewhere"
+        and "no_active_hate" or "hate_elsewhere", zoe_hate
 end
 
 -- 게이트가 거부한 표적을 기록한다(주소별 1회 INFO + 누적 카운터).
