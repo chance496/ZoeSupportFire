@@ -911,6 +911,8 @@ foreach ($requiredMissileSalvoToken in @(
     'schedule_orphan_trigger_sweep',
     'missile_salvo_orphan_trigger_swept',
     'stall_ai_restarted',
+    'missile_salvo_ghost_check_deferred',
+    'GHOST_GRACE_AFTER_RESTART_S',
     'AKE_Weapon_RocketLauncher_Fire',
     'missile_salvo_explosion_sound',
     'PostEventAtLocation',

@@ -102,6 +102,9 @@ local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 -- 정체 아님)을 추가하고, 반복을 2회로 늘려 1/2/3초 삼중 검사로 기존
 -- 커버리지를 유지한다.
 local POST_RELEASE_PROBE_DELAY_MS = 1000
+-- AllCancel 후 헤이트 재형성 유예(0.8.27). 진짜 전투 종료라면 이
+-- 유예가 지난 뒤의 관측이 유령을 청산한다.
+local GHOST_GRACE_AFTER_RESTART_S = 10.0
 local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 초기 정착 5초(사용자 지정): 소환 직후에는 소총 교전이 먼저 보이고,
 -- 첫 살보는 5초 뒤에 온다.
@@ -780,6 +783,37 @@ function MissileSalvo:reserve_automatic_missile(context)
                     zoe_actor = context.zoe_actor,
                 }
             )
+            -- AllCancel 유예(0.8.27): 복원·정체수리의 AllCancel 은
+            -- 헤이트 상태를 초기화한다. 그 직후의 no_active_hate 는
+            -- "전투 종료"가 아니라 우리 재구축의 잔향이라, 표적을
+            -- 버리면 살보마다 표적 가뭄(실측 24~57초)이 생겨 긴
+            -- 전투에서 런처가 침묵한다. 유예 창 안에서는 표적을
+            -- 유지한 채 무장만 보류한다 - 헤이트가 재형성되는 즉시
+            -- 다음 관측에서 무장한다.
+            if not in_combat
+                and self.last_ai_restart_clock ~= nil
+            then
+                local clock = self:current_time()
+                if clock.ok
+                    and clock.value - self.last_ai_restart_clock
+                        < GHOST_GRACE_AFTER_RESTART_S
+                then
+                    self.logger:emit(
+                        "INFO",
+                        "missile_salvo_ghost_check_deferred",
+                        {
+                            combat_reason = combat_reason,
+                            elapsed = clock.value
+                                - self.last_ai_restart_clock,
+                        }
+                    )
+                    return Result.ok(
+                        false,
+                        "missile_salvo_hate_grace",
+                        "missile_salvo_reserve"
+                    )
+                end
+            end
             if not in_combat then
                 -- 유령 청산: 표적 캐시를 비워 이 순환(무장 -> 발사 ->
                 -- 넛지)의 연료를 끊는다. 다음 실제 교전은 네이티브
@@ -2013,6 +2047,10 @@ end
 -- 재생성한 소총)에 새로 물린다.
 function MissileSalvo:restart_zoe_ai_actions(zoe_actor)
     local restarted = false
+    local clock = self:current_time()
+    if clock.ok then
+        self.last_ai_restart_clock = clock.value
+    end
     pcall(function()
         local controller = unwrap(zoe_actor:GetController())
         if controller == nil or not self.ue:is_valid(controller).ok then
