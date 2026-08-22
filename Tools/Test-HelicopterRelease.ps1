@@ -249,6 +249,8 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.uasset',
     'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.ubulk',
     'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.uexp',
+    'Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uasset',
+    'Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uexp',
     'Pal/DataTable/Item/DT_ItemDataTable.uasset',
     'Pal/DataTable/Item/DT_ItemDataTable.uexp',
     'Pal/DataTable/Item/DT_ItemDataTable_Common.uasset',

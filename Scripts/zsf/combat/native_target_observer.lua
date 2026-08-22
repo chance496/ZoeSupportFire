@@ -273,6 +273,7 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
     if event.active == true then
         self.context = event.context
         self.context_actor_generation = self.root.actor_generation
+        self:schedule_melee_free_handle_wire(event.context.zoe_actor)
         self:ensure_melee_watchdog()
         local hooks = self:ensure_hooks()
         if not hooks.ok then
@@ -621,7 +622,129 @@ function NativeTargetObserver:start()
     return self:ensure_hooks()
 end
 
--- 근접 억제 감시견(0.7.5, 2026-08-19 19:03 실증 구현의 상시판). 근접
+-- 근접 소스킬(0.8.5): 조이 컨트롤러의 WeaponHandleClass 를 근접 없는
+-- 무기 핸들 CDO(15키 전면 MeleeAttackWithGun=false + 근접 전투 트리
+-- 클래스 null)로 1회 기입한다. 근접 선택의 유일 소비자
+-- (Combat_Gun.IsInMeleeAttackRange = GetIsMeleeAttackWithGun AND 근거리)
+-- 와 네이티브 직호출이 전부 이 핸들 데이터를 읽으므로, 게임이 스스로
+-- 구성한 핸들이 false 를 돌려주는 순간 두 근접(맨손·개머리판) 모두
+-- 결정 데이터에서 죽는다. 감시·폴링 아님 - 훅 밖 예약 콜백에서 로드
+-- (0.8.2 교리)·기입·검증뿐이다.
+local MELEE_FREE_HANDLE_PACKAGE =
+    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle"
+local MELEE_FREE_HANDLE_CLASS = "BP_ZoeNPCAIWeaponHandle_C"
+local HANDLE_WIRE_KEY = "zsf_zoe_handle_wire"
+
+function NativeTargetObserver:schedule_melee_free_handle_wire(zoe_actor)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+    then
+        return
+    end
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    self.root.actions:schedule_unique(
+        HANDLE_WIRE_KEY,
+        0,
+        token,
+        function()
+            return self:wire_melee_free_handle(zoe_actor)
+        end
+    )
+end
+
+function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
+    local fields = {
+        class_ok = false,
+        handle_class_before = "unreadable",
+        handle_class_after = "unreadable",
+        melee_flag_live = "unreadable",
+        setup_dispatched = false,
+        wired = false,
+    }
+    pcall(function()
+        if zoe_actor == nil or not self.ue:is_valid(zoe_actor).ok then
+            return
+        end
+        local handle_class = self.ue:static_find(
+            MELEE_FREE_HANDLE_PACKAGE .. "." .. MELEE_FREE_HANDLE_CLASS
+        )
+        if not handle_class.ok
+            and type(self.ue.load_packaged_object) == "function"
+        then
+            handle_class = self.ue:load_packaged_object(
+                MELEE_FREE_HANDLE_PACKAGE,
+                MELEE_FREE_HANDLE_CLASS
+            )
+        end
+        fields.class_ok = handle_class.ok == true
+        if not handle_class.ok then
+            return
+        end
+        local controller = unwrap(zoe_actor:GetController())
+        if controller == nil or not self.ue:is_valid(controller).ok then
+            return
+        end
+        local function handle_class_name()
+            local name = nil
+            pcall(function()
+                local handle = unwrap(controller.WeaponHandle)
+                if handle ~= nil then
+                    name = tostring(handle:GetClass():GetFullName())
+                end
+            end)
+            return name or "unreadable"
+        end
+        fields.handle_class_before = handle_class_name()
+        local expected = self.ue:address(handle_class.value)
+        local expected_address = expected.ok
+            and tostring(expected.value) or nil
+        local pointer = self.ue:set_member(
+            controller,
+            "WeaponHandleClass",
+            handle_class.value,
+            function(observed)
+                observed = unwrap(observed)
+                local address = self.ue:address(observed)
+                return address.ok and expected_address ~= nil
+                    and tostring(address.value) == expected_address,
+                    "weapon handle class readback differs"
+            end
+        )
+        fields.wired = pointer.ok == true
+        -- 현재 핸들이 기본 클래스면 게임의 자체 구성 경로를 1회
+        -- 재가동시킨다(SetupWeaponHandle - 전투 밖 예약 문맥).
+        if pointer.ok
+            and fields.handle_class_before:find(
+                MELEE_FREE_HANDLE_CLASS, 1, true) == nil
+        then
+            fields.setup_dispatched = pcall(function()
+                controller:SetupWeaponHandle()
+            end)
+        end
+        fields.handle_class_after = handle_class_name()
+        -- P2: 살아있는 핸들에 근접 플래그를 직접 물어본다(직호출이라
+        -- BP post 훅 무발화와 무관).
+        pcall(function()
+            local handle = unwrap(controller.WeaponHandle)
+            if handle ~= nil then
+                local flag = self.ue:method(
+                    handle,
+                    "GetIsMeleeAttackWithGun",
+                    nil
+                )
+                if flag.ok then
+                    fields.melee_flag_live = unwrap(flag.value) == true
+                end
+            end
+        end)
+    end)
+    self.logger:emit("INFO", "zoe_handle_wired", fields)
+    return Result.ok(fields.wired, "zoe_handle_wire", "zoe_handle_wire")
+end
+
+-- 근접 억제 감시견(0.7.5, 2026-08-19 19:03 실증 구현의 상시판 -
+-- 0.8.5부터는 소스킬의 수용 검증 카나리아로 강등: 3세션 무발화 시
+-- 삭제 예정). 근접
 -- 액션의 진입로는 여러 갈래임이 실측으로 확정됐다(run12~14: 캐릭터 RVA
 -- 3곳 훅·AI 틱 정지를 각각 우회하는 개체 존재). 마지막 보장선은 규칙
 -- 집행이다 - "조이가 총을 든 채 근접 클래스가 캐릭터의 현재 액션으로

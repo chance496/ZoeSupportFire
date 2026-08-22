@@ -79,6 +79,16 @@ $systemAssetFiles = @(
     (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uasset')
     (Join-Path $CookedSystemDirectory 'BP_ZSFAssetWarmup.uexp')
 )
+# 근접 소스킬(0.8.5): 15키 전면 MeleeAttackWithGun=false + 근접 트리
+# 클래스 null 로 편집된 무기 핸들 CDO. 조이 컨트롤러의
+# WeaponHandleClass 가 이 클래스를 가리키면 게임이 스스로 근접 없는
+# 핸들을 구성한다.
+$aiHandleDirectory = Join-Path $projectRoot `
+    'NativeAssets\ZoeMeleeFreeWeaponHandle\Pal\Content\Mods\ZoeSupportFire\AI'
+$aiHandleFiles = @(
+    (Join-Path $aiHandleDirectory 'BP_ZoeNPCAIWeaponHandle.uasset')
+    (Join-Path $aiHandleDirectory 'BP_ZoeNPCAIWeaponHandle.uexp')
+)
 $modActorFiles = @(
     (Join-Path $CookedModActorDirectory 'ModActor.uasset')
     (Join-Path $CookedModActorDirectory 'ModActor.uexp')
@@ -265,6 +275,14 @@ foreach ($animationAssetFile in $animationAssetFiles) {
         (Split-Path -Leaf $animationAssetFile)
     Copy-Item -LiteralPath $animationAssetFile -Destination $stageAssetPath `
         -Force
+}
+
+$aiHandleStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\AI'
+New-Item -ItemType Directory -Path $aiHandleStage -Force | Out-Null
+foreach ($aiHandleFile in $aiHandleFiles) {
+    $stageAssetPath = Join-Path $aiHandleStage `
+        (Split-Path -Leaf $aiHandleFile)
+    Copy-Item -LiteralPath $aiHandleFile -Destination $stageAssetPath -Force
 }
 
 $systemStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\System'
