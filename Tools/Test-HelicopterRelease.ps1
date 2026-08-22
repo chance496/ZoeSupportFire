@@ -913,6 +913,7 @@ foreach ($requiredMissileSalvoToken in @(
     'reload_restored_rifle',
     'missile_salvo_rifle_reloaded',
     'IsInfinityMagazine',
+    'stall_ai_restarted',
     'rifle_refill',
     'AKE_Weapon_RocketLauncher_Fire',
     'missile_salvo_explosion_sound',

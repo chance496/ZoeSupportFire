@@ -2007,10 +2007,10 @@ end
 -- 요구한다(2026-08-18 실증: 인자 없이 부르면 매 호출 예외). 취소된
 -- 트리는 네이티브가 즉시 재구축하며, 그때 무기 핸들이 현재 무기(방금
 -- 재생성한 소총)에 새로 물린다.
-function MissileSalvo:restart_zoe_ai_actions(record)
+function MissileSalvo:restart_zoe_ai_actions(zoe_actor)
     local restarted = false
     pcall(function()
-        local controller = unwrap(record.zoe_actor:GetController())
+        local controller = unwrap(zoe_actor:GetController())
         if controller == nil or not self.ue:is_valid(controller).ok then
             return
         end
@@ -2030,13 +2030,13 @@ function MissileSalvo:restart_zoe_ai_actions(record)
         end
         local dispatched = pcall(function()
             component:AllCancelAction_Logic_HardScript_Reaction(
-                record.zoe_actor
+                zoe_actor
             )
         end)
         if not dispatched then
             dispatched = pcall(function()
                 component:AllCancelActionPriorThanSoftScript(
-                    record.zoe_actor
+                    zoe_actor
                 )
             end)
         end
@@ -2272,7 +2272,7 @@ function MissileSalvo:restore_end(record, restore_mode)
         -- 핸들이 새 소총에 다시 물린다(2026-08-18 하차 실증 경로).
         -- 취소 직후의 재점화 넛지가 새 트리를 표적에 다시 건다.
         if record.weapon_mutated == true then
-            ai_actions_restarted = self:restart_zoe_ai_actions(record)
+            ai_actions_restarted = self:restart_zoe_ai_actions(record.zoe_actor)
             -- 넛지가 빈 소총의 방아쇠를 누르기 전에 탄약을 채운다.
             self:reload_restored_rifle("restore_end")
         end
@@ -2878,20 +2878,39 @@ function MissileSalvo:emit_post_release_probe(serial)
             trigger_repair = true
         end)
     end
-    -- "조준만 하고 발사 체인 미시작" 상태를 감지하면 그 자리에서
-    -- 재점화를 1회 더 쏜다.
+    -- 조준-정체 대응(0.8.24 개정): 소프트 넛지는 핸들 불일치 정체에
+    -- 무효임이 0.7.9 에 실증됐고, 복원 시점의 AllCancel(소총을 아직
+    -- 안 든 시점)도 7/10 정체를 못 막았다(0.8.22 실게임). 실증된
+    -- 해빙제는 넉백 = "소총을 든 상태에서의 전 액션 강제 취소"다
+    -- (사용자 실측: 강타 피격 후 사격 복귀). 프로브가 정체를 확인한
+    -- 이 시점은 소총 확보 후이므로 여기서 AllCancel 재구축을 걸고
+    -- 넛지로 재표적한다. 정체가 이어지면 +3초 프로브를 1회 더(최대
+    -- 2회) 걸어 같은 대응을 반복한다 - 유계 이벤트 구동.
     local retry_nudged = false
+    local stall_ai_restarted = false
     if actions_tick == true
         and shooter_is_shooting == false
         and type(current_action) == "string"
         and current_action:find("PalAIActionCombat", 1, true) ~= nil
     then
+        stall_ai_restarted = self:restart_zoe_ai_actions(zoe) == true
         local observer = self.root.native_target_observer
         if type(observer) == "table"
             and type(observer.nudge_native_engagement) == "function"
         then
             retry_nudged =
                 observer:nudge_native_engagement("post_release_probe_retry")
+        end
+        if serial ~= nil then
+            if self.stall_probe_serial ~= serial then
+                self.stall_probe_serial = serial
+                self.stall_probe_repeats = 0
+            end
+            if (self.stall_probe_repeats or 0) < 1 then
+                self.stall_probe_repeats =
+                    (self.stall_probe_repeats or 0) + 1
+                self:schedule_post_release_probe()
+            end
         end
     end
     self.logger:emit("INFO", "missile_salvo_post_release_probe", {
@@ -2908,6 +2927,7 @@ function MissileSalvo:emit_post_release_probe(serial)
         serial = serial,
         shooter_is_shooting = shooter_is_shooting,
         speed_probe_route = speed_probe_route,
+        stall_ai_restarted = stall_ai_restarted,
         trigger_repair = trigger_repair,
     })
     return Result.ok(true, "probe_emitted", "missile_salvo_probe")
