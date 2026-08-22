@@ -690,8 +690,19 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
         setup_dispatched = false,
         wired = false,
     }
-    pcall(function()
+    -- 침묵 pcall 금지(세 번째 교훈): 0.8.6 실게임에서 20회 전패의
+    -- 원인이 로그에 안 남았다 - 에러 문자열을 반드시 남긴다.
+    local ok, err = pcall(function()
+        -- actor 소스는 검증된 것 우선: missile_salvo_actor 는
+        -- restart_zoe_ai_actions 의 GetController 성공 실적이 있다.
+        -- 라이프사이클 컨텍스트의 캡처 actor 는 폴백.
+        local actor = self.root.missile_salvo_actor
+        if actor == nil or not self.ue:is_valid(actor).ok then
+            actor = zoe_actor
+        end
+        zoe_actor = actor
         if zoe_actor == nil or not self.ue:is_valid(zoe_actor).ok then
+            fields.retry = "actor_unavailable"
             return
         end
         local handle_class = self.ue:static_find(
@@ -709,7 +720,12 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
         if not handle_class.ok then
             return
         end
-        local controller = unwrap(zoe_actor:GetController())
+        local controller_read = self.ue:method_object(
+            zoe_actor,
+            "GetController"
+        )
+        local controller = controller_read.ok
+            and controller_read.value or nil
         if controller == nil or not self.ue:is_valid(controller).ok then
             fields.retry = "controller_unavailable"
             return
@@ -796,6 +812,13 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
             end
         end)
     end)
+    if not ok then
+        local text = tostring(err or "")
+        if #text > 160 then
+            text = text:sub(1, 160)
+        end
+        fields.error = text
+    end
     local settled = fields.wired == true
         and type(fields.handle_class_after) == "string"
         and fields.handle_class_after:find(
