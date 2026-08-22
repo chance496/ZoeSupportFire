@@ -28,6 +28,11 @@ if ([string]::IsNullOrWhiteSpace($HumanParameterDirectory)) {
     $HumanParameterDirectory = Join-Path $projectRoot `
         'NativeAssets\ZoeHelicopterHumanParameter'
 }
+# 주먹질 소스킬(0.8.9): 조이 전용 맨손 슈터 애니 세트의 PullTrigger
+# 몽타주 참조 2건을 None으로 비운 8바이트 패치본. 근거와 재생성 절차는
+# NativeAssets\ZoeShooterAnimeNoPunch\README.md.
+$shooterAnimeDirectory = Join-Path $projectRoot `
+    'NativeAssets\ZoeShooterAnimeNoPunch'
 
 if (-not (Test-Path -LiteralPath $UnrealPak -PathType Leaf)) {
     throw "UnrealPak is missing: $UnrealPak"
@@ -116,6 +121,14 @@ $inputs = @(
     [pscustomobject]@{
         Source = Join-Path $LocalizationDirectory 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
         Relative = 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
+    },
+    [pscustomobject]@{
+        Source = Join-Path $shooterAnimeDirectory 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uasset'
+        Relative = 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uasset'
+    },
+    [pscustomobject]@{
+        Source = Join-Path $shooterAnimeDirectory 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uexp'
+        Relative = 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uexp'
     }
 )
 foreach ($input in $inputs) {
@@ -143,8 +156,8 @@ foreach ($input in $inputs) {
 
 $stageRoot = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\', '/')
 $files = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName)
-if ($files.Count -ne 14) {
-    throw "Native PAK stage must contain exactly fourteen explicit files; got $($files.Count)."
+if ($files.Count -ne 16) {
+    throw "Native PAK stage must contain exactly sixteen explicit files; got $($files.Count)."
 }
 $responseLines = foreach ($file in $files) {
     $relative = $file.FullName.Substring($stageRoot.Length).TrimStart('\', '/')
@@ -167,8 +180,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "UnrealPak list verification failed with exit code $LASTEXITCODE"
 }
 $listText = $listOutput -join "`n"
-if ($listText -notmatch 'Display: 14 files') {
-    throw 'Built Native PAK does not contain exactly fourteen files.'
+if ($listText -notmatch 'Display: 16 files') {
+    throw 'Built Native PAK does not contain exactly sixteen files.'
 }
 if ($listText -notmatch 'Mount point \.\./\.\./\.\./Pal/Content/') {
     throw 'Built Native PAK has an unexpected mount point.'
@@ -187,14 +200,19 @@ foreach ($requiredEntry in @(
     'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
     'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
     'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp'
+    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp'
 )) {
     if ($listText -notmatch [regex]::Escape($requiredEntry)) {
         throw "Built Native PAK is missing required entry: $requiredEntry"
     }
 }
+# 'BP_NPC_GrassBoss'는 은퇴한 라이드 실험의 캐릭터 BP 유출을 막던
+# 광역 토큰이었으나 0.8.9의 ShooterAnime_None 오버라이드 파일명과
+# 충돌해 확장자 경계('.')로 좁혔다.
 foreach ($forbidden in @(
-    'BP_NPC_GrassBoss',
+    'BP_NPC_GrassBoss.',
     'RideMarker',
     'BP_ZSFHelicopterFlightController',
     'BP_ZSFHelicopterVisualProxy',
@@ -216,7 +234,7 @@ $outputFile = Get-Item -LiteralPath $OutputPak
     Output = $outputFile.FullName
     Bytes = $outputFile.Length
     SHA256 = (Get-FileHash -LiteralPath $outputFile.FullName -Algorithm SHA256).Hash
-    Files = 14
+    Files = 16
     Inputs = @($inputs | ForEach-Object {
         '{0}:{1}' -f $_.Relative,
             (Get-FileHash -LiteralPath $_.Source -Algorithm SHA256).Hash

@@ -273,7 +273,13 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
     if event.active == true then
         self.context = event.context
         self.context_actor_generation = self.root.actor_generation
-        self:schedule_melee_free_handle_wire(event.context.zoe_actor)
+        -- 핸들 배선 은퇴(0.8.9): 오토모 조이의 컨트롤러는
+        -- BP_MonsterAIController_Otomo_C 계열이고 WeaponHandleClass
+        -- 프로퍼티가 없다(0.8.8 라이브 실증). 주먹질의 실체도 근접이
+        -- 아니라 맨손 슈터 애니 세트의 PullTrigger 재생으로 판정돼
+        -- (NativeAssets/ZoeShooterAnimeNoPunch/README.md) 배선 대상
+        -- 자체가 소멸했다. 스케줄만 중단하고 본체는 3세션 정리
+        -- 규칙과 함께 제거한다.
         self:ensure_melee_watchdog()
         local hooks = self:ensure_hooks()
         if not hooks.ok then

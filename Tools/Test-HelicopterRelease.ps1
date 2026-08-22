@@ -347,8 +347,8 @@ foreach ($forbidden in @(
 }
 
 $nativeList = Get-PakListText $sourceNativePak
-if ($nativeList -notmatch 'Display: 14 files') {
-    Add-Failure 'native_pak_file_count_not_fourteen'
+if ($nativeList -notmatch 'Display: 16 files') {
+    Add-Failure 'native_pak_file_count_not_sixteen'
 }
 foreach ($requiredEntry in @(
     'T_icon_skill_pal_SphereSaving.uasset',
@@ -364,13 +364,17 @@ foreach ($requiredEntry in @(
     'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
     'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
     'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp'
+    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp'
 )) {
     if ($nativeList -notmatch [regex]::Escape($requiredEntry)) {
         Add-Failure "native_required_entry_missing entry=$requiredEntry"
     }
 }
 $expectedNativeEntries = @(
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
+    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp',
     'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
     'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
     'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
@@ -391,7 +395,7 @@ Assert-ExactPakEntries `
     -Expected $expectedNativeEntries `
     -Actual @(Get-PakEntries $nativeList)
 foreach ($forbidden in @(
-    'BP_NPC_GrassBoss',
+    'BP_NPC_GrassBoss.',
     'RideMarker',
     'HelicopterFlightController',
     'HelicopterVisualProxy',
