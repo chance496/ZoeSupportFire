@@ -97,7 +97,11 @@ local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
 -- 살보 종료 뒤 소총 상태 프로브 지연. 복귀 판정(실사격 여부)을 수치로
 -- 남기고, 조준-정체를 감지하면 재점화를 1회 더 쏜다.
-local POST_RELEASE_PROBE_DELAY_MS = 3000
+-- 0.8.26 사용자 지정: 3초는 적 공세 속 테스트가 어려워 1초로 단축.
+-- 오판 방지 보강 - 정체 판정에 "소총 확보" 조건(미확보=회복 중이지
+-- 정체 아님)을 추가하고, 반복을 2회로 늘려 1/2/3초 삼중 검사로 기존
+-- 커버리지를 유지한다.
+local POST_RELEASE_PROBE_DELAY_MS = 1000
 local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 초기 정착 5초(사용자 지정): 소환 직후에는 소총 교전이 먼저 보이고,
 -- 첫 살보는 5초 뒤에 온다.
@@ -2778,6 +2782,7 @@ function MissileSalvo:emit_post_release_probe(serial)
     local retry_nudged = false
     local stall_ai_restarted = false
     if actions_tick == true
+        and weapon_present
         and shooter_is_shooting == false
         and type(current_action) == "string"
         and current_action:find("PalAIActionCombat", 1, true) ~= nil
@@ -2795,7 +2800,7 @@ function MissileSalvo:emit_post_release_probe(serial)
                 self.stall_probe_serial = serial
                 self.stall_probe_repeats = 0
             end
-            if (self.stall_probe_repeats or 0) < 1 then
+            if (self.stall_probe_repeats or 0) < 2 then
                 self.stall_probe_repeats =
                     (self.stall_probe_repeats or 0) + 1
                 self:schedule_post_release_probe()
