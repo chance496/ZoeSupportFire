@@ -1724,10 +1724,11 @@ end
 -- 결정과 동일한 원천(KismetInternationalizationLibrary:GetCurrentLanguage,
 -- PalSchema main.dll 문자열 실증)이라 두 파이프의 언어가 갈리지 않는다.
 -- 미보유 언어는 2글자 접두 일치(zh-Hant -> zh-Hans) 후 영어 폴백.
+-- 캐시 금지(0.8.15 재수정): 부팅 직후 UI 첫 판독은 컬처 적용 전이라
+-- "en" 으로 성공하고, 성공 캐시가 이후 재판독 자체를 차단해 한국어
+-- 적용 뒤에도 영어가 고정됐다(21:54 실측 language=en). 호출마다
+-- 재판독한다 - 비용은 리플렉션 1회이며 이 훅은 UI 판독 시에만 돈다.
 function HelicopterService:partner_skill_texts()
-    if self.partner_texts ~= nil then
-        return self.partner_texts
-    end
     local language = nil
     pcall(function()
         local library = self.ue:static_find(
@@ -1764,11 +1765,6 @@ function HelicopterService:partner_skill_texts()
         end
     end
     local selected = texts or PARTNER_SKILL_TEXTS.en
-    -- 실패한 판독은 고정하지 않는다: 이번 호출은 영어로 응답하되
-    -- 다음 호출이 재판독한다. 성공 판독만 캐시가 된다.
-    if type(language) == "string" then
-        self.partner_texts = selected
-    end
     local should_log = false
     if type(language) == "string" then
         if self.partner_text_language_logged ~= language then

@@ -913,7 +913,9 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_rifle_reloaded',
     'rifle_refill',
     'AKE_Weapon_RocketLauncher_Fire',
-    'resolve_fire_sound_event',
+    'AKE_General_Explosion',
+    'resolve_salvo_sound_events',
+    'ensure_sound_hooks',
     'play_fire_sound'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {

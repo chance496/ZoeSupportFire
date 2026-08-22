@@ -111,7 +111,13 @@ function Bootstrap.start(options)
         hooks,
         { bridge_scope = environment }
     )
-    local missile_salvo = MissileSalvo.new(root, ue, logger, settings.clock)
+    local missile_salvo = MissileSalvo.new(
+        root,
+        ue,
+        logger,
+        settings.clock,
+        hooks
+    )
     local native_target = NativeTargetObserver.new(
         root,
         ue,

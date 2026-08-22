@@ -192,7 +192,7 @@ local function fname_text(value)
     return tostring(value)
 end
 
-function MissileSalvo.new(root, ue, logger, clock)
+function MissileSalvo.new(root, ue, logger, clock, hooks)
     root.missile_salvo = {
         action_id = nil,
         dodge_defers = 0,
@@ -214,6 +214,7 @@ function MissileSalvo.new(root, ue, logger, clock)
     return setmetatable({
         active = false,
         clock = clock or os.time,
+        hooks = hooks,
         logger = logger,
         protection = nil,
         record = nil,
@@ -1030,53 +1031,83 @@ local PREWARM_ANIM_ASSETS = {
 -- 형태는 헬기 프로펠러의 실증 패턴(AkGameplayStatics.PostEvent).
 local AK_GAMEPLAY_STATICS_DEFAULT =
     "/Script/AkAudio.Default__AkGameplayStatics"
-local FIRE_SOUND_EVENT_PACKAGE =
-    "/Game/Pal/Sound/Events/SE/Weapon/Gun/RocketLauncher/"
-    .. "AKE_Weapon_RocketLauncher_Fire"
-local FIRE_SOUND_EVENT_NAME = "AKE_Weapon_RocketLauncher_Fire"
-local FIRE_SOUND_EVENT_OBJECT =
-    FIRE_SOUND_EVENT_PACKAGE .. "." .. FIRE_SOUND_EVENT_NAME
+-- 살보 사운드 2종(전부 팩 목록 실증 경로 - LoadAsset 실존-경로 규칙):
+--  fire      : 로켓런처 계열 발사음(다연장 슬롯엔 Weapon_Fire 무매핑)
+--  explosion : 범용 폭발음. 우리 폭발 액터(BP_ZoeWazaExplosion)의
+--              BeginPlay 에서 재생.
+-- 비행음은 사용자 판정으로 제외(0.8.15): 스톡 미사일에 원래 비행음이
+-- 없고, 대체품(스킬 사운드)을 빌려 붙이지 않는다.
+local SALVO_SOUND_EVENTS = {
+    fire = {
+        package = "/Game/Pal/Sound/Events/SE/Weapon/Gun/RocketLauncher/"
+            .. "AKE_Weapon_RocketLauncher_Fire",
+        name = "AKE_Weapon_RocketLauncher_Fire",
+    },
+    explosion = {
+        package = "/Game/Pal/Sound/Events/SE/Common/Explosion/"
+            .. "AKE_General_Explosion",
+        name = "AKE_General_Explosion",
+    },
+}
+-- 폭발 훅 좌표: 모드 전용 클래스(BP_ZoeWazaExplosion)의 BeginPlay.
+-- BP 훅은 pre 만 발화(교리 준수) - pre 로 충분하다. 이 클래스는
+-- 살보 미사일 폭발뿐 아니라 회피 반격 수류탄의 폭발로도 쓰인다
+-- (dodge_counter 공유 자산) - 둘 다 원래 무음이었으므로 폭발음 겸용은
+-- 의도된 수용이다(리뷰 지적 명시).
+local EXPLOSION_BEGIN_PLAY_HOOK_KEY = "zsf_salvo_explosion_begin_play"
+local EXPLOSION_BEGIN_PLAY_HOOK_PATH =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/"
+    .. "BP_ZoeWazaExplosion.BP_ZoeWazaExplosion_C:ReceiveBeginPlay"
 
-function MissileSalvo:resolve_fire_sound_event()
-    if self.fire_sound_event ~= nil
-        and self.ue:is_valid(self.fire_sound_event).ok
-    then
-        return self.fire_sound_event
+function MissileSalvo:resolve_salvo_sound_events()
+    if self.salvo_sounds == nil then
+        self.salvo_sounds = {}
     end
-    self.fire_sound_event = nil
-    local found = self.ue:static_find(FIRE_SOUND_EVENT_OBJECT)
-    if found.ok then
-        self.fire_sound_event = found.value
-        return found.value
-    end
-    if type(self.ue.load_packaged_object) == "function" then
-        local loaded = self.ue:load_packaged_object(
-            FIRE_SOUND_EVENT_PACKAGE,
-            FIRE_SOUND_EVENT_NAME
-        )
-        if loaded.ok and self.ue:is_valid(loaded.value).ok then
-            self.fire_sound_event = loaded.value
-            return loaded.value
+    local ready = 0
+    for key, spec in pairs(SALVO_SOUND_EVENTS) do
+        local cached = self.salvo_sounds[key]
+        if cached ~= nil and self.ue:is_valid(cached).ok then
+            ready = ready + 1
+        else
+            self.salvo_sounds[key] = nil
+            local object_path = spec.package .. "." .. spec.name
+            local resolved = nil
+            local found = self.ue:static_find(object_path)
+            if found.ok then
+                resolved = found.value
+            elseif type(self.ue.load_packaged_object) == "function" then
+                local loaded = self.ue:load_packaged_object(
+                    spec.package,
+                    spec.name
+                )
+                if loaded.ok and self.ue:is_valid(loaded.value).ok then
+                    resolved = loaded.value
+                end
+            end
+            if resolved == nil then
+                local raw = self.ue:load_asset(object_path)
+                if raw.ok then
+                    local again = self.ue:static_find(object_path)
+                    if again.ok then
+                        resolved = again.value
+                    end
+                end
+            end
+            if resolved ~= nil then
+                self.salvo_sounds[key] = resolved
+                ready = ready + 1
+            end
         end
     end
-    local raw = self.ue:load_asset(FIRE_SOUND_EVENT_OBJECT)
-    if raw.ok then
-        local again = self.ue:static_find(FIRE_SOUND_EVENT_OBJECT)
-        if again.ok then
-            self.fire_sound_event = again.value
-            return again.value
-        end
-    end
-    return nil
+    return ready
 end
 
-function MissileSalvo:play_fire_sound(record)
-    local event = self.fire_sound_event
+function MissileSalvo:post_salvo_sound(key, actor)
+    local event = self.salvo_sounds ~= nil and self.salvo_sounds[key] or nil
     if event == nil or not self.ue:is_valid(event).ok then
         return false
     end
-    local zoe = record.zoe_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
+    if actor == nil or not self.ue:is_valid(actor).ok then
         return false
     end
     local statics = self.ue:static_find(AK_GAMEPLAY_STATICS_DEFAULT)
@@ -1088,7 +1119,7 @@ function MissileSalvo:play_fire_sound(record)
         "PostEvent",
         nil,
         event,
-        zoe,
+        actor,
         0,
         nil,
         true
@@ -1096,10 +1127,48 @@ function MissileSalvo:play_fire_sound(record)
     return posted.ok
 end
 
+function MissileSalvo:play_fire_sound(record)
+    return self:post_salvo_sound("fire", record.zoe_actor)
+end
+
+function MissileSalvo:on_explosion_begin_play(explosion_param)
+    local explosion = self.ue:unwrap_once(explosion_param)
+    if not explosion.ok then
+        return nil
+    end
+    self:post_salvo_sound("explosion", explosion.value)
+    return nil
+end
+
+function MissileSalvo:ensure_sound_hooks()
+    if self.hooks == nil or self.sound_hooks_registered == true then
+        return
+    end
+    local explosion = self.hooks:register_hook(
+        EXPLOSION_BEGIN_PLAY_HOOK_KEY,
+        EXPLOSION_BEGIN_PLAY_HOOK_PATH,
+        function(explosion_param)
+            return self:on_explosion_begin_play(explosion_param)
+        end,
+        nil
+    )
+    -- 실패 시 재시도는 다음 프리웜인데, 프리웜은 월드 세션당 1회
+    -- 성격(missile_ready_at==0 분기)이라 사실상 맵 전환/재로드
+    -- 시점이다 - 저하 한정이므로 수용. 중복 등록은 레지스트리가
+    -- 거부하며 훅은 이미 살아 있으므로 성공으로 센다(리뷰 반영).
+    local registered = explosion.ok
+        or explosion.code == "duplicate_registration"
+    self.sound_hooks_registered = registered
+    self.logger:emit("INFO", "missile_salvo_sound_hooks", {
+        explosion_hook = registered,
+    })
+end
+
 function MissileSalvo:prewarm_launcher_animations()
-    -- 발사음 이벤트 해석은 캐시 자가 가드라 세대 가드 밖에서 매
-    -- 프리웜마다 재시도한다(초기 월드에서 실패했어도 자가 회복).
-    self:resolve_fire_sound_event()
+    -- 사운드 해석·훅 등록은 캐시/플래그 자가 가드라 세대 가드 밖에서
+    -- 매 프리웜마다 재시도한다(초기 월드에서 실패했어도 자가 회복).
+    local sounds_ready = self:resolve_salvo_sound_events()
+    self:ensure_sound_hooks()
     if self.anim_prewarm_generation == self.root.actor_generation then
         return
     end
@@ -1117,7 +1186,8 @@ function MissileSalvo:prewarm_launcher_animations()
     self.logger:emit("INFO", "missile_salvo_anim_prewarm", {
         assets_failed = failed,
         assets_loaded = loaded,
-        fire_sound_ready = self.fire_sound_event ~= nil,
+        sound_hooks = self.sound_hooks_registered == true,
+        sounds_ready = sounds_ready,
     })
 end
 
