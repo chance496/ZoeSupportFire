@@ -914,6 +914,7 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_ghost_check_deferred',
     'missile_salvo_target_retargeted',
     'GHOST_GRACE_AFTER_RESTART_S',
+    'zoe_ai_tick_reenabled',
     'missile_salvo_action_engagement',
     'action_retarget',
     'arm_ghost_probe_retry',

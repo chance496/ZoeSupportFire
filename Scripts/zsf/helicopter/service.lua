@@ -5567,16 +5567,39 @@ function HelicopterService:dispatch_zoe_ai_all_cancel(component)
     if not self:is_valid(zoe) then
         return false, "zoe_unavailable"
     end
+    -- 고아 틱 방지(0.8.32): 경성 리액션이 꺼둔 ActionsComp 틱은 리액션
+    -- 종료가 다시 켠다 - AllCancel 이 그 리액션을 죽이면 복구 주인이
+    -- 사라져 조준·회전이 동결된다. 소유자를 죽인 쪽이 복구 의무를
+    -- 승계한다(missile_salvo restart_zoe_ai_actions 와 동일 계약).
+    local function reenable_orphaned_tick()
+        -- 탑승 격리 리스가 틱을 소유 중이면 존중한다. 낙하 보조의 정지는
+        -- 취소 직후 자기 순서로 다시 끄므로 이 복구와 공존한다.
+        if self.root.helicopter.ai_action_component_tick_isolated == true then
+            return
+        end
+        pcall(function()
+            if unwrap(component:IsComponentTickEnabled()) == false then
+                component:SetComponentTickEnabled(true)
+                self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
+                    reenabled =
+                        unwrap(component:IsComponentTickEnabled()) == true,
+                    route = "helicopter_all_cancel_successor_duty",
+                })
+            end
+        end)
+    end
     local cancelled = pcall(function()
         component:AllCancelAction_Logic_HardScript_Reaction(zoe)
     end)
     if cancelled then
+        reenable_orphaned_tick()
         return true, "AllCancelAction_Logic_HardScript_Reaction"
     end
     cancelled = pcall(function()
         component:AllCancelActionPriorThanSoftScript(zoe)
     end)
     if cancelled then
+        reenable_orphaned_tick()
         return true, "AllCancelActionPriorThanSoftScript"
     end
     return false, "dispatch_failed"

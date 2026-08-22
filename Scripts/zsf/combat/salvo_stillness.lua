@@ -115,4 +115,26 @@ function SalvoStillness.release_and_repair(ue, lease, zoe_actor, external_owner)
     return restored, repaired
 end
 
+-- AllCancel 승계 의무(0.8.32): 네이티브는 경성 리액션(BP_AIAction_
+-- Damage/Stun/BlowAway 등) 동안 ActionsComp 틱을 끄고 리액션 종료가
+-- 다시 켠다. AllCancel 이 그 리액션을 죽이면 다시 켤 주인이 사라져
+-- 조준·회전이 동결된다(2026-08-20 "동결 정지"의 재발 경로 - 0.8.31
+-- 살보 캐던스 복구로 충돌 확률 급증, 08:37:27/46 already_disabled +
+-- 08:37:52 Combat 액션 위 tick=false 실측). 소유자를 죽인 쪽이 복구
+-- 의무를 승계한다. 틱 변이는 무변이 게이트에 따라 이 모듈이 소유한다.
+-- 반환: nil(이미 켜짐/판독 불가 - 개입 없음) 또는 boolean(복구 결과).
+function SalvoStillness.reenable_if_disabled(ue, component)
+    local reenabled = nil
+    pcall(function()
+        if component == nil or not ue:is_valid(component).ok then
+            return
+        end
+        if unwrap(component:IsComponentTickEnabled()) == false then
+            component:SetComponentTickEnabled(true)
+            reenabled = unwrap(component:IsComponentTickEnabled()) == true
+        end
+    end)
+    return reenabled
+end
+
 return SalvoStillness

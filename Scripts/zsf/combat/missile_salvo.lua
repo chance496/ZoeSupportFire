@@ -2376,6 +2376,21 @@ function MissileSalvo:restart_zoe_ai_actions(zoe_actor)
             end)
         end
         restarted = dispatched
+        -- 고아 틱 방지(0.8.32): 방금 AllCancel 이 틱을 꺼둔 리액션을
+        -- 죽였으면 다시 켤 주인이 사라져 조준·회전이 동결된다. 복구
+        -- 의무 승계는 틱 변이 소유 모듈(SalvoStillness)이 수행한다.
+        if dispatched then
+            local reenabled = SalvoStillness.reenable_if_disabled(
+                self.ue,
+                component
+            )
+            if reenabled ~= nil then
+                self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
+                    reenabled = reenabled,
+                    route = "ai_restart_successor_duty",
+                })
+            end
+        end
     end)
     return restarted
 end
@@ -3138,8 +3153,53 @@ function MissileSalvo:emit_post_release_probe(serial)
             end
         end
     end
+    -- 고아 틱 수리(0.8.32): 전투 액션이 현재인데 ActionsComp 틱이 꺼져
+    -- 있으면 리액션 종료 복구가 유실된 동결 상태다(08:37:52 실측:
+    -- current_action=Combat + tick=false - 조준·회전이 잠긴 채 사격만
+    -- 지속). 리액션류(Damage/Stun/BlowAway/Down/Reaction)가 현재면
+    -- 네이티브 소유 창이므로 존중하고, 헬기 격리 리스도 존중한다.
+    local tick_repaired = false
+    if actions_tick == false
+        and self.record == nil
+        and type(current_action) == "string"
+        and current_action:find("Combat", 1, true) ~= nil
+        and current_action:find("Reaction", 1, true) == nil
+        and current_action:find("Damage", 1, true) == nil
+        and current_action:find("Stun", 1, true) == nil
+        and current_action:find("BlowAway", 1, true) == nil
+        and current_action:find("Down", 1, true) == nil
+        and (type(self.root.helicopter) ~= "table"
+            or self.root.helicopter.ai_action_component_tick_isolated
+                ~= true)
+    then
+        pcall(function()
+            local controller = unwrap(zoe:GetController())
+            if controller == nil
+                or not self.ue:is_valid(controller).ok
+            then
+                return
+            end
+            local read = self.ue:member(controller, "ActionsComp", non_nil)
+            local comp = read.ok and unwrap(read.value) or nil
+            if comp == nil then
+                return
+            end
+            local reenabled = SalvoStillness.reenable_if_disabled(
+                self.ue,
+                comp
+            )
+            if reenabled ~= nil then
+                tick_repaired = reenabled == true
+                self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
+                    reenabled = tick_repaired,
+                    route = "post_release_probe_orphan_repair",
+                })
+            end
+        end)
+    end
     self.logger:emit("INFO", "missile_salvo_post_release_probe", {
         actions_tick_enabled = actions_tick,
+        actions_tick_repaired = tick_repaired,
         current_action = current_action,
         current_weapon_class = snapshot.current_weapon_class,
         current_weapon_magazine = snapshot.current_weapon_magazine,

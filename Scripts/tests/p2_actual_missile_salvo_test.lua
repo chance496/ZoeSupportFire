@@ -153,7 +153,16 @@ assert_equal(mock.weapon_equip_requests, 1,
     "exactly one explicit equip dispatch")
 
 -- 복귀 검증: 재바인드 폴링이 소총 클래스를 확인하고 창을 닫는다.
+-- 고아 틱 계약(0.8.32): 네이티브 리액션이 꺼둔 ActionsComp 틱 위에서
+-- 복원 AllCancel 이 리액션을 죽이면, 죽인 쪽이 틱 복구 의무를 승계해야
+-- 한다(2026-08-20 동결 정지 재발 방지).
+local zoe_ai_component = mock.zoe_controller:GetAIActionComponent()
+zoe_ai_component.tick_enabled = false
 invoke(RESTORE_STEP_KEY)
+assert_equal(zoe_ai_component.tick_enabled, true,
+    "the restore's AllCancel must re-enable the orphaned ActionsComp tick")
+assert_true(contains_log("zoe_ai_tick_reenabled"),
+    "the tick succession duty must be logged")
 assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
     "the shooter must rebind to the rifle class after the salvo")
 assert_true(mock.objects.generator.WeaponActorBP == mock.shooter_weapon,

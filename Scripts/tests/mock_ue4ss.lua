@@ -1226,6 +1226,15 @@ function MockUE4SS.new(options)
                 (state.ai_all_cancel_requests or 0) + 1
             state.last_ai_all_cancel_instigator = instigator
         end
+        -- 고아 틱 계약(0.8.32): 네이티브 리액션이 꺼둔 ActionsComp
+        -- 틱을 AllCancel 승계 의무가 되살리는지 검증하는 표면.
+        component.tick_enabled = true
+        function component:IsComponentTickEnabled()
+            return self.tick_enabled
+        end
+        function component:SetComponentTickEnabled(value)
+            self.tick_enabled = value
+        end
         owner_actions[source] = {
             current_action = current,
             top_action = top,
