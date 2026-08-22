@@ -295,11 +295,14 @@ local CONFIG = {
     entry_height = 2200.0,
     boarding_height = 900.0,
     entry_speed = 2600.0,
-    flight_speed = 1500.0,
-    flight_sprint_speed = 2000.0,
+    -- 0.8.16 사용자 지정: 기본 2000, 가속(스프린트) 2500.
+    flight_speed = 2000.0,
+    flight_sprint_speed = 2500.0,
     condensation_speed_rate = 0.05,
     condensation_max_level = 4,
     bonus_rocket_chance = 0.10,
+    -- 조이 살보 미사일의 아이템 기저 계수(AttackValue 1600)와 동일.
+    bonus_rocket_damage = 1600,
     bonus_rocket_queue_limit = 64,
     camera_aim_distance = 100000.0,
     boarding_confirmation_attempt_limit = 6,
@@ -9673,16 +9676,12 @@ function HelicopterService:apply_stock_rocket_defaults(bullet, weapon)
     -- primitive below, so mirror the stock launcher's scalar combat defaults
     -- without reintroducing that trace from a class-default weapon at world
     -- origin. Explosion type and lifetime remain native to BP_RocketBullet_NPC.
-    local damage_read = self.ue:method(weapon, "GetWeaponDamage", nil)
-    local damage = damage_read.ok and tonumber(unwrap(damage_read.value)) or nil
-    if damage == nil then
-        return Result.err(
-            "bonus_rocket_stock_damage_unavailable",
-            damage_read.message or "the stock rocket damage could not be read",
-            "helicopter_bonus_rocket_stock_defaults",
-            { damage_read = damage_read }
-        )
-    end
+    -- 피해 기저(0.8.16 사용자 지정): 스톡 CDO 상수 대신 조이 살보
+    -- 미사일의 아이템 기저 계수와 동일값. 공격자 스탯 스케일은 양쪽
+    -- 모두 네이티브가 동일하게 얹으므로 기저 일치 = 피해 일치.
+    -- (원본: PalSchema/items/zoe_multi_guided_missile_launcher.json
+    -- AttackValue 1600 - 값 변경 시 두 곳을 함께 바꾼다.)
+    local damage = CONFIG.bonus_rocket_damage
     local damage_set = self.ue:method(
         bullet,
         "SetWeaponDamage",

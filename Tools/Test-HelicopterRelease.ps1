@@ -913,7 +913,8 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_rifle_reloaded',
     'rifle_refill',
     'AKE_Weapon_RocketLauncher_Fire',
-    'AKE_General_Explosion',
+    'AKE_AirCrash_Explosion_Big',
+    'missile_salvo_explosion_sound',
     'resolve_salvo_sound_events',
     'ensure_sound_hooks',
     'play_fire_sound'

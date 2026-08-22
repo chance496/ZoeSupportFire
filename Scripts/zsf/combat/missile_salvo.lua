@@ -1043,10 +1043,12 @@ local SALVO_SOUND_EVENTS = {
             .. "AKE_Weapon_RocketLauncher_Fire",
         name = "AKE_Weapon_RocketLauncher_Fire",
     },
+    -- 0.8.16: 범용 폭발음(AKE_General_Explosion)은 실게임에서 무음
+    -- 또는 미미 판정(원거리 감쇠 추정) - 대형 폭발 이벤트로 교체.
     explosion = {
-        package = "/Game/Pal/Sound/Events/SE/Common/Explosion/"
-            .. "AKE_General_Explosion",
-        name = "AKE_General_Explosion",
+        package = "/Game/Pal/Sound/Events/SE/Skill/UniqueSkills/"
+            .. "AirCrash/AKE_AirCrash_Explosion_Big",
+        name = "AKE_AirCrash_Explosion_Big",
     },
 }
 -- 폭발 훅 좌표: 모드 전용 클래스(BP_ZoeWazaExplosion)의 BeginPlay.
@@ -1136,7 +1138,12 @@ function MissileSalvo:on_explosion_begin_play(explosion_param)
     if not explosion.ok then
         return nil
     end
-    self:post_salvo_sound("explosion", explosion.value)
+    -- 재생 판정 가시화(0.8.16): 훅 발화·디스패치 성공 여부가 로그에
+    -- 남아야 "무음" 신고를 훅 미발화/디스패치 실패/감쇠로 분별한다.
+    local posted = self:post_salvo_sound("explosion", explosion.value)
+    self.logger:emit("INFO", "missile_salvo_explosion_sound", {
+        posted = posted,
+    })
     return nil
 end
 

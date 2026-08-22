@@ -2758,17 +2758,17 @@ do
     assert_equal(ride_calls, 1, "Ride is dispatched exactly once")
     assert_equal(static_parameter.MovementType, 1,
         "Zoe is configured as a flying Pal")
-    assert_equal(movement.OverrideFlySpeed, 1500,
+    assert_equal(movement.OverrideFlySpeed, 2000,
         "native normal fly maximum is configured after Ride")
-    assert_equal(movement.OverrideFlySprintSpeed, 2000,
+    assert_equal(movement.OverrideFlySprintSpeed, 2500,
         "native Shift sprint maximum is configured after Ride")
-    assert_equal(movement.FlySpeed_Default, 1500,
+    assert_equal(movement.FlySpeed_Default, 2000,
         "native normal speed cache is configured after Ride")
-    assert_equal(movement.FlySprintSpeed_Default, 2000,
+    assert_equal(movement.FlySprintSpeed_Default, 2500,
         "native Shift speed cache is configured after Ride")
-    assert_equal(movement.MaxFlySpeed, 1500,
+    assert_equal(movement.MaxFlySpeed, 2000,
         "engine fly-speed fallback matches the normal maximum")
-    assert_equal(movement.SprintMaxSpeed, 2000,
+    assert_equal(movement.SprintMaxSpeed, 2500,
         "engine sprint fallback matches the Shift maximum")
     assert_equal(movement.MaxAcceleration, 1100,
         "normal flight retains native acceleration with a helicopter ramp")
@@ -2778,10 +2778,10 @@ do
         "native flying deceleration is tuned without Lua velocity writes")
     assert_equal(movement.MovementMode, 5,
         "post-Ride setup confirms Flying once after Ride resets Walking")
-    assert_equal(movement:GetMaxSpeed(), 1500,
+    assert_equal(movement:GetMaxSpeed(), 2000,
         "native normal GetMaxSpeed resolves the requested maximum")
     movement.bRequestSprint = true
-    assert_equal(movement:GetMaxSpeed(), 2000,
+    assert_equal(movement:GetMaxSpeed(), 2500,
         "native Shift GetMaxSpeed resolves the requested maximum")
     movement.bRequestSprint = false
     assert_equal(rider.getoff_calls or 0, 0,
