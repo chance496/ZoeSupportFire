@@ -1021,7 +1021,85 @@ local PREWARM_ANIM_ASSETS = {
         .. ".AM_Player_Female_Reload_MultiGuidedMissileLauncher",
 }
 
+-- 발사음(0.8.15): 살보 런처의 NPC 상속 계열엔 사운드 슬롯 참조가
+-- 없고(스톡 NPC 런처 동일), 스톡 다연장 슬롯엔 Weapon_Fire 매핑조차
+-- 없다(2026-08-22 팩 전수 실증 - 스톡도 이 ID 를 무매핑으로 쏜다).
+-- 런처 계열의 실존 발사음 이벤트를 발사 관측마다 조이 위치에
+-- 재생한다. 경로는 팩 목록 실증(LoadAsset 실존-경로 규칙 충족),
+-- 해석은 예약 콜백(프리웜)에서만, 발사 시점엔 캐시만 쓴다. 재생
+-- 형태는 헬기 프로펠러의 실증 패턴(AkGameplayStatics.PostEvent).
+local AK_GAMEPLAY_STATICS_DEFAULT =
+    "/Script/AkAudio.Default__AkGameplayStatics"
+local FIRE_SOUND_EVENT_PACKAGE =
+    "/Game/Pal/Sound/Events/SE/Weapon/Gun/RocketLauncher/"
+    .. "AKE_Weapon_RocketLauncher_Fire"
+local FIRE_SOUND_EVENT_NAME = "AKE_Weapon_RocketLauncher_Fire"
+local FIRE_SOUND_EVENT_OBJECT =
+    FIRE_SOUND_EVENT_PACKAGE .. "." .. FIRE_SOUND_EVENT_NAME
+
+function MissileSalvo:resolve_fire_sound_event()
+    if self.fire_sound_event ~= nil
+        and self.ue:is_valid(self.fire_sound_event).ok
+    then
+        return self.fire_sound_event
+    end
+    self.fire_sound_event = nil
+    local found = self.ue:static_find(FIRE_SOUND_EVENT_OBJECT)
+    if found.ok then
+        self.fire_sound_event = found.value
+        return found.value
+    end
+    if type(self.ue.load_packaged_object) == "function" then
+        local loaded = self.ue:load_packaged_object(
+            FIRE_SOUND_EVENT_PACKAGE,
+            FIRE_SOUND_EVENT_NAME
+        )
+        if loaded.ok and self.ue:is_valid(loaded.value).ok then
+            self.fire_sound_event = loaded.value
+            return loaded.value
+        end
+    end
+    local raw = self.ue:load_asset(FIRE_SOUND_EVENT_OBJECT)
+    if raw.ok then
+        local again = self.ue:static_find(FIRE_SOUND_EVENT_OBJECT)
+        if again.ok then
+            self.fire_sound_event = again.value
+            return again.value
+        end
+    end
+    return nil
+end
+
+function MissileSalvo:play_fire_sound(record)
+    local event = self.fire_sound_event
+    if event == nil or not self.ue:is_valid(event).ok then
+        return false
+    end
+    local zoe = record.zoe_actor
+    if zoe == nil or not self.ue:is_valid(zoe).ok then
+        return false
+    end
+    local statics = self.ue:static_find(AK_GAMEPLAY_STATICS_DEFAULT)
+    if not statics.ok then
+        return false
+    end
+    local posted = self.ue:method(
+        statics.value,
+        "PostEvent",
+        nil,
+        event,
+        zoe,
+        0,
+        nil,
+        true
+    )
+    return posted.ok
+end
+
 function MissileSalvo:prewarm_launcher_animations()
+    -- 발사음 이벤트 해석은 캐시 자가 가드라 세대 가드 밖에서 매
+    -- 프리웜마다 재시도한다(초기 월드에서 실패했어도 자가 회복).
+    self:resolve_fire_sound_event()
     if self.anim_prewarm_generation == self.root.actor_generation then
         return
     end
@@ -1039,6 +1117,7 @@ function MissileSalvo:prewarm_launcher_animations()
     self.logger:emit("INFO", "missile_salvo_anim_prewarm", {
         assets_failed = failed,
         assets_loaded = loaded,
+        fire_sound_ready = self.fire_sound_event ~= nil,
     })
 end
 
@@ -1562,8 +1641,10 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
     record.shots_fired = record.shots_fired + 1
     self.root.missile_salvo.shots_fired_total =
         self.root.missile_salvo.shots_fired_total + 1
+    local fire_sound = self:play_fire_sound(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
+        fire_sound = fire_sound,
         firing_route = "EQUIPPED_NATIVE",
         serial = record.serial,
         shot = record.shots_fired,

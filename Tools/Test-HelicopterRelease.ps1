@@ -911,7 +911,10 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_orphan_trigger_swept',
     'reload_restored_rifle',
     'missile_salvo_rifle_reloaded',
-    'rifle_refill'
+    'rifle_refill',
+    'AKE_Weapon_RocketLauncher_Fire',
+    'resolve_fire_sound_event',
+    'play_fire_sound'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
