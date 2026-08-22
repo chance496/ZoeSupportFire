@@ -1728,7 +1728,7 @@ function HelicopterService:partner_skill_texts()
     if self.partner_texts ~= nil then
         return self.partner_texts
     end
-    local language = "unresolved"
+    local language = nil
     pcall(function()
         local library = self.ue:static_find(
             KISMET_INTERNATIONALIZATION_DEFAULT
@@ -1742,28 +1742,50 @@ function HelicopterService:partner_skill_texts()
             nil
         )
         if read.ok then
-            local value = tostring(unwrap(read.value))
-            if value ~= "" and value ~= "nil" then
-                language = value
-            end
+            -- 반환은 FString 래퍼다. 원시 tostring 은 "FString: <주소>"
+            -- 를 돌려줘 언어 판별을 전멸시킨다(0.8.13 실게임 실증 -
+            -- 훅이 한국어 DT 를 영어로 덮은 원인). 관용 판독 사다리
+            -- (comparable_text: unwrap -> ToString -> tostring + 래퍼
+            -- 문자열 강등)만 신뢰한다.
+            language = comparable_text(read.value)
         end
     end)
-    local texts = PARTNER_SKILL_TEXTS[language]
-    if texts == nil and #language >= 2 then
-        local prefix = language:sub(1, 2)
-        for code, entry in pairs(PARTNER_SKILL_TEXTS) do
-            if code:sub(1, 2) == prefix then
-                texts = entry
-                break
+    local texts = nil
+    if type(language) == "string" and #language >= 2 then
+        texts = PARTNER_SKILL_TEXTS[language]
+        if texts == nil then
+            local prefix = language:sub(1, 2)
+            for code, entry in pairs(PARTNER_SKILL_TEXTS) do
+                if code:sub(1, 2) == prefix then
+                    texts = entry
+                    break
+                end
             end
         end
     end
-    self.partner_texts = texts or PARTNER_SKILL_TEXTS.en
-    self.logger:emit("INFO", "helicopter_partner_text_language", {
-        language = language,
-        matched = texts ~= nil,
-    })
-    return self.partner_texts
+    local selected = texts or PARTNER_SKILL_TEXTS.en
+    -- 실패한 판독은 고정하지 않는다: 이번 호출은 영어로 응답하되
+    -- 다음 호출이 재판독한다. 성공 판독만 캐시가 된다.
+    if type(language) == "string" then
+        self.partner_texts = selected
+    end
+    local should_log = false
+    if type(language) == "string" then
+        if self.partner_text_language_logged ~= language then
+            self.partner_text_language_logged = language
+            should_log = true
+        end
+    elseif self.partner_text_language_logged == nil then
+        self.partner_text_language_logged = "unreadable"
+        should_log = true
+    end
+    if should_log then
+        self.logger:emit("INFO", "helicopter_partner_text_language", {
+            language = language == nil and "unreadable" or language,
+            matched = texts ~= nil,
+        })
+    end
+    return selected
 end
 
 function HelicopterService:mounted_machine_gun_text(world_context)
