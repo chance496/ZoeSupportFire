@@ -693,15 +693,36 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
     -- 침묵 pcall 금지(세 번째 교훈): 0.8.6 실게임에서 20회 전패의
     -- 원인이 로그에 안 남았다 - 에러 문자열을 반드시 남긴다.
     local ok, err = pcall(function()
-        -- actor 소스는 검증된 것 우선: missile_salvo_actor 는
-        -- restart_zoe_ai_actions 의 GetController 성공 실적이 있다.
-        -- 라이프사이클 컨텍스트의 캡처 actor 는 폴백.
-        local actor = self.root.missile_salvo_actor
-        if actor == nil or not self.ue:is_valid(actor).ok then
-            actor = zoe_actor
+        -- actor 선별은 정본 주소 대조로(0.8.8): 0.8.7 실게임에서
+        -- missile_salvo_actor 가 이전 세대의 낡은 포인터였고 주소
+        -- 재사용으로 플레이어 폰을 가리켰다(controller_class=
+        -- BP_PalPlayerController_C 자백 - 그래서 WeaponHandleClass 가
+        -- 없어 20회 전패). 런타임이 추적하는 배치 조이 주소
+        -- (root.zoe.actor_address)와 일치하는 후보만 쓴다.
+        local canonical = tostring(
+            type(self.root.zoe) == "table"
+                and self.root.zoe.actor_address or ""
+        )
+        local selected = nil
+        for _, candidate in ipairs({
+            zoe_actor,
+            self.root.missile_salvo_actor,
+        }) do
+            if candidate ~= nil and self.ue:is_valid(candidate).ok then
+                local address = self.ue:address(candidate)
+                if address.ok
+                    and tostring(address.value) == canonical
+                then
+                    selected = candidate
+                    break
+                end
+                if selected == nil then
+                    selected = candidate
+                end
+            end
         end
-        zoe_actor = actor
-        if zoe_actor == nil or not self.ue:is_valid(zoe_actor).ok then
+        zoe_actor = selected
+        if zoe_actor == nil then
             fields.retry = "actor_unavailable"
             return
         end
@@ -735,6 +756,12 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
             fields.controller_class =
                 tostring(controller:GetClass():GetFullName())
         end)
+        -- 플레이어 컨트롤러로 풀렸다면 낡은/오염 actor 다 - 기입 금지,
+        -- 재시도.
+        if fields.controller_class:find("PlayerController", 1, true) then
+            fields.retry = "player_controller_resolved"
+            return
+        end
         local function handle_class_name()
             local name = nil
             pcall(function()
