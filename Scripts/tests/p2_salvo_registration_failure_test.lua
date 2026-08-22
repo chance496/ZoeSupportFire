@@ -75,6 +75,8 @@ assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
+-- 예약은 훅 밖 0ms 액션으로 이관되었다 - 정착 시작은 여기서 펌프한다.
+invoke("zsf_native_target_reserve")
 now = now + 6
 local reserved = root:observe_weapon_service(
     root.observation_context,
@@ -169,6 +171,7 @@ assert_equal(root2.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment 2")
 
 mock2:set_target_present(true)
 mock2:invoke_native_target("otomo_controller.AttackForEnemy")
+invoke2("zsf_native_target_reserve")
 now = now + 6
 assert_true(root2:observe_weapon_service(
     root2.observation_context,
@@ -233,6 +236,7 @@ local function run_shape_leg(name, weapon_overrides, checks)
         name .. ": Zoe deployment")
     mock_n:set_target_present(true)
     mock_n:invoke_native_target("otomo_controller.AttackForEnemy")
+    invoke_n("zsf_native_target_reserve")
     now = now + 6
     assert_true(root_n:observe_weapon_service(
         root_n.observation_context,

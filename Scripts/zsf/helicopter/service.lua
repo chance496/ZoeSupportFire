@@ -970,7 +970,11 @@ function HelicopterService:is_grassboss_actor(actor)
         and object_full_name(actor):find("BP_NPC_GrassBoss_C", 1, true) ~= nil
 end
 
-function HelicopterService:partner_component_snapshot(component, trainer)
+-- mode: nil(전체) | "name_only"(이름 1회) | "verify"(검증 4필드).
+-- 소환 pre 훅 안의 before/after 이중 배터리(각 6~7 리플렉션)가 훅 체류
+-- 시간의 큰 몫이라 필요한 필드만 읽는다. post 검증(verified 판정)이
+-- 쓰는 skill_name·player_trigger·toggle 은 verify 모드가 반드시 포함한다.
+function HelicopterService:partner_component_snapshot(component, trainer, mode)
     local snapshot = {}
     local function read(field, method_name, ...)
         local ok, value, error_message = reflected_call(
@@ -984,13 +988,17 @@ function HelicopterService:partner_component_snapshot(component, trainer)
         end
     end
     read("skill_name", "GetSkillName")
-    read("has_active_skill", "IsExistActiveSkill")
-    read("player_trigger", "IsPlayerTrigger")
-    read("toggle", "IsToggleKey")
-    read("can_exec", "CanExec")
-    read("can_exec_coop", "CanExecCoopSkill")
-    if self:is_valid(trainer) then
-        read("restricted", "IsRestrictedByItems", trainer)
+    if mode ~= "name_only" then
+        read("has_active_skill", "IsExistActiveSkill")
+        read("player_trigger", "IsPlayerTrigger")
+        read("toggle", "IsToggleKey")
+        if mode ~= "verify" then
+            read("can_exec", "CanExec")
+            read("can_exec_coop", "CanExecCoopSkill")
+            if self:is_valid(trainer) then
+                read("restricted", "IsRestrictedByItems", trainer)
+            end
+        end
     end
     snapshot.skill_name = reflected_value_text(snapshot.skill_name)
     return snapshot
@@ -7569,7 +7577,13 @@ function HelicopterService:on_otomo_active_changing(
         return nil
     end
 
-    local before = self:partner_component_snapshot(component, context.trainer)
+    -- 이 함수는 네이티브 pre 훅 콜스택 안에서 실행된다. 스냅샷은 로그
+    -- (before_name)와 즉시 검증 필드만 필요하므로 최소 모드로 읽는다.
+    local before = self:partner_component_snapshot(
+        component,
+        context.trainer,
+        "name_only"
+    )
     local name = self.ue:fname("ZoeSupportFire")
     local set_name_ok = false
     local set_name_error = name.ok and nil or name.code
@@ -7580,7 +7594,11 @@ function HelicopterService:on_otomo_active_changing(
             name.value
         )
     end
-    local after = self:partner_component_snapshot(component, context.trainer)
+    local after = self:partner_component_snapshot(
+        component,
+        context.trainer,
+        "verify"
+    )
     self.partner_component = component
     self.partner_component_deployment_active = false
     self.partner_component_recovery_key = table.concat({
@@ -9448,9 +9466,36 @@ function HelicopterService:install_hooks()
     -- (UE4SS-RE#1372: 핫 함수 훅 + 초기화 중 오브젝트 = pcall 이 못 잡는
     -- 네이티브 AV)을 피해 헬기 세션 동안에만 설치한다.
     -- set_bp_state 의 ABSENT 전이가 수명을 소유한다.
-    -- 지도 아이콘 방향 정렬 훅. 실패해도 게임플레이에는 영향이 없고
-    -- 다음 탑승 확정에서 재시도한다.
-    self:ensure_map_icon_hook()
+    -- 지도 아이콘 방향 정렬 훅. 위젯 BP 동기 load_asset 이 서비스 시작
+    -- (맵 진입 버스트) 틱에 얹히지 않게 월드 안정 후 지연 단발로 로드와
+    -- 등록을 함께 마친다 - 첫 탑승 전에 훅까지 준비되므로 지도 화살표
+    -- 연출은 동일하다. 실패해도 게임플레이에는 영향이 없고 다음 탑승
+    -- 확정(map_icon_hook_installed ~= true 재시도)이 보험으로 남는다.
+    local map_icon_deferred = false
+    if self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+        and type(self.root.make_token) == "function"
+        and type(self.root.next_action_id) == "function"
+    then
+        local token = self.root:make_token(self.root:next_action_id())
+        local scheduled = self.root.actions:schedule(
+            "zsf_helicopter_map_icon_warmup",
+            3000,
+            token,
+            function()
+                self:ensure_map_icon_hook()
+                return Result.ok(
+                    true,
+                    "map_icon_hook_warmup",
+                    "helicopter_hooks"
+                )
+            end
+        )
+        map_icon_deferred = scheduled.ok == true
+    end
+    if not map_icon_deferred then
+        self:ensure_map_icon_hook()
+    end
     local combined = Result.combine("helicopter_hooks", results)
     self.hooks_installed = combined.ok == true
     return combined

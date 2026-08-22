@@ -4,6 +4,14 @@ local Result = require("zsf.result")
 local AsyncRegistry = {}
 AsyncRegistry.__index = AsyncRegistry
 
+-- DEBUG 필드 테이블(특히 count() O(n) 순회)을 레벨 확인 전에 조립하지
+-- 않기 위한 가드. is_enabled 가 없는 로거(테스트 목)는 허용으로 본다.
+local function log_enabled(logger, level)
+    return type(logger) == "table"
+        and (type(logger.is_enabled) ~= "function"
+            or logger:is_enabled(level))
+end
+
 -- UE4SS removes delayed callbacks from its native EngineTick list after a
 -- separate garbage-collection pass. Keep recently completed callbacks alive
 -- briefly and cancelled callbacks through their original due time, otherwise
@@ -473,14 +481,16 @@ function AsyncRegistry:schedule(key, delay_ms, token, callback)
         handle = handle,
         token = token,
     }
-    self.logger:emit("DEBUG", "action_scheduled", {
-        action_count = self:count(),
-        action_id = token.action_id,
-        actor_generation = token.actor_generation,
-        delay_ms = delay_ms,
-        key = key,
-        runtime_generation = token.runtime_generation,
-    })
+    if log_enabled(self.logger, "DEBUG") then
+        self.logger:emit("DEBUG", "action_scheduled", {
+            action_count = self:count(),
+            action_id = token.action_id,
+            actor_generation = token.actor_generation,
+            delay_ms = delay_ms,
+            key = key,
+            runtime_generation = token.runtime_generation,
+        })
+    end
     return schedule_result
 end
 
@@ -513,17 +523,19 @@ function AsyncRegistry:cancel(key, reason)
                 "action remained tracked or cancellation was rejected"
         end
     )
-    self.logger:result(
-        result.ok and "DEBUG" or "ERROR",
-        "action_removed",
-        result,
-        {
-            action_count = self:count(),
-            action_id = entry.action_id,
-            key = key,
-            reason = reason or "unspecified",
-        }
-    )
+    if not result.ok or log_enabled(self.logger, "DEBUG") then
+        self.logger:result(
+            result.ok and "DEBUG" or "ERROR",
+            "action_removed",
+            result,
+            {
+                action_count = self:count(),
+                action_id = entry.action_id,
+                key = key,
+                reason = reason or "unspecified",
+            }
+        )
+    end
     return result
 end
 

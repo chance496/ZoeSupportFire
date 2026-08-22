@@ -929,11 +929,26 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
         )
     end
 
-    local candidates = {}
+    local context = self:build_safety_context(
+        "dodge_attack_source_identity"
+    )
+    if self.safety == nil or not context.ok then
+        return Result.err(
+            "DIRECT_ATTACK_SAFETY_UNAVAILABLE",
+            context.message or "combat identity context is unavailable",
+            "dodge_applicability_source"
+        )
+    end
+
+    -- 지연 평가(1단계 최적화, BFS 순서 보존): 전수 수집 후 일괄 평가
+    -- 대신 후보를 발견 즉시 판정해 첫 ALLOW 에서 탐색을 중단한다.
+    -- 방문 순서가 종전과 같아 판정 결과는 불변이고, 흔한 경우(첫 후보
+    -- ALLOW)의 GetInstigator/GetOwner 리플렉션 확장을 통째로 건너뛴다.
+    local candidate_count = 0
     local seen = {}
-    local function add_candidate(candidate, route, depth)
+    local function evaluate_candidate(candidate, route)
         if candidate == nil or not self.ue:is_valid(candidate).ok then
-            return
+            return nil
         end
         local address = self:stable_address(
             candidate,
@@ -943,15 +958,35 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
             or address.value == receiver_address
             or seen[address.value] == true
         then
-            return
+            return nil
         end
         seen[address.value] = true
-        candidates[#candidates + 1] = {
-            actor = candidate,
-            address = address.value,
-            route = route,
-            depth = depth,
-        }
+        candidate_count = candidate_count + 1
+        local evaluated = self.safety:evaluate({
+            target = candidate,
+            target_address = address.value,
+        }, context.value)
+        local verdict = evaluated.ok and evaluated.value or nil
+        if type(verdict) == "table" and verdict.verdict == "ALLOW" then
+            return Result.ok({
+                actor = candidate,
+                address = address.value,
+                causer = causer,
+                causer_address = causer_address.value,
+                route = "STRUCTURAL_ENEMY_CHAIN:" .. route,
+            }, "direct_attack_source", "dodge_applicability_source", {
+                safety = verdict,
+            })
+        end
+        self:observe_applicability("SOURCE_CANDIDATE_REJECTED", {
+            candidate_address = address.value,
+            candidate_route = route,
+            safety_reason = type(verdict) == "table"
+                and verdict.reason or (evaluated.message or evaluated.code),
+            safety_verdict = type(verdict) == "table"
+                and verdict.verdict or "UNAVAILABLE",
+        }, 5)
+        return nil
     end
 
     local frontier = { { actor = causer, route = "CAUSER", depth = 0 } }
@@ -959,7 +994,10 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
     while frontier_index <= #frontier do
         local current = frontier[frontier_index]
         frontier_index = frontier_index + 1
-        add_candidate(current.actor, current.route, current.depth)
+        local resolved = evaluate_candidate(current.actor, current.route)
+        if resolved ~= nil then
+            return resolved
+        end
         if current.depth < 4 then
             for _, method_name in ipairs({ "GetInstigator", "GetOwner" }) do
                 local linked = self.ue:method_object(
@@ -977,44 +1015,7 @@ function DodgeCounter:resolve_attack_source(causer, receiver_address)
         end
     end
 
-    local context = self:build_safety_context(
-        "dodge_attack_source_identity"
-    )
-    if self.safety == nil or not context.ok then
-        return Result.err(
-            "DIRECT_ATTACK_SAFETY_UNAVAILABLE",
-            context.message or "combat identity context is unavailable",
-            "dodge_applicability_source"
-        )
-    end
-    for _, candidate in ipairs(candidates) do
-        local evaluated = self.safety:evaluate({
-            target = candidate.actor,
-            target_address = candidate.address,
-        }, context.value)
-        local verdict = evaluated.ok and evaluated.value or nil
-        if type(verdict) == "table" and verdict.verdict == "ALLOW" then
-            return Result.ok({
-                actor = candidate.actor,
-                address = candidate.address,
-                causer = causer,
-                causer_address = causer_address.value,
-                route = "STRUCTURAL_ENEMY_CHAIN:" .. candidate.route,
-            }, "direct_attack_source", "dodge_applicability_source", {
-                safety = verdict,
-            })
-        end
-        self:observe_applicability("SOURCE_CANDIDATE_REJECTED", {
-            candidate_address = candidate.address,
-            candidate_route = candidate.route,
-            safety_reason = type(verdict) == "table"
-                and verdict.reason or (evaluated.message or evaluated.code),
-            safety_verdict = type(verdict) == "table"
-                and verdict.verdict or "UNAVAILABLE",
-        }, 5)
-    end
-
-    local details = { candidate_count = #candidates }
+    local details = { candidate_count = candidate_count }
     if log_enabled(self.logger, "WARN") then
         details.causer = self.ue:describe_object(causer)
     end
@@ -3389,13 +3390,15 @@ function DodgeCounter:schedule_grenade_observations(
             return result
         end
     )
-    self.logger:emit("DEBUG", "dodge_grenade_impact_scheduled", {
-        action_id = record.action_id,
-        attempt = attempt,
-        impact_delay_ms = impact_delay_ms,
-        safety_delay_ms = GRENADE_FUSE_MS,
-        target_address = flight.target_address,
-    })
+    if log_enabled(self.logger, "DEBUG") then
+        self.logger:emit("DEBUG", "dodge_grenade_impact_scheduled", {
+            action_id = record.action_id,
+            attempt = attempt,
+            impact_delay_ms = impact_delay_ms,
+            safety_delay_ms = GRENADE_FUSE_MS,
+            target_address = flight.target_address,
+        })
+    end
     return Result.combine(
         "dodge_grenade_observation_schedule",
         { impact, safety }
@@ -3550,27 +3553,31 @@ function DodgeCounter:schedule_counter_grenade(record, attempt, sample)
         if not observations.ok then
             return self:record_grenade_failure(record, attempt, observations)
         end
-        self.logger:emit("DEBUG", "dodge_grenade_launch_dispatched", {
-            action_id = record.action_id,
-            attempt = attempt,
-            attacker_address = record.attacker_address,
-            begin_play_observed = grenade.value.begin_play_observed == true,
-            defender_address = record.actor_address,
-            grenade_address = grenade.value.address,
-            grenade_speed = grenade.value.speed,
-            hit_rejected = true,
-            initialization_route = grenade.value.initialization_route,
-            impact_delay_ms = grenade.value.impact_delay_ms,
-            safety_delay_ms = GRENADE_FUSE_MS,
-            launch_check_ms = 0,
-            lifecycle_check_ms = self.grenade_diagnostics ~= nil and 150 or 0,
-            launch_verified = true,
-            target_address = grenade.value.target_address,
-            target_route = grenade.value.target_route,
-            dodge_action = record.action_type,
-            dodge_direction = record.direction,
-            dodge_window_ms = DODGE_WINDOW_MS,
-        })
+        if log_enabled(self.logger, "DEBUG") then
+            self.logger:emit("DEBUG", "dodge_grenade_launch_dispatched", {
+                action_id = record.action_id,
+                attempt = attempt,
+                attacker_address = record.attacker_address,
+                begin_play_observed =
+                    grenade.value.begin_play_observed == true,
+                defender_address = record.actor_address,
+                grenade_address = grenade.value.address,
+                grenade_speed = grenade.value.speed,
+                hit_rejected = true,
+                initialization_route = grenade.value.initialization_route,
+                impact_delay_ms = grenade.value.impact_delay_ms,
+                safety_delay_ms = GRENADE_FUSE_MS,
+                launch_check_ms = 0,
+                lifecycle_check_ms =
+                    self.grenade_diagnostics ~= nil and 150 or 0,
+                launch_verified = true,
+                target_address = grenade.value.target_address,
+                target_route = grenade.value.target_route,
+                dodge_action = record.action_type,
+                dodge_direction = record.direction,
+                dodge_window_ms = DODGE_WINDOW_MS,
+            })
+        end
         return Result.ok(true, "dodge_grenade_launch_dispatched",
             "dodge_grenade_callback")
     end
@@ -4240,19 +4247,23 @@ function DodgeCounter:handle_direct_hit(
     end
     local decision = DodgePolicy.evaluate(sampled.value)
     state.last_reason = decision.reason
-    self.logger:emit("DEBUG", "dodge_counter_decision", {
-        attacker_address = source.address,
-        attempt = attempt,
-        causer_address = source.causer_address,
-        chance = DodgePolicy.CHANCE,
-        dodge = decision.dodge == true,
-        original_return = boundary.original_return,
-        random_sample = sampled.value,
-        receiver_address = receiver_address,
-        route = boundary.route,
-        source_route = source.route,
-        transport = boundary.transport,
-    })
+    -- 피격당 1회 도는 핫패스: INFO 배포에서 버려질 DEBUG 필드 테이블을
+    -- 레벨 확인 전에 조립하지 않는다(1단계 최적화).
+    if log_enabled(self.logger, "DEBUG") then
+        self.logger:emit("DEBUG", "dodge_counter_decision", {
+            attacker_address = source.address,
+            attempt = attempt,
+            causer_address = source.causer_address,
+            chance = DodgePolicy.CHANCE,
+            dodge = decision.dodge == true,
+            original_return = boundary.original_return,
+            random_sample = sampled.value,
+            receiver_address = receiver_address,
+            route = boundary.route,
+            source_route = source.route,
+            transport = boundary.transport,
+        })
+    end
     if decision.dodge ~= true then
         self:bump_boundary_metric(boundary, "pass_through")
         self:cache_decision(key, "PASS", now, attempt)

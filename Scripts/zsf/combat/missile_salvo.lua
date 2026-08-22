@@ -1245,22 +1245,62 @@ function MissileSalvo:prewarm_launcher_animations()
         return
     end
     self.anim_prewarm_generation = self.root.actor_generation
-    local loaded = 0
-    local failed = 0
-    for _, path in ipairs(PREWARM_ANIM_ASSETS) do
+    -- 로드 3건을 한 프레임에 몰지 않는다(1단계 최적화): 0/250/500ms
+    -- 단발 3개로 분산해 전투 중 소환의 단일 프레임 로드 스파이크를
+    -- 없앤다. 5초 정착 창 안에 여유 있게 끝나므로 첫 살보 동결 방지
+    -- 효과는 동일하고, 완료 로그가 그 검증을 겸한다. 예약이 불가능한
+    -- 환경에서만 종전대로 동기 연속 로드한다.
+    local progress = {
+        failed = 0,
+        loaded = 0,
+        pending = #PREWARM_ANIM_ASSETS,
+    }
+    local function load_one(path)
         local result = self.ue:load_asset(path)
         if result.ok then
-            loaded = loaded + 1
+            progress.loaded = progress.loaded + 1
         else
-            failed = failed + 1
+            progress.failed = progress.failed + 1
+        end
+        progress.pending = progress.pending - 1
+        if progress.pending <= 0 then
+            self.logger:emit("INFO", "missile_salvo_anim_prewarm", {
+                assets_failed = progress.failed,
+                assets_loaded = progress.loaded,
+                sound_hooks = self.sound_hooks_registered == true,
+                sounds_ready = sounds_ready,
+            })
         end
     end
-    self.logger:emit("INFO", "missile_salvo_anim_prewarm", {
-        assets_failed = failed,
-        assets_loaded = loaded,
-        sound_hooks = self.sound_hooks_registered == true,
-        sounds_ready = sounds_ready,
-    })
+    local actions = self.root.actions
+    if actions ~= nil and type(actions.schedule) == "function"
+        and type(self.root.make_actor_token) == "function"
+    then
+        for index, path in ipairs(PREWARM_ANIM_ASSETS) do
+            local token =
+                self.root:make_actor_token(self.root:next_action_id())
+            local scheduled = actions:schedule(
+                "missile_salvo:anim_prewarm_load:" .. tostring(index),
+                (index - 1) * 250,
+                token,
+                function()
+                    load_one(path)
+                    return Result.ok(
+                        true,
+                        "missile_salvo_anim_prewarm_load",
+                        "missile_salvo_prewarm"
+                    )
+                end
+            )
+            if not scheduled.ok then
+                load_one(path)
+            end
+        end
+        return
+    end
+    for _, path in ipairs(PREWARM_ANIM_ASSETS) do
+        load_one(path)
+    end
 end
 
 -- 등록 사슬(생성기 인스턴스당 1회, 멱등): 생성기는 네이티브

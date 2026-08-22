@@ -65,11 +65,19 @@ function HookRegistry:register_resource(
         uninstall_validator = uninstall_validator,
         install_result = install_result,
     }
-    self.logger:result("INFO", "registration_tracked", install_result, {
-        key = key,
-        kind = kind,
-        registration_count = self:count(),
-    })
+    -- 맵 post 한 틱에 훅 십수 개가 몰려 등록되며 나가던 반복 INFO.
+    -- 요약은 runtime_world_resumed 한 줄이 담당하고 실패는 위의
+    -- registration_failed ERROR 가 개별 보고하므로 DEBUG 로 강등,
+    -- count() O(n) 를 포함한 필드 조립도 레벨 가드 뒤로.
+    if type(self.logger.is_enabled) ~= "function"
+        or self.logger:is_enabled("DEBUG")
+    then
+        self.logger:result("DEBUG", "registration_tracked", install_result, {
+            key = key,
+            kind = kind,
+            registration_count = self:count(),
+        })
+    end
     return install_result
 end
 
@@ -191,17 +199,24 @@ function HookRegistry:unregister(key, reason)
         entry.uninstall_attempts = (entry.uninstall_attempts or 0) + 1
         entry.last_uninstall_failure = result
     end
-    self.logger:result(
-        result.ok and "INFO" or "ERROR",
-        "registration_removed",
-        result,
-        {
-            key = key,
-            kind = entry.kind,
-            reason = reason or "unspecified",
-            registration_count = self:count(),
-        }
-    )
+    -- 성공 해제도 맵 pre/clear 버스트의 반복 라인이라 DEBUG 로 강등.
+    -- 실패는 종전대로 개별 ERROR.
+    if not result.ok
+        or type(self.logger.is_enabled) ~= "function"
+        or self.logger:is_enabled("DEBUG")
+    then
+        self.logger:result(
+            result.ok and "DEBUG" or "ERROR",
+            "registration_removed",
+            result,
+            {
+                key = key,
+                kind = entry.kind,
+                reason = reason or "unspecified",
+                registration_count = self:count(),
+            }
+        )
+    end
     return result
 end
 

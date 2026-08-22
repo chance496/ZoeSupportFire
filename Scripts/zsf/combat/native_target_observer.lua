@@ -223,11 +223,15 @@ function NativeTargetObserver:ensure_boundary(boundary)
     end
     self.registered[boundary.key] = true
     self.last_boundary_status[boundary.key] = "registered"
-    self.logger:emit("INFO", "native_target_hook_registered", {
-        path = boundary.path,
-        phase = boundary.phase,
-        route = boundary.route,
-    })
+    -- 맵 전환마다 훅 3종 x 재등록으로 몰리던 반복 INFO. 요약은
+    -- runtime_world_resumed 한 줄이 담당하므로 DEBUG 로 강등.
+    if self.logger:is_enabled("DEBUG") then
+        self.logger:emit("DEBUG", "native_target_hook_registered", {
+            path = boundary.path,
+            phase = boundary.phase,
+            route = boundary.route,
+        })
+    end
     return Result.ok(true, "native_target_hook_registered",
         "native_target_ensure_boundary")
 end
@@ -581,30 +585,11 @@ function NativeTargetObserver:on_native_target(
     if boundary.direct_reservation == true
         and self.missile_salvo ~= nil
     then
-        local reserved =
-            self.missile_salvo:reserve_automatic_missile(context)
-        if not reserved.ok then
-            self.logger:result(
-                "ERROR",
-                "native_target_missile_reservation_failed",
-                reserved,
-                { route = boundary.route }
-            )
-        elseif reserved.value ~= false then
-            self.logger:emit("INFO", "native_target_missile_reservation", {
-                phase = boundary.phase,
-                route = boundary.route,
-                target_address = accepted.value.target_address,
-                missile_salvo_state = self.root.missile_salvo.state,
-            })
-        else
-            self.logger:emit("DEBUG", "native_target_missile_reservation_skipped", {
-                phase = boundary.phase,
-                reason = reserved.code,
-                route = boundary.route,
-                target_address = accepted.value.target_address,
-            })
-        end
+        self:schedule_missile_reservation(
+            context,
+            boundary,
+            accepted.value.target_address
+        )
     end
 
     local scheduled = self:schedule_director()
@@ -617,6 +602,87 @@ function NativeTargetObserver:on_native_target(
         )
     end
     return nil
+end
+
+-- 살보 예약을 훅 콜스택 밖으로 이관한다(1단계 최적화). 동기 호출이던
+-- reserve_automatic_missile 은 내부 hate 게이트가 ProcessEvent 를
+-- 재진입하는데, AttackForEnemy pre 훅의 네이티브 디스패치 안에서 이는
+-- 위 주석의 크래시 교리("훅 안 hate 판독 금지") 위반이었다. 0ms
+-- schedule_unique 라 같은 프레임의 다중 발화는 한 번의 예약으로
+-- 병합되고, 무장은 1틱 늦어질 뿐이다(15초 쿨다운 주기 이벤트).
+function NativeTargetObserver:schedule_missile_reservation(
+    context,
+    boundary,
+    target_address
+)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+        or type(self.root.make_actor_token) ~= "function"
+    then
+        return
+    end
+    local route = boundary.route
+    local phase = boundary.phase
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    local scheduled = self.root.actions:schedule_unique(
+        "zsf_native_target_reserve",
+        0,
+        token,
+        function()
+            -- 훅 시점과 콜백 시점 사이 회수·파괴 대비: 액터 생존 재검증.
+            if type(context) ~= "table"
+                or context.zoe_actor == nil
+                or not self.ue:is_valid(context.zoe_actor).ok
+            then
+                return Result.ok(
+                    true,
+                    "native_target_reserve_actor_stale",
+                    "native_target_reserve"
+                )
+            end
+            local reserved =
+                self.missile_salvo:reserve_automatic_missile(context)
+            if not reserved.ok then
+                self.logger:result(
+                    "ERROR",
+                    "native_target_missile_reservation_failed",
+                    reserved,
+                    { route = route }
+                )
+            elseif reserved.value ~= false then
+                self.logger:emit("INFO", "native_target_missile_reservation", {
+                    phase = phase,
+                    route = route,
+                    target_address = target_address,
+                    missile_salvo_state = self.root.missile_salvo.state,
+                })
+            elseif self.logger:is_enabled("DEBUG") then
+                self.logger:emit(
+                    "DEBUG",
+                    "native_target_missile_reservation_skipped",
+                    {
+                        phase = phase,
+                        reason = reserved.code,
+                        route = route,
+                        target_address = target_address,
+                    }
+                )
+            end
+            return Result.ok(
+                true,
+                "native_target_reserve_dispatched",
+                "native_target_reserve"
+            )
+        end
+    )
+    if not scheduled.ok then
+        self.logger:result(
+            "WARN",
+            "native_target_reserve_schedule_failed",
+            scheduled,
+            { route = route }
+        )
+    end
 end
 
 function NativeTargetObserver:start()

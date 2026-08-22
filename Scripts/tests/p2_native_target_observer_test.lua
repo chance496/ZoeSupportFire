@@ -114,6 +114,13 @@ mock:set_weapon_busy(true, false)
 mock:set_fire_state(true, true, true, true)
 local native_attack_body_calls_before = mock.native_attack_body_calls
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
+-- 예약은 훅 밖 0ms 액션으로 이관되었다(훅 안 hate 판독 금지 교리).
+-- 훅은 표적 수락·wake 예약까지만 하고 본 예약은 여기서 펌프한다.
+local reserve_entry = root.actions.entries["zsf_native_target_reserve"]
+assert_true(reserve_entry ~= nil,
+    "the reserve action is scheduled outside the hook")
+assert_true(mock:invoke(reserve_entry.handle).ok,
+    "the deferred reserve runs")
 assert_equal(
     root.combat.selected_target_route,
     "otomo_controller.AttackForEnemy",

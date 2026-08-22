@@ -150,6 +150,106 @@ assert_equal(after_calls, 2, "foreign actors never reach post listeners")
 assert_equal(root.lifecycle.foreign_events, 1,
     "foreign lifecycle traffic is rejected centrally")
 
+-- 1단계 최적화: 소환 팬아웃 계단 분산의 계약 검증. 예약 가능 환경에서는
+-- 소환 after 가 리스너별 조각+wake 로 예약되고, 회수는 단일 0ms 조각으로
+-- 유지되며, 새 이벤트(after_serial 전진)가 이전 이벤트의 미발화 조각을
+-- 무효화하고, 조각은 실행 시점에 액터 생존을 재검증한다.
+local staged_root = nil
+local staged_actions = { entries = {} }
+function staged_actions:schedule(key, delay_ms, _token, callback)
+    self.entries[key] = { callback = callback, delay_ms = delay_ms }
+    return Result.ok(true, "scheduled", "test")
+end
+function staged_actions:cancel(key)
+    self.entries[key] = nil
+    return Result.ok(true, "cancelled", "test")
+end
+local staged_observer = {}
+function staged_observer:accept_lifecycle_context(context, active)
+    staged_root.observation_context = context
+    staged_root.zoe.deployment_active = active
+    return Result.ok(context, "accepted", "test")
+end
+staged_root = {
+    active = true,
+    actions = staged_actions,
+    map_loading = false,
+    next_action_serial = 0,
+    observation_context = nil,
+    zoe = {},
+}
+function staged_root:make_token(action_id)
+    return { action_id = action_id }
+end
+function staged_root:next_action_id()
+    self.next_action_serial = self.next_action_serial + 1
+    return self.next_action_serial
+end
+local staged_wakes = 0
+function staged_root:wake_party_recovery()
+    staged_wakes = staged_wakes + 1
+    return Result.ok(true, "wake", "test")
+end
+character_id = "GrassBoss"
+local staged = LifecycleDispatcher.new(
+    staged_root, ue, logger, hooks, staged_observer
+)
+local staged_after_calls = 0
+staged:add_listener("stage_test", nil, function()
+    staged_after_calls = staged_after_calls + 1
+end)
+assert_true(staged:start().ok, "staged dispatcher starts")
+
+-- 소환: 훅 안에서는 리스너가 돌지 않고 조각과 wake 만 예약된다.
+hook_before(holder, actor, true)
+hook_after(holder, actor, true)
+assert_equal(staged_after_calls, 0, "summon fan-out is deferred out of the hook")
+assert_equal(staged_wakes, 0, "recovery wake is deferred out of the hook")
+local listener_chunk = staged_actions.entries["zsf_lifecycle_after:stage_test"]
+local wake_chunk = staged_actions.entries["zsf_lifecycle_after:wake"]
+assert_true(listener_chunk ~= nil, "the listener chunk is scheduled")
+assert_true(wake_chunk ~= nil, "the wake chunk is scheduled")
+assert_equal(listener_chunk.delay_ms, 0,
+    "the first listener chunk runs on the next tick")
+assert_true(wake_chunk.delay_ms > listener_chunk.delay_ms,
+    "the wake slot follows the listener slots")
+listener_chunk.callback()
+wake_chunk.callback()
+assert_equal(staged_after_calls, 1, "the pumped chunk runs the listener once")
+assert_equal(staged_wakes, 1, "the pumped wake chunk wakes recovery once")
+
+-- 소환 직후 회수(연타): 미발화 소환 조각은 after_serial 가드로 무효화되고
+-- 회수는 계단 없이 단일 0ms 조각으로 처리된다.
+hook_before(holder, actor, true)
+hook_after(holder, actor, true)
+local stale_listener = staged_actions.entries["zsf_lifecycle_after:stage_test"]
+local stale_wake = staged_actions.entries["zsf_lifecycle_after:wake"]
+hook_before(holder, actor, false)
+hook_after(holder, actor, false)
+local recall_chunk = staged_actions.entries["zsf_lifecycle_after:all"]
+assert_true(recall_chunk ~= nil, "recall schedules one merged chunk")
+assert_equal(recall_chunk.delay_ms, 0, "recall is not staged")
+stale_listener.callback()
+stale_wake.callback()
+assert_equal(staged_after_calls, 1,
+    "stale summon chunks are voided by the newer recall event")
+assert_equal(staged_wakes, 1, "stale wake chunks are voided as well")
+recall_chunk.callback()
+assert_equal(staged_after_calls, 2, "the recall chunk runs the listener")
+assert_equal(staged_wakes, 2, "the recall chunk wakes recovery")
+assert_equal(staged_root.observation_context, nil,
+    "the recall chunk releases the observation context")
+
+-- 조각 실행 시점에 액터가 죽어 있으면 리스너를 건너뛴다.
+hook_before(holder, actor, true)
+hook_after(holder, actor, true)
+actor.valid = false
+staged_actions.entries["zsf_lifecycle_after:stage_test"].callback()
+assert_equal(staged_after_calls, 2,
+    "a summon chunk skips its listener when the actor died in between")
+actor.valid = true
+assert_true(staged:clear("staged_test").ok, "staged dispatcher clears")
+
 local path = LifecycleDispatcher.HOOK_PATH
 assert_true(read_file("zsf/lifecycle_dispatcher.lua"):find(path, 1, true) ~= nil,
     "the central dispatcher owns the lifecycle route")

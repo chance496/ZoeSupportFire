@@ -415,10 +415,12 @@ function tests.observer_initial_baseline_false_false_commits_recalled()
         1,
         "initial deployment evidence count"
     )
+    -- 후보 라인은 DEBUG 로 강등되었다(1단계 로그 다이어트) - 기본 INFO
+    -- 로거에서 0 이어야 한다. 판정 자체는 baseline_committed 가 검증한다.
     assert_equal(
         count_event(logs, "zoe_initial_deployment_candidate"),
-        2,
-        "initial candidate event count"
+        0,
+        "initial candidate event escaped the INFO filter"
     )
     assert_equal(
         count_event(logs, "zoe_initial_deployment_baseline_committed"),

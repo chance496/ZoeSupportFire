@@ -100,15 +100,20 @@ function ZoeObserver:track_initial_baseline(primary, actor_address)
         self.initial_candidate_count = 1
     end
 
-    self.logger:emit("INFO", "zoe_initial_deployment_candidate", {
-        active_flag = active_flag,
-        actor_address = actor_address,
-        actor_generation = self.root.actor_generation,
-        consecutive_samples = self.initial_candidate_count,
-        handle_address = primary.handle_address,
-        required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
-        route = deployment_route,
-    })
+    -- 맵 진입 복구 버스트마다 스캔당 1줄씩 나가던 반복 라인. 판정
+    -- 결과는 baseline_committed 한 줄이 이미 요약하므로 DEBUG 로 강등,
+    -- 필드 조립도 레벨 가드 뒤로 (INFO 배포에서 조립 비용 0).
+    if self.logger:is_enabled("DEBUG") then
+        self.logger:emit("DEBUG", "zoe_initial_deployment_candidate", {
+            active_flag = active_flag,
+            actor_address = actor_address,
+            actor_generation = self.root.actor_generation,
+            consecutive_samples = self.initial_candidate_count,
+            handle_address = primary.handle_address,
+            required_samples = INITIAL_BASELINE_REQUIRED_SAMPLES,
+            route = deployment_route,
+        })
+    end
 
     if self.initial_candidate_count >= INITIAL_BASELINE_REQUIRED_SAMPLES then
         local state = active_flag
@@ -835,6 +840,11 @@ function ZoeObserver:clear(reason)
     self.last_failures = {}
     self.last_deployment_evidence_signature = nil
     self.controller_address = nil
+    -- clear 는 맵 pre(구세계 객체가 아직 유효한 시점)에 호출된다. 여기서
+    -- 버리지 않으면 다음 스캔이 해제된 구세계 폰에 is_valid 를 호출한다 -
+    -- 검증 없는 UObject 참조는 IsValid 호출만으로도 네이티브 크래시를
+    -- 낼 수 있다(halt/MOUNTED 경로와 동일 패턴).
+    self.cached_trainer = nil
     self.initial_baseline_committed = false
     self.initial_baseline_warning_emitted = false
     self.initial_baseline_wait_scans = 0

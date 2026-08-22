@@ -197,32 +197,37 @@ function LifecycleDispatcher:prepare_event(
     }, "lifecycle_zoe_event", "lifecycle_event")
 end
 
+function LifecycleDispatcher:notify_listener(listener, stage, event)
+    local callback = listener[stage]
+    if type(callback) ~= "function" then
+        return
+    end
+    local scope = nil
+    if Profiler.enabled then
+        scope = Profiler.begin()
+    end
+    local ok, failure = pcall(callback, event)
+    if Profiler.enabled then
+        Profiler.finish(
+            stage == "before" and listener.scope_before
+                or listener.scope_after,
+            scope
+        )
+    end
+    if not ok then
+        self.root.lifecycle.listener_failures =
+            self.root.lifecycle.listener_failures + 1
+        self.logger:emit("ERROR", "lifecycle_listener_failed", {
+            error = tostring(failure),
+            listener = listener.name,
+            stage = stage,
+        })
+    end
+end
+
 function LifecycleDispatcher:notify(stage, event)
     for _, listener in ipairs(self.listeners) do
-        local callback = listener[stage]
-        if type(callback) == "function" then
-            local scope = nil
-            if Profiler.enabled then
-                scope = Profiler.begin()
-            end
-            local ok, failure = pcall(callback, event)
-            if Profiler.enabled then
-                Profiler.finish(
-                    stage == "before" and listener.scope_before
-                        or listener.scope_after,
-                    scope
-                )
-            end
-            if not ok then
-                self.root.lifecycle.listener_failures =
-                    self.root.lifecycle.listener_failures + 1
-                self.logger:emit("ERROR", "lifecycle_listener_failed", {
-                    error = tostring(failure),
-                    listener = listener.name,
-                    stage = stage,
-                })
-            end
-        end
+        self:notify_listener(listener, stage, event)
     end
 end
 
@@ -293,31 +298,159 @@ function LifecycleDispatcher:on_after(...)
     -- 훅 내부 작업량이 간헐적 EXCEPTION_ACCESS_VIOLATION 으로 이어지는
     -- 정황이 관측되었다(2026-08-17 소환 크래시 3건 — 로그가 모두 after
     -- 체인 한복판에서 끊김). 훅 안에서는 accept 까지의 상태 갱신만 마치고
-    -- 나머지는 다음 게임 스레드 틱으로 이관한다. 지연 예약이 불가능한
-    -- 환경에서만 종전대로 동기 실행한다.
+    -- 나머지는 게임 스레드 틱으로 이관한다.
+    --
+    -- 소환(active=true)은 리스너별 계단(0/50/100ms)+wake(150ms)로 나눠
+    -- 단일 틱 응집을 조각당 1프레임 미만으로 낮춘다. 회수는 분산하지
+    -- 않는다 - 철수 처리와 observation_context=nil 이 늦으면 그 창 동안
+    -- 살보·헬기가 철수한 조이의 stale 컨텍스트를 읽는다. 세대 토큰은
+    -- 같은 월드 내 소환<->회수 교대(주소 동일 = 세대 불변)를 못 잡으므로
+    -- 모든 조각은 after_serial 최신성 검사를 추가로 통과해야 한다.
+    -- 지연 예약이 불가능한 환경에서만 종전대로 동기 실행한다.
     self.after_serial = (self.after_serial or 0) + 1
     local deferred = false
-    local actions = self.root.actions
-    if type(actions) == "table" and type(actions.schedule) == "function"
-        and type(self.root.make_token) == "function"
-        and type(self.root.next_action_id) == "function"
-    then
-        local key = "zsf_lifecycle_after:" .. tostring(self.after_serial)
-        local token = self.root:make_token(self.root:next_action_id())
-        local scheduled = actions:schedule(key, 0, token, function()
-            self:run_after_work(event)
-            return Result.ok(
-                true,
-                "lifecycle_after_dispatched",
-                "lifecycle_event"
-            )
-        end)
-        deferred = scheduled.ok == true
+    if event.active == true then
+        deferred = self:schedule_staged_after(event)
+    end
+    if not deferred then
+        deferred = self:schedule_single_after(event)
     end
     if not deferred then
         self:run_after_work(event)
     end
     return nil
+end
+
+function LifecycleDispatcher:can_schedule_after()
+    local actions = self.root.actions
+    return type(actions) == "table"
+        and type(actions.schedule) == "function"
+        and type(self.root.make_token) == "function"
+        and type(self.root.next_action_id) == "function"
+end
+
+-- 조각 실행 자격. 새 수명주기 이벤트가 도착했으면(after_serial 전진)
+-- 이전 이벤트의 미발화 조각은 전부 무효다 - 리스너는 절대 상태 기반이라
+-- 최신 이벤트의 조각만 실행하면 된다.
+function LifecycleDispatcher:stage_current(serial)
+    return self.after_serial == serial
+        and self.active == true
+        and self.root.map_loading ~= true
+end
+
+-- 소환 팬아웃 계단 예약. 리스너 순서는 지연 순번(0/50/100ms)으로
+-- 보존하고 wake 는 마지막 슬롯에 둔다. 조각 키는 리스너별 고정이라
+-- 재소환 연타 시 이전 이벤트의 미발화 조각을 대체한다. 일부 예약이
+-- 실패하면 이미 예약된 조각을 회수하고 false 를 돌려 호출자가 순서
+-- 보존된 단일 경로로 폴백하게 한다.
+local STAGE_STEP_MS = 50
+
+function LifecycleDispatcher:schedule_staged_after(event)
+    if not self:can_schedule_after() then
+        return false
+    end
+    local serial = self.after_serial
+    local scheduled_keys = {}
+    local function stage(key, delay_ms, work)
+        local token = self.root:make_token(self.root:next_action_id())
+        local scheduled = self.root.actions:schedule(
+            key,
+            delay_ms,
+            token,
+            function()
+                -- 소환 조각은 실행 시점에 액터 생존을 재검증한다(훅
+                -- 시점과 조각 시점 사이 회수·파괴 대비).
+                if self:stage_current(serial)
+                    and self.ue:is_valid(event.actor).ok
+                then
+                    work()
+                end
+                return Result.ok(
+                    true,
+                    "lifecycle_after_stage",
+                    "lifecycle_event"
+                )
+            end
+        )
+        if scheduled.ok then
+            scheduled_keys[#scheduled_keys + 1] = key
+            return true
+        end
+        return false
+    end
+
+    local all_scheduled = true
+    for index, listener in ipairs(self.listeners) do
+        all_scheduled = all_scheduled and stage(
+            "zsf_lifecycle_after:" .. listener.name,
+            (index - 1) * STAGE_STEP_MS,
+            function()
+                self:notify_listener(listener, "after", event)
+            end
+        )
+    end
+    all_scheduled = all_scheduled and stage(
+        "zsf_lifecycle_after:wake",
+        #self.listeners * STAGE_STEP_MS,
+        function()
+            self:wake_recovery()
+        end
+    )
+    if not all_scheduled then
+        for _, key in ipairs(scheduled_keys) do
+            self.root.actions:cancel(key, "lifecycle_stage_incomplete")
+        end
+        return false
+    end
+    return true
+end
+
+-- 회수(및 계단 예약 실패 폴백) 경로: 오늘까지의 단일 0ms 이관과 동일
+-- 순서(notify 전체 -> 컨텍스트 청산 -> wake)를 유지한다. 고정 키라
+-- 연속 회수는 한 번으로 병합된다.
+function LifecycleDispatcher:schedule_single_after(event)
+    if not self:can_schedule_after() then
+        return false
+    end
+    local serial = self.after_serial
+    local token = self.root:make_token(self.root:next_action_id())
+    local scheduled = self.root.actions:schedule(
+        "zsf_lifecycle_after:all",
+        0,
+        token,
+        function()
+            if self.after_serial == serial and self.active == true then
+                self:run_after_work(event)
+            end
+            return Result.ok(
+                true,
+                "lifecycle_after_dispatched",
+                "lifecycle_event"
+            )
+        end
+    )
+    return scheduled.ok == true
+end
+
+function LifecycleDispatcher:wake_recovery()
+    if type(self.root.wake_party_recovery) ~= "function" then
+        return
+    end
+    local scope = nil
+    if Profiler.enabled then
+        scope = Profiler.begin()
+    end
+    local wake = self.root:wake_party_recovery(ROUTE, 1)
+    if Profiler.enabled then
+        Profiler.finish(RECOVERY_WAKE_SCOPE, scope)
+    end
+    if not wake.ok then
+        self.logger:result(
+            "WARN",
+            "zoe_lifecycle_recovery_wake_failed",
+            wake
+        )
+    end
 end
 
 -- on_after 의 훅 밖 작업 본체. 지연 예약이 실패하면 동기로도 호출된다.
@@ -326,23 +459,7 @@ function LifecycleDispatcher:run_after_work(event)
     if event.active ~= true then
         self.root.observation_context = nil
     end
-    if type(self.root.wake_party_recovery) == "function" then
-        local scope = nil
-        if Profiler.enabled then
-            scope = Profiler.begin()
-        end
-        local wake = self.root:wake_party_recovery(ROUTE, 1)
-        if Profiler.enabled then
-            Profiler.finish(RECOVERY_WAKE_SCOPE, scope)
-        end
-        if not wake.ok then
-            self.logger:result(
-                "WARN",
-                "zoe_lifecycle_recovery_wake_failed",
-                wake
-            )
-        end
-    end
+    self:wake_recovery()
 end
 
 function LifecycleDispatcher:start()

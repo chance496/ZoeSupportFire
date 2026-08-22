@@ -87,6 +87,11 @@ assert_equal(root.zoe.state, "PARTY_ZOE_DEPLOYED", "Zoe deployment")
 -- 교전이 먼저, 첫 살보는 5초 뒤).
 mock:set_target_present(true)
 mock:invoke_native_target("otomo_controller.AttackForEnemy")
+-- 예약은 훅 밖 0ms 액션으로 이관되었다(훅 안 hate 판독 금지 교리).
+-- 훅 자체는 예약 액션만 남긴다.
+assert_true(root.missile_salvo.missile_ready_at == 0,
+    "the hook itself must not run the reserve path")
+invoke("zsf_native_target_reserve")
 assert_equal(root.missile_salvo.state, "IDLE",
     "first hostile observation must only arm the settle delay")
 assert_true(root.missile_salvo.missile_ready_at > now,
