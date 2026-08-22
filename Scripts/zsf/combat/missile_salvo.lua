@@ -705,6 +705,52 @@ function MissileSalvo:schedule_roll_wait(context)
     return scheduled.ok
 end
 
+-- 유령 게이트의 사슬 유지 웨이크(0.8.31): 재표적·유예·전투 중 청산은
+-- 전부 "다음 관측이 이어받는다"를 전제하는데, 관측 웨이크는 쿨다운
+-- 사슬에만 있어 그 전제가 공짜가 아니다. 옵저버의 순수 웨이크(쿨다운
+-- 무변이·스트릭 유계·프로브 직접 실행)를 빌려 전제를 보증한다.
+function MissileSalvo:arm_ghost_probe_retry(reason, options)
+    local observer = self.root.native_target_observer
+    if type(observer) == "table"
+        and type(observer.arm_probe_retry) == "function"
+    then
+        observer:arm_probe_retry(reason, options)
+    end
+end
+
+-- Safety 평가(0.8.31): accept 를 거치지 않는 유일한 경로(동일 표적
+-- PROCEED)의 시체 창을 닫는다. Safety:evaluate 는 trainer_address·
+-- zoe_address 가 없으면 항상 UNKNOWN 을 돌려주므로(0.8.28 재표적
+-- 사문화의 원인) 주소를 반드시 채운다.
+function MissileSalvo:ghost_safety_allows(context, target_object, target_address)
+    local safety = type(self.root.combat_observer) == "table"
+        and self.root.combat_observer.safety or nil
+    if safety == nil then
+        return false
+    end
+    local trainer_address = self.ue:address(context.trainer)
+    local zoe_address = self.ue:address(context.zoe_actor)
+    if not trainer_address.ok or not zoe_address.ok then
+        return false
+    end
+    local evaluated = safety:evaluate(
+        {
+            target = target_object,
+            target_address = tostring(target_address),
+        },
+        {
+            active_party_pal_address = tostring(zoe_address.value),
+            trainer = context.trainer,
+            trainer_address = tostring(trainer_address.value),
+            zoe_actor = context.zoe_actor,
+            zoe_address = tostring(zoe_address.value),
+        }
+    )
+    return evaluated.ok
+        and type(evaluated.value) == "table"
+        and evaluated.value.verdict == "ALLOW"
+end
+
 function MissileSalvo:reserve_automatic_missile(context)
     local state = self.root.missile_salvo
     if self.active ~= true or self.root.active ~= true then
@@ -724,7 +770,11 @@ function MissileSalvo:reserve_automatic_missile(context)
     -- 구르기 중에는 살보를 시작하지 않는다(사용자 지정: 회피 직후로
     -- 유예). 짧은 재시도 체인으로 구르기 종료 직후 이어서 무장한다.
     if self:is_dodge_rolling() then
-        self:schedule_roll_wait(context)
+        if not self:schedule_roll_wait(context) then
+            -- 구르기 대기 소진(8x300ms)·예약 불가는 그 순간의 유일한
+            -- 웨이크를 소비한다(0.8.31 감사 HOLE C) - 사슬을 잇는다.
+            self:arm_ghost_probe_retry("roll_wait_exhausted")
+        end
         return Result.ok(
             false,
             "missile_salvo_roll_deferred",
@@ -753,10 +803,38 @@ function MissileSalvo:reserve_automatic_missile(context)
 
     local target_result = self:target_context()
     if not target_result.ok then
+        -- 죽은 캐시 표적(0.8.31 감사 HOLE B): 표적이 소멸·주소 불안정
+        -- 이면 이 err 가 매 웨이크 반복되며 사슬을 굶긴다. 정본 청소
+        -- (clear_native_candidate - 후보·선택·verdict 일관 청산)로
+        -- 캐시를 비우고 재관측 웨이크를 걸어 프로브가 새 표적을 줍게
+        -- 한다.
+        if target_result.code == "missile_salvo_target_invalid"
+            or target_result.code == "missile_salvo_target_changed"
+            or target_result.code == "stale_target_generation"
+        then
+            if type(self.root.combat_observer) == "table"
+                and type(self.root.combat_observer.clear_native_candidate)
+                    == "function"
+            then
+                self.root.combat_observer:clear_native_candidate(
+                    target_result.code
+                )
+            end
+            self:arm_ghost_probe_retry(
+                "stale_target:" .. tostring(target_result.code)
+            )
+        end
         return target_result
     end
     local target = target_result.value
     if target.target_present ~= true or target.hostile ~= true then
+        -- 캐시가 남아 있는 무적대 판정은 presence 일시 소실 또는
+        -- verdict 잔향(전투 중 일과성)일 수 있다 - 사슬을 잇는다.
+        -- 캐시가 비어 있으면 평시라 무장하지 않는다(청산 지점이 이미
+        -- 웨이크를 걸었다).
+        if self.root.combat.selected_target_address ~= nil then
+            self:arm_ghost_probe_retry("no_hostile_with_cache")
+        end
         return Result.ok(
             false,
             "missile_salvo_no_hostile_target",
@@ -784,52 +862,165 @@ function MissileSalvo:reserve_automatic_missile(context)
                         zoe_actor = context.zoe_actor,
                     }
                 )
-            -- 재표적(0.8.28): 난전에서 헤이트 초점은 계속 이동하는데
-            -- 살보 표적은 드문 AttackForEnemy 검증에만 갱신돼, 폐기
-            -- 시 표적 가뭄(실측 24~115초)이 생겨 긴 전투에서 런처가
-            -- 침묵했다. hate_elsewhere = 전투 중이므로, 폐기 대신
-            -- 그녀의 현재 최고 헤이트 대상으로 갈아탄다(안전 평가
-            -- ALLOW 한정 - 사망·아군 검증 유지). 무장은 다음 관측이
-            -- 새 표적으로 게이트를 재통과하며 이뤄진다.
+            -- 액션 표적 1급 증거(0.8.31): 0.8.30 실게임(07:39:10)에서
+            -- 조이가 PalAIActionCombat_Standard 로 실사격 중인데도 이
+            -- 게이트가 헤이트만 보고(hate_elsewhere - 난전에선 적의
+            -- 헤이트가 플레이어·타 팰로 이동) 표적을 폐기했고, 폐기가
+            -- 마지막 웨이크까지 소비해 사슬이 영구 사망했다. 교리
+            -- (0.8.29): 오토모의 교전 판정은 헤이트만으론 불가 - 현재
+            -- 액션 표적이 1급 증거다. 유령 판정 전에 그녀의 현재 액션
+            -- 을 읽는다: 캐시 표적을 그대로 물고 있으면 교전 실증
+            -- (engaged_by_action 계약 - 헤이트 없는 중립 팰은 여전히
+            -- 거부), 다른 적을 물고 있으면 그쪽으로 재표적한다.
+            local action_evidence = nil
+            if type(observer.read_current_action_target) == "function" then
+                local read = observer:read_current_action_target({
+                    trainer = context.trainer,
+                    zoe_actor = context.zoe_actor,
+                })
+                if read.ok then
+                    action_evidence = read.value
+                end
+            end
+            if not in_combat
+                and action_evidence ~= nil
+                and action_evidence.target ~= nil
+            then
+                local cached_address = self.ue:address(target_object)
+                local action_address =
+                    self.ue:address(action_evidence.target)
+                local same_target = cached_address.ok
+                    and action_address.ok
+                    and tostring(cached_address.value)
+                        == tostring(action_address.value)
+                if same_target then
+                    local engaged, engaged_reason =
+                        observer:target_in_combat_with_us(
+                            target_object,
+                            {
+                                trainer = context.trainer,
+                                zoe_actor = context.zoe_actor,
+                            },
+                            { action_targeted = true }
+                        )
+                    -- Safety 재평가(0.8.31 감사): 이 PROCEED 경로는
+                    -- 프로브의 accept 재검증을 건너뛰므로, 사망 직후
+                    -- 시체 창(컨트롤러·헤이트가 몇 프레임 생존)을
+                    -- Safety 로 직접 닫는다.
+                    if engaged
+                        and self:ghost_safety_allows(
+                            context,
+                            target_object,
+                            tostring(cached_address.value)
+                        )
+                    then
+                        self.logger:emit(
+                            "INFO",
+                            "missile_salvo_action_engagement",
+                            {
+                                combat_reason = engaged_reason,
+                                hate_reason = combat_reason,
+                                target_address = target.target_address,
+                            }
+                        )
+                        in_combat = true
+                    end
+                elseif action_address.ok then
+                    -- 재표적은 정본 수락 경로(accept_native_target)로만
+                    -- 한다(0.8.31 감사): 직접 캐시 기입은 Safety 문맥
+                    -- 결손(0.8.28 사문화의 원인)과 native_candidate
+                    -- 불일치로 인한 verdict 오염(다음 관측이 새 표적을
+                    -- hostile=false 로 오판)을 낳는다. accept 는 안정성
+                    -- 해석·Safety·정본 선택 기록을 전부 수행한다.
+                    local engaged_new =
+                        observer:target_in_combat_with_us(
+                            action_evidence.target,
+                            {
+                                trainer = context.trainer,
+                                zoe_actor = context.zoe_actor,
+                            },
+                            { action_targeted = true }
+                        )
+                    if engaged_new
+                        and type(self.root.combat_observer) == "table"
+                        and type(self.root.combat_observer
+                            .accept_native_target) == "function"
+                    then
+                        local old_address = target.target_address
+                        local adopted =
+                            self.root.combat_observer:accept_native_target(
+                                action_evidence.target,
+                                "current_action.TargetActor",
+                                {
+                                    trainer = context.trainer,
+                                    zoe_actor = context.zoe_actor,
+                                }
+                            )
+                        if adopted.ok
+                            and type(adopted.value) == "table"
+                            and adopted.value.accepted == true
+                        then
+                            self.logger:emit(
+                                "INFO",
+                                "missile_salvo_target_retargeted",
+                                {
+                                    combat_reason = combat_reason,
+                                    new_target_address =
+                                        tostring(adopted.value
+                                            .target_address),
+                                    old_target_address = old_address,
+                                    route = "action_retarget",
+                                }
+                            )
+                            self:arm_ghost_probe_retry("action_retargeted")
+                            return Result.ok(
+                                false,
+                                "missile_salvo_retargeted",
+                                "missile_salvo_reserve"
+                            )
+                        end
+                    end
+                end
+            end
+            -- 재표적(0.8.28→0.8.31): 난전에서 헤이트 초점은 계속
+            -- 이동하는데 살보 표적은 드문 네이티브 검증에만 갱신돼,
+            -- 폐기 시 표적 가뭄(실측 24~115초)이 생겼다. 0.8.28 의
+            -- 직접 기입판은 Safety 에 주소 없는 문맥을 넘겨 항상
+            -- 불허(전 로그 retargeted 0건 - 사문)였다. 0.8.31: 정본
+            -- 수락 경로로 갈아탄다 - 검증·기록·verdict 갱신 전부 수행.
             if not in_combat
                 and hate_target ~= nil
                 and self.ue:is_valid(hate_target).ok
+                and type(self.root.combat_observer) == "table"
+                and type(self.root.combat_observer.accept_native_target)
+                    == "function"
             then
-                local address = self.ue:address(hate_target)
-                local safety = type(self.root.combat_observer) == "table"
-                    and self.root.combat_observer.safety or nil
-                local allowed = false
-                if address.ok and safety ~= nil then
-                    local evaluated = safety:evaluate(
-                        {
-                            target = hate_target,
-                            target_address = tostring(address.value),
-                        },
+                local old_address = target.target_address
+                local adopted =
+                    self.root.combat_observer:accept_native_target(
+                        hate_target,
+                        "zoe_hate_system",
                         {
                             trainer = context.trainer,
                             zoe_actor = context.zoe_actor,
                         }
                     )
-                    allowed = evaluated.ok
-                        and type(evaluated.value) == "table"
-                        and evaluated.value.verdict == "ALLOW"
-                end
-                if allowed then
-                    local old_address = target.target_address
-                    combat.selected_target_object = hate_target
-                    combat.selected_target_address =
-                        tostring(address.value)
-                    combat.selected_target_route = "hate_retarget"
-                    combat.selected_target_source = "zoe_hate_system"
+                if adopted.ok
+                    and type(adopted.value) == "table"
+                    and adopted.value.accepted == true
+                then
                     self.logger:emit(
                         "INFO",
                         "missile_salvo_target_retargeted",
                         {
                             combat_reason = combat_reason,
-                            new_target_address = tostring(address.value),
+                            new_target_address =
+                                tostring(adopted.value.target_address),
                             old_target_address = old_address,
+                            route = "hate_retarget",
                         }
                     )
+                    self:arm_ghost_probe_retry("hate_retargeted")
                     return Result.ok(
                         false,
                         "missile_salvo_retargeted",
@@ -861,6 +1052,15 @@ function MissileSalvo:reserve_automatic_missile(context)
                                 - self.last_ai_restart_clock,
                         }
                     )
+                    -- 유예는 표적을 유지하고 무장만 보류한다 - 다음
+                    -- 관측이 보장되지 않으면 유예가 곧 사망이므로
+                    -- 재관측 웨이크를 함께 건다(0.8.31). 유예 방문은
+                    -- 예정된 자기 잔향이라 스트릭 예산을 태우지
+                    -- 않는다(감사 HOLE F).
+                    self:arm_ghost_probe_retry(
+                        "hate_grace",
+                        { exempt_streak = true }
+                    )
                     return Result.ok(
                         false,
                         "missile_salvo_hate_grace",
@@ -875,10 +1075,28 @@ function MissileSalvo:reserve_automatic_missile(context)
                 combat.selected_target_object = nil
                 combat.selected_target_address = nil
                 combat.selected_target_route = nil
+                -- 전투 중 청산 vs 평시 청산(0.8.31): 청산이 마지막
+                -- 웨이크까지 소비하면 사슬이 영구 사망한다(0.8.30
+                -- 실측: 07:39:10 청산 후 난전 60초+ 살보 0). 현재
+                -- 액션이 평시(Standby/Follow)라는 양성 증거가 없으면
+                -- 재관측 웨이크를 걸어 프로브가 새 표적을 줍게 한다 -
+                -- 평시엔 스트릭 상한(4회)이 자연 소멸시킨다.
+                local peace_action = false
+                if action_evidence ~= nil then
+                    local class_name =
+                        tostring(action_evidence.action_class or "")
+                    peace_action =
+                        class_name:find("Standby", 1, true) ~= nil
+                        or class_name:find("Follow", 1, true) ~= nil
+                end
                 self.logger:emit("INFO", "missile_salvo_ghost_target_cleared", {
                     combat_reason = combat_reason,
+                    retry_armed = not peace_action,
                     target_address = target.target_address,
                 })
+                if not peace_action then
+                    self:arm_ghost_probe_retry("ghost_cleared_in_combat")
+                end
                 -- 전투 사멸의 실발화 신호(0.8.13): FSM 이 MOVE_OR_AIM
                 -- 에서 동결된 세션에서도 이 청산은 발화했다(20:44:22
                 -- 실증). 고아 트리거 청소를 여기에도 건다.
@@ -895,6 +1113,18 @@ function MissileSalvo:reserve_automatic_missile(context)
         and target.distance_m > MAX_TARGET_DISTANCE_M
     then
         self:cut_far_target_aggro(target, "distance_gate")
+        -- 어그로가 절단된 표적은 다음 게이트를 통과할 수 없다(0.8.31
+        -- 감사 HOLE D - 오염 캐시 잔류). 정본 청소로 비우고 사슬을
+        -- 이어 프로브가 사거리 안의 실표적을 줍게 한다.
+        if type(self.root.combat_observer) == "table"
+            and type(self.root.combat_observer.clear_native_candidate)
+                == "function"
+        then
+            self.root.combat_observer:clear_native_candidate(
+                "missile_salvo_target_beyond_range"
+            )
+        end
+        self:arm_ghost_probe_retry("beyond_range")
         return Result.ok(
             false,
             "missile_salvo_target_beyond_range",
@@ -970,6 +1200,15 @@ end
 
 function MissileSalvo:arm_salvo(context, target, now)
     local state = self.root.missile_salvo
+    -- 예약 승인 = 사슬 전진의 증거. 프로브 재시도 스트릭을 되돌린다
+    -- (0.8.31 - 관측 경로(3020)의 승인도 포함해야 난전 장기전에서
+    -- 스트릭 상한이 산 사슬을 오살하지 않는다).
+    local observer = self.root.native_target_observer
+    if type(observer) == "table"
+        and type(observer.note_chain_progress) == "function"
+    then
+        observer:note_chain_progress()
+    end
     state.salvo_serial = state.salvo_serial + 1
     state.action_id = self.root:next_action_id()
     state.state = S.ARMED

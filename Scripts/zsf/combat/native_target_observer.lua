@@ -507,9 +507,6 @@ function NativeTargetObserver:on_native_target(
     if self.active ~= true or self.root.active ~= true then
         return nil
     end
-    -- 네이티브 전투 증거가 새로 들어왔다 - 재시도 스트릭을 되돌려
-    -- 다음 프로브 사슬이 새 수명을 받게 한다.
-    self.probe_retry_streak = 0
 
     local context = self.context
     local context_current = self:validate_context(context)
@@ -533,6 +530,10 @@ function NativeTargetObserver:on_native_target(
         )
         return nil
     end
+    -- 우리 조이의 네이티브 전투 증거가 새로 들어왔다 - 재시도 스트릭을
+    -- 되돌려 다음 프로브 사슬이 새 수명을 받게 한다. 소유자 검증 뒤에
+    -- 두어 다른 오토모 팰의 경계 발화가 스트릭을 흔들지 않게 한다.
+    self:note_chain_progress()
 
     -- A native target event can also be the first event seen after a hot
     -- reload. Confirm the owning actor directly and let that event establish
@@ -1200,21 +1201,32 @@ function NativeTargetObserver:melee_watchdog_tick()
     return Result.ok(true, "melee_watchdog_preempted", "melee_watchdog")
 end
 
--- 프로브 재시도(0.8.29): 쿨다운 만료 후 프로브가 일과성 사유로
--- 실패하면 다음 시도 없이 다음 AttackForEnemy 까지 살보가 침묵했다
--- (66~115초 실측). 3.5초 재시도 쿨다운을 걸어 검증된 웨이크 사슬로
--- 순환한다(3.0초는 수류탄 3000ms 안전신관과 지연 서명이 겹친다).
--- 상시 폴링이 되지 않게 두 게이트를 둔다: 살보 기계가 이번 세대에
--- 한 번도 교전하지 않았으면(missile_ready_at==0 - 평시 오토모 기본
--- 액션도 무표적이라 여기 걸린다) 재시도하지 않고, 연속 재시도는
--- 4회에서 소멸한다(예약 성공이 스트릭을 되돌린다).
-NativeTargetObserver.PROBE_RETRY_SECONDS = 3.5
+-- 프로브 재시도(0.8.29→0.8.31): 쿨다운 만료 후 재무장 사슬이 일과성
+-- 사유로 실패하면 다음 웨이크 없이 다음 AttackForEnemy 까지 살보가
+-- 침묵했다(66~115초 실측). 0.8.30 은 재시도를 start_cooldown 으로
+-- 걸었는데 이는 실쿨다운을 오염시킨다(FIRST_HOSTILE_SETTLE 5초가
+-- 3.5초로 잘린 실측 + 관측 순서에 따라 정당한 예약을 되막는 위험).
+-- 0.8.31: 재시도는 쿨다운이 아니라 **순수 웨이크** - 3.5초 뒤 서비스
+-- 관측 1회를 예약할 뿐 쿨다운 상태는 일절 건드리지 않는다(3.0초는
+-- 수류탄 3000ms 안전신관과 지연 서명이 겹친다). 상시 폴링 방지
+-- 게이트: 이번 세대 미교전(missile_ready_at==0 - 평시 오토모 기본
+-- 액션도 무표적이라 여기 걸린다)이면 금지, 연속 4회 상한(예약 승인·
+-- 네이티브 경계 훅 발화가 스트릭을 되돌린다), schedule_unique 가
+-- 창 내 중복 무장을 흡수한다.
+NativeTargetObserver.PROBE_RETRY_DELAY_MS = 3500
 NativeTargetObserver.PROBE_RETRY_STREAK_LIMIT = 4
+local PROBE_RETRY_WAKE_KEY = "native_target:probe_retry_wake"
 
-function NativeTargetObserver:arm_probe_retry(reason)
-    local salvo_service = self.missile_salvo
-    if type(salvo_service) ~= "table"
-        or type(salvo_service.start_cooldown) ~= "function"
+-- 웨이크 콜백은 프로브를 **직접** 실행한다. 서비스 관측 사슬
+-- (observe_transition_tick)은 reserve 만 돌고 프로브에 닿지 않으므로
+-- (0.8.31 감사 HOLE A - 프로브 호출자는 파티 문맥 디스패치와 5초
+-- 폴백 루프뿐이고 폴백은 네이티브 이벤트에서 정지 후 재기동 없음),
+-- 캐시가 빈 뒤의 재획득은 프로브 직접 호출만이 해낸다. 이어서 서비스
+-- 관측도 1회 예약해 캐시가 살아있는 경우의 reserve 경로도 함께 돈다.
+function NativeTargetObserver:arm_probe_retry(reason, options)
+    local actions = self.root.actions
+    if actions == nil
+        or type(actions.schedule_unique) ~= "function"
     then
         return
     end
@@ -1222,19 +1234,115 @@ function NativeTargetObserver:arm_probe_retry(reason)
     if type(salvo) ~= "table" or salvo.missile_ready_at == 0 then
         return
     end
+    local exempt_streak = type(options) == "table"
+        and options.exempt_streak == true
     local streak = self.probe_retry_streak or 0
     if streak >= NativeTargetObserver.PROBE_RETRY_STREAK_LIMIT then
         return
     end
-    local clock = salvo_service:current_time()
-    if not clock.ok then
-        return
+    if not exempt_streak then
+        self.probe_retry_streak = streak + 1
     end
-    self.probe_retry_streak = streak + 1
-    salvo_service:start_cooldown(
-        clock.value,
-        "probe_retry:" .. tostring(reason),
-        NativeTargetObserver.PROBE_RETRY_SECONDS
+    self.logger:emit("INFO", "probe_retry_armed", {
+        delay_ms = NativeTargetObserver.PROBE_RETRY_DELAY_MS,
+        reason = tostring(reason),
+        streak = self.probe_retry_streak or 0,
+    })
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    actions:schedule_unique(
+        PROBE_RETRY_WAKE_KEY,
+        NativeTargetObserver.PROBE_RETRY_DELAY_MS,
+        token,
+        function()
+            if self.active ~= true or self.root.active ~= true then
+                return Result.ok(false, "probe_retry_wake_inactive",
+                    "native_target_probe_retry")
+            end
+            local context = self.context
+            if type(context) == "table" then
+                self:probe_current_action_target(context)
+            end
+            if type(self.root.schedule_service_observation)
+                == "function"
+            then
+                self.root:schedule_service_observation(0)
+            end
+            return Result.ok(true, "probe_retry_wake_ran",
+                "native_target_probe_retry")
+        end
+    )
+end
+
+-- 스트릭 리셋(0.8.31): 사슬이 실제로 전진했다는 증거가 나올 때만
+-- 재시도 수명이 갱신된다. 예약 승인(arm_salvo)과 네이티브 경계 훅
+-- 발화가 그 증거다.
+function NativeTargetObserver:note_chain_progress()
+    self.probe_retry_streak = 0
+end
+
+-- 현재 액션 판독(0.8.31): 프로브와 살보 유령 게이트가 같은 사다리로
+-- "조이가 지금 무엇을 하며 누구를 노리는가"를 읽는다. 실패 코드로
+-- 사다리 단계를 구분한다 - 판독 실패(일과성)와 무표적(액션은 읽힘)은
+-- 다른 신호다.
+function NativeTargetObserver:read_current_action_target(context)
+    if type(context) ~= "table" or context.zoe_actor == nil then
+        return Result.err(
+            "zoe_context_missing",
+            "deployed Zoe context is unavailable",
+            "native_target_read_current_action"
+        )
+    end
+    local controller = self.ue:method_object(
+        context.zoe_actor,
+        "GetController"
+    )
+    if not controller.ok then
+        return Result.err(
+            "zoe_controller_unavailable",
+            controller.message or controller.code,
+            "native_target_read_current_action"
+        )
+    end
+    local action_component = self.ue:method_object(
+        controller.value,
+        "GetAIActionComponent"
+    )
+    if not action_component.ok then
+        return Result.err(
+            "zoe_action_component_unavailable",
+            action_component.message or action_component.code,
+            "native_target_read_current_action"
+        )
+    end
+    local action = self.ue:method_object(
+        action_component.value,
+        "GetCurrentAction_BP"
+    )
+    if not action.ok then
+        return Result.err(
+            "zoe_current_action_unavailable",
+            action.message or action.code,
+            "native_target_read_current_action"
+        )
+    end
+    local action_class = ""
+    pcall(function()
+        action_class = tostring(
+            self.ue:describe_object(action.value).class
+        )
+    end)
+    local target_value = nil
+    local target = self.ue:member(action.value, "TargetActor", nil)
+    if target.ok and target.value ~= nil then
+        local unwrapped = unwrap_object(self.ue, target.value)
+        if unwrapped.ok then
+            target_value = unwrapped.value
+        end
+    end
+    return Result.ok(
+        { action_class = action_class, target = target_value },
+        "current_action_read",
+        "native_target_read_current_action"
     )
 end
 
@@ -1276,42 +1384,33 @@ function NativeTargetObserver:probe_current_action_target(context)
         return Result.ok(false, current.code,
             "native_target_current_action_probe")
     end
-    local controller = self.ue:method_object(
-        context.zoe_actor,
-        "GetController"
-    )
-    if not controller.ok then
-        return Result.ok(false, "zoe_controller_unavailable",
+    local combat = self.root.combat
+    -- 사슬 증거 = 전투 캐시 생존 또는 진행 중인 재시도 스트릭(유령
+    -- 청산 직후엔 캐시가 비지만 armed wake 안이므로 사슬이다 -
+    -- 0.8.30 실측에서 AttackForEnemy 는 세션 전체 0회, 이 사슬이
+    -- 유일한 생명줄).
+    local mid_chain = (type(combat) == "table"
+            and combat.selected_target_address ~= nil)
+        or (self.probe_retry_streak or 0) > 0
+    local read = self:read_current_action_target(context)
+    if not read.ok then
+        -- 판독 실패(컨트롤러/컴포넌트/현재 액션 부재)는 평시 유휴와
+        -- 형태가 같지만, 전투 캐시가 살아 있으면 사슬 한가운데의
+        -- 일과성 실패다(0.8.30 실측: 구르기 순간의 판독 불가가
+        -- 무재시도 출구로 빠져 사슬이 죽었다). 캐시가 비어 있으면
+        -- 평시 - 재시도하지 않아 자연 소멸한다.
+        if mid_chain then
+            self:arm_probe_retry(read.code)
+        end
+        return Result.ok(false, read.code,
             "native_target_current_action_probe")
     end
-    local action_component = self.ue:method_object(
-        controller.value,
-        "GetAIActionComponent"
-    )
-    if not action_component.ok then
-        return Result.ok(false, "zoe_action_component_unavailable",
-            "native_target_current_action_probe")
-    end
-    local action = self.ue:method_object(
-        action_component.value,
-        "GetCurrentAction_BP"
-    )
-    if not action.ok then
-        return Result.ok(false, "zoe_current_action_unavailable",
-            "native_target_current_action_probe")
-    end
-    local target = self.ue:member(action.value, "TargetActor", nil)
-    if not target.ok or target.value == nil then
+    if read.value.target == nil then
         -- 무표적 순간(0.8.30): 난전에선 회피·경직 등 무표적 리액션이
         -- 잦아 이 출구가 사슬을 죽이는 주범이었다. 평시 액션(Standby/
         -- Follow)이 아니면 전투가 살아있는 것이므로 재시도한다 -
         -- 평시엔 재시도를 걸지 않아 자연 소멸(상시 폴링 아님).
-        local action_class = ""
-        pcall(function()
-            action_class = tostring(
-                self.ue:describe_object(action.value).class
-            )
-        end)
+        local action_class = tostring(read.value.action_class or "")
         if action_class:find("Standby", 1, true) == nil
             and action_class:find("Follow", 1, true) == nil
         then
@@ -1320,6 +1419,7 @@ function NativeTargetObserver:probe_current_action_target(context)
         return Result.ok(false, "zoe_current_action_target_empty",
             "native_target_current_action_probe")
     end
+    local target = { value = read.value.target }
 
     -- 자동 살보 재수락 경로의 교전 게이트. 조이의 스톡 액션이 중립
     -- 팰을 물고 있으면 이 프로브가 15초마다 살보를 재예약하던 것이
@@ -1355,11 +1455,16 @@ function NativeTargetObserver:probe_current_action_target(context)
             return Result.ok(false, accepted.code,
                 "native_target_current_action_probe")
         end
+        self:arm_probe_retry(tostring(accepted.code))
         return accepted
     end
     if type(accepted.value) ~= "table"
         or accepted.value.accepted ~= true
     then
+        -- Safety 거부(DEAD/UNKNOWN 등)도 난전에선 일과성이다(0.8.31
+        -- 감사 HOLE G) - 사슬을 유지한다. 스트릭 상한이 영구 거부를
+        -- 자연 소멸시킨다.
+        self:arm_probe_retry("accept_denied")
         return accepted
     end
     -- 0.8.29: 표적 불변(changed==false)이어도 예약을 건너뛰지 않는다.
@@ -1369,7 +1474,7 @@ function NativeTargetObserver:probe_current_action_target(context)
     -- reserve 자체가 쿨다운·action_id 로 걸러낸다.
     local reserved = self.missile_salvo:reserve_automatic_missile(context)
     if reserved.ok and reserved.value ~= false then
-        self.probe_retry_streak = 0
+        self:note_chain_progress()
         self.logger:emit("INFO", "current_action_target_missile_reservation", {
             route = "current_action.TargetActor",
             target_address = accepted.value.target_address,

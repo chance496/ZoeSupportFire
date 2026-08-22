@@ -622,7 +622,9 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         return true
     end
     -- 근접 억제 감시견 테스트용: 임의 클래스명을 가진 현재 액션 주입.
-    function state:force_current_action(class_full_name)
+    -- 0.8.31: 유령 게이트의 액션 표적 사다리 검증용으로 TargetActor
+    -- 주입(선택 인자)을 추가한다.
+    function state:force_current_action(class_full_name, target_actor)
         if class_full_name == nil then
             self.forced_current_action = nil
             return
@@ -631,7 +633,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         function action_class:GetFullName()
             return self.name
         end
-        local forced = { class = action_class }
+        local forced = { class = action_class, TargetActor = target_actor }
         function forced:GetClass()
             return self.class
         end
@@ -900,6 +902,40 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     end
     function zoe:GetController()
         return state.zoe_controller
+    end
+    -- 헤이트 판독 표면(0.8.31): 유령 게이트의 헤이트 의미론(hate_
+    -- elsewhere·engaged_by_action)을 오프라인으로 검증한다. 현재 액션
+    -- 사다리(GetAIActionComponent/GetCurrentAction_BP/TargetActor)는
+    -- 베이스 목(mock_ue4ss)이 이미 제공한다 - 여기서 덮으면 AllCancel
+    -- 계약이 사라져 복원 꼬리가 죽는다. 기본값은 전부 헤이트 없음이라
+    -- 기존 테스트의 fail-open(hate_unreadable) 경로를 바꾸지 않는다.
+    state.zoe_most_hate = nil
+    state.zoe_hate_readable = false
+    local zoe_hate_system = object({ address = 9960 })
+    function zoe_hate_system:FindMostHateTarget()
+        return state.zoe_most_hate
+    end
+    function state.zoe_controller:GetHateSystem()
+        if state.zoe_hate_readable ~= true then
+            return nil
+        end
+        return zoe_hate_system
+    end
+    state.target_most_hate = nil
+    state.target_hate_readable = false
+    local target_hate_system = object({ address = 9961 })
+    function target_hate_system:FindMostHateTarget()
+        return state.target_most_hate
+    end
+    local target_controller = object({ address = 9962 })
+    function target_controller:GetHateSystem()
+        if state.target_hate_readable ~= true then
+            return nil
+        end
+        return target_hate_system
+    end
+    function state.objects.target:GetController()
+        return target_controller
     end
     local previous_controller_lookup = state.zoe_controller.GetComponentByClass
     function state.zoe_controller:GetComponentByClass(class_value)
