@@ -634,8 +634,37 @@ local MELEE_FREE_HANDLE_PACKAGE =
     "/Game/Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle"
 local MELEE_FREE_HANDLE_CLASS = "BP_ZoeNPCAIWeaponHandle_C"
 local HANDLE_WIRE_KEY = "zsf_zoe_handle_wire"
+local HANDLE_WIRE_INTERVAL_MS = 500
+local HANDLE_WIRE_MAX_ATTEMPTS = 20
 
 function NativeTargetObserver:schedule_melee_free_handle_wire(zoe_actor)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule_unique) ~= "function"
+    then
+        return
+    end
+    self.handle_wire_attempts = 0
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    self.root.actions:schedule_unique(
+        HANDLE_WIRE_KEY,
+        0,
+        token,
+        function()
+            return self:wire_melee_free_handle(zoe_actor)
+        end
+    )
+end
+
+-- 유계 재시도: 배치 직후엔 GetController 가 nil 이라 첫 시도가 실패한다
+-- (0.8.5 실게임: wired=false, 전부 unreadable). 컨트롤러가 살고 살아있는
+-- 핸들의 근접 플래그가 false 로 읽힐 때까지 500ms 로 재예약하고, 성공
+-- 하면 사슬을 멈춘다(감시 아님 - 성공 시 자가 종료). 클래스만 써두면
+-- 매 무기 교체 때 게임의 SetupWeaponHandle 이 우리 핸들을 재구성한다.
+function NativeTargetObserver:rearm_handle_wire(zoe_actor)
+    self.handle_wire_attempts = (self.handle_wire_attempts or 0) + 1
+    if self.handle_wire_attempts >= HANDLE_WIRE_MAX_ATTEMPTS then
+        return
+    end
     if self.root.actions == nil
         or type(self.root.actions.schedule_unique) ~= "function"
     then
@@ -644,7 +673,7 @@ function NativeTargetObserver:schedule_melee_free_handle_wire(zoe_actor)
     local token = self.root:make_actor_token(self.root:next_action_id())
     self.root.actions:schedule_unique(
         HANDLE_WIRE_KEY,
-        0,
+        HANDLE_WIRE_INTERVAL_MS,
         token,
         function()
             return self:wire_melee_free_handle(zoe_actor)
@@ -682,8 +711,14 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
         end
         local controller = unwrap(zoe_actor:GetController())
         if controller == nil or not self.ue:is_valid(controller).ok then
+            fields.retry = "controller_unavailable"
             return
         end
+        fields.controller_class = "unreadable"
+        pcall(function()
+            fields.controller_class =
+                tostring(controller:GetClass():GetFullName())
+        end)
         local function handle_class_name()
             local name = nil
             pcall(function()
@@ -711,14 +746,37 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
             end
         )
         fields.wired = pointer.ok == true
-        -- 현재 핸들이 기본 클래스면 게임의 자체 구성 경로를 1회
-        -- 재가동시킨다(SetupWeaponHandle - 전투 밖 예약 문맥).
+        -- 현재 핸들이 우리 클래스가 아니면 게임의 자체 구성 경로를
+        -- 재가동시킨다. SetupWeaponHandle(Weapon) 은 현재 무기를
+        -- 인자로 받는다(덤프 L201017) - 슈터의 현 무기를 넘긴다.
         if pointer.ok
             and fields.handle_class_before:find(
                 MELEE_FREE_HANDLE_CLASS, 1, true) == nil
         then
+            local weapon = nil
+            pcall(function()
+                local shooter_class = self.ue:static_find(
+                    "/Script/Pal.PalShooterComponent"
+                )
+                if shooter_class.ok then
+                    local shooter = self.ue:method_object(
+                        zoe_actor,
+                        "GetComponentByClass",
+                        shooter_class.value
+                    )
+                    if shooter.ok then
+                        local held = self.ue:method_object(
+                            shooter.value,
+                            "GetHasWeapon"
+                        )
+                        if held.ok then
+                            weapon = held.value
+                        end
+                    end
+                end
+            end)
             fields.setup_dispatched = pcall(function()
-                controller:SetupWeaponHandle()
+                controller:SetupWeaponHandle(weapon)
             end)
         end
         fields.handle_class_after = handle_class_name()
@@ -738,8 +796,18 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
             end
         end)
     end)
+    local settled = fields.wired == true
+        and type(fields.handle_class_after) == "string"
+        and fields.handle_class_after:find(
+            MELEE_FREE_HANDLE_CLASS, 1, true) ~= nil
+        and fields.melee_flag_live == false
+    fields.settled = settled
+    fields.attempt = (self.handle_wire_attempts or 0) + 1
     self.logger:emit("INFO", "zoe_handle_wired", fields)
-    return Result.ok(fields.wired, "zoe_handle_wire", "zoe_handle_wire")
+    if not settled then
+        self:rearm_handle_wire(zoe_actor)
+    end
+    return Result.ok(settled, "zoe_handle_wire", "zoe_handle_wire")
 end
 
 -- 근접 억제 감시견(0.7.5, 2026-08-19 19:03 실증 구현의 상시판 -
