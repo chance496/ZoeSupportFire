@@ -372,7 +372,11 @@ end
 -- 대상이 조이나 트레이너를 향하거나, 조이의 hate 최고 대상이 그
 -- 표적일 때만 — 수락한다. hate 시스템 자체를 읽지 못하면 정상 전투를
 -- 막지 않도록 통과시킨다(fail-open). 반환: accepted(boolean), reason.
-function NativeTargetObserver:target_in_combat_with_us(target_value, context)
+function NativeTargetObserver:target_in_combat_with_us(
+    target_value,
+    context,
+    options
+)
     local target = unwrap_object(self.ue, target_value)
     if not target.ok then
         return true, "target_unreadable"
@@ -437,6 +441,20 @@ function NativeTargetObserver:target_in_combat_with_us(target_value, context)
     end
     if not target_readable and not zoe_readable then
         return true, "hate_unreadable"
+    end
+    -- 교전 확장(0.8.29): 난전에서 적의 최고 헤이트는 플레이어·타 팰을
+    -- 향하고 오토모 조이 자신의 헤이트는 비기 일쑤라, 위 두 검사만으론
+    -- "그녀가 지금 공격 중인 적"조차 비전투로 오판했다(66~115초 살보
+    -- 가뭄의 뿌리). 호출자가 "이 표적은 조이의 현재 액션 표적"임을
+    -- 보증하면(action_targeted), 표적에게 헤이트가 존재하는 한 교전으로
+    -- 인정한다. 중립 팰 방어 계약은 유지된다 - 풀 뜯는 중립은 헤이트가
+    -- 없어(target_hate==nil) 여전히 거부된다(2026-08-20 살보 3~5 재발
+    -- 방지).
+    if type(options) == "table"
+        and options.action_targeted == true
+        and target_hate ~= nil
+    then
+        return true, "engaged_by_action"
     end
     -- 세 번째 반환(0.8.28): 조이의 현재 최고 헤이트 대상. hate_elsewhere
     -- 판정 시 호출자가 표적을 폐기하는 대신 이 대상으로 갈아탈 수 있다.
@@ -1179,6 +1197,29 @@ function NativeTargetObserver:melee_watchdog_tick()
     return Result.ok(true, "melee_watchdog_preempted", "melee_watchdog")
 end
 
+-- 프로브 재시도(0.8.29): 쿨다운 만료 후 프로브가 일과성 사유로
+-- 실패하면 다음 시도 없이 다음 AttackForEnemy 까지 살보가 침묵했다
+-- (66~115초 실측). 3초 재시도 쿨다운을 걸어 검증된 웨이크 사슬로
+-- 순환한다. 평시(비배치·액션 부재·표적 부재)엔 재시도를 걸지 않아
+-- 자연 소멸한다 - 상시 폴링 아님.
+function NativeTargetObserver:arm_probe_retry(reason)
+    local salvo_service = self.missile_salvo
+    if type(salvo_service) ~= "table"
+        or type(salvo_service.start_cooldown) ~= "function"
+    then
+        return
+    end
+    local clock = salvo_service:current_time()
+    if not clock.ok then
+        return
+    end
+    salvo_service:start_cooldown(
+        clock.value,
+        "probe_retry:" .. tostring(reason),
+        3.0
+    )
+end
+
 function NativeTargetObserver:probe_current_action_target(context)
     local salvo = self.root.missile_salvo
     local dodge = self.root.dodge_counter
@@ -1245,13 +1286,18 @@ function NativeTargetObserver:probe_current_action_target(context)
     -- 2026-08-20 살보 3~5의 직접 경로였다. 이 프로브는 예약된 게임
     -- 스레드 틱에서 돌므로 hate 판독이 훅 디스패치와 겹치지 않는다.
     local in_combat, combat_reason =
-        self:target_in_combat_with_us(target.value, context)
+        self:target_in_combat_with_us(
+            target.value,
+            context,
+            { action_targeted = true }
+        )
     if not in_combat then
         self:reject_neutral_target(
             target.value,
             "current_action.TargetActor",
             combat_reason
         )
+        self:arm_probe_retry("neutral_rejected")
         return Result.ok(false, "native_target_neutral_rejected",
             "native_target_current_action_probe")
     end
@@ -1265,6 +1311,7 @@ function NativeTargetObserver:probe_current_action_target(context)
         if accepted.code == "native_target_unstable"
             or accepted.code == "native_target_identity_unavailable"
         then
+            self:arm_probe_retry(accepted.code)
             return Result.ok(false, accepted.code,
                 "native_target_current_action_probe")
         end
@@ -1275,13 +1322,11 @@ function NativeTargetObserver:probe_current_action_target(context)
     then
         return accepted
     end
-    if accepted.value.changed == false then
-        return Result.ok(
-            false,
-            "native_target_event_merged",
-            "native_target_current_action_probe"
-        )
-    end
+    -- 0.8.29: 표적 불변(changed==false)이어도 예약을 건너뛰지 않는다.
+    -- 이 프로브는 쿨다운 만료 웨이크의 유일한 재예약 경로라, 같은
+    -- 표적과 계속 싸우는 중이면 여기서 스킵 = 다음 AttackForEnemy
+    -- 까지 살보 침묵(66~115초 가뭄의 공범)이었다. 중복 예약은
+    -- reserve 자체가 쿨다운·action_id 로 걸러낸다.
     local reserved = self.missile_salvo:reserve_automatic_missile(context)
     if reserved.ok and reserved.value ~= false then
         self.logger:emit("INFO", "current_action_target_missile_reservation", {
