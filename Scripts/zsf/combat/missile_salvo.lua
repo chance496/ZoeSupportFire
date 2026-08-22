@@ -2211,49 +2211,40 @@ function MissileSalvo:reload_restored_rifle(route)
     if initial ~= nil and initial > 0 then
         return "already_loaded"
     end
-    local dynamic_data = nil
+    -- 0.8.23 실측 판정: 지상 소총엔 ReloadWeaponImmediate RPC 도
+    -- RemainingBullets 직접 기입도 실제로 붙지 않는다(20/20 잔탄 0 -
+    -- 탑승 기관총과 달리 무효). 그 결과 살보 후 그녀는 빈 소총으로
+    -- 조준만 하는 정체에 빠지고, 넉백이 AI 를 재구축해야 네이티브
+    -- 재장전이 돌아 복귀했다(사용자 실측과 정합). 해법은 살보 런처
+    -- CDO 가 이미 쓰는 검증된 길: 무한 탄창 플래그(IsInfinityMagazine,
+    -- 덤프 실재, 인스턴스 한정) - 탄약 부기 자체를 없앤다.
+    local infinity_set = false
     pcall(function()
-        dynamic_data = weapon.ownWeaponDynamicData
+        if unwrap(weapon.IsInfinityMagazine) ~= true then
+            weapon.IsInfinityMagazine = true
+        end
+        infinity_set = unwrap(weapon.IsInfinityMagazine) == true
     end)
-    if dynamic_data == nil then
-        -- 동적 데이터 없이는 두 충전 경로 모두 확정 무효다. 낙관
-        -- 보고가 프로브의 해제 수리를 막으면 안 된다(리뷰 F1).
-        self.logger:emit("INFO", "missile_salvo_rifle_reloaded", {
-            native_reload = false,
-            remaining_bullets = "no_dynamic_data",
-            route = tostring(route),
-            weapon_route = weapon_route,
-        })
-        return "refill_failed"
-    end
-    local native_reload_ok = false
-    if shooter ~= nil then
-        native_reload_ok = self.ue:method(
-            shooter,
-            "ReloadWeaponImmediate_ToServer",
-            nil,
-            0,
-            dynamic_data
-        ).ok
-    end
     local bullets = read_remain()
-    if bullets == nil or bullets <= 0 then
-        pcall(function()
-            local magazine = tonumber(unwrap(weapon:GetMagazineSize()))
-            if magazine == nil or magazine <= 0 then
-                magazine = 15
-            end
-            weapon.ownWeaponDynamicData.RemainingBullets = magazine
-        end)
-        bullets = read_remain()
-    end
     self.logger:emit("INFO", "missile_salvo_rifle_reloaded", {
-        native_reload = native_reload_ok,
+        infinity_set = infinity_set,
         remaining_bullets = bullets == nil and "unreadable" or bullets,
         route = tostring(route),
         weapon_route = weapon_route,
     })
-    return "reloaded"
+    if infinity_set then
+        return "reloaded"
+    end
+    return "refill_failed"
+end
+
+-- 병리쌍 판정 공용: 무한 탄창이면 잔탄 0 이어도 사격 수단이 있다.
+function MissileSalvo:weapon_has_infinite_magazine(weapon)
+    local infinite = false
+    pcall(function()
+        infinite = unwrap(weapon.IsInfinityMagazine) == true
+    end)
+    return infinite
 end
 
 -- 복귀 꼬리 2: lease 해제 + 재점화 + 프로브 + 종료 로그 + 쿨다운.
@@ -2693,7 +2684,9 @@ function MissileSalvo:sweep_orphan_trigger(reason, delay)
                 false, "sweep_ammo_unreadable", "missile_salvo_sweep"
             )
         end
-        if remain > 0 or inventory > 0 then
+        if remain > 0 or inventory > 0
+            or self:weapon_has_infinite_magazine(weapon.value)
+        then
             return Result.ok(
                 false, "sweep_weapon_loaded", "missile_salvo_sweep"
             )
@@ -2849,6 +2842,20 @@ function MissileSalvo:emit_post_release_probe(serial)
     local ammo_empty = weapon_present
         and remain_count ~= nil and remain_count <= 0
         and inventory_count ~= nil and inventory_count <= 0
+    -- 무한 탄창이면 잔탄 0 은 병리가 아니다(0.8.23).
+    if ammo_empty then
+        pcall(function()
+            local shooter = self:get_shooter(zoe)
+            if shooter ~= nil then
+                local weapon = self.ue:method_object(shooter, "GetHasWeapon")
+                if weapon.ok
+                    and self:weapon_has_infinite_magazine(weapon.value)
+                then
+                    ammo_empty = false
+                end
+            end
+        end)
+    end
     local rifle_refill = "skipped"
     if ammo_empty then
         rifle_refill = self:reload_restored_rifle("post_release_probe")

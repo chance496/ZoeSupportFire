@@ -912,6 +912,7 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_orphan_trigger_swept',
     'reload_restored_rifle',
     'missile_salvo_rifle_reloaded',
+    'IsInfinityMagazine',
     'rifle_refill',
     'AKE_Weapon_RocketLauncher_Fire',
     'missile_salvo_explosion_sound',
