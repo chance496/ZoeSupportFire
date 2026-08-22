@@ -300,9 +300,15 @@ local CONFIG = {
     flight_sprint_speed = 2500.0,
     condensation_speed_rate = 0.05,
     condensation_max_level = 4,
-    bonus_rocket_chance = 0.10,
+    -- 0.8.17 사용자 지정: 기관총 연사 2배의 반대급부로 절반.
+    bonus_rocket_chance = 0.05,
     -- 조이 살보 미사일의 아이템 기저 계수(AttackValue 1600)와 동일.
     bonus_rocket_damage = 1600,
+    -- 탑승 기관총 연사 배속(0.8.17 사용자 지정 2배). 무기의 스톡
+    -- 오버라이드 쌍(IsOverrideAnimRateScale/OverrideAnimRateScale,
+    -- 덤프 o:4F9/4FC)으로 공격 애니 배속 = 연사 배속. 세션 종료 시
+    -- 원복 리스.
+    mounted_machinegun_rate_scale = 2.0,
     bonus_rocket_queue_limit = 64,
     camera_aim_distance = 100000.0,
     boarding_confirmation_attempt_limit = 6,
@@ -8173,6 +8179,7 @@ end
 -- 한 번만 한다 — 매 갱신마다 재시도하면 0.5초 주기 재장전 디스패치가
 -- 사격을 끊는다. 반환값은 최종 판독(읽기 불가면 nil).
 function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
+    self:apply_mounted_machinegun_rate(weapon)
     local function read_bullets()
         local ok, count = pcall(function()
             return tonumber(unwrap(weapon:GetRemainBulletCount()))
@@ -8226,6 +8233,49 @@ function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
     report.remaining_bullets = bullets == nil and "unreadable" or bullets
     self.logger:emit("INFO", "helicopter_mounted_machinegun_loaded", report)
     return bullets
+end
+
+-- 탑승 기관총 연사 배속 리스(0.8.17): 무기 인스턴스의 스톡 오버라이드
+-- 쌍으로 공격 애니 배속을 올린다. 무기 주소로 멱등, 세션 종료 시 원복.
+function HelicopterService:apply_mounted_machinegun_rate(weapon)
+    if not self:is_valid(weapon) then
+        return
+    end
+    local weapon_address = self:address(weapon)
+    if weapon_address == nil
+        or (type(self.machinegun_rate_lease) == "table"
+            and self.machinegun_rate_lease.weapon_address == weapon_address)
+    then
+        return
+    end
+    local lease = { weapon = weapon, weapon_address = weapon_address }
+    local applied = pcall(function()
+        lease.original_is = unwrap(weapon.IsOverrideAnimRateScale) == true
+        lease.original_scale =
+            tonumber(unwrap(weapon.OverrideAnimRateScale)) or 1.0
+        weapon.OverrideAnimRateScale = CONFIG.mounted_machinegun_rate_scale
+        weapon.IsOverrideAnimRateScale = true
+    end)
+    if applied then
+        self.machinegun_rate_lease = lease
+    end
+    self.logger:emit("INFO", "helicopter_machinegun_rate_scaled", {
+        applied = applied,
+        scale = CONFIG.mounted_machinegun_rate_scale,
+        weapon_address = weapon_address,
+    })
+end
+
+function HelicopterService:release_mounted_machinegun_rate()
+    local lease = self.machinegun_rate_lease
+    self.machinegun_rate_lease = nil
+    if type(lease) ~= "table" or not self:is_valid(lease.weapon) then
+        return
+    end
+    pcall(function()
+        lease.weapon.OverrideAnimRateScale = lease.original_scale or 1.0
+        lease.weapon.IsOverrideAnimRateScale = lease.original_is == true
+    end)
 end
 
 function HelicopterService:cache_mounted_combat_context(
@@ -10948,6 +10998,7 @@ function HelicopterService:destroy_session_ride_pickup_sphere()
         pcall(function() sphere:K2_DestroyComponent(sphere) end)
     end
     self:destroy_session_player_interact_sphere()
+    self:release_mounted_machinegun_rate()
 end
 
 -- 탑승 F 상호작용 범위 실험(0.8.12): CONFIG.mounted_interact_sphere_radius

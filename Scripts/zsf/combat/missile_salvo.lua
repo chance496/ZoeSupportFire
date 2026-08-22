@@ -1133,16 +1133,57 @@ function MissileSalvo:play_fire_sound(record)
     return self:post_salvo_sound("fire", record.zoe_actor)
 end
 
+-- 폭발음은 위치 재생(0.8.17): BeginPlay pre 시점의 폭발 액터는 컴포넌트
+-- 등록 전이라 액터 부착형 PostEvent 가 5/5 실패했다(0.8.16 실게임
+-- posted=false 실증). 스폰 트랜스폼은 이미 유효하므로 위치를 읽어
+-- PostEventAtLocation(이벤트, 위치, 방향, 월드컨텍스트)으로 재생한다.
+function MissileSalvo:post_salvo_sound_at_location(key, actor)
+    local event = self.salvo_sounds ~= nil and self.salvo_sounds[key] or nil
+    if event == nil or not self.ue:is_valid(event).ok then
+        return false, "event_unavailable"
+    end
+    if actor == nil or not self.ue:is_valid(actor).ok then
+        return false, "actor_invalid"
+    end
+    local location = self.ue:method(actor, "K2_GetActorLocation", nil)
+    if not location.ok then
+        return false, "location_unreadable"
+    end
+    local ok, vector = pcall(function()
+        local value = unwrap(location.value)
+        return { X = value.X, Y = value.Y, Z = value.Z }
+    end)
+    if not ok or type(vector) ~= "table" then
+        return false, "location_shape"
+    end
+    local statics = self.ue:static_find(AK_GAMEPLAY_STATICS_DEFAULT)
+    if not statics.ok then
+        return false, "statics_unavailable"
+    end
+    local posted = self.ue:method(
+        statics.value,
+        "PostEventAtLocation",
+        nil,
+        event,
+        vector,
+        { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 },
+        actor
+    )
+    return posted.ok, posted.ok and "posted" or "dispatch_failed"
+end
+
 function MissileSalvo:on_explosion_begin_play(explosion_param)
     local explosion = self.ue:unwrap_once(explosion_param)
     if not explosion.ok then
         return nil
     end
-    -- 재생 판정 가시화(0.8.16): 훅 발화·디스패치 성공 여부가 로그에
-    -- 남아야 "무음" 신고를 훅 미발화/디스패치 실패/감쇠로 분별한다.
-    local posted = self:post_salvo_sound("explosion", explosion.value)
+    local posted, route = self:post_salvo_sound_at_location(
+        "explosion",
+        explosion.value
+    )
     self.logger:emit("INFO", "missile_salvo_explosion_sound", {
         posted = posted,
+        route = route,
     })
     return nil
 end

@@ -915,6 +915,7 @@ foreach ($requiredMissileSalvoToken in @(
     'AKE_Weapon_RocketLauncher_Fire',
     'AKE_AirCrash_Explosion_Big',
     'missile_salvo_explosion_sound',
+    'PostEventAtLocation',
     'resolve_salvo_sound_events',
     'ensure_sound_hooks',
     'play_fire_sound'
@@ -1001,7 +1002,7 @@ foreach ($requiredRocketToken in @(
     '/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_RocketLauncher_NPC',
     '/Game/Pal/Blueprint/System/BP_PalBulletCreator',
     'Mzl1_R',
-    'bonus_rocket_chance = 0.10',
+    'bonus_rocket_chance = 0.05',
     'ROCKET_INITIAL_SPEED = 6000.0',
     'ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER = 750.0',
     '{ "ProjectileComp", "ProjectileMovement" }',
