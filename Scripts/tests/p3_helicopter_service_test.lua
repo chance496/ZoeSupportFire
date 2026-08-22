@@ -43,6 +43,9 @@ local function weapon_object(address, weapon_type)
     value.GetFullName = function()
         return "PalWeaponBase /Game/Test." .. address
     end
+    -- 실물 PalWeaponBase 는 항상 이 멤버를 가진다(값 nil = 미초기화가
+    -- 0.8.20 크래시 게이트의 봉쇄 신호). 정착 완료 무기를 기본형으로.
+    value.ownWeaponDynamicData = { RemainingBullets = 0 }
     return value
 end
 
@@ -2395,6 +2398,9 @@ do
     local helicopter_weapon = weapon_object("zoe_mounted_assault_rifle", 3)
     helicopter_weapon.IsInfinityMagazine = false
     helicopter_weapon.GetRemainBulletCount = function() return 30 end
+    -- 실물 PalWeaponBase 는 항상 이 멤버를 가진다(값 nil = 미초기화가
+    -- 0.8.20 크래시 게이트의 봉쇄 신호). 정착 완료 무기를 모형화한다.
+    helicopter_weapon.ownWeaponDynamicData = { RemainingBullets = 30 }
     local mounted_weapon_ready = false
     local shooter_release_count = 0
     local shooter_state_reset_count = 0

@@ -8206,25 +8206,41 @@ function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
         end
         return count
     end
+    -- 무기 동적 데이터 선검증(0.8.20 크래시 수리): 배치 직후 초고속
+    -- 탑승에서는 신품 소총의 ownWeaponDynamicData 가 아직 nullptr 다
+    -- (2026-08-22 23:48 실측 - nullptr 기입 에러 141ms 뒤 사격 경로가
+    -- null+0x7e8 AV 로 게임 크래시). null 이면 어떤 기입·재장전·사격도
+    -- 금지하고 nil 을 돌려 호출자가 기관총을 미준비로 유지하게 한다.
+    -- 탑승 틱이 매회 재시도하므로 초기화가 끝나면 자가 회복된다.
+    local dynamic_data = nil
+    pcall(function()
+        dynamic_data = weapon.ownWeaponDynamicData
+    end)
+    if dynamic_data == nil then
+        if self.machinegun_dynamic_data_warned ~= true then
+            self.machinegun_dynamic_data_warned = true
+            self.logger:emit("WARN", "helicopter_machinegun_not_ready", {
+                reason = "dynamic_data_nullptr",
+                weapon_address = self:address(weapon) or "unavailable",
+            })
+        end
+        return nil, false
+    end
     local initial = read_bullets()
     if initial ~= nil and initial > 0 then
-        return initial
+        return initial, true
     end
     local weapon_address = self:address(weapon)
     if weapon_address ~= nil
         and self.mounted_magazine_fill_weapon_address == weapon_address
     then
-        return initial
+        return initial, true
     end
     self.mounted_magazine_fill_weapon_address = weapon_address
     local report = {
         initial_bullets = initial == nil and "unreadable" or initial,
         weapon_address = weapon_address or "unavailable",
     }
-    local dynamic_data = nil
-    pcall(function()
-        dynamic_data = weapon.ownWeaponDynamicData
-    end)
     local native_reload = self.ue:method(
         shooter,
         "ReloadWeaponImmediate_ToServer",
@@ -8249,7 +8265,7 @@ function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
     end
     report.remaining_bullets = bullets == nil and "unreadable" or bullets
     self.logger:emit("INFO", "helicopter_mounted_machinegun_loaded", report)
-    return bullets
+    return bullets, true
 end
 
 -- 탑승 기관총 투사체 2배(0.8.18): 연사 배속 리스(OverrideAnimRateScale)
@@ -8413,10 +8429,14 @@ function HelicopterService:cache_mounted_combat_context(
     -- 게이트로 쓰면 컨텍스트가 0.5초마다 재캐시되며 그때마다
     -- ReleaseTrigger 가 연발을 끊는다 (2026-08-17 20:32: context_cached
     -- 95회 + 단발 사격 보고).
-    local remaining_bullets = self:ensure_mounted_machinegun_loaded(
-        shooter,
-        weapon
-    )
+    local remaining_bullets, machinegun_ready =
+        self:ensure_mounted_machinegun_loaded(shooter, weapon)
+    -- 무기 동적 데이터 미초기화면 사격 경로를 절대 열지 않는다
+    -- (0.8.20 크래시 수리 - ensure 의 주석 참조). 탄수 판독 불가와는
+    -- 별개 신호(ready)로 구분해 오탐 봉쇄를 피한다. 틱이 재시도한다.
+    if machinegun_ready == false then
+        return false
+    end
     -- Release the exact Zoe Shooter only after the equipped object is proven
     -- to be an assault rifle. A missile launcher must never receive Ride fire
     -- input while combat restoration is crossing an empty weapon slot.
