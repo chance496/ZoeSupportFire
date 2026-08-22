@@ -725,6 +725,10 @@ foreach ($requiredInputGuard in @(
     'mounted_pickup_sphere_radius',
     'helicopter_ride_pickup_sphere_ready',
     'destroy_session_ride_pickup_sphere',
+    'mounted_interact_sphere_radius',
+    'create_session_player_interact_sphere',
+    'helicopter_player_interact_sphere_ready',
+    'destroy_session_player_interact_sphere',
     'sync_mounted_pawn_heading',
     'helicopter_pawn_heading_sync',
     'helicopter_pawn_heading_sync_disabled',
@@ -889,7 +893,9 @@ foreach ($requiredMissileSalvoToken in @(
     'pose_override_reset',
     'release_trigger_chain',
     'missile_salvo_trigger_released',
-    'trigger_repair'
+    'trigger_repair',
+    'schedule_orphan_trigger_sweep',
+    'missile_salvo_orphan_trigger_swept'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"

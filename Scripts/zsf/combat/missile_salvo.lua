@@ -58,6 +58,13 @@ local ROLL_WAIT_KEY = "missile_salvo:roll_wait"
 local DODGE_DEFER_MS = 150
 local MAX_DODGE_DEFERS = 40
 local COOLDOWN_WAKE_KEY = "missile_salvo:cooldown_wake"
+-- 전투 종료(표적 해제) 순간의 고아 트리거 청소(0.8.12): 살보 프로브의
+-- +3초 창 밖에서 전투가 끝나면 홀스터 뒤에도 슈터가 맨손 사격을
+-- 이어가 주먹 꼬리(~3방)가 남았다. 표적 해제 이벤트가 0ms/1200ms 두
+-- 번의 일회 실행을 예약해 병리쌍(사격중+무기없음)만 해제한다. 두 번째
+-- 실행은 홀스터가 전이보다 늦게 끝나는 경우를 덮는다. 틱 감시 아님.
+local ORPHAN_TRIGGER_SWEEP_KEY = "missile_salvo:orphan_trigger_sweep"
+local ORPHAN_SWEEP_DELAYS_MS = { 0, 1200 }
 -- 장착 사슬: 모든 단계가 예약 콜백에서만 돈다(훅 안 무기 변이 금지).
 -- 검증은 항상 "유계 대기 후 재판독"이며 재디스패치가 아니다(과거 READY
 -- 블립 -> 이중 장착 -> 15초 잠금의 재발 방지 규칙).
@@ -2220,6 +2227,59 @@ function MissileSalvo:schedule_post_release_probe()
             return self:emit_post_release_probe(serial)
         end
     )
+end
+
+function MissileSalvo:schedule_orphan_trigger_sweep(reason)
+    -- 해체 중(active=false)의 표적 해제는 청소 대상이 아니다 -
+    -- 레지스트리가 이미 비워진 뒤라 잔류 액션만 남긴다.
+    if self.root.active ~= true
+        or self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return
+    end
+    for _, delay in ipairs(ORPHAN_SWEEP_DELAYS_MS) do
+        local token = self.root:make_actor_token(self.root:next_action_id())
+        self.root.actions:schedule(
+            ORPHAN_TRIGGER_SWEEP_KEY .. ":" .. tostring(delay),
+            delay,
+            token,
+            function()
+                return self:sweep_orphan_trigger(reason, delay)
+            end
+        )
+    end
+end
+
+function MissileSalvo:sweep_orphan_trigger(reason, delay)
+    local zoe = self.root.missile_salvo_actor
+    if zoe == nil or not self.ue:is_valid(zoe).ok then
+        return Result.ok(false, "sweep_actor_missing", "missile_salvo_sweep")
+    end
+    local shooter = self:get_shooter(zoe)
+    if shooter == nil then
+        return Result.ok(false, "sweep_shooter_missing", "missile_salvo_sweep")
+    end
+    local shooting = false
+    pcall(function()
+        shooting = unwrap(shooter.bIsShooting) == true
+    end)
+    if not shooting then
+        return Result.ok(false, "sweep_not_shooting", "missile_salvo_sweep")
+    end
+    if self.ue:method_object(shooter, "GetHasWeapon").ok then
+        return Result.ok(false, "sweep_weapon_in_hand", "missile_salvo_sweep")
+    end
+    local released = self.ue:method(shooter, "ReleaseTrigger", nil)
+    if not released.ok then
+        self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
+    end
+    self.logger:emit("INFO", "missile_salvo_orphan_trigger_swept", {
+        delay_ms = delay,
+        released = released.ok,
+        route = tostring(reason),
+    })
+    return Result.ok(true, "sweep_released", "missile_salvo_sweep")
 end
 
 function MissileSalvo:emit_post_release_probe(serial)

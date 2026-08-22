@@ -267,6 +267,13 @@ local CONFIG = {
     -- 등록된다(2026-08-22 사용자: 호버링 고도 정도 거리에서 상호작용
     -- 가능해야 - 스크린샷 기준 700 은 부족).
     mounted_pickup_sphere_radius = 2500.0,
+    -- 탑승 중 F 상호작용 범위 실험(0.8.12): 오브젝트 쪽 트리거
+    -- (프로파일 InteractiveObject)는 Pawn/PlayerPawn/LiftedupPawn 만
+    -- 감지한다(팩 DefaultEngine.ini 실증). 플레이어에 LiftedupPawn
+    -- 타입 + SystemVolume 채널만 overlap 하는 구체를 달아 트리거가
+    -- 원거리에서도 등록되게 한다. 네이티브가 캡슐만 인정하면 무효과로
+    -- 끝나는 실험이며 위험 채널(온도·와자센서)은 구조적으로 차단된다.
+    mounted_interact_sphere_radius = 800.0,
     mounted_player_shoot_guard_seconds = 0.5,
     mounted_ai_action_context_check_seconds = 0.5,
     mounted_control_observe_seconds = 0.5,
@@ -608,6 +615,7 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         player = nil,
         player_controller = nil,
         player_interact_component = nil,
+        player_interact_sphere = nil,
         zoe_interact_component = nil,
         zoe_interact_component_created = false,
         zoe = nil,
@@ -10695,6 +10703,7 @@ function HelicopterService:ride_components()
         or self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
     self:create_session_ride_interact_component()
     self:create_session_ride_pickup_sphere()
+    self:create_session_player_interact_sphere()
     return self.rider_component, self.ride_marker, self.static_parameter
 end
 
@@ -10822,6 +10831,83 @@ end
 function HelicopterService:destroy_session_ride_pickup_sphere()
     local sphere = self.ride_pickup_sphere
     self.ride_pickup_sphere = nil
+    if self:is_valid(sphere) then
+        pcall(function()
+            sphere:K2_DetachFromComponent(1, 1, 1, false)
+        end)
+        pcall(function() sphere:K2_DestroyComponent(sphere) end)
+    end
+    self:destroy_session_player_interact_sphere()
+end
+
+-- 탑승 F 상호작용 범위 실험(0.8.12): CONFIG.mounted_interact_sphere_radius
+-- 주석의 근거 참조. LiftedupPawn(GTC8=21) 타입, SystemVolume(GTC5=18)
+-- 만 Overlap(1), 나머지 전 채널 Ignore(0), QueryOnly(1).
+function HelicopterService:create_session_player_interact_sphere()
+    if not self:is_valid(self.player) then
+        return nil
+    end
+    if self:is_valid(self.player_interact_sphere) then
+        return self.player_interact_sphere
+    end
+    local sphere_class = self:get_component_class(
+        "/Script/Engine.SphereComponent"
+    )
+    if sphere_class == nil then
+        return nil
+    end
+    local created = self.ue:method_object(
+        self.player,
+        "AddComponentByClass",
+        sphere_class,
+        false,
+        spawn_transform(
+            { X = 0.0, Y = 0.0, Z = 0.0 },
+            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+        ),
+        false
+    )
+    if not created.ok or not self:is_valid(created.value) then
+        self.logger:result(
+            "WARN",
+            "helicopter_player_interact_sphere_create_failed",
+            created
+        )
+        return nil
+    end
+    local sphere = created.value
+    local radius = CONFIG.mounted_interact_sphere_radius
+    -- 채널 협소화가 반지름 확장보다 먼저다. 부분 구성은 기본
+    -- 프로파일(OverlapAllDynamic)의 광역 구체를 남기므로 실패 시
+    -- 전부-아니면-전무로 파괴한다(라이드 마커 전례).
+    local configured = pcall(function()
+        sphere:SetCollisionEnabled(1)
+        sphere:SetCollisionObjectType(21)
+        sphere:SetCollisionResponseToAllChannels(0)
+        sphere:SetCollisionResponseToChannel(18, 1)
+        sphere:SetGenerateOverlapEvents(true)
+        sphere:SetSphereRadius(radius, true)
+    end)
+    if not configured then
+        pcall(function() sphere:K2_DestroyComponent(sphere) end)
+        self.logger:emit(
+            "WARN",
+            "helicopter_player_interact_sphere_config_failed",
+            { radius = radius }
+        )
+        return nil
+    end
+    self.player_interact_sphere = sphere
+    self.logger:emit("INFO", "helicopter_player_interact_sphere_ready", {
+        configured = configured,
+        radius = radius,
+    })
+    return sphere
+end
+
+function HelicopterService:destroy_session_player_interact_sphere()
+    local sphere = self.player_interact_sphere
+    self.player_interact_sphere = nil
     if self:is_valid(sphere) then
         pcall(function()
             sphere:K2_DetachFromComponent(1, 1, 1, false)
