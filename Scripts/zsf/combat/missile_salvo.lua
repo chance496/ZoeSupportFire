@@ -2161,92 +2161,6 @@ function MissileSalvo:restore_verify(record)
     return self:restore_end(record, "restore_unscheduled")
 end
 
--- 복원 소총 탄약 충전(0.8.13): 재생성된 신품 소총은 탄창 0·예비 0
--- 으로 태어난다. 그 상태에서 재교전 넛지가 방아쇠를 누르면 쏠 것이
--- 없어 IsShooting 이 영구 걸리고(0.8.12 실게임 21초 주먹 루프) 사격
--- 재개도 불가능하다. 탑승 기관총의 실증 충전 경로(ReloadWeaponImmediate
--- _ToServer + ownWeaponDynamicData 직접 충전)를 지상 소총에 재사용한다.
--- 넛지 직후엔 아직 안 들었을 수 있으므로 +3초 프로브가 백스톱이다.
-function MissileSalvo:reload_restored_rifle(route)
-    local zoe = self.root.missile_salvo_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
-        return "actor_missing"
-    end
-    local shooter = self:get_shooter(zoe)
-    local weapon = nil
-    local weapon_route = "shooter"
-    if shooter ~= nil then
-        local held = self.ue:method_object(shooter, "GetHasWeapon")
-        if held.ok then
-            weapon = held.value
-        end
-    end
-    if weapon == nil then
-        -- 복원 직후엔 AI 가 아직 안 들었을 수 있다(모듈 교리: 넛지
-        -- 직후 슈터 스냅샷은 비어 있는 게 정상). 생성기 소유 표면의
-        -- 무기 액터로 폴백한다 - 동적 데이터 기입은 비장착 상태에도
-        -- 유효하다(리뷰 F2).
-        weapon_route = "generator"
-        local generator = self:get_generator(zoe)
-        if generator ~= nil and self.ue:is_valid(generator).ok then
-            pcall(function()
-                local candidate = unwrap(generator.WeaponActorBP)
-                if candidate ~= nil and self.ue:is_valid(candidate).ok then
-                    weapon = candidate
-                end
-            end)
-        end
-    end
-    if weapon == nil then
-        return "weapon_missing"
-    end
-    local function read_remain()
-        local value = nil
-        pcall(function()
-            value = tonumber(unwrap(weapon:GetRemainBulletCount()))
-        end)
-        return value
-    end
-    local initial = read_remain()
-    if initial ~= nil and initial > 0 then
-        return "already_loaded"
-    end
-    -- 0.8.23 실측 판정: 지상 소총엔 ReloadWeaponImmediate RPC 도
-    -- RemainingBullets 직접 기입도 실제로 붙지 않는다(20/20 잔탄 0 -
-    -- 탑승 기관총과 달리 무효). 그 결과 살보 후 그녀는 빈 소총으로
-    -- 조준만 하는 정체에 빠지고, 넉백이 AI 를 재구축해야 네이티브
-    -- 재장전이 돌아 복귀했다(사용자 실측과 정합). 해법은 살보 런처
-    -- CDO 가 이미 쓰는 검증된 길: 무한 탄창 플래그(IsInfinityMagazine,
-    -- 덤프 실재, 인스턴스 한정) - 탄약 부기 자체를 없앤다.
-    local infinity_set = false
-    pcall(function()
-        if unwrap(weapon.IsInfinityMagazine) ~= true then
-            weapon.IsInfinityMagazine = true
-        end
-        infinity_set = unwrap(weapon.IsInfinityMagazine) == true
-    end)
-    local bullets = read_remain()
-    self.logger:emit("INFO", "missile_salvo_rifle_reloaded", {
-        infinity_set = infinity_set,
-        remaining_bullets = bullets == nil and "unreadable" or bullets,
-        route = tostring(route),
-        weapon_route = weapon_route,
-    })
-    if infinity_set then
-        return "reloaded"
-    end
-    return "refill_failed"
-end
-
--- 병리쌍 판정 공용: 무한 탄창이면 잔탄 0 이어도 사격 수단이 있다.
-function MissileSalvo:weapon_has_infinite_magazine(weapon)
-    local infinite = false
-    pcall(function()
-        infinite = unwrap(weapon.IsInfinityMagazine) == true
-    end)
-    return infinite
-end
-
 -- 복귀 꼬리 2: lease 해제 + 재점화 + 프로브 + 종료 로그 + 쿨다운.
 function MissileSalvo:restore_end(record, restore_mode)
     if self.record ~= record then
@@ -2273,8 +2187,6 @@ function MissileSalvo:restore_end(record, restore_mode)
         -- 취소 직후의 재점화 넛지가 새 트리를 표적에 다시 건다.
         if record.weapon_mutated == true then
             ai_actions_restarted = self:restart_zoe_ai_actions(record.zoe_actor)
-            -- 넛지가 빈 소총의 방아쇠를 누르기 전에 탄약을 채운다.
-            self:reload_restored_rifle("restore_end")
         end
         local target_observer = self.root.native_target_observer
         if type(target_observer) == "table"
@@ -2684,9 +2596,7 @@ function MissileSalvo:sweep_orphan_trigger(reason, delay)
                 false, "sweep_ammo_unreadable", "missile_salvo_sweep"
             )
         end
-        if remain > 0 or inventory > 0
-            or self:weapon_has_infinite_magazine(weapon.value)
-        then
+        if remain > 0 or inventory > 0 then
             return Result.ok(
                 false, "sweep_weapon_loaded", "missile_salvo_sweep"
             )
@@ -2836,34 +2746,13 @@ function MissileSalvo:emit_post_release_probe(serial)
     -- 탄약 전무면 먼저 충전을 시도해 사격 재개를 살리고, 충전이 안
     -- 되면 트리거를 해제한다. +3초 일회 실행이며 정상 사격(탄약 보유)
     -- 은 건드리지 않는다.
+    -- 0.8.25 정정: 탄약 채움 기계는 전면 은퇴(사용자 정정 채택 -
+    -- NPC 탄창은 코스메틱이고 외부 충전은 전무효, 무한 탄창 플래그는
+    -- 오히려 네이티브 재장전 액션을 봉쇄해 넉백으로도 못 푸는 영구
+    -- 무사격을 만들었다: 0.8.24 실게임 shooting=true 인데 0발 실증).
+    -- 빈 탄창은 신선한 트리의 네이티브 재장전이 스스로 해결한다.
     local weapon_present = snapshot.current_weapon_class ~= "unreadable"
-    local remain_count = tonumber(snapshot.current_weapon_magazine)
-    local inventory_count = tonumber(inventory_bullets)
-    local ammo_empty = weapon_present
-        and remain_count ~= nil and remain_count <= 0
-        and inventory_count ~= nil and inventory_count <= 0
-    -- 무한 탄창이면 잔탄 0 은 병리가 아니다(0.8.23).
-    if ammo_empty then
-        pcall(function()
-            local shooter = self:get_shooter(zoe)
-            if shooter ~= nil then
-                local weapon = self.ue:method_object(shooter, "GetHasWeapon")
-                if weapon.ok
-                    and self:weapon_has_infinite_magazine(weapon.value)
-                then
-                    ammo_empty = false
-                end
-            end
-        end)
-    end
-    local rifle_refill = "skipped"
-    if ammo_empty then
-        rifle_refill = self:reload_restored_rifle("post_release_probe")
-    end
-    local still_unarmed = (not weapon_present)
-        or (ammo_empty
-            and rifle_refill ~= "reloaded"
-            and rifle_refill ~= "already_loaded")
+    local still_unarmed = not weapon_present
     local trigger_repair = false
     if shooter_is_shooting == true and still_unarmed then
         pcall(function()
@@ -2923,7 +2812,6 @@ function MissileSalvo:emit_post_release_probe(serial)
         max_walk_speed = max_walk_speed,
         protection_outstanding = self.protection ~= nil,
         retry_nudged = retry_nudged,
-        rifle_refill = rifle_refill,
         serial = serial,
         shooter_is_shooting = shooter_is_shooting,
         speed_probe_route = speed_probe_route,
@@ -2966,9 +2854,6 @@ function MissileSalvo:quiesce_for_helicopter(reason)
     local generator = record.generator or self:get_generator(record.zoe_actor)
     if record.weapon_mutated == true and generator ~= nil then
         self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
-        -- 회수 경로의 신품 소총도 탄창 0으로 태어난다 - 하차 후
-        -- 재교전이 빈 방아쇠를 누르지 않게 즉시 충전한다(리뷰 F2).
-        self:reload_restored_rifle("quiesce")
     end
     record.terminal_status = "CANCELLED"
     record.terminal_reason = reason or "helicopter_session_started"
