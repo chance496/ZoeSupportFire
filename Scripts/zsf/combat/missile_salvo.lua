@@ -1043,12 +1043,14 @@ local SALVO_SOUND_EVENTS = {
             .. "AKE_Weapon_RocketLauncher_Fire",
         name = "AKE_Weapon_RocketLauncher_Fire",
     },
-    -- 0.8.16: 범용 폭발음(AKE_General_Explosion)은 실게임에서 무음
-    -- 또는 미미 판정(원거리 감쇠 추정) - 대형 폭발 이벤트로 교체.
+    -- 0.8.18: 폭발 이벤트 2종(범용·대형)이 위치 재생 디스패치 성공
+    -- (posted=true)인데도 무음 - 해당 사운드뱅크가 일반 플레이에서
+    -- 로드되지 않는다는 판정. 발사음으로 가청이 실증된 무기 뱅크의
+    -- 로켓런처 굉음을 폭발음으로 겸용한다(동일 이벤트, 위치 재생).
     explosion = {
-        package = "/Game/Pal/Sound/Events/SE/Skill/UniqueSkills/"
-            .. "AirCrash/AKE_AirCrash_Explosion_Big",
-        name = "AKE_AirCrash_Explosion_Big",
+        package = "/Game/Pal/Sound/Events/SE/Weapon/Gun/RocketLauncher/"
+            .. "AKE_Weapon_RocketLauncher_Fire",
+        name = "AKE_Weapon_RocketLauncher_Fire",
     },
 }
 -- 폭발 훅 좌표: 모드 전용 클래스(BP_ZoeWazaExplosion)의 BeginPlay.
@@ -1181,6 +1183,23 @@ function MissileSalvo:on_explosion_begin_play(explosion_param)
         "explosion",
         explosion.value
     )
+    -- 캐시 미해석(세대 경계 등)이면 예약 콜백으로 재해석을 건다 -
+    -- 이번 폭발은 놓치지만 같은 전투의 다음 폭발부터 회복한다.
+    if route == "event_unavailable"
+        and self.root.actions ~= nil
+        and type(self.root.actions.schedule) == "function"
+    then
+        local token = self.root:make_actor_token(self.root:next_action_id())
+        self.root.actions:schedule(
+            "missile_salvo:sound_reresolve",
+            0,
+            token,
+            function()
+                self:resolve_salvo_sound_events()
+                return Result.ok(true, "sounds_reresolved", "missile_salvo")
+            end
+        )
+    end
     self.logger:emit("INFO", "missile_salvo_explosion_sound", {
         posted = posted,
         route = route,

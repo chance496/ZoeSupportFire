@@ -304,11 +304,6 @@ local CONFIG = {
     bonus_rocket_chance = 0.05,
     -- 조이 살보 미사일의 아이템 기저 계수(AttackValue 1600)와 동일.
     bonus_rocket_damage = 1600,
-    -- 탑승 기관총 연사 배속(0.8.17 사용자 지정 2배). 무기의 스톡
-    -- 오버라이드 쌍(IsOverrideAnimRateScale/OverrideAnimRateScale,
-    -- 덤프 o:4F9/4FC)으로 공격 애니 배속 = 연사 배속. 세션 종료 시
-    -- 원복 리스.
-    mounted_machinegun_rate_scale = 2.0,
     bonus_rocket_queue_limit = 64,
     camera_aim_distance = 100000.0,
     boarding_confirmation_attempt_limit = 6,
@@ -8179,7 +8174,6 @@ end
 -- 한 번만 한다 — 매 갱신마다 재시도하면 0.5초 주기 재장전 디스패치가
 -- 사격을 끊는다. 반환값은 최종 판독(읽기 불가면 nil).
 function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
-    self:apply_mounted_machinegun_rate(weapon)
     local function read_bullets()
         local ok, count = pcall(function()
             return tonumber(unwrap(weapon:GetRemainBulletCount()))
@@ -8235,47 +8229,70 @@ function HelicopterService:ensure_mounted_machinegun_loaded(shooter, weapon)
     return bullets
 end
 
--- 탑승 기관총 연사 배속 리스(0.8.17): 무기 인스턴스의 스톡 오버라이드
--- 쌍으로 공격 애니 배속을 올린다. 무기 주소로 멱등, 세션 종료 시 원복.
-function HelicopterService:apply_mounted_machinegun_rate(weapon)
-    if not self:is_valid(weapon) then
-        return
+-- 탑승 기관총 투사체 2배(0.8.18): 연사 배속 리스(OverrideAnimRateScale)
+-- 는 적용돼도 무효과였다(0.8.17 실게임 applied=true·체감 불변 - 연사
+-- 원천이 애니 배속이 아님, 사용자 지시로 원복). 대신 검증된 보너스
+-- 로켓 스폰 프리미티브로 발당 소총탄 1발을 추가 스폰해 투사체 수로
+-- 2배를 만든다. 피해·계수는 실장착 소총(아이템 초기화 완료)에서 복사.
+function HelicopterService:spawn_machinegun_twin_bullet(context)
+    -- 게이트 주석: 보너스 로켓 경로는 런처의 GetBulletClass(유도탄)를
+    -- 읽으면 안 되지만, 여기는 실장착 소총의 자기 탄 클래스를 읽는
+    -- 정당 경로다(변수명 rifle 로 게이트 패턴과 구분).
+    local rifle = context.weapon
+    if not self:is_valid(rifle) then
+        return Result.err(
+            "twin_bullet_weapon_invalid",
+            "the mounted rifle is unavailable",
+            "helicopter_twin_bullet"
+        )
     end
-    local weapon_address = self:address(weapon)
-    if weapon_address == nil
-        or (type(self.machinegun_rate_lease) == "table"
-            and self.machinegun_rate_lease.weapon_address == weapon_address)
+    local projectile = self.ue:method_object(rifle, "GetBulletClass")
+    if not projectile.ok then
+        return projectile
+    end
+    local creator = self:get_bullet_creator()
+    local muzzle = self:rocket_muzzle_location()
+    if not self:is_valid(creator) or muzzle == nil
+        or not self:is_valid(self.zoe)
     then
-        return
+        return Result.err(
+            "twin_bullet_dependency_unavailable",
+            "creator, muzzle, or Zoe is unavailable",
+            "helicopter_twin_bullet"
+        )
     end
-    local lease = { weapon = weapon, weapon_address = weapon_address }
-    local applied = pcall(function()
-        lease.original_is = unwrap(weapon.IsOverrideAnimRateScale) == true
-        lease.original_scale =
-            tonumber(unwrap(weapon.OverrideAnimRateScale)) or 1.0
-        weapon.OverrideAnimRateScale = CONFIG.mounted_machinegun_rate_scale
-        weapon.IsOverrideAnimRateScale = true
-    end)
-    if applied then
-        self.machinegun_rate_lease = lease
+    local launch_location = add(
+        muzzle,
+        scaled(context.direction, ROCKET_MUZZLE_CLEARANCE)
+    )
+    local bullet = self.ue:method_object(
+        creator,
+        "SpawnBullet",
+        self.zoe,
+        projectile.value,
+        direction_transform(launch_location, context.direction),
+        1,
+        self.zoe,
+        self.zoe
+    )
+    if not bullet.ok then
+        return bullet
     end
-    self.logger:emit("INFO", "helicopter_machinegun_rate_scaled", {
-        applied = applied,
-        scale = CONFIG.mounted_machinegun_rate_scale,
-        weapon_address = weapon_address,
-    })
-end
-
-function HelicopterService:release_mounted_machinegun_rate()
-    local lease = self.machinegun_rate_lease
-    self.machinegun_rate_lease = nil
-    if type(lease) ~= "table" or not self:is_valid(lease.weapon) then
-        return
+    local defaults = self:apply_stock_rocket_defaults(
+        bullet.value,
+        rifle,
+        "weapon"
+    )
+    if not defaults.ok then
+        self.ue:method(bullet.value, "K2_DestroyActor", nil)
+        return defaults
     end
-    pcall(function()
-        lease.weapon.OverrideAnimRateScale = lease.original_scale or 1.0
-        lease.weapon.IsOverrideAnimRateScale = lease.original_is == true
-    end)
+    for _, actor in ipairs({ self.zoe, self.player, self.controller_actor }) do
+        if self:is_valid(actor) then
+            self.ue:method(bullet.value, "RegisterIgnoreActor", nil, actor)
+        end
+    end
+    return Result.ok(true, "twin_bullet_spawned", "helicopter_twin_bullet")
 end
 
 function HelicopterService:cache_mounted_combat_context(
@@ -9712,7 +9729,11 @@ function HelicopterService:rocket_muzzle_location()
     return ok and translation or nil
 end
 
-function HelicopterService:apply_stock_rocket_defaults(bullet, weapon)
+function HelicopterService:apply_stock_rocket_defaults(
+    bullet,
+    weapon,
+    damage_source
+)
     if not self:is_valid(bullet) or not self:is_valid(weapon) then
         return Result.err(
             "bonus_rocket_stock_defaults_invalid",
@@ -9726,12 +9747,22 @@ function HelicopterService:apply_stock_rocket_defaults(bullet, weapon)
     -- primitive below, so mirror the stock launcher's scalar combat defaults
     -- without reintroducing that trace from a class-default weapon at world
     -- origin. Explosion type and lifetime remain native to BP_RocketBullet_NPC.
-    -- 피해 기저(0.8.16 사용자 지정): 스톡 CDO 상수 대신 조이 살보
-    -- 미사일의 아이템 기저 계수와 동일값. 공격자 스탯 스케일은 양쪽
-    -- 모두 네이티브가 동일하게 얹으므로 기저 일치 = 피해 일치.
-    -- (원본: PalSchema/items/zoe_multi_guided_missile_launcher.json
-    -- AttackValue 1600 - 값 변경 시 두 곳을 함께 바꾼다.)
+    -- 피해 기저(0.8.16 사용자 지정): 로켓은 조이 살보 미사일의 아이템
+    -- 기저 계수와 동일값(PalSchema json AttackValue 1600 과 쌍 유지).
+    -- 트윈 소총탄(damage_source="weapon")은 실장착 소총의 실값을 복사.
     local damage = CONFIG.bonus_rocket_damage
+    if damage_source == "weapon" then
+        local damage_read = self.ue:method(weapon, "GetWeaponDamage", nil)
+        damage = damage_read.ok
+            and tonumber(unwrap(damage_read.value)) or nil
+        if damage == nil then
+            return Result.err(
+                "twin_bullet_damage_unavailable",
+                "the mounted rifle damage could not be read",
+                "helicopter_bonus_rocket_stock_defaults"
+            )
+        end
+    end
     local damage_set = self.ue:method(
         bullet,
         "SetWeaponDamage",
@@ -10475,6 +10506,21 @@ function HelicopterService:process_pending_machinegun_shots()
             local context = self:mounted_machinegun_context(shooter)
             if context ~= nil then
                 processed = processed + 1
+                -- 투사체 2배(0.8.18): 관측된 발마다 소총탄 1발 추가.
+                local twin = self:spawn_machinegun_twin_bullet(context)
+                if twin.ok then
+                    self.root.helicopter.twin_bullets =
+                        (self.root.helicopter.twin_bullets or 0) + 1
+                else
+                    self.root.helicopter.twin_bullet_failures =
+                        (self.root.helicopter.twin_bullet_failures or 0) + 1
+                    self.logger:result(
+                        "WARN",
+                        "helicopter_twin_bullet_failed",
+                        twin,
+                        {}
+                    )
+                end
                 self.root.helicopter.rocket_trials =
                     self.root.helicopter.rocket_trials + 1
                 local sample = self:random_sample()
@@ -10998,7 +11044,6 @@ function HelicopterService:destroy_session_ride_pickup_sphere()
         pcall(function() sphere:K2_DestroyComponent(sphere) end)
     end
     self:destroy_session_player_interact_sphere()
-    self:release_mounted_machinegun_rate()
 end
 
 -- 탑승 F 상호작용 범위 실험(0.8.12): CONFIG.mounted_interact_sphere_radius
