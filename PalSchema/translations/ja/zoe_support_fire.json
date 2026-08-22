@@ -1,0 +1,10 @@
+{
+  "DT_SkillNameText_Common": {
+    "PARTNERSKILL_ZoeSupportFire": "ヘリ搭乗",
+    "ACTION_SKILL_ZoeHelicopterMachineGun": "マシンガン射撃"
+  },
+  "DT_PalFirstActivatedInfoText": {
+    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "発動するとゾーイが武装ヘリを呼び、共に搭乗して武装ヘリの武器を使用できる。\n戦闘中は多連装ミサイルランチャーで射撃し、被弾時にはまれにローリングで攻撃を回避し、手榴弾で反撃する。",
+    "PARTNERSKILL_ZoeSupportFire": "発動するとゾーイが武装ヘリを呼び、共に搭乗して武装ヘリの武器を使用できる。\n戦闘中は多連装ミサイルランチャーで射撃し、被弾時にはまれにローリングで攻撃を回避し、手榴弾で反撃する。"
+  }
+}

@@ -22,8 +22,8 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne '조이 강화 모드') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.8.12') {
-    throw "This Workshop release builder only accepts version 0.8.12; found $($info.Version)"
+if ($info.Version -ne '0.8.13') {
+    throw "This Workshop release builder only accepts version 0.8.13; found $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
@@ -250,8 +250,8 @@ Copy-Item `
 $sourcePalSchema = Join-Path $repoRoot 'PalSchema'
 $stagePalSchema = Join-Path $stageRoot 'PalSchema'
 $palSchemaFiles = @(Get-ChildItem -LiteralPath $sourcePalSchema -Recurse -File)
-if ($palSchemaFiles.Count -ne 8) {
-    throw "Expected exactly 8 ZoeSupportFire PalSchema files; found $($palSchemaFiles.Count)"
+if ($palSchemaFiles.Count -ne 12) {
+    throw "Expected exactly 12 ZoeSupportFire PalSchema files; found $($palSchemaFiles.Count)"
 }
 foreach ($file in $palSchemaFiles) {
     $relativePath = $file.FullName.Substring($sourcePalSchema.Length + 1)
@@ -322,7 +322,11 @@ $requiredFiles = @(
     'PalSchema\raw\partner_skill_parameter.json',
     'PalSchema\raw\partner_skill_text.json',
     'PalSchema\translations\global\zoe_support_fire.json',
+    'PalSchema\translations\en\zoe_support_fire.json',
+    'PalSchema\translations\ja\zoe_support_fire.json',
     'PalSchema\translations\ko\zoe_support_fire.json',
+    'PalSchema\translations\ru\zoe_support_fire.json',
+    'PalSchema\translations\zh-Hans\zoe_support_fire.json',
     'Scripts\main.lua',
     'Scripts\zsf\bootstrap.lua',
     'Scripts\zsf\async_registry.lua',

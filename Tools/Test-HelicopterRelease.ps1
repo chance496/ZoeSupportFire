@@ -445,12 +445,24 @@ $expectedKoreanRide = -join @(
 $expectedKoreanAim = -join @(
     [char]0xAE30, [char]0xAD00, [char]0xCD1D, ' ', [char]0xC0AC, [char]0xACA9
 )
-$expectedKoreanDesc = -join @(
-    [char]0xBB34, [char]0xC7A5, ' ', [char]0xD5EC, [char]0xB9AC,
-    [char]0xCF65, [char]0xD130, [char]0xB97C, ' ', [char]0xC18C,
-    [char]0xD658, [char]0xD558, [char]0xC5EC, ' ', [char]0xD0D1,
-    [char]0xC2B9, [char]0xD55C, [char]0xB2E4, '.'
+# 0.8.13: 설명문이 두 문장 장문으로 바뀌어 코드포인트 전체 고정 대신
+# 접두(발동하면) + 개행 포함 + 파일 간 상호 일치로 고정한다. 한국어
+# 정본은 translations\ko 파일이고 raw 의 비-Common 행이 그와 같아야 한다.
+$expectedKoreanDescPrefix = -join @(
+    [char]0xBC1C, [char]0xB3D9, [char]0xD558, [char]0xBA74
 )
+$koreanDesc = [string]$koreanText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire
+$expectedEnglishDesc = -join @(
+    'When activated, Zoe calls in an armed helicopter and boards it with ',
+    'you, letting you use its weapons.', "`n",
+    'In combat she fires a multi-guided missile launcher, occasionally ',
+    'dodge-rolls when hit, and counterattacks with a grenade.'
+)
+if ([string]::IsNullOrWhiteSpace($koreanDesc) -or
+    -not $koreanDesc.StartsWith($expectedKoreanDescPrefix) -or
+    -not $koreanDesc.Contains("`n")) {
+    Add-Failure 'korean_helicopter_desc_shape_mismatch'
+}
 if ($partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
         'Helicopter Ride' -or
     $partnerText.DT_SkillNameText.PARTNERSKILL_ZoeSupportFire.TextData -ne
@@ -460,13 +472,13 @@ if ($partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -n
     $partnerText.DT_SkillNameText.ACTION_SKILL_ZoeHelicopterMachineGun.TextData -ne
         $expectedKoreanAim -or
     $partnerText.DT_PalFirstActivatedInfoText_Common.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
-        'Summons and boards an armed helicopter.' -or
+        $expectedEnglishDesc -or
     $partnerText.DT_PalFirstActivatedInfoText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        'Summons and boards an armed helicopter.' -or
+        $expectedEnglishDesc -or
     $partnerText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
-        $expectedKoreanDesc -or
+        $koreanDesc -or
     $partnerText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        $expectedKoreanDesc) {
+        $koreanDesc) {
     Add-Failure 'raw_helicopter_ui_text_mismatch'
 }
 if ($globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
@@ -474,19 +486,17 @@ if ($globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
     $globalText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
         'Machine Gun Fire' -or
     $globalText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire -ne
-        'Summons and boards an armed helicopter.' -or
+        $expectedEnglishDesc -or
     $globalText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire -ne
-        'Summons and boards an armed helicopter.') {
+        $expectedEnglishDesc) {
     Add-Failure 'global_helicopter_ui_text_mismatch'
 }
 if ($koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
         $expectedKoreanRide -or
     $koreanText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
         $expectedKoreanAim -or
-    $koreanText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire -ne
-        $expectedKoreanDesc -or
     $koreanText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire -ne
-        $expectedKoreanDesc) {
+        $koreanDesc) {
     Add-Failure 'korean_helicopter_ui_text_mismatch'
 }
 $luaText = Get-Content -Raw -Encoding UTF8 $luaSource
@@ -729,6 +739,9 @@ foreach ($requiredInputGuard in @(
     'create_session_player_interact_sphere',
     'helicopter_player_interact_sphere_ready',
     'destroy_session_player_interact_sphere',
+    'partner_skill_texts',
+    'GetCurrentLanguage',
+    'helicopter_partner_text_language',
     'sync_mounted_pawn_heading',
     'helicopter_pawn_heading_sync',
     'helicopter_pawn_heading_sync_disabled',
@@ -895,7 +908,10 @@ foreach ($requiredMissileSalvoToken in @(
     'missile_salvo_trigger_released',
     'trigger_repair',
     'schedule_orphan_trigger_sweep',
-    'missile_salvo_orphan_trigger_swept'
+    'missile_salvo_orphan_trigger_swept',
+    'reload_restored_rifle',
+    'missile_salvo_rifle_reloaded',
+    'rifle_refill'
 )) {
     if ($missileSalvoText -notmatch [regex]::Escape($requiredMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_contract_missing token=$requiredMissileSalvoToken"
@@ -924,13 +940,14 @@ foreach ($forbiddenPoseProbeToken in @(
         Add-Failure "lua_missile_salvo_pose_probe_present token=$forbiddenPoseProbeToken"
     }
 }
-# 축소된 변이 금지(0.7 개정): 무기 변이는 살보 창 한정·짝 맞춤으로
-# 허용된다(위의 필수 토큰 + 살보 테스트의 짝 계약이 집행). 재장전
-# 요청(NPC 탄창 표시는 코스메틱 - 유령 추적 재발 방지), 액션 강제
-# 종료, AI 틱 정지(정지는 salvo_stillness 모듈 소유)는 계속 금지한다.
+# 축소된 변이 금지(0.7 개정, 0.8.13 재개정): 무기 변이는 살보 창
+# 한정·짝 맞춤으로 허용된다(위의 필수 토큰 + 살보 테스트의 짝 계약이
+# 집행). 재장전 금지("탄창은 코스메틱")는 0.8.12 실게임이 반증했다 -
+# 재생성된 신품 소총은 탄창 0으로 태어나고 그 위에 눌린 방아쇠가
+# 21초 주먹 루프를 만들었다. 복원 꼬리의 탄약 충전(reload_restored_
+# rifle: 탑승 기관총의 실증 경로 재사용)은 필수 토큰으로 승격됐다.
+# 액션 강제 종료, AI 틱 정지(정지는 salvo_stillness 소유)는 계속 금지.
 foreach ($forbiddenMissileSalvoToken in @(
-    'ReloadWeapon',
-    'ReloadWeaponImmediate_ToServer',
     'TerminateCurrentActionByClass',
     'SetComponentTickEnabled'
 )) {

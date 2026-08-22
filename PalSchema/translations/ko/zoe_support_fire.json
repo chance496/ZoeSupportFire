@@ -4,7 +4,7 @@
     "ACTION_SKILL_ZoeHelicopterMachineGun": "기관총 사격"
   },
   "DT_PalFirstActivatedInfoText": {
-    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "무장 헬리콥터를 소환하여 탑승한다.",
-    "PARTNERSKILL_ZoeSupportFire": "무장 헬리콥터를 소환하여 탑승한다."
+    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "발동하면 조이가 무장헬기를 불러 함께 탑승하며, 무장헬기 무기를 사용 가능하다.\n전투 중 다연장 미사일 런처로 사격하며, 피격시에 가끔씩 구르기로 공격을 회피하며, 수류탄으로 반격한다.",
+    "PARTNERSKILL_ZoeSupportFire": "발동하면 조이가 무장헬기를 불러 함께 탑승하며, 무장헬기 무기를 사용 가능하다.\n전투 중 다연장 미사일 런처로 사격하며, 피격시에 가끔씩 구르기로 공격을 회피하며, 수류탄으로 반격한다."
   }
 }

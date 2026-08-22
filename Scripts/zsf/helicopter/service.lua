@@ -217,11 +217,57 @@ local ROCKET_MAX_POSITION_ERROR = 25.0
 local ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER = 750.0
 local HELICOPTER_SHOT_OBSERVER_KEY = "helicopter_bonus_rocket"
 local SKILL_NAME_TEXT_TABLE_ID = 16
-local PARTNER_SKILL_DISPLAY_TEXT = "헬기 탑승"
-local PARTNER_SKILL_DESCRIPTION_TEXT =
-    "무장 헬리콥터를 소환하여 탑승한다."
 local MACHINE_GUN_TEXT_ID = "ACTION_SKILL_ZoeHelicopterMachineGun"
-local MACHINE_GUN_TEXT_FALLBACK = "기관총 사격"
+-- 언어별 파트너 스킬 텍스트(0.8.13): 강제 기입 훅(on_partner_skill_
+-- name/description)이 문화 불변으로 모든 언어를 덮어쓰던 것을, 부팅
+-- 시 게임 언어 1회 판독으로 해당 언어 문자열을 쓰게 한다. 문자열
+-- 집합은 PalSchema/translations 와 동일하게 유지한다(단일 진실 원본:
+-- 두 파이프 모두 이 표의 값과 일치해야 한다).
+local PARTNER_SKILL_TEXTS = {
+    ko = {
+        name = "헬기 탑승",
+        description = "발동하면 조이가 무장헬기를 불러 함께 탑승하며, "
+            .. "무장헬기 무기를 사용 가능하다.\n전투 중 다연장 미사일 "
+            .. "런처로 사격하며, 피격시에 가끔씩 구르기로 공격을 "
+            .. "회피하며, 수류탄으로 반격한다.",
+        machine_gun = "기관총 사격",
+    },
+    en = {
+        name = "Helicopter Ride",
+        description = "When activated, Zoe calls in an armed helicopter "
+            .. "and boards it with you, letting you use its weapons.\n"
+            .. "In combat she fires a multi-guided missile launcher, "
+            .. "occasionally dodge-rolls when hit, and counterattacks "
+            .. "with a grenade.",
+        machine_gun = "Machine Gun Fire",
+    },
+    ja = {
+        name = "ヘリ搭乗",
+        description = "発動するとゾーイが武装ヘリを呼び、共に搭乗して"
+            .. "武装ヘリの武器を使用できる。\n戦闘中は多連装ミサイル"
+            .. "ランチャーで射撃し、被弾時にはまれにローリングで攻撃を"
+            .. "回避し、手榴弾で反撃する。",
+        machine_gun = "マシンガン射撃",
+    },
+    ["zh-Hans"] = {
+        name = "直升机搭乘",
+        description = "发动后，佐伊会呼叫武装直升机并与你一同搭乘，"
+            .. "可使用武装直升机的武器。\n战斗中她会使用多联装导弹"
+            .. "发射器射击，受击时偶尔翻滚回避攻击，并以手榴弹反击。",
+        machine_gun = "机枪扫射",
+    },
+    ru = {
+        name = "Полёт на вертолёте",
+        description = "При активации Зои вызывает боевой вертолёт и "
+            .. "садится в него вместе с вами, позволяя использовать его "
+            .. "вооружение.\nВ бою она стреляет из многозарядной "
+            .. "ракетной установки, иногда уклоняется перекатом при "
+            .. "попадании и контратакует гранатой.",
+        machine_gun = "Огонь из пулемёта",
+    },
+}
+local KISMET_INTERNATIONALIZATION_DEFAULT =
+    "/Script/Engine.Default__KismetInternationalizationLibrary"
 
 local NATIVE_BRIDGE_READY_LATCH = "ZSF_NativeBridgeReadyLatched"
 local CAMERA_COLLISION_CHANNEL = 4
@@ -266,7 +312,8 @@ local CONFIG = {
     -- 트리거가 이 구체와 겹치면 탈것 상호작용 컴포넌트에 후보로
     -- 등록된다(2026-08-22 사용자: 호버링 고도 정도 거리에서 상호작용
     -- 가능해야 - 스크린샷 기준 700 은 부족).
-    mounted_pickup_sphere_radius = 2500.0,
+    -- 0.8.13: 사용자 판정 "2배는 더" - 25m -> 50m.
+    mounted_pickup_sphere_radius = 5000.0,
     -- 탑승 중 F 상호작용 범위 실험(0.8.12): 오브젝트 쪽 트리거
     -- (프로파일 InteractiveObject)는 Pawn/PlayerPawn/LiftedupPawn 만
     -- 감지한다(팩 DefaultEngine.ini 실증). 플레이어에 LiftedupPawn
@@ -1673,6 +1720,52 @@ function HelicopterService:restore_mounted_shooter_aim_speed_override(reason)
     return failed == 0
 end
 
+-- 게임 언어 1회 판독 -> PARTNER_SKILL_TEXTS 선택. PalSchema 의 언어
+-- 결정과 동일한 원천(KismetInternationalizationLibrary:GetCurrentLanguage,
+-- PalSchema main.dll 문자열 실증)이라 두 파이프의 언어가 갈리지 않는다.
+-- 미보유 언어는 2글자 접두 일치(zh-Hant -> zh-Hans) 후 영어 폴백.
+function HelicopterService:partner_skill_texts()
+    if self.partner_texts ~= nil then
+        return self.partner_texts
+    end
+    local language = "unresolved"
+    pcall(function()
+        local library = self.ue:static_find(
+            KISMET_INTERNATIONALIZATION_DEFAULT
+        )
+        if not library.ok then
+            return
+        end
+        local read = self.ue:method(
+            library.value,
+            "GetCurrentLanguage",
+            nil
+        )
+        if read.ok then
+            local value = tostring(unwrap(read.value))
+            if value ~= "" and value ~= "nil" then
+                language = value
+            end
+        end
+    end)
+    local texts = PARTNER_SKILL_TEXTS[language]
+    if texts == nil and #language >= 2 then
+        local prefix = language:sub(1, 2)
+        for code, entry in pairs(PARTNER_SKILL_TEXTS) do
+            if code:sub(1, 2) == prefix then
+                texts = entry
+                break
+            end
+        end
+    end
+    self.partner_texts = texts or PARTNER_SKILL_TEXTS.en
+    self.logger:emit("INFO", "helicopter_partner_text_language", {
+        language = language,
+        matched = texts ~= nil,
+    })
+    return self.partner_texts
+end
+
 function HelicopterService:mounted_machine_gun_text(world_context)
     local utility = self:pal_master_data_tables_default()
     local text_id = self.ue:fname(MACHINE_GUN_TEXT_ID)
@@ -1693,7 +1786,7 @@ function HelicopterService:mounted_machine_gun_text(world_context)
     local ftext = rawget(_G, "FText")
     if ftext ~= nil then
         local created, value = pcall(function()
-            return ftext(MACHINE_GUN_TEXT_FALLBACK)
+            return ftext(self:partner_skill_texts().machine_gun)
         end)
         if created and value ~= nil then
             return value, "culture_invariant_fallback"
@@ -8305,7 +8398,7 @@ function HelicopterService:on_partner_skill_name(
         if ftext == nil then
             error("FText is unavailable")
         end
-        out_text_parameter:set(ftext(PARTNER_SKILL_DISPLAY_TEXT))
+        out_text_parameter:set(ftext(self:partner_skill_texts().name))
     end)
     if changed then
         self.root.helicopter.partner_ui_name_overrides =
@@ -8314,7 +8407,7 @@ function HelicopterService:on_partner_skill_name(
             self.partner_ui_name_override_logged = true
             self.logger:emit("INFO", "helicopter_partner_ui_name_overridden", {
                 character_id = character_id,
-                display_name = PARTNER_SKILL_DISPLAY_TEXT,
+                display_name = self:partner_skill_texts().name,
             })
         end
     else
@@ -8352,7 +8445,7 @@ function HelicopterService:on_partner_skill_description(
         if ftext == nil then
             error("FText is unavailable")
         end
-        out_text_parameter:set(ftext(PARTNER_SKILL_DESCRIPTION_TEXT))
+        out_text_parameter:set(ftext(self:partner_skill_texts().description))
     end)
     if changed then
         self.root.helicopter.partner_ui_description_overrides =
@@ -8364,7 +8457,7 @@ function HelicopterService:on_partner_skill_description(
                 "helicopter_partner_ui_description_overridden",
                 {
                     character_id = character_id,
-                    description = PARTNER_SKILL_DESCRIPTION_TEXT,
+                    description = self:partner_skill_texts().description,
                 }
             )
         end

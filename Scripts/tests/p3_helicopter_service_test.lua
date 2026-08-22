@@ -4519,15 +4519,28 @@ do
     assert_true(ko:find('"PARTNERSKILL_ZoeSupportFire": "헬기 탑승"', 1, true)
         ~= nil, "Korean partner-skill name is packaged")
     assert_true(ko:find(
-        '"PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "무장 헬리콥터를 소환하여 탑승한다."',
+        '"PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "발동하면 조이가 무장헬기를 불러',
         1,
         true
-    ) ~= nil, "exact Korean partner-skill description is packaged")
+    ) ~= nil, "the 0.8.13 Korean partner-skill description is packaged")
     assert_true(ko:find(
         '"ACTION_SKILL_ZoeHelicopterMachineGun": "기관총 사격"',
         1,
         true
     ) ~= nil, "Korean mounted machine-gun label is packaged")
+    -- 언어 설정별 번역 파일이 전부 동봉된다(0.8.13).
+    for _, language in ipairs({ "en", "ja", "zh-Hans", "ru" }) do
+        local handle = io.open(
+            "../PalSchema/translations/" .. language .. "/zoe_support_fire.json",
+            "rb"
+        )
+        assert_true(handle ~= nil,
+            "translation file is packaged for " .. language)
+        local body = handle:read("*a")
+        handle:close()
+        assert_true(body:find("PARTNERSKILL_ZoeSupportFire", 1, true) ~= nil,
+            "partner-skill rows exist for " .. language)
+    end
 end
 
 -- Human Zoe has no stock PalLongPressObject, so one stable game-thread loop
@@ -4742,11 +4755,14 @@ do
         1,
         true
     ) ~= nil, "the cached stock GrassBoss UI result has one narrow hook")
-    assert_true(source:find(
-        'local PARTNER_SKILL_DISPLAY_TEXT = "헬기 탑승"',
-        1,
-        true
-    ) ~= nil, "the UI bridge uses the approved localized display name")
+    -- 0.8.13: 강제 기입 훅이 문화 불변 단일 문자열 대신 게임 언어
+    -- 판독(partner_skill_texts)을 쓴다. 한국어 표는 상수로 남는다.
+    assert_true(source:find('name = "헬기 탑승"', 1, true) ~= nil,
+        "the Korean display name stays in the language table")
+    assert_true(source:find("partner_skill_texts", 1, true) ~= nil,
+        "the UI bridge resolves text by game language")
+    assert_true(source:find("GetCurrentLanguage", 1, true) ~= nil,
+        "the language is read from the stock internationalization library")
     assert_true(source:find(
         'if character_id ~= "GrassBoss" then',
         1,
