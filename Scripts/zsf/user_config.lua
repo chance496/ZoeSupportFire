@@ -19,6 +19,7 @@ UserConfig.SCHEMA_VERSION = 1
 UserConfig.SCHEMA = {
     {
         key = "helicopter_flight_speed",
+        i18n = { ja = "ヘリの基本飛行速度", zh = "直升机基础飞行速度", ru = "Базовая скорость полёта вертолёта" },
         choices = { 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7000, 10000 },
         label = "Helicopter Flight Speed",
         alias = "speed",
@@ -30,6 +31,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "helicopter_sprint_speed",
+        i18n = { ja = "ヘリの加速（スプリント）速度", zh = "直升机加速（冲刺）速度", ru = "Скорость спринта вертолёта" },
         choices = { 1500, 2000, 2500, 3000, 4000, 5000, 7000, 12000 },
         label = "Helicopter Sprint Speed",
         alias = "sprint",
@@ -41,6 +43,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_chance",
+        i18n = { ja = "機関銃ボーナスロケット確率", zh = "机枪奖励火箭概率", ru = "Шанс бонусной ракеты пулемёта" },
         choices = { 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.7, 0.9 },
         label = "Bonus Rocket Chance",
         alias = "rocket",
@@ -52,6 +55,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_damage",
+        i18n = { ja = "ボーナスロケットのダメージ", zh = "奖励火箭伤害", ru = "Урон бонусной ракеты" },
         choices = { 400, 800, 1200, 1600, 2400, 3200, 4800, 6400, 10000 },
         label = "Bonus Rocket Damage",
         alias = "rocketdmg",
@@ -63,6 +67,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "pickup_radius",
+        i18n = { ja = "搭乗中のアイテム回収範囲（cm）", zh = "骑乘时物品拾取范围（cm）", ru = "Радиус сбора предметов верхом (см)" },
         choices = { 0, 2500, 5000, 8000, 12000, 20000 },
         label = "Mounted Pickup Radius (cm)",
         alias = "pickup",
@@ -74,6 +79,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "missile_damage",
+        i18n = { ja = "ゾーイのサルボミサイルのダメージ", zh = "佐伊齐射导弹伤害", ru = "Урон ракет залпа Зои" },
         choices = { 400, 800, 1200, 1600, 2400, 3200, 4800, 6400, 10000 },
         label = "Salvo Missile Damage",
         alias = "missile",
@@ -85,6 +91,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "salvo_cooldown_seconds",
+        i18n = { ja = "サルボ再発射間隔（秒）", zh = "齐射冷却时间（秒）", ru = "Перезарядка залпа (сек)" },
         choices = { 5, 10, 15, 20, 30, 45, 60, 120 },
         label = "Salvo Cooldown (seconds)",
         alias = "cooldown",
@@ -96,6 +103,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "dodge_chance",
+        i18n = { ja = "被弾回避（ローリング）確率", zh = "受击闪避（翻滚）概率", ru = "Шанс уклонения (переката)" },
         choices = { 0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.95 },
         label = "Dodge Chance",
         alias = "dodge",
@@ -107,6 +115,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_damage",
+        i18n = { ja = "反撃グレネードのダメージ", zh = "反击手雷伤害", ru = "Урон ответной гранаты" },
         choices = { 0, 60, 120, 240, 480, 960, 2000 },
         label = "Counter Grenade Damage",
         alias = "grenadedmg",
@@ -118,6 +127,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_speed",
+        i18n = { ja = "グレネードの投擲速度", zh = "手雷投掷速度", ru = "Скорость броска гранаты" },
         choices = { 1200, 1500, 1800, 2400, 3000, 6000 },
         label = "Grenade Throw Speed",
         alias = "grenadespeed",
@@ -129,6 +139,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "voice_enabled",
+        i18n = { ja = "ゾーイのAIボイスのオン/オフ", zh = "佐伊AI语音开关", ru = "Голос Зои (вкл/выкл)" },
         label = "AI Voice",
         alias = "voice",
         default = true,

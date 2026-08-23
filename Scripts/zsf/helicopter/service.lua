@@ -11038,6 +11038,72 @@ function HelicopterService:create_session_ride_pickup_sphere()
     return sphere
 end
 
+-- 능동 수집 진공(0.9.4): 바닐라 자동 수집은 "드롭 아이템 자신의 상호
+-- 작용 트리거 x 플레이어 폰" 겹침이라(밀착해야만 동작 - 사용자 실측
+-- "딱 붙어야 먹어져"), 조이 쪽에 구체를 붙이는 방식으로는 반경이 절대
+-- 늘지 않는다 - 0.7.7~0.9.3 의 수집 구체는 소비자가 없는 무기여
+-- 표면이었다. 진짜 반경은 능동식이다: 탑승 틱에서 반경 내
+-- PalMapObjectDropItem(맵 오브젝트 액터)을 찾아 그 모델
+-- (PalMapObjectDropItemModel <- PickableItemModelBase)의
+-- RequestPickup(bByAutoPickup=true) - 바닐라 자동 수집이 쓰는
+-- 클라이언트 경로로 서버 내부에서 요청 플레이어를 검증한다 - 를
+-- 호출한다. bAutoPickedUp 인 모델은 건너뛴다(중복 요청 차단).
+function HelicopterService:vacuum_nearby_drop_items()
+    local zoe = self.zoe
+    if not self:is_valid(zoe) then
+        return 0
+    end
+    local origin = nil
+    pcall(function()
+        origin = zoe:K2_GetActorLocation()
+    end)
+    if origin == nil then
+        return 0
+    end
+    local radius = CONFIG.mounted_pickup_sphere_radius
+    if type(radius) ~= "number" or radius <= 0 then
+        return 0
+    end
+    local radius_squared = radius * radius
+    local drops = self.ue:find_all("PalMapObjectDropItem")
+    if not drops.ok or type(drops.value) ~= "table" then
+        return 0
+    end
+    local requested = 0
+    for _, actor in ipairs(drops.value) do
+        pcall(function()
+            if not self:is_valid(actor) then
+                return
+            end
+            local location = actor:K2_GetActorLocation()
+            local dx = location.X - origin.X
+            local dy = location.Y - origin.Y
+            local dz = location.Z - origin.Z
+            if dx * dx + dy * dy + dz * dz > radius_squared then
+                return
+            end
+            local model = unwrap(actor:GetModel())
+            if model == nil or not self:is_valid(model) then
+                return
+            end
+            if unwrap(model.bAutoPickedUp) == true then
+                return
+            end
+            model:RequestPickup(true)
+            requested = requested + 1
+        end)
+    end
+    if requested > 0 then
+        self.root.helicopter.vacuum_pickup_requests =
+            (self.root.helicopter.vacuum_pickup_requests or 0) + requested
+        self.logger:emit("INFO", "helicopter_vacuum_pickup", {
+            radius = radius,
+            requested = requested,
+        })
+    end
+    return requested
+end
+
 function HelicopterService:destroy_session_ride_pickup_sphere()
     local sphere = self.ride_pickup_sphere
     self.ride_pickup_sphere = nil
@@ -13557,6 +13623,12 @@ function HelicopterService:tick()
                 "mounted_fast_guard"
             )
             self:sync_mounted_pawn_heading(now)
+            -- 능동 수집 진공(0.9.4): 0.5초 주기로 반경 내 드롭 아이템에
+            -- 바닐라 자동 수집 요청을 보낸다.
+            if now >= (self.next_vacuum_pickup_at or 0.0) then
+                self.next_vacuum_pickup_at = now + 0.5
+                self:vacuum_nearby_drop_items()
+            end
             if now >= (
                 self.next_mounted_ai_action_context_check_at or 0.0
             ) then

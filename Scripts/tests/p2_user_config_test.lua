@@ -137,6 +137,66 @@ now = now + 5
 assert_true(root.mod_options_bridge:sync() == false,
     "an unchanged generation must adopt nothing")
 
+-- [5] 스키마 로컬라이제이션: 모든 항목·섹션이 ko/ja/zh-Hans/ru 라벨을
+-- 가진다(en 은 기본 label).
+for _, option in ipairs(schema.options) do
+    local labels = option.labels or {}
+    for _, locale in ipairs({ "ko", "ja", "zh-Hans", "ru" }) do
+        assert_true(type(labels[locale]) == "string"
+                and #labels[locale] > 0,
+            "missing " .. locale .. " label: " .. option.key)
+    end
+end
+assert_true(schema.titles.ja ~= nil and schema.titles["zh-Hans"] ~= nil
+        and schema.titles.ru ~= nil,
+    "the schema title must be localized for ja/zh-Hans/ru")
+
+-- [6] 능동 수집 진공: 반경 내 드롭만, bAutoPickedUp 은 건너뛴다.
+local heli = root.helicopter_service
+local function fake_drop(x, picked)
+    local model = {
+        bAutoPickedUp = picked == true,
+        requested = false,
+    }
+    function model:IsValid() return true end
+    function model:GetAddress() return x end
+    function model:RequestPickup(auto)
+        self.requested = true
+        self.requested_auto = auto
+    end
+    local drop = { model = model }
+    function drop:IsValid() return true end
+    function drop:GetAddress() return x + 1 end
+    function drop:K2_GetActorLocation()
+        return { X = x, Y = 0.0, Z = 0.0 }
+    end
+    function drop:GetModel() return self.model end
+    return drop
+end
+local near = fake_drop(3000.0, false)
+local far = fake_drop(9999.0, false)
+local taken = fake_drop(1000.0, true)
+local fake_zoe = {}
+function fake_zoe:IsValid() return true end
+function fake_zoe:GetAddress() return 4242 end
+function fake_zoe:K2_GetActorLocation()
+    return { X = 0.0, Y = 0.0, Z = 0.0 }
+end
+heli.zoe = fake_zoe
+local original_find_all = api.FindAllOf
+api.FindAllOf = function() return { near, far, taken } end
+assert_equal(heli:vacuum_nearby_drop_items(), 1,
+    "only in-range unclaimed drops must be vacuumed (radius 5000)")
+assert_true(near.model.requested == true
+        and near.model.requested_auto == true,
+    "the vacuum must call RequestPickup(bByAutoPickup=true)")
+assert_true(far.model.requested == false,
+    "out-of-range drops must be untouched")
+assert_true(taken.model.requested == false,
+    "already picked-up models must be skipped")
+api.FindAllOf = original_find_all
+heli.zoe = nil
+
 -- 전역 오염 정리(다른 테스트 보호).
 DodgePolicy.CHANCE = 0.2
 DodgeCounter.TUNING.grenade_damage = 120

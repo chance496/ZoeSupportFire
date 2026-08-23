@@ -16,10 +16,38 @@ ModOptionsBridge.__index = ModOptionsBridge
 ModOptionsBridge.SYNC_MIN_INTERVAL_SECONDS = 1.0
 
 ModOptionsBridge.SECTION_LABELS = {
-    helicopter = { en = "Helicopter", ko = "헬리콥터" },
-    combat = { en = "Combat", ko = "전투" },
-    voice = { en = "Voice", ko = "보이스" },
+    helicopter = {
+        en = "Helicopter",
+        ko = "헬리콥터",
+        ja = "ヘリコプター",
+        zh = "直升机",
+        ru = "Вертолёт",
+    },
+    combat = {
+        en = "Combat",
+        ko = "전투",
+        ja = "戦闘",
+        zh = "战斗",
+        ru = "Бой",
+    },
+    voice = {
+        en = "Voice",
+        ko = "보이스",
+        ja = "ボイス",
+        zh = "语音",
+        ru = "Голос",
+    },
 }
+
+-- 항목·섹션 공용 라벨 맵 조립(ko/ja/zh-Hans/ru; en 은 기본 label).
+local function locale_labels(ko, ja, zh, ru)
+    return {
+        ko = ko,
+        ja = ja,
+        ["zh-Hans"] = zh,
+        ru = ru,
+    }
+end
 
 ModOptionsBridge.SECTION_OF_KEY = {
     helicopter_flight_speed = "helicopter",
@@ -75,13 +103,15 @@ function ModOptionsBridge:build_schema()
                 key = section .. "_section",
                 type = "section",
                 label = labels.en,
-                labels = { ko = labels.ko },
+                labels = locale_labels(
+                    labels.ko, labels.ja, labels.zh, labels.ru),
             }
         end
+        local i18n = entry.i18n or {}
         local option = {
             key = entry.key,
             label = entry.label,
-            labels = { ko = entry.desc },
+            labels = locale_labels(entry.desc, i18n.ja, i18n.zh, i18n.ru),
         }
         if entry.kind == "boolean" then
             option.type = "boolean"
@@ -114,11 +144,20 @@ function ModOptionsBridge:build_schema()
         id = "ZoeSupportFire",
         mod_folder = "ZoeSupportFire",
         title = "Zoe Support Fire",
-        titles = { ko = "조이 강화 모드" },
+        titles = {
+            ko = "조이 강화 모드",
+            ja = "ゾーイ強化MOD",
+            ["zh-Hans"] = "佐伊强化模组",
+            ru = "Мод усиления Зои",
+        },
         description = "Zoe companion tuning: helicopter, salvo,"
             .. " dodge, grenade, voice.",
         descriptions = {
             ko = "조이 강화 모드 설정: 헬기·살보·회피·수류탄·보이스.",
+            ja = "ゾーイ強化MODの設定：ヘリ・サルボ・回避・グレネード・ボイス。",
+            ["zh-Hans"] = "佐伊强化模组设置：直升机·齐射·闪避·手雷·语音。",
+            ru = "Настройки мода Зои: вертолёт, залп, уклонение,"
+                .. " граната, голос.",
         },
         -- v2(0.9.3): 숫자 항목 number/integer -> enum 프리셋 전환.
         version = 2,
