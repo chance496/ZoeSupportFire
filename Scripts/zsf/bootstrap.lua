@@ -15,6 +15,7 @@ local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
 local UserConfig = require("zsf.user_config")
 local ChatCommands = require("zsf.chat_commands")
+local ModOptionsBridge = require("zsf.mod_options_bridge")
 local VoiceDirector = require("zsf.voice.director")
 local MissileSalvo = require("zsf.combat.missile_salvo")
 local ShotObserver = require("zsf.combat.shot_observer")
@@ -232,6 +233,23 @@ function Bootstrap.start(options)
     )
     if not chat_started.ok then
         logger:result("WARN", "chat_commands_start_failed", chat_started)
+    end
+    -- Mod Options Framework 선택 연동(0.9.1): 설치돼 있으면 ESC 메뉴
+    -- 설정 페이지, 없으면 위의 파일+채팅이 그대로 전부다(fail-open).
+    local mod_options = ModOptionsBridge.new(root, logger, user_config, {
+        client = settings.mod_options_client,
+        clock = settings.clock,
+    })
+    root.mod_options_bridge = mod_options
+    local mod_options_started = Result.call(
+        "mod_options_start",
+        function()
+            return mod_options:start()
+        end
+    )
+    if not mod_options_started.ok then
+        logger:result("WARN", "mod_options_start_failed",
+            mod_options_started)
     end
     if settings.diagnostics_enabled ~= false then
         local Commands = require("zsf.commands")

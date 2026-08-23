@@ -1106,6 +1106,15 @@ function NativeTargetObserver:melee_watchdog_tick()
     -- 사슬을 먼저 잇는다 - 아래 판독이 어떤 이유로 실패해도 감시는
     -- 계속된다.
     self:ensure_melee_watchdog()
+    -- Mod Options 세대 동기화(0.9.1): 계약이 요구하는 "기존 이벤트"가
+    -- 이 상시 사슬이다. 브리지 내부 1초 스로틀 + 공유 변수 1회 판독이
+    -- 전부라 폴링 비용은 사실상 0이다.
+    local mod_options = self.root.mod_options_bridge
+    if type(mod_options) == "table"
+        and type(mod_options.sync) == "function"
+    then
+        mod_options:sync()
+    end
     local zoe = self.root.missile_salvo_actor
     if zoe == nil or not self.ue:is_valid(zoe).ok then
         return Result.ok(false, "melee_watchdog_no_actor", "melee_watchdog")

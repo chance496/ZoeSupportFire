@@ -1,0 +1,189 @@
+-- Mod Options Framework 연동(0.9.1): 창작마당 모드 PalModOptions
+-- (3771664251, MIT)가 설치돼 있으면 ESC -> Mod Options 에 조이 설정
+-- 페이지를 등록한다. 선택적 연동 - 프레임워크 부재·등록 실패는 어떤
+-- 기능도 막지 않고(설정 파일+채팅 폴백 유지), SDK 계약(v1)대로 상시
+-- 폴링 없이 기존 이벤트(근접 감시 사슬)에서 세대 비교 동기화만 한다.
+-- SDK 파일(PalModOptionsClient.lua/pmo_json.lua)은 배포 문서의 지시대로
+-- Scripts 루트에 동봉한다.
+local Result = require("zsf.result")
+local UserConfig = require("zsf.user_config")
+
+local ModOptionsBridge = {}
+ModOptionsBridge.__index = ModOptionsBridge
+
+-- 세대 비교는 공유 변수 1회 판독이지만, 150ms 사슬에서 매 틱 돌 필요는
+-- 없다 - 1초 간격이면 메뉴 Apply 체감 즉시다.
+ModOptionsBridge.SYNC_MIN_INTERVAL_SECONDS = 1.0
+
+ModOptionsBridge.SECTION_LABELS = {
+    helicopter = { en = "Helicopter", ko = "헬리콥터" },
+    combat = { en = "Combat", ko = "전투" },
+    voice = { en = "Voice", ko = "보이스" },
+}
+
+ModOptionsBridge.SECTION_OF_KEY = {
+    helicopter_flight_speed = "helicopter",
+    rocket_chance = "combat",
+    voice_enabled = "voice",
+}
+
+function ModOptionsBridge.new(root, logger, user_config, options)
+    local opts = type(options) == "table" and options or {}
+    return setmetatable({
+        root = root,
+        logger = logger,
+        user_config = user_config,
+        client = opts.client,
+        clock = opts.clock or os.clock,
+        active = false,
+        generation = 0,
+        last_sync_clock = nil,
+        sync_applied_count = 0,
+    }, ModOptionsBridge)
+end
+
+function ModOptionsBridge:build_schema()
+    local options = {}
+    for _, entry in ipairs(UserConfig.SCHEMA) do
+        local section = ModOptionsBridge.SECTION_OF_KEY[entry.key]
+        if section ~= nil then
+            local labels = ModOptionsBridge.SECTION_LABELS[section]
+            options[#options + 1] = {
+                key = section .. "_section",
+                type = "section",
+                label = labels.en,
+                labels = { ko = labels.ko },
+            }
+        end
+        local kind = entry.kind
+        local option = {
+            key = entry.key,
+            type = kind == "boolean" and "boolean"
+                or kind == "integer" and "integer"
+                or "number",
+            label = entry.label,
+            labels = { ko = entry.desc },
+            default = entry.default,
+        }
+        if kind ~= "boolean" then
+            option.minimum = entry.min
+            option.maximum = entry.max
+        end
+        options[#options + 1] = option
+    end
+    return {
+        api = 1,
+        id = "ZoeSupportFire",
+        mod_folder = "ZoeSupportFire",
+        title = "Zoe Support Fire",
+        titles = { ko = "조이 강화 모드" },
+        description = "Zoe companion tuning: helicopter, salvo,"
+            .. " dodge, grenade, voice.",
+        descriptions = {
+            ko = "조이 강화 모드 설정: 헬기·살보·회피·수류탄·보이스.",
+        },
+        version = 1,
+        apply_mode = "event",
+        -- 기존 설정 파일/채팅으로 조정해 둔 값을 첫 등록 때 이관한다.
+        -- 프레임워크 저장 파일이 생긴 뒤에는 그쪽 값이 이긴다(계약).
+        initial_values = self.user_config.values,
+        options = options,
+    }
+end
+
+-- 메뉴 값 -> 마스터(user_config) 채택: 적용 + Saved 파일 미러.
+function ModOptionsBridge:adopt(values)
+    if type(values) ~= "table" then
+        return false
+    end
+    return self.user_config:adopt_values(values)
+end
+
+function ModOptionsBridge:on_registered(settings, registration_error)
+    if settings == nil then
+        self.logger:emit("INFO", "mod_options_unavailable", {
+            reason = tostring(registration_error),
+        })
+        return
+    end
+    self.active = true
+    pcall(function()
+        self.generation = tonumber(self.client.generation()) or 0
+    end)
+    self:adopt(settings)
+    self.logger:emit("INFO", "mod_options_registered", {
+        generation = self.generation,
+        page = "ESC > Mod Options > Zoe Support Fire",
+    })
+end
+
+function ModOptionsBridge:start()
+    if self.client == nil then
+        local ok, client = pcall(require, "PalModOptionsClient")
+        if not ok or type(client) ~= "table"
+            or type(client.register_when_ready) ~= "function"
+        then
+            self.logger:emit("INFO", "mod_options_sdk_unavailable", {})
+            return Result.ok(false, "mod_options_sdk_unavailable",
+                "mod_options_start")
+        end
+        self.client = client
+    end
+    local schema = self:build_schema()
+    local registered, register_error = pcall(function()
+        self.client.register_when_ready(
+            schema,
+            function(settings, registration_error)
+                pcall(function()
+                    self:on_registered(settings, registration_error)
+                end)
+            end
+        )
+    end)
+    if not registered then
+        self.logger:emit("WARN", "mod_options_register_failed", {
+            message = tostring(register_error),
+        })
+        return Result.ok(false, "mod_options_register_failed",
+            "mod_options_start")
+    end
+    return Result.ok(true, "mod_options_registering", "mod_options_start")
+end
+
+-- 기존 이벤트에서 호출되는 세대 동기화(계약 5절). 스로틀 1초.
+function ModOptionsBridge:sync()
+    if self.active ~= true or self.client == nil then
+        return false
+    end
+    local now = nil
+    pcall(function() now = self.clock() end)
+    if type(now) == "number" and self.last_sync_clock ~= nil
+        and now - self.last_sync_clock
+            < ModOptionsBridge.SYNC_MIN_INTERVAL_SECONDS
+    then
+        return false
+    end
+    self.last_sync_clock = now
+    local changed = false
+    pcall(function()
+        local next_generation = self.client.sync(
+            self.generation,
+            function(values)
+                changed = self:adopt(values) or changed
+            end
+        )
+        if tonumber(next_generation) ~= nil then
+            self.generation = tonumber(next_generation)
+        end
+    end)
+    if changed then
+        self.sync_applied_count = self.sync_applied_count + 1
+        self.logger:emit("INFO", "mod_options_applied", {
+            generation = self.generation,
+            summary = self.user_config:changed_summary(),
+        })
+    end
+    return changed
+end
+
+return ModOptionsBridge

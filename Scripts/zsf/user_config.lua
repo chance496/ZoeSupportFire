@@ -20,6 +20,7 @@ UserConfig.SCHEMA_VERSION = 1
 UserConfig.SCHEMA = {
     {
         key = "helicopter_flight_speed",
+        label = "Helicopter Flight Speed",
         alias = "speed",
         default = 2000.0,
         min = 600,
@@ -29,6 +30,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "helicopter_sprint_speed",
+        label = "Helicopter Sprint Speed",
         alias = "sprint",
         default = 2500.0,
         min = 600,
@@ -38,6 +40,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_chance",
+        label = "Bonus Rocket Chance",
         alias = "rocket",
         default = 0.10,
         min = 0.0,
@@ -47,6 +50,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_damage",
+        label = "Bonus Rocket Damage",
         alias = "rocketdmg",
         default = 1600,
         min = 1,
@@ -56,6 +60,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "pickup_radius",
+        label = "Mounted Pickup Radius (cm)",
         alias = "pickup",
         default = 5000.0,
         min = 0,
@@ -65,6 +70,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "missile_damage",
+        label = "Salvo Missile Damage",
         alias = "missile",
         default = 1600,
         min = 1,
@@ -74,6 +80,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "salvo_cooldown_seconds",
+        label = "Salvo Cooldown (seconds)",
         alias = "cooldown",
         default = 15,
         min = 5,
@@ -83,6 +90,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "dodge_chance",
+        label = "Dodge Chance",
         alias = "dodge",
         default = 0.2,
         min = 0.0,
@@ -92,6 +100,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_damage",
+        label = "Counter Grenade Damage",
         alias = "grenadedmg",
         default = 120,
         min = 0,
@@ -101,6 +110,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_speed",
+        label = "Grenade Throw Speed",
         alias = "grenadespeed",
         default = 1800.0,
         min = 600,
@@ -110,6 +120,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "voice_enabled",
+        label = "AI Voice",
         alias = "voice",
         default = true,
         kind = "boolean",
@@ -456,6 +467,31 @@ function UserConfig:set(key, raw_value)
         "config_value_set",
         "user_config_set"
     )
+end
+
+-- Mod Options 메뉴 채택 경로(0.9.1): 메뉴 Apply 가 넘긴 값 묶음을
+-- 클램프해 일괄 채택하고, 적용 후 Saved 파일에 미러링한다(프레임워크
+-- 부재 환경으로 저장 파일이 넘어가도 값이 이어진다).
+function UserConfig:adopt_values(map)
+    if type(map) ~= "table" then
+        return false
+    end
+    local changed = false
+    for _, entry in ipairs(UserConfig.SCHEMA) do
+        local raw = map[entry.key]
+        if raw ~= nil then
+            local value = select(1, clamp(entry, raw))
+            if self.values[entry.key] ~= value then
+                self.values[entry.key] = value
+                changed = true
+            end
+        end
+    end
+    self:apply()
+    if changed then
+        self:save()
+    end
+    return changed
 end
 
 function UserConfig:reset()

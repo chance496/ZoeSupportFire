@@ -235,6 +235,13 @@ function ChatCommands:handle_command(text)
         return Result.ok(true, "chat_reload", "chat_command")
     end
     if command == "reset" then
+        local bridge = self.root.mod_options_bridge
+        if type(bridge) == "table" and bridge.active == true then
+            self:announce("ZSF: 설정은 ESC > Mod Options > 조이 강화"
+                .. " 모드 의 Restore Defaults 를 사용해 주세요")
+            return Result.ok(false, "chat_redirected_to_menu",
+                "chat_command")
+        end
         self.user_config:reset()
         self:announce("ZSF: 모든 설정을 기본값으로 되돌렸습니다")
         return Result.ok(true, "chat_reset", "chat_command")
@@ -251,6 +258,15 @@ function ChatCommands:handle_command(text)
             .. format_value(entry, self.user_config.values[entry.key])
             .. " - " .. entry.desc)
         return Result.ok(true, "chat_value_shown", "chat_command")
+    end
+    -- Mod Options 메뉴가 활성(0.9.1)이면 값의 단일 출처는 메뉴다 -
+    -- 채팅 기입을 허용하면 메뉴 표시값과 어긋나고 다음 Apply 가 채팅
+    -- 변경을 덮는다. 조회(list/값 표시)는 그대로 허용한다.
+    local bridge = self.root.mod_options_bridge
+    if type(bridge) == "table" and bridge.active == true then
+        self:announce("ZSF: 설정은 ESC > Mod Options > 조이 강화 모드"
+            .. " 에서 변경해 주세요 (!zsf list 로 현재 값 확인)")
+        return Result.ok(false, "chat_redirected_to_menu", "chat_command")
     end
     local value = nil
     if entry.kind == "boolean" then

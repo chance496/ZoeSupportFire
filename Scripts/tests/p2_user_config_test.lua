@@ -173,6 +173,104 @@ assert_equal(root.user_config.values.rocket_chance, 0.1,
 assert_true(files[CONFIG_PATH]:find("dodge_chance = 0.2", 1, true) ~= nil,
     "reset must persist defaults to the file")
 
+-- [5] Mod Options Framework 브리지(0.9.1): 스텁 클라이언트 주입으로
+-- 스키마 등록 -> 채택 -> 세대 동기화 -> 채팅 리다이렉트를 검증한다.
+local stub_client = {
+    registered_schema = nil,
+    callback = nil,
+    generation_value = 1,
+    pending_values = nil,
+}
+function stub_client.register_when_ready(schema, callback)
+    stub_client.registered_schema = schema
+    stub_client.callback = callback
+end
+function stub_client.generation()
+    return stub_client.generation_value
+end
+function stub_client.sync(previous_generation, apply_callback)
+    if stub_client.generation_value ~= previous_generation
+        and stub_client.pending_values ~= nil
+    then
+        apply_callback(stub_client.pending_values)
+    end
+    return stub_client.generation_value
+end
+
+local logs2 = {}
+local api2, mock2 = Mock.new({
+    combat = {
+        candidate_sources = { zoe_native_action = true },
+        target_present = false,
+    },
+    weapon = { generate_immediately = true },
+})
+local original_static_find2 = api2.StaticFindObject
+function api2.StaticFindObject(path)
+    if path == ChatCommands.HOOK_PATH then
+        return chat_hook_target
+    end
+    return original_static_find2(path)
+end
+local started2 = Bootstrap.start({
+    api = api2,
+    clock = function() return now end,
+    environment = {},
+    sink = function(line) logs2[#logs2 + 1] = line end,
+    user_config_io_open = fake_open,
+    user_config_os_remove = fake_remove,
+    user_config_os_rename = fake_rename,
+    user_config_path = CONFIG_PATH,
+    mod_options_client = stub_client,
+    voice_enabled = true,
+})
+assert_true(started2.ok, "bridge runtime starts")
+local root2 = started2.value
+
+local schema = stub_client.registered_schema
+assert_true(schema ~= nil, "the bridge must register a schema")
+assert_equal(schema.id, "ZoeSupportFire", "schema id")
+assert_equal(schema.apply_mode, "event", "schema apply mode")
+assert_equal(#schema.options, 14,
+    "11 options plus 3 sections must be published")
+assert_true(schema.titles ~= nil and schema.titles.ko ~= nil,
+    "the schema must carry the Korean title")
+assert_true(schema.initial_values ~= nil,
+    "existing config values must seed the first registration")
+
+-- 등록 완료 콜백 -> 채택.
+stub_client.callback({ dodge_chance = 0.6, missile_damage = 2000 })
+assert_true(root2.mod_options_bridge.active == true,
+    "successful registration must activate the bridge")
+assert_equal(DodgePolicy.CHANCE, 0.6,
+    "menu-delivered settings must apply live")
+assert_equal(root2.missile_salvo_service.missile_damage_override, 2000,
+    "menu-delivered missile damage must reach the salvo override")
+
+-- 채팅 기입은 메뉴 활성 시 리다이렉트된다(조회는 허용).
+local function send_chat2(text)
+    local message = { ToString = function() return text end }
+    mock2:invoke_hook(ChatCommands.HOOK_PATH, "before", nil, message)
+    local entry = root2.actions.entries["zsf_chat_command"]
+    assert_true(entry ~= nil, "chat command action must be scheduled")
+    assert_true(mock2:invoke(entry.handle).ok, "chat command action runs")
+end
+send_chat2("!zsf dodge 0.1")
+assert_equal(DodgePolicy.CHANCE, 0.6,
+    "chat writes must be redirected while the menu owns the values")
+
+-- Apply 세대 증가 -> 기존 이벤트의 sync 가 채택 + 파일 미러.
+now = now + 5
+stub_client.generation_value = 2
+stub_client.pending_values = { dodge_chance = 0.7 }
+assert_true(root2.mod_options_bridge:sync() == true,
+    "a new generation must be adopted by sync")
+assert_equal(DodgePolicy.CHANCE, 0.7, "synced values must apply live")
+assert_equal(root2.mod_options_bridge.generation, 2,
+    "the bridge must track the applied generation")
+assert_true(files[CONFIG_PATH]:find("dodge_chance = 0.7", 1, true) ~= nil,
+    "menu values must mirror into the fallback config file")
+
 -- 전역 오염 정리(다른 테스트 보호).
 DodgePolicy.CHANCE = 0.2
 DodgeCounter.TUNING.grenade_damage = 120
@@ -180,4 +278,5 @@ DodgeCounter.TUNING.grenade_speed = 1800.0
 TacticalWeaponPolicy.DEFAULTS.missile_cooldown_seconds = 15
 
 print("P2_USER_CONFIG_TEST PASS"
-    .. " load_clamp=true chat_live=true persist=true reset=true")
+    .. " load_clamp=true chat_live=true persist=true reset=true"
+    .. " mod_options_bridge=true")
