@@ -13,6 +13,8 @@ local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
+local UserConfig = require("zsf.user_config")
+local ChatCommands = require("zsf.chat_commands")
 local VoiceDirector = require("zsf.voice.director")
 local MissileSalvo = require("zsf.combat.missile_salvo")
 local ShotObserver = require("zsf.combat.shot_observer")
@@ -195,6 +197,41 @@ function Bootstrap.start(options)
     if not started.ok then
         root:teardown("service_start_failed")
         return started
+    end
+    -- 사용자 설정(0.9.0): 파일 로드(부재 시 기본값 생성) -> 적용 ->
+    -- 채팅 명령 설치. 어떤 실패도 부팅을 막지 않는다(fail-open).
+    local user_config = UserConfig.new(root, api, logger, {
+        io_open = settings.user_config_io_open,
+        os_remove = settings.user_config_os_remove,
+        os_rename = settings.user_config_os_rename,
+        path = settings.user_config_path,
+    })
+    root.user_config = user_config
+    local config_started = Result.call(
+        "user_config_start",
+        function()
+            return user_config:start()
+        end
+    )
+    if not config_started.ok then
+        logger:result("WARN", "user_config_start_failed", config_started)
+    end
+    local chat_commands = ChatCommands.new(
+        root,
+        ue,
+        logger,
+        hooks,
+        user_config
+    )
+    root.chat_commands = chat_commands
+    local chat_started = Result.call(
+        "chat_commands_start",
+        function()
+            return chat_commands:start()
+        end
+    )
+    if not chat_started.ok then
+        logger:result("WARN", "chat_commands_start_failed", chat_started)
     end
     if settings.diagnostics_enabled ~= false then
         local Commands = require("zsf.commands")

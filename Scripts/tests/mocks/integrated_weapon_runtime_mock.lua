@@ -1953,9 +1953,19 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         projectile.valid = false
     end
 
+    -- 결정화(0.9.0): pairs 해시 순회는 무관한 코드의 할당 변화만으로
+    -- 같은 지연값의 액션 선택이 뒤집혔다(150ms 파티 웨이크 vs 수류탄
+    -- 수명 검사 실측). 테스트의 의도는 항상 "방금 예약된 것"이므로
+    -- 핸들 내림차순(최신 우선)으로 고정한다.
     function state:find_delayed_by_delay(delay_ms)
-        for handle, action in pairs(self.delayed) do
-            if action.delay_ms == delay_ms then
+        local handles = {}
+        for handle in pairs(self.delayed) do
+            handles[#handles + 1] = handle
+        end
+        table.sort(handles, function(a, b) return a > b end)
+        for _, handle in ipairs(handles) do
+            local action = self.delayed[handle]
+            if action ~= nil and action.delay_ms == delay_ms then
                 return handle, action
             end
         end

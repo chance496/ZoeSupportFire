@@ -8,6 +8,7 @@ local API_NAMES = {
     "FindAllOf",
     "FindOrAddFName",
     "FindFirstOf",
+    "IterateGameDirectories",
     "LoadAsset",
     "LoopInGameThreadWithDelay",
     "RegisterConsoleCommandHandler",

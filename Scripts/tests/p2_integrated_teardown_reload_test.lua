@@ -31,7 +31,8 @@ for cycle = 1, reloads do
     local native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
     assert_true(type(native_ready) == "function" and native_ready() == true,
         "native bridge readiness " .. tostring(cycle))
-    assert_equal(root.hooks:count("hook"), 4, "steady integrated hook count")
+    -- 0.9.0: +1 = 채팅 명령 훅(EnterChat).
+    assert_equal(root.hooks:count("hook"), 5, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")
     -- 관찰 루프 + 근접 억제 감시견(0.7.5, 150ms 상시)의 둘이 정상이다.

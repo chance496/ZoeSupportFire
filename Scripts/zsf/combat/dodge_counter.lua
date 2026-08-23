@@ -110,8 +110,13 @@ local BULLET_CREATOR_ASSET = "/Game/Pal/Blueprint/System/BP_PalBulletCreator"
 local BULLET_CREATOR_CLASS_NAME = "BP_PalBulletCreator_C"
 local BULLET_CREATOR_CLASS = BULLET_CREATOR_ASSET
     .. "." .. BULLET_CREATOR_CLASS_NAME
-local GRENADE_SPEED = 1800.0
-local GRENADE_DAMAGE = 120
+-- 사용자 조정 표면(0.9.0): 속도·피해는 매 투척 시 재판독되는 이 모듈
+-- 테이블에서 읽는다(user_config 가 라이브로 쓴다). 중력은 탄도 해와
+-- 짝이라 내부 고정이다.
+local TUNING = {
+    grenade_damage = 120,
+    grenade_speed = 1800.0,
+}
 local GRENADE_GRAVITY = 1470.0
 local GRENADE_SPAWN_DELAY_MS = 80
 local GRENADE_FUSE_MS = 3000
@@ -827,7 +832,7 @@ function DodgeCounter:start()
         grenade_launch_check_ms = 0,
         grenade_lifecycle_check_ms = self.grenade_diagnostics ~= nil
             and 150 or 0,
-        grenade_speed = GRENADE_SPEED,
+        grenade_speed = TUNING.grenade_speed,
         grenade_spawn_route = "BP_PalBulletCreator.CreateBullet+"
             .. "custom_grenade_weapon_cdo",
         native_bridge_callback = NATIVE_DECISION_CALLBACK,
@@ -2656,7 +2661,7 @@ function DodgeCounter:spawn_grenade(
         GRENADE_MIN_FLIGHT_SECONDS,
         math.min(
             GRENADE_MAX_FLIGHT_SECONDS,
-            initial_distance / GRENADE_SPEED
+            initial_distance / TUNING.grenade_speed
         )
     )
     local predicted_target = {
@@ -2785,7 +2790,7 @@ function DodgeCounter:spawn_grenade(
         bullet.value,
         "SetWeaponDamage",
         nil,
-        GRENADE_DAMAGE
+        TUNING.grenade_damage
     )
     if not instigator.ok then
         self.logger:result(
@@ -3131,7 +3136,7 @@ function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
         deferred.value,
         "SetPower",
         nil,
-        GRENADE_DAMAGE,
+        TUNING.grenade_damage,
         1.0,
         GRENADE_PVP_WEAPON_DAMAGE,
         GRENADE_PVP_BUILDING_DAMAGE,
@@ -4741,7 +4746,7 @@ DodgeCounter.DODGE_ACTION_LEFT = DODGE_ACTION_LEFT
 DodgeCounter.DODGE_ACTION_RIGHT = DODGE_ACTION_RIGHT
 DodgeCounter.DODGE_WINDOW_MS = DODGE_WINDOW_MS
 DodgeCounter.DECISION_CACHE_SECONDS = DECISION_CACHE_SECONDS
-DodgeCounter.GRENADE_SPEED = GRENADE_SPEED
+DodgeCounter.TUNING = TUNING
 DodgeCounter.GRENADE_FUSE_MS = GRENADE_FUSE_MS
 
 return DodgeCounter

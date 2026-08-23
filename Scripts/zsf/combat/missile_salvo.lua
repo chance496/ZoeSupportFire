@@ -1543,6 +1543,93 @@ function MissileSalvo:on_explosion_begin_play(explosion_param)
     return nil
 end
 
+-- 미사일 피해 오버라이드(0.9.0): 살보 미사일의 기저 피해는 아이템
+-- AttackValue(1600)가 스폰 시 탄에 스탬프된다 - 무기(PalWeaponBase)엔
+-- 쓰기 표면이 없고(델리게이트 판독뿐) PalBullet:SetWeaponDamage 가
+-- 유일한 실증 쓰기 프리미티브다(보너스 로켓·수류탄과 동일 경로).
+-- 투사체 BP_ZoeMultiGuidedMissileProjectile 는 모드 전용 클래스라 우리
+-- 런처만 발사한다 - 소유자 필터 없이 BeginPlay(pre) 훅으로 탄을 받아
+-- 예약 콜백에서 기입한다(훅 콜스택 무변이 법칙). 레벨 계수는 하류
+-- 네이티브 계산이 그대로 적용한다(로켓 실증).
+local PROJECTILE_BEGIN_PLAY_HOOK_KEY = "p2_zoe_missile_projectile_damage"
+local PROJECTILE_BEGIN_PLAY_HOOK_PATH =
+    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
+    .. "/Blueprints/BP_ZoeMultiGuidedMissileProjectile"
+    .. ".BP_ZoeMultiGuidedMissileProjectile_C:ReceiveBeginPlay"
+
+function MissileSalvo:set_missile_damage(value)
+    local number = tonumber(value)
+    if number == nil then
+        return false
+    end
+    self.missile_damage_override = math.floor(number + 0.5)
+    self:ensure_projectile_damage_hook()
+    return true
+end
+
+function MissileSalvo:ensure_projectile_damage_hook()
+    if self.hooks == nil or self.projectile_hook_registered == true then
+        return
+    end
+    local registered = self.hooks:register_hook(
+        PROJECTILE_BEGIN_PLAY_HOOK_KEY,
+        PROJECTILE_BEGIN_PLAY_HOOK_PATH,
+        function(projectile_param)
+            return self:on_projectile_begin_play(projectile_param)
+        end,
+        nil
+    )
+    -- BP 클래스는 팩과 함께 늦게 로드될 수 있다 - 실패는 다음
+    -- 프리웜에서 자가 재시도한다(사운드 훅과 동일 계약).
+    self.projectile_hook_registered = registered.ok
+        or registered.code == "duplicate_registration"
+end
+
+function MissileSalvo:on_projectile_begin_play(projectile_param)
+    local value = self.missile_damage_override
+    if value == nil then
+        return nil
+    end
+    local projectile = self.ue:unwrap_once(projectile_param)
+    if not projectile.ok or projectile.value == nil then
+        return nil
+    end
+    local actor = projectile.value
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return nil
+    end
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    self.root.actions:schedule(
+        "missile_salvo:projectile_damage",
+        0,
+        token,
+        function()
+            if not self.ue:is_valid(actor).ok then
+                return Result.ok(false, "projectile_gone",
+                    "missile_salvo_projectile_damage")
+            end
+            local written = self.ue:method(
+                actor,
+                "SetWeaponDamage",
+                nil,
+                value
+            )
+            if self.missile_damage_logged_value ~= value then
+                self.missile_damage_logged_value = value
+                self.logger:emit("INFO", "missile_damage_override_applied", {
+                    damage = value,
+                    written = written.ok == true,
+                })
+            end
+            return Result.ok(written.ok, "projectile_damage_written",
+                "missile_salvo_projectile_damage")
+        end
+    )
+    return nil
+end
+
 function MissileSalvo:ensure_sound_hooks()
     if self.hooks == nil or self.sound_hooks_registered == true then
         return
@@ -1572,6 +1659,7 @@ function MissileSalvo:prewarm_launcher_animations()
     -- 매 프리웜마다 재시도한다(초기 월드에서 실패했어도 자가 회복).
     local sounds_ready = self:resolve_salvo_sound_events()
     self:ensure_sound_hooks()
+    self:ensure_projectile_damage_hook()
     if self.anim_prewarm_generation == self.root.actor_generation then
         return
     end
