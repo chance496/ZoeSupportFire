@@ -151,51 +151,57 @@ assert_true(schema.titles.ja ~= nil and schema.titles["zh-Hans"] ~= nil
         and schema.titles.ru ~= nil,
     "the schema title must be localized for ja/zh-Hans/ru")
 
--- [6] 능동 수집 진공: 반경 내 드롭만, bAutoPickedUp 은 건너뛴다.
+-- [6] 능동 수집 진공: 구체 오버랩 목록 기반(전역 스캔 금지 - 부하
+-- 유계), 드롭 모델만, bAutoPickedUp 은 건너뛴다.
 local heli = root.helicopter_service
-local function fake_drop(x, picked)
+local function fake_class(name)
+    return { GetFullName = function() return name end }
+end
+local function fake_drop(id, model_class, picked)
     local model = {
         bAutoPickedUp = picked == true,
         requested = false,
+        class = fake_class(model_class),
     }
     function model:IsValid() return true end
-    function model:GetAddress() return x end
+    function model:GetAddress() return id end
+    function model:GetClass() return self.class end
     function model:RequestPickup(auto)
         self.requested = true
         self.requested_auto = auto
     end
     local drop = { model = model }
     function drop:IsValid() return true end
-    function drop:GetAddress() return x + 1 end
-    function drop:K2_GetActorLocation()
-        return { X = x, Y = 0.0, Z = 0.0 }
-    end
+    function drop:GetAddress() return id + 1 end
     function drop:GetModel() return self.model end
     return drop
 end
-local near = fake_drop(3000.0, false)
-local far = fake_drop(9999.0, false)
-local taken = fake_drop(1000.0, true)
-local fake_zoe = {}
-function fake_zoe:IsValid() return true end
-function fake_zoe:GetAddress() return 4242 end
-function fake_zoe:K2_GetActorLocation()
-    return { X = 0.0, Y = 0.0, Z = 0.0 }
+local near = fake_drop(9100,
+    "Class /Script/Pal.PalMapObjectDropItemModel", false)
+local other = fake_drop(9200,
+    "Class /Script/Pal.PalMapObjectConvertItemModel", false)
+local taken = fake_drop(9300,
+    "Class /Script/Pal.PalMapObjectDropItemModel", true)
+local no_model = {}
+function no_model:IsValid() return true end
+function no_model:GetAddress() return 9400 end
+local fake_sphere = {}
+function fake_sphere:IsValid() return true end
+function fake_sphere:GetAddress() return 9500 end
+function fake_sphere:GetOverlappingActors()
+    return { near, other, taken, no_model }
 end
-heli.zoe = fake_zoe
-local original_find_all = api.FindAllOf
-api.FindAllOf = function() return { near, far, taken } end
+heli.ride_pickup_sphere = fake_sphere
 assert_equal(heli:vacuum_nearby_drop_items(), 1,
-    "only in-range unclaimed drops must be vacuumed (radius 5000)")
+    "only unclaimed drop-item models in the overlap set are vacuumed")
 assert_true(near.model.requested == true
         and near.model.requested_auto == true,
     "the vacuum must call RequestPickup(bByAutoPickup=true)")
-assert_true(far.model.requested == false,
-    "out-of-range drops must be untouched")
+assert_true(other.model.requested == false,
+    "non-drop map objects must be untouched")
 assert_true(taken.model.requested == false,
     "already picked-up models must be skipped")
-api.FindAllOf = original_find_all
-heli.zoe = nil
+heli.ride_pickup_sphere = nil
 
 -- 전역 오염 정리(다른 테스트 보호).
 DodgePolicy.CHANCE = 0.2

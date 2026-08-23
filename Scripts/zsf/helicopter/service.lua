@@ -11048,42 +11048,68 @@ end
 -- RequestPickup(bByAutoPickup=true) - 바닐라 자동 수집이 쓰는
 -- 클라이언트 경로로 서버 내부에서 요청 플레이어를 검증한다 - 를
 -- 호출한다. bAutoPickedUp 인 모델은 건너뛴다(중복 요청 차단).
+-- 비용 설계(0.9.5, 사용자 지적 반영): FindAllOf 는 전역 오브젝트 배열
+-- 전체를 훑는 호출이라 주기 실행에 부적합했다. 대신 이미 조이에게
+-- 붙어 있는 수집 구체의 엔진 오버랩 목록을 읽는다 - 브로드페이즈는
+-- 엔진이 상시 유지하는 것이고, 우리 비용은 "반경 안 액터 수"에만
+-- 비례한다. 추가 안전판: 1초 주기, 순회 상한 256, 스윕당 수집 요청
+-- 상한 16(초당 최대 16개면 체감상 즉시이며 프레임 비용은 유계).
+local VACUUM_INTERVAL_SECONDS = 1.0
+local VACUUM_VISIT_LIMIT = 256
+local VACUUM_REQUEST_LIMIT = 16
+
 function HelicopterService:vacuum_nearby_drop_items()
-    local zoe = self.zoe
-    if not self:is_valid(zoe) then
-        return 0
-    end
-    local origin = nil
-    pcall(function()
-        origin = zoe:K2_GetActorLocation()
-    end)
-    if origin == nil then
+    local sphere = self.ride_pickup_sphere
+    if not self:is_valid(sphere) then
         return 0
     end
     local radius = CONFIG.mounted_pickup_sphere_radius
     if type(radius) ~= "number" or radius <= 0 then
         return 0
     end
-    local radius_squared = radius * radius
-    local drops = self.ue:find_all("PalMapObjectDropItem")
-    if not drops.ok or type(drops.value) ~= "table" then
+    -- out 배열 반환 형태 관용(0.7.4 census 실증 패턴): 어느 반환
+    -- 위치로 와도 받는다.
+    local returns = table.pack(
+        pcall(sphere.GetOverlappingActors, sphere)
+    )
+    if returns[1] ~= true then
+        return 0
+    end
+    local overlaps = nil
+    for index = 2, returns.n do
+        local candidate = unwrap(returns[index])
+        if candidate ~= nil then
+            overlaps = candidate
+            break
+        end
+    end
+    if overlaps == nil then
         return 0
     end
     local requested = 0
-    for _, actor in ipairs(drops.value) do
+    local visited = 0
+    local function visit(actor)
+        if requested >= VACUUM_REQUEST_LIMIT
+            or visited >= VACUUM_VISIT_LIMIT
+        then
+            return
+        end
+        visited = visited + 1
         pcall(function()
-            if not self:is_valid(actor) then
+            actor = unwrap(actor)
+            if actor == nil or not self:is_valid(actor) then
                 return
             end
-            local location = actor:K2_GetActorLocation()
-            local dx = location.X - origin.X
-            local dy = location.Y - origin.Y
-            local dz = location.Z - origin.Z
-            if dx * dx + dy * dy + dz * dz > radius_squared then
-                return
-            end
+            -- 드롭 아이템 판별은 모델 클래스가 정본이다(액터 BP 명은
+            -- 파생마다 다르지만 모델은 PalMapObjectDropItemModel 고정;
+            -- 맵 오브젝트가 아닌 액터는 GetModel 이 없어 pcall 로
+            -- 걸러진다).
             local model = unwrap(actor:GetModel())
             if model == nil or not self:is_valid(model) then
+                return
+            end
+            local class_name = tostring(model:GetClass():GetFullName())
+            if class_name:find("DropItemModel", 1, true) == nil then
                 return
             end
             if unwrap(model.bAutoPickedUp) == true then
@@ -11092,6 +11118,31 @@ function HelicopterService:vacuum_nearby_drop_items()
             model:RequestPickup(true)
             requested = requested + 1
         end)
+    end
+    if type(overlaps) == "table"
+        and type(overlaps.ForEach) ~= "function"
+    then
+        for _, actor in ipairs(overlaps) do
+            visit(actor)
+        end
+    elseif type(overlaps.ForEach) == "function" then
+        pcall(function()
+            overlaps:ForEach(function(_, actor)
+                visit(actor)
+            end)
+        end)
+    else
+        -- TArray 유저데이터: 길이·색인 프로토콜(census 실증 형태).
+        local length_ok, length = pcall(function()
+            return #overlaps
+        end)
+        if length_ok and type(length) == "number" then
+            for index = 1, math.min(length, VACUUM_VISIT_LIMIT) do
+                pcall(function()
+                    visit(overlaps[index])
+                end)
+            end
+        end
     end
     if requested > 0 then
         self.root.helicopter.vacuum_pickup_requests =
@@ -13626,7 +13677,7 @@ function HelicopterService:tick()
             -- 능동 수집 진공(0.9.4): 0.5초 주기로 반경 내 드롭 아이템에
             -- 바닐라 자동 수집 요청을 보낸다.
             if now >= (self.next_vacuum_pickup_at or 0.0) then
-                self.next_vacuum_pickup_at = now + 0.5
+                self.next_vacuum_pickup_at = now + VACUUM_INTERVAL_SECONDS
                 self:vacuum_nearby_drop_items()
             end
             if now >= (

@@ -67,15 +67,15 @@ UserConfig.SCHEMA = {
     },
     {
         key = "pickup_radius",
-        i18n = { ja = "搭乗中のアイテム回収範囲（cm）", zh = "骑乘时物品拾取范围（cm）", ru = "Радиус сбора предметов верхом (см)" },
+        i18n = { ja = "搭乗中のアイテム回収範囲（cm、0=オフ）", zh = "骑乘时物品拾取范围（cm，0=关闭）", ru = "Радиус сбора предметов верхом (см, 0 = выкл)" },
         choices = { 0, 2500, 5000, 8000, 12000, 20000 },
-        label = "Mounted Pickup Radius (cm)",
+        label = "Mounted Pickup Radius (cm, 0 = off)",
         alias = "pickup",
         default = 5000.0,
         min = 0,
         max = 20000,
         kind = "number",
-        desc = "탑승 중 아이템 수집 반경(cm)",
+        desc = "탑승 중 아이템 수집 반경(cm, 0=끄기)",
     },
     {
         key = "missile_damage",
