@@ -78,8 +78,8 @@ $tracker = Get-Content -Raw -Encoding UTF8 $trackerPath | ConvertFrom-Json
 if ([string]$tracker.publishedfileid -ne '3774098973') {
     throw "Unexpected Workshop item id: $($tracker.publishedfileid)"
 }
-if ([string]$tracker.last_published_version -ne '0.5.0') {
-    throw "The local Workshop tracker must identify 0.5.0 as the currently published version"
+if ([string]$tracker.last_published_version -ne '0.8.32') {
+    throw "The local Workshop tracker must identify 0.8.32 as the currently published version"
 }
 
 $releaseName = "ZoeSupportFire-$($info.Version)-Workshop"
