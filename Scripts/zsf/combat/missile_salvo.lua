@@ -1568,7 +1568,10 @@ function MissileSalvo:set_missile_damage(value)
 end
 
 function MissileSalvo:ensure_projectile_damage_hook()
-    if self.hooks == nil or self.projectile_hook_registered == true then
+    if self.active ~= true
+        or self.hooks == nil
+        or self.projectile_hook_registered == true
+    then
         return
     end
     local registered = self.hooks:register_hook(

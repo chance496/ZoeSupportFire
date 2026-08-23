@@ -31,7 +31,7 @@ for cycle = 1, reloads do
     local native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
     assert_true(type(native_ready) == "function" and native_ready() == true,
         "native bridge readiness " .. tostring(cycle))
-    -- 0.9.0: +1 = 채팅 명령 훅(EnterChat).
+    -- 0.9.0+: +1 = 살보 투사체 피해 오버라이드 훅(활성 서비스 한정).
     assert_equal(root.hooks:count("hook"), 5, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")

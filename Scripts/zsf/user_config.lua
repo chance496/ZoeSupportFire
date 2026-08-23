@@ -1,11 +1,10 @@
--- 사용자 설정(0.9.0): Pal\Saved\Config\ZoeSupportFire.lua 파일 하나가
--- 진실이다. Saved\ 는 UE 사용자 데이터라 창작마당 업데이트·배포 스윕·
--- 스팀 무결성 검사 어느 것도 건드리지 않는다. 형식은 Lua 테이블 -
--- 파서가 필요 없고 한국어 주석으로 자가 문서화되며, 로드는 빈 환경
--- 샌드박스(load(chunk, name, "t", {}))로 격리한다. 값 검증은 스키마
--- 기반 클램프: 잘못된 값은 조용히 죽는 대신 허용 범위로 보정하고
--- 경고를 남긴다. 적용은 전부 라이브 표면(매 사용 시 재판독되는 모듈
--- 테이블·서비스 필드)에 쓴다 - 틱·폴링 없음.
+-- 사용자 설정 값 엔진(0.9.2): 값의 출처는 Mod Options Framework 메뉴
+-- 하나다(사용자 지정 - 0.9.0 의 채팅 명령·Saved 설정 파일 표면은
+-- 은퇴). 프레임워크가 없으면 아래 스키마 기본값으로만 동작한다.
+-- 적용은 전부 라이브 표면(매 사용 시 재판독되는 모듈 테이블·서비스
+-- 필드)에 쓴다 - 틱·폴링 없음. 값 저장·복원은 프레임워크가 소유한다
+-- (PalModOptions 쪽 ini; 우리 스키마 default 가 Restore Defaults 의
+-- 기준값이 된다).
 local Result = require("zsf.result")
 local DodgePolicy = require("zsf.combat.dodge_policy")
 local DodgeCounter = require("zsf.combat.dodge_counter")
@@ -16,7 +15,7 @@ UserConfig.__index = UserConfig
 
 UserConfig.SCHEMA_VERSION = 1
 
--- 파일 생성 순서 = 이 배열 순서. alias 는 채팅 명령의 짧은 이름이다.
+-- 메뉴 표시 순서 = 이 배열 순서. label 은 영문, desc 는 한국어 라벨.
 UserConfig.SCHEMA = {
     {
         key = "helicopter_flight_speed",
@@ -141,49 +140,6 @@ function UserConfig.schema_entry(name)
     return nil
 end
 
-function UserConfig.new(root, api, logger, options)
-    local opts = type(options) == "table" and options or {}
-    return setmetatable({
-        root = root,
-        api = api,
-        logger = logger,
-        io_open = opts.io_open or io.open,
-        os_remove = opts.os_remove or os.remove,
-        os_rename = opts.os_rename or os.rename,
-        path_override = opts.path,
-        path = nil,
-        values = {},
-        loaded = false,
-    }, UserConfig)
-end
-
--- 경로가 없으면(nil) 파일 IO 는 전부 건너뛴다: 실게임에선
--- IterateGameDirectories 가 항상 있고(BPModLoaderMod 실증), 목 테스트
--- 환경에선 없어서 테스트 부팅이 실파일을 만들지 않는다.
-function UserConfig:resolve_path()
-    if self.path ~= nil then
-        return self.path
-    end
-    if self.path_override ~= nil then
-        self.path = self.path_override
-        return self.path
-    end
-    local resolved = nil
-    if type(self.api.IterateGameDirectories) == "function" then
-        pcall(function()
-            local dirs = self.api.IterateGameDirectories()
-            local game = dirs and dirs.Game
-            local absolute = game and game.__absolute_path
-            if type(absolute) == "string" and absolute ~= "" then
-                resolved = absolute
-                    .. "\\Saved\\Config\\ZoeSupportFire.lua"
-            end
-        end)
-    end
-    self.path = resolved
-    return self.path
-end
-
 local function clamp(entry, value)
     if entry.kind == "boolean" then
         if type(value) == "boolean" then
@@ -208,67 +164,20 @@ local function clamp(entry, value)
     return clamped, clamped ~= number
 end
 
--- 파일 내용 -> 검증된 값 테이블. 파일 부재는 정상(첫 부팅)이다.
-function UserConfig:load_file()
-    local path = self:resolve_path()
-    if path == nil then
-        return Result.ok(nil, "config_path_unavailable", "user_config_load")
+local function default_values()
+    local values = {}
+    for _, entry in ipairs(UserConfig.SCHEMA) do
+        values[entry.key] = entry.default
     end
-    local file = self.io_open(path, "r")
-    if file == nil then
-        return Result.ok(nil, "config_file_missing", "user_config_load")
-    end
-    local content = file:read("*a")
-    file:close()
-    local chunk, parse_error = load(
-        content,
-        "@ZoeSupportFire.config",
-        "t",
-        {}
-    )
-    if chunk == nil then
-        return Result.err(
-            "config_parse_failed",
-            tostring(parse_error),
-            "user_config_load"
-        )
-    end
-    local ok, data = pcall(chunk)
-    if not ok or type(data) ~= "table" then
-        return Result.err(
-            "config_shape_invalid",
-            "config file must return a table",
-            "user_config_load"
-        )
-    end
-    return Result.ok(data, "config_loaded", "user_config_load")
+    return values
 end
 
-function UserConfig:validate(data)
-    local values = {}
-    local corrections = {}
-    local source = type(data) == "table" and data or {}
-    local known = {}
-    for _, entry in ipairs(UserConfig.SCHEMA) do
-        known[entry.key] = true
-        local raw = source[entry.key]
-        if raw == nil then
-            values[entry.key] = entry.default
-        else
-            local value, corrected = clamp(entry, raw)
-            values[entry.key] = value
-            if corrected then
-                corrections[#corrections + 1] = entry.key
-            end
-        end
-    end
-    local unknown = {}
-    for key in pairs(source) do
-        if known[key] ~= true then
-            unknown[#unknown + 1] = tostring(key)
-        end
-    end
-    return values, corrections, unknown
+function UserConfig.new(root, logger)
+    return setmetatable({
+        root = root,
+        logger = logger,
+        values = default_values(),
+    }, UserConfig)
 end
 
 local function serialize_value(entry, value)
@@ -279,67 +188,6 @@ local function serialize_value(entry, value)
         return string.format("%d", math.floor(value + 0.5))
     end
     return string.format("%.4g", value)
-end
-
--- 주석 포함 전체 재생성(템플릿 직렬화). 원자적 쓰기: tmp -> rename.
-function UserConfig:save()
-    local path = self:resolve_path()
-    if path == nil then
-        return Result.ok(false, "config_path_unavailable",
-            "user_config_save")
-    end
-    local lines = {
-        "-- ZoeSupportFire 사용자 설정",
-        "-- 이 파일은 게임·모드 업데이트에도 유지됩니다"
-            .. " (Pal\\Saved\\Config\\).",
-        "-- 인게임 채팅으로도 변경할 수 있습니다: !zsf <이름> <값>",
-        "--   예: !zsf rocket 0.25   /   !zsf voice off   /   !zsf help",
-        "-- 잘못된 값은 허용 범위로 자동 보정됩니다.",
-        "return {",
-    }
-    for _, entry in ipairs(UserConfig.SCHEMA) do
-        local range = ""
-        if entry.kind ~= "boolean" then
-            range = string.format(" [%s~%s]",
-                tostring(entry.min), tostring(entry.max))
-        end
-        lines[#lines + 1] = string.format(
-            "    -- %s (기본 %s%s, 채팅 이름: %s)",
-            entry.desc,
-            serialize_value(entry, entry.default),
-            range,
-            entry.alias
-        )
-        lines[#lines + 1] = string.format(
-            "    %s = %s,",
-            entry.key,
-            serialize_value(entry, self.values[entry.key])
-        )
-    end
-    lines[#lines + 1] = "}"
-    lines[#lines + 1] = ""
-    local content = table.concat(lines, "\n")
-    local temp_path = path .. ".tmp"
-    local file = self.io_open(temp_path, "w")
-    if file == nil then
-        return Result.err(
-            "config_write_failed",
-            "cannot open " .. temp_path,
-            "user_config_save"
-        )
-    end
-    file:write(content)
-    file:close()
-    pcall(self.os_remove, path)
-    local renamed = pcall(self.os_rename, temp_path, path)
-    if not renamed then
-        return Result.err(
-            "config_rename_failed",
-            "cannot rename " .. temp_path,
-            "user_config_save"
-        )
-    end
-    return Result.ok(true, "config_saved", "user_config_save")
 end
 
 -- 값 라우팅. 전 표면이 라이브(매 사용 시 재판독) 또는 서비스가 즉시
@@ -388,90 +236,8 @@ function UserConfig:apply()
     return Result.ok(true, "config_applied", "user_config_apply")
 end
 
-function UserConfig:changed_summary()
-    local parts = {}
-    for _, entry in ipairs(UserConfig.SCHEMA) do
-        local value = self.values[entry.key]
-        if value ~= entry.default then
-            parts[#parts + 1] = entry.alias .. "="
-                .. serialize_value(entry, value)
-        end
-    end
-    if #parts == 0 then
-        return "defaults"
-    end
-    return table.concat(parts, " ")
-end
-
--- 부팅 진입점: 로드(부재 시 기본값 파일 생성) -> 적용.
-function UserConfig:start()
-    local loaded = self:load_file()
-    if not loaded.ok then
-        -- 파싱 실패: 사용자의 파일을 덮어쓰지 않는다 - 기본값으로
-        -- 구동하고 원인을 로그로 남긴다.
-        self.values = select(1, self:validate(nil))
-        self.logger:result("WARN", "user_config_invalid", loaded, {
-            path = self.path,
-        })
-        self:apply()
-        self.loaded = true
-        return loaded
-    end
-    local values, corrections, unknown = self:validate(loaded.value)
-    self.values = values
-    if loaded.value == nil and self.path == nil then
-        self.logger:emit("INFO", "user_config_file_unavailable", {
-            reason = "game_directory_unresolved",
-        })
-    elseif loaded.value == nil then
-        local saved = self:save()
-        self.logger:emit("INFO", "user_config_created", {
-            path = self.path,
-            saved = saved.ok == true,
-        })
-    else
-        self.logger:emit("INFO", "user_config_loaded", {
-            corrections = table.concat(corrections, ","),
-            overrides = self:changed_summary(),
-            path = self.path,
-            unknown_keys = table.concat(unknown, ","),
-        })
-    end
-    self:apply()
-    self.loaded = true
-    return Result.ok(true, "user_config_started", "user_config_start")
-end
-
--- 채팅 명령 진입점: 단일 키 갱신 -> 저장 -> 적용.
-function UserConfig:set(key, raw_value)
-    local entry = UserConfig.schema_entry(key)
-    if entry == nil then
-        return Result.err(
-            "config_key_unknown",
-            tostring(key),
-            "user_config_set"
-        )
-    end
-    local value, corrected = clamp(entry, raw_value)
-    self.values[entry.key] = value
-    self:apply()
-    local saved = self:save()
-    self.logger:emit("INFO", "user_config_set", {
-        corrected = corrected,
-        key = entry.key,
-        saved = saved.ok == true,
-        value = serialize_value(entry, value),
-    })
-    return Result.ok(
-        { entry = entry, value = value, corrected = corrected },
-        "config_value_set",
-        "user_config_set"
-    )
-end
-
--- Mod Options 메뉴 채택 경로(0.9.1): 메뉴 Apply 가 넘긴 값 묶음을
--- 클램프해 일괄 채택하고, 적용 후 Saved 파일에 미러링한다(프레임워크
--- 부재 환경으로 저장 파일이 넘어가도 값이 이어진다).
+-- Mod Options 메뉴 채택 경로: 메뉴가 넘긴 값 묶음을 클램프해 일괄
+-- 채택하고 적용한다.
 function UserConfig:adopt_values(map)
     if type(map) ~= "table" then
         return false
@@ -488,24 +254,30 @@ function UserConfig:adopt_values(map)
         end
     end
     self:apply()
-    if changed then
-        self:save()
-    end
     return changed
 end
 
-function UserConfig:reset()
-    self.values = select(1, self:validate(nil))
-    self:apply()
-    local saved = self:save()
-    self.logger:emit("INFO", "user_config_reset", {
-        saved = saved.ok == true,
-    })
-    return Result.ok(true, "config_reset", "user_config_reset")
+function UserConfig:changed_summary()
+    local parts = {}
+    for _, entry in ipairs(UserConfig.SCHEMA) do
+        local value = self.values[entry.key]
+        if value ~= entry.default then
+            parts[#parts + 1] = entry.alias .. "="
+                .. serialize_value(entry, value)
+        end
+    end
+    if #parts == 0 then
+        return "defaults"
+    end
+    return table.concat(parts, " ")
 end
 
-function UserConfig:reload()
-    return self:start()
+-- 부팅 진입점: 기본값 적용. 프레임워크가 있으면 브리지가 저장값을
+-- 곧 채택한다.
+function UserConfig:start()
+    self.values = default_values()
+    self:apply()
+    return Result.ok(true, "user_config_started", "user_config_start")
 end
 
 return UserConfig

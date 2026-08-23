@@ -300,8 +300,7 @@ function tests.commands_require_both_console_apis()
         end,
     })
     assert_true(started.ok, "startup without console unregistration failed")
-    -- 채팅 명령 훅(0.9.0)은 콘솔 등록 API 와 무관하게 상주한다.
-    assert_equal(started.value.hooks:count(), 1, "commands registered without removal API")
+    assert_equal(started.value.hooks:count(), 0, "commands registered without removal API")
     assert_equal(mock:count(mock.commands), 0, "mock commands should remain empty")
     assert_equal(
         started.value.capabilities.console_commands.status,

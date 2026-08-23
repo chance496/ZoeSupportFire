@@ -1,7 +1,7 @@
--- Mod Options Framework 연동(0.9.1): 창작마당 모드 PalModOptions
+-- Mod Options Framework 연동(0.9.2): 창작마당 모드 PalModOptions
 -- (3771664251, MIT)가 설치돼 있으면 ESC -> Mod Options 에 조이 설정
--- 페이지를 등록한다. 선택적 연동 - 프레임워크 부재·등록 실패는 어떤
--- 기능도 막지 않고(설정 파일+채팅 폴백 유지), SDK 계약(v1)대로 상시
+-- 페이지를 등록한다. 선택적 연동 - 프레임워크 부재·등록 실패 시에는
+-- 스키마 기본값으로만 동작한다(사용자 지정). SDK 계약(v1)대로 상시
 -- 폴링 없이 기존 이벤트(근접 감시 사슬)에서 세대 비교 동기화만 한다.
 -- SDK 파일(PalModOptionsClient.lua/pmo_json.lua)은 배포 문서의 지시대로
 -- Scripts 루트에 동봉한다.
@@ -84,14 +84,11 @@ function ModOptionsBridge:build_schema()
         },
         version = 1,
         apply_mode = "event",
-        -- 기존 설정 파일/채팅으로 조정해 둔 값을 첫 등록 때 이관한다.
-        -- 프레임워크 저장 파일이 생긴 뒤에는 그쪽 값이 이긴다(계약).
-        initial_values = self.user_config.values,
         options = options,
     }
 end
 
--- 메뉴 값 -> 마스터(user_config) 채택: 적용 + Saved 파일 미러.
+-- 메뉴 값 -> 값 엔진(user_config) 채택: 클램프 + 라이브 적용.
 function ModOptionsBridge:adopt(values)
     if type(values) ~= "table" then
         return false

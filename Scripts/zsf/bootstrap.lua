@@ -14,7 +14,6 @@ local Result = require("zsf.result")
 local Runtime = require("zsf.runtime")
 local UE = require("zsf.ue")
 local UserConfig = require("zsf.user_config")
-local ChatCommands = require("zsf.chat_commands")
 local ModOptionsBridge = require("zsf.mod_options_bridge")
 local VoiceDirector = require("zsf.voice.director")
 local MissileSalvo = require("zsf.combat.missile_salvo")
@@ -199,14 +198,9 @@ function Bootstrap.start(options)
         root:teardown("service_start_failed")
         return started
     end
-    -- 사용자 설정(0.9.0): 파일 로드(부재 시 기본값 생성) -> 적용 ->
-    -- 채팅 명령 설치. 어떤 실패도 부팅을 막지 않는다(fail-open).
-    local user_config = UserConfig.new(root, api, logger, {
-        io_open = settings.user_config_io_open,
-        os_remove = settings.user_config_os_remove,
-        os_rename = settings.user_config_os_rename,
-        path = settings.user_config_path,
-    })
+    -- 사용자 설정(0.9.2): 기본값 적용 엔진. 값의 출처는 Mod Options
+    -- 메뉴 하나이며, 프레임워크가 없으면 기본값으로만 동작한다.
+    local user_config = UserConfig.new(root, logger)
     root.user_config = user_config
     local config_started = Result.call(
         "user_config_start",
@@ -217,25 +211,8 @@ function Bootstrap.start(options)
     if not config_started.ok then
         logger:result("WARN", "user_config_start_failed", config_started)
     end
-    local chat_commands = ChatCommands.new(
-        root,
-        ue,
-        logger,
-        hooks,
-        user_config
-    )
-    root.chat_commands = chat_commands
-    local chat_started = Result.call(
-        "chat_commands_start",
-        function()
-            return chat_commands:start()
-        end
-    )
-    if not chat_started.ok then
-        logger:result("WARN", "chat_commands_start_failed", chat_started)
-    end
-    -- Mod Options Framework 선택 연동(0.9.1): 설치돼 있으면 ESC 메뉴
-    -- 설정 페이지, 없으면 위의 파일+채팅이 그대로 전부다(fail-open).
+    -- Mod Options Framework 선택 연동(0.9.2): 설치돼 있으면 ESC 메뉴
+    -- 설정 페이지, 없으면 기본값 그대로(fail-open).
     local mod_options = ModOptionsBridge.new(root, logger, user_config, {
         client = settings.mod_options_client,
         clock = settings.clock,
