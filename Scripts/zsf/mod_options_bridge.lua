@@ -39,14 +39,14 @@ ModOptionsBridge.SECTION_LABELS = {
     },
 }
 
--- 라벨 맵(0.9.6): ja/zh-Hans/ru 만 싣고 ko/en 키는 의도적으로 비운다.
--- 프레임워크 v0.1.15 의 언어 감지가 GetCurrentLanguage 의 FString 래퍼를
--- 원시 tostring 으로 읽어(0.8.14 에서 우리가 겪은 그 함정) 이 빌드에선
--- 항상 "en" 으로 떨어진다 - en/ko 키가 없으면 폴백이 기본 라벨로
--- 내려오므로, 기본 라벨을 한국어로 두면 한국어가 표시된다. 프레임워크가
--- 감지를 고치면 ja/zh/ru 는 그대로 살아난다.
-local function locale_labels(ja, zh, ru)
+-- 라벨 맵(0.9.7): 기본 라벨은 영어(사용자 지정 - 전 사용자 영어 통일).
+-- 프레임워크 v0.1.15 의 언어 감지 버그(FString 원시 tostring - 항상
+-- "en")로 현재는 어떤 로케일 맵도 선택되지 않지만, ko/ja/zh-Hans/ru
+-- 맵을 실어 두면 프레임워크가 감지를 고치는 즉시 언어별 표시가
+-- 살아난다.
+local function locale_labels(ko, ja, zh, ru)
     return {
+        ko = ko,
         ja = ja,
         ["zh-Hans"] = zh,
         ru = ru,
@@ -106,15 +106,17 @@ function ModOptionsBridge:build_schema()
             options[#options + 1] = {
                 key = section .. "_section",
                 type = "section",
-                label = labels.ko,
-                labels = locale_labels(labels.ja, labels.zh, labels.ru),
+                label = labels.en,
+                labels = locale_labels(
+                    labels.ko, labels.ja, labels.zh, labels.ru),
             }
         end
         local i18n = entry.i18n or {}
         local option = {
             key = entry.key,
-            label = entry.desc,
-            labels = locale_labels(i18n.ja, i18n.zh, i18n.ru),
+            label = entry.label,
+            labels = locale_labels(
+                entry.desc, i18n.ja, i18n.zh, i18n.ru),
         }
         if entry.kind == "boolean" then
             option.type = "boolean"
@@ -147,14 +149,16 @@ function ModOptionsBridge:build_schema()
         id = "ZoeSupportFire",
         mod_folder = "ZoeSupportFire",
         title = "ZOE Overhaul",
-        description = "조이 강화 설정: 헬기·살보·회피·수류탄·보이스.",
+        description = "Zoe companion tuning: helicopter, salvo, dodge,"
+            .. " grenade, voice.",
         descriptions = {
+            ko = "조이 강화 설정: 헬기·살보·회피·수류탄·보이스.",
             ja = "ゾーイ強化MODの設定：ヘリ・サルボ・回避・グレネード・ボイス。",
             ["zh-Hans"] = "佐伊强化模组设置：直升机·齐射·闪避·手雷·语音。",
             ru = "Настройки мода Зои: вертолёт, залп, уклонение,"
                 .. " граната, голос.",
         },
-        -- v3(0.9.6): 수집 반경 항목 삭제 + 라벨 한국어 폴백 재구성.
+        -- v3(0.9.6 항목 삭제) -> 0.9.7 라벨 영어 기본(코스메틱 - 버전 유지).
         version = 3,
         apply_mode = "event",
         options = options,

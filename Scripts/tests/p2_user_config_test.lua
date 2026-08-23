@@ -137,18 +137,15 @@ now = now + 5
 assert_true(root.mod_options_bridge:sync() == false,
     "an unchanged generation must adopt nothing")
 
--- [5] 라벨 폴백 계약(0.9.6): 프레임워크 언어 감지가 이 빌드에서 항상
--- en 으로 죽으므로, ko/en 키를 비워 기본 라벨(한국어)로 폴백시킨다.
+-- [5] 라벨 계약(0.9.7): 기본 라벨=영어, ko/ja/zh-Hans/ru 맵 동봉
+-- (프레임워크 감지 버그 수정 시 자동 활성).
 for _, option in ipairs(schema.options) do
     local labels = option.labels or {}
-    assert_true(labels.ko == nil and labels.en == nil,
-        "ko/en label keys must stay empty for the fallback: " .. option.key)
-    for _, locale in ipairs({ "ja", "zh-Hans", "ru" }) do
+    for _, locale in ipairs({ "ko", "ja", "zh-Hans", "ru" }) do
         assert_true(type(labels[locale]) == "string" and #labels[locale] > 0,
             "missing " .. locale .. " label: " .. option.key)
     end
 end
-
 
 -- 전역 오염 정리(다른 테스트 보호).
 DodgePolicy.CHANCE = 0.2
