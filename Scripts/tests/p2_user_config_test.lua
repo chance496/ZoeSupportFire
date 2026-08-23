@@ -82,10 +82,10 @@ local schema = stub_client.registered_schema
 assert_true(schema ~= nil, "the bridge must register a schema")
 assert_equal(schema.id, "ZoeSupportFire", "schema id")
 assert_equal(schema.apply_mode, "event", "schema apply mode")
-assert_equal(#schema.options, 14,
-    "11 options plus 3 sections must be published")
-assert_true(schema.titles ~= nil and schema.titles.ko ~= nil,
-    "the schema must carry the Korean title")
+assert_equal(#schema.options, 13,
+    "10 options plus 3 sections must be published")
+assert_equal(schema.title, "ZOE Overhaul",
+    "the outward-facing brand name must be ZOE Overhaul")
 -- 숫자 항목은 전부 enum 프리셋(타이핑 상자 금지 - 백스페이스가 메뉴를
 -- 닫는 실측 문제), 기본값은 안정 문자열이어야 한다.
 for _, option in ipairs(schema.options) do
@@ -137,71 +137,18 @@ now = now + 5
 assert_true(root.mod_options_bridge:sync() == false,
     "an unchanged generation must adopt nothing")
 
--- [5] 스키마 로컬라이제이션: 모든 항목·섹션이 ko/ja/zh-Hans/ru 라벨을
--- 가진다(en 은 기본 label).
+-- [5] 라벨 폴백 계약(0.9.6): 프레임워크 언어 감지가 이 빌드에서 항상
+-- en 으로 죽으므로, ko/en 키를 비워 기본 라벨(한국어)로 폴백시킨다.
 for _, option in ipairs(schema.options) do
     local labels = option.labels or {}
-    for _, locale in ipairs({ "ko", "ja", "zh-Hans", "ru" }) do
-        assert_true(type(labels[locale]) == "string"
-                and #labels[locale] > 0,
+    assert_true(labels.ko == nil and labels.en == nil,
+        "ko/en label keys must stay empty for the fallback: " .. option.key)
+    for _, locale in ipairs({ "ja", "zh-Hans", "ru" }) do
+        assert_true(type(labels[locale]) == "string" and #labels[locale] > 0,
             "missing " .. locale .. " label: " .. option.key)
     end
 end
-assert_true(schema.titles.ja ~= nil and schema.titles["zh-Hans"] ~= nil
-        and schema.titles.ru ~= nil,
-    "the schema title must be localized for ja/zh-Hans/ru")
 
--- [6] 능동 수집 진공: 구체 오버랩 목록 기반(전역 스캔 금지 - 부하
--- 유계), 드롭 모델만, bAutoPickedUp 은 건너뛴다.
-local heli = root.helicopter_service
-local function fake_class(name)
-    return { GetFullName = function() return name end }
-end
-local function fake_drop(id, model_class, picked)
-    local model = {
-        bAutoPickedUp = picked == true,
-        requested = false,
-        class = fake_class(model_class),
-    }
-    function model:IsValid() return true end
-    function model:GetAddress() return id end
-    function model:GetClass() return self.class end
-    function model:RequestPickup(auto)
-        self.requested = true
-        self.requested_auto = auto
-    end
-    local drop = { model = model }
-    function drop:IsValid() return true end
-    function drop:GetAddress() return id + 1 end
-    function drop:GetModel() return self.model end
-    return drop
-end
-local near = fake_drop(9100,
-    "Class /Script/Pal.PalMapObjectDropItemModel", false)
-local other = fake_drop(9200,
-    "Class /Script/Pal.PalMapObjectConvertItemModel", false)
-local taken = fake_drop(9300,
-    "Class /Script/Pal.PalMapObjectDropItemModel", true)
-local no_model = {}
-function no_model:IsValid() return true end
-function no_model:GetAddress() return 9400 end
-local fake_sphere = {}
-function fake_sphere:IsValid() return true end
-function fake_sphere:GetAddress() return 9500 end
-function fake_sphere:GetOverlappingActors()
-    return { near, other, taken, no_model }
-end
-heli.ride_pickup_sphere = fake_sphere
-assert_equal(heli:vacuum_nearby_drop_items(), 1,
-    "only unclaimed drop-item models in the overlap set are vacuumed")
-assert_true(near.model.requested == true
-        and near.model.requested_auto == true,
-    "the vacuum must call RequestPickup(bByAutoPickup=true)")
-assert_true(other.model.requested == false,
-    "non-drop map objects must be untouched")
-assert_true(taken.model.requested == false,
-    "already picked-up models must be skipped")
-heli.ride_pickup_sphere = nil
 
 -- 전역 오염 정리(다른 테스트 보호).
 DodgePolicy.CHANCE = 0.2

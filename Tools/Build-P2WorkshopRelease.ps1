@@ -19,11 +19,11 @@ $info = Get-Content -Raw -Encoding UTF8 $infoPath | ConvertFrom-Json
 if ($info.PackageName -ne 'ZoeSupportFire') {
     throw "Unexpected PackageName: $($info.PackageName)"
 }
-if ($info.ModName -ne '조이 강화 모드') {
+if ($info.ModName -ne 'ZOE Overhaul') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.9.5') {
-    throw "This Workshop release builder only accepts version 0.9.5; found $($info.Version)"
+if ($info.Version -ne '0.9.6') {
+    throw "This Workshop release builder only accepts version 0.9.6; found $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
@@ -184,7 +184,7 @@ $releaseExcludedModules = [System.Collections.Generic.HashSet[string]]::new(
     [void]$releaseExcludedModules.Add($_)
 }
 $pending.Enqueue('main.lua')
-# Mod Options Framework 소비자 SDK(0.9.5, MIT/배포 지시에 따른 동봉).
+# Mod Options Framework 소비자 SDK(0.9.6, MIT/배포 지시에 따른 동봉).
 # require 걷기는 zsf.* 패턴만 따라가므로 루트 파일 2종은 명시 등재한다.
 $pending.Enqueue('PalModOptionsClient.lua')
 $pending.Enqueue('pmo_json.lua')

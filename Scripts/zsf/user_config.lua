@@ -66,18 +66,6 @@ UserConfig.SCHEMA = {
         desc = "보너스 로켓 피해량",
     },
     {
-        key = "pickup_radius",
-        i18n = { ja = "搭乗中のアイテム回収範囲（cm、0=オフ）", zh = "骑乘时物品拾取范围（cm，0=关闭）", ru = "Радиус сбора предметов верхом (см, 0 = выкл)" },
-        choices = { 0, 2500, 5000, 8000, 12000, 20000 },
-        label = "Mounted Pickup Radius (cm, 0 = off)",
-        alias = "pickup",
-        default = 5000.0,
-        min = 0,
-        max = 20000,
-        kind = "number",
-        desc = "탑승 중 아이템 수집 반경(cm, 0=끄기)",
-    },
-    {
         key = "missile_damage",
         i18n = { ja = "ゾーイのサルボミサイルのダメージ", zh = "佐伊齐射导弹伤害", ru = "Урон ракет залпа Зои" },
         choices = { 400, 800, 1200, 1600, 2400, 3200, 4800, 6400, 10000 },
@@ -250,7 +238,6 @@ function UserConfig:apply()
                 sprint_speed = v.helicopter_sprint_speed,
                 rocket_chance = v.rocket_chance,
                 rocket_damage = v.rocket_damage,
-                pickup_radius = v.pickup_radius,
             })
         end
     end)

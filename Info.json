@@ -1,8 +1,8 @@
 ﻿{
-  "ModName": "조이 강화 모드",
+  "ModName": "ZOE Overhaul",
   "PackageName": "ZoeSupportFire",
   "Thumbnail": "thumbnail.png",
-  "Version": "0.9.5",
+  "Version": "0.9.6",
   "DebugMode": false,
   "MinRevision": 82182,
   "Author": "chance",

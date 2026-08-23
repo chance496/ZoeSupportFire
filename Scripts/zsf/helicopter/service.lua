@@ -318,7 +318,6 @@ local CONFIG = {
     -- 등록된다(2026-08-22 사용자: 호버링 고도 정도 거리에서 상호작용
     -- 가능해야 - 스크린샷 기준 700 은 부족).
     -- 0.8.13: 사용자 판정 "2배는 더" - 25m -> 50m.
-    mounted_pickup_sphere_radius = 5000.0,
     -- 탑승 중 F 상호작용 범위 실험(0.8.12): 오브젝트 쪽 트리거
     -- (프로파일 InteractiveObject)는 Pawn/PlayerPawn/LiftedupPawn 만
     -- 감지한다(팩 DefaultEngine.ini 실증). 플레이어에 LiftedupPawn
@@ -1416,7 +1415,7 @@ function HelicopterService:create_session_ride_marker()
 end
 
 function HelicopterService:destroy_session_ride_marker()
-    self:destroy_session_ride_pickup_sphere()
+    self:destroy_session_player_interact_sphere()
     local marker = self.ride_marker
     local created = self.ride_marker_created == true
     self.ride_marker = nil
@@ -10912,7 +10911,6 @@ function HelicopterService:ride_components()
         and self.static_parameter
         or self:get_component(self.zoe, STATIC_PARAMETER_COMPONENT_CLASS)
     self:create_session_ride_interact_component()
-    self:create_session_ride_pickup_sphere()
     self:create_session_player_interact_sphere()
     return self.rider_component, self.ride_marker, self.static_parameter
 end
@@ -10974,197 +10972,6 @@ function HelicopterService:create_session_ride_interact_component()
         created = true,
     })
     return created.value
-end
-
--- 탑승 수집 반경 확장(0.7.7): 조이에게 광역 오버랩 구체를 달아 아이템
--- 트리거가 멀리서도 그녀의 상호작용 컴포넌트에 등록되게 한다. 세션
--- 종료 시 파괴(상시 부착이면 도보 전투 중에도 등록이 쌓인다).
-function HelicopterService:create_session_ride_pickup_sphere()
-    if not self:is_valid(self.zoe) then
-        return nil
-    end
-    if self:is_valid(self.ride_pickup_sphere) then
-        return self.ride_pickup_sphere
-    end
-    local sphere_class = self:get_component_class(
-        "/Script/Engine.SphereComponent"
-    )
-    if sphere_class == nil then
-        self.logger:emit(
-            "WARN",
-            "helicopter_ride_pickup_sphere_class_unavailable",
-            {}
-        )
-        return nil
-    end
-    local created = self.ue:method_object(
-        self.zoe,
-        "AddComponentByClass",
-        sphere_class,
-        false,
-        spawn_transform(
-            { X = 0.0, Y = 0.0, Z = 0.0 },
-            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
-        ),
-        false
-    )
-    if not created.ok or not self:is_valid(created.value) then
-        self.logger:result(
-            "WARN",
-            "helicopter_ride_pickup_sphere_create_failed",
-            created
-        )
-        return nil
-    end
-    local sphere = created.value
-    local radius = CONFIG.mounted_pickup_sphere_radius
-    local configured = pcall(function()
-        sphere:SetSphereRadius(radius, true)
-    end)
-    pcall(function()
-        local profile = self.ue:fname("OverlapAllDynamic")
-        if profile.ok then
-            sphere:SetCollisionProfileName(profile.value, true)
-        end
-    end)
-    pcall(function()
-        sphere:SetGenerateOverlapEvents(true)
-    end)
-    self.ride_pickup_sphere = sphere
-    self.logger:emit("INFO", "helicopter_ride_pickup_sphere_ready", {
-        configured = configured,
-        radius = radius,
-    })
-    return sphere
-end
-
--- 능동 수집 진공(0.9.4): 바닐라 자동 수집은 "드롭 아이템 자신의 상호
--- 작용 트리거 x 플레이어 폰" 겹침이라(밀착해야만 동작 - 사용자 실측
--- "딱 붙어야 먹어져"), 조이 쪽에 구체를 붙이는 방식으로는 반경이 절대
--- 늘지 않는다 - 0.7.7~0.9.3 의 수집 구체는 소비자가 없는 무기여
--- 표면이었다. 진짜 반경은 능동식이다: 탑승 틱에서 반경 내
--- PalMapObjectDropItem(맵 오브젝트 액터)을 찾아 그 모델
--- (PalMapObjectDropItemModel <- PickableItemModelBase)의
--- RequestPickup(bByAutoPickup=true) - 바닐라 자동 수집이 쓰는
--- 클라이언트 경로로 서버 내부에서 요청 플레이어를 검증한다 - 를
--- 호출한다. bAutoPickedUp 인 모델은 건너뛴다(중복 요청 차단).
--- 비용 설계(0.9.5, 사용자 지적 반영): FindAllOf 는 전역 오브젝트 배열
--- 전체를 훑는 호출이라 주기 실행에 부적합했다. 대신 이미 조이에게
--- 붙어 있는 수집 구체의 엔진 오버랩 목록을 읽는다 - 브로드페이즈는
--- 엔진이 상시 유지하는 것이고, 우리 비용은 "반경 안 액터 수"에만
--- 비례한다. 추가 안전판: 1초 주기, 순회 상한 256, 스윕당 수집 요청
--- 상한 16(초당 최대 16개면 체감상 즉시이며 프레임 비용은 유계).
-local VACUUM_INTERVAL_SECONDS = 1.0
-local VACUUM_VISIT_LIMIT = 256
-local VACUUM_REQUEST_LIMIT = 16
-
-function HelicopterService:vacuum_nearby_drop_items()
-    local sphere = self.ride_pickup_sphere
-    if not self:is_valid(sphere) then
-        return 0
-    end
-    local radius = CONFIG.mounted_pickup_sphere_radius
-    if type(radius) ~= "number" or radius <= 0 then
-        return 0
-    end
-    -- out 배열 반환 형태 관용(0.7.4 census 실증 패턴): 어느 반환
-    -- 위치로 와도 받는다.
-    local returns = table.pack(
-        pcall(sphere.GetOverlappingActors, sphere)
-    )
-    if returns[1] ~= true then
-        return 0
-    end
-    local overlaps = nil
-    for index = 2, returns.n do
-        local candidate = unwrap(returns[index])
-        if candidate ~= nil then
-            overlaps = candidate
-            break
-        end
-    end
-    if overlaps == nil then
-        return 0
-    end
-    local requested = 0
-    local visited = 0
-    local function visit(actor)
-        if requested >= VACUUM_REQUEST_LIMIT
-            or visited >= VACUUM_VISIT_LIMIT
-        then
-            return
-        end
-        visited = visited + 1
-        pcall(function()
-            actor = unwrap(actor)
-            if actor == nil or not self:is_valid(actor) then
-                return
-            end
-            -- 드롭 아이템 판별은 모델 클래스가 정본이다(액터 BP 명은
-            -- 파생마다 다르지만 모델은 PalMapObjectDropItemModel 고정;
-            -- 맵 오브젝트가 아닌 액터는 GetModel 이 없어 pcall 로
-            -- 걸러진다).
-            local model = unwrap(actor:GetModel())
-            if model == nil or not self:is_valid(model) then
-                return
-            end
-            local class_name = tostring(model:GetClass():GetFullName())
-            if class_name:find("DropItemModel", 1, true) == nil then
-                return
-            end
-            if unwrap(model.bAutoPickedUp) == true then
-                return
-            end
-            model:RequestPickup(true)
-            requested = requested + 1
-        end)
-    end
-    if type(overlaps) == "table"
-        and type(overlaps.ForEach) ~= "function"
-    then
-        for _, actor in ipairs(overlaps) do
-            visit(actor)
-        end
-    elseif type(overlaps.ForEach) == "function" then
-        pcall(function()
-            overlaps:ForEach(function(_, actor)
-                visit(actor)
-            end)
-        end)
-    else
-        -- TArray 유저데이터: 길이·색인 프로토콜(census 실증 형태).
-        local length_ok, length = pcall(function()
-            return #overlaps
-        end)
-        if length_ok and type(length) == "number" then
-            for index = 1, math.min(length, VACUUM_VISIT_LIMIT) do
-                pcall(function()
-                    visit(overlaps[index])
-                end)
-            end
-        end
-    end
-    if requested > 0 then
-        self.root.helicopter.vacuum_pickup_requests =
-            (self.root.helicopter.vacuum_pickup_requests or 0) + requested
-        self.logger:emit("INFO", "helicopter_vacuum_pickup", {
-            radius = radius,
-            requested = requested,
-        })
-    end
-    return requested
-end
-
-function HelicopterService:destroy_session_ride_pickup_sphere()
-    local sphere = self.ride_pickup_sphere
-    self.ride_pickup_sphere = nil
-    if self:is_valid(sphere) then
-        pcall(function()
-            sphere:K2_DetachFromComponent(1, 1, 1, false)
-        end)
-        pcall(function() sphere:K2_DestroyComponent(sphere) end)
-    end
-    self:destroy_session_player_interact_sphere()
 end
 
 -- 탑승 F 상호작용 범위 실험(0.8.12): CONFIG.mounted_interact_sphere_radius
@@ -11407,21 +11214,6 @@ function HelicopterService:apply_user_tuning(values)
     if tonumber(values.rocket_damage) ~= nil then
         CONFIG.bonus_rocket_damage = tonumber(values.rocket_damage)
     end
-    if tonumber(values.pickup_radius) ~= nil then
-        CONFIG.mounted_pickup_sphere_radius =
-            tonumber(values.pickup_radius)
-        -- 탑승 중이면 기존 수집 구체를 즉시 리사이즈한다(0.9.3 -
-        -- 리사이즈 없이는 다음 탑승까지 무반응이라 "적용 안 됨"으로
-        -- 보였다, 12:31 실측).
-        if self:is_valid(self.ride_pickup_sphere) then
-            pcall(function()
-                self.ride_pickup_sphere:SetSphereRadius(
-                    CONFIG.mounted_pickup_sphere_radius,
-                    true
-                )
-            end)
-        end
-    end
     local live_speeds = false
     if self.state == HelicopterService.STATES.MOUNTED
         and self:is_valid(self.zoe)
@@ -11444,7 +11236,6 @@ function HelicopterService:apply_user_tuning(values)
     self.logger:emit("INFO", "helicopter_user_tuning_applied", {
         flight_speed = CONFIG.flight_speed,
         live_speeds = live_speeds,
-        pickup_radius = CONFIG.mounted_pickup_sphere_radius,
         rocket_chance = CONFIG.bonus_rocket_chance,
         rocket_damage = CONFIG.bonus_rocket_damage,
         sprint_speed = CONFIG.flight_sprint_speed,
@@ -13674,12 +13465,6 @@ function HelicopterService:tick()
                 "mounted_fast_guard"
             )
             self:sync_mounted_pawn_heading(now)
-            -- 능동 수집 진공(0.9.4): 0.5초 주기로 반경 내 드롭 아이템에
-            -- 바닐라 자동 수집 요청을 보낸다.
-            if now >= (self.next_vacuum_pickup_at or 0.0) then
-                self.next_vacuum_pickup_at = now + VACUUM_INTERVAL_SECONDS
-                self:vacuum_nearby_drop_items()
-            end
             if now >= (
                 self.next_mounted_ai_action_context_check_at or 0.0
             ) then
