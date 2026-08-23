@@ -11293,6 +11293,17 @@ function HelicopterService:apply_user_tuning(values)
     if tonumber(values.pickup_radius) ~= nil then
         CONFIG.mounted_pickup_sphere_radius =
             tonumber(values.pickup_radius)
+        -- 탑승 중이면 기존 수집 구체를 즉시 리사이즈한다(0.9.3 -
+        -- 리사이즈 없이는 다음 탑승까지 무반응이라 "적용 안 됨"으로
+        -- 보였다, 12:31 실측).
+        if self:is_valid(self.ride_pickup_sphere) then
+            pcall(function()
+                self.ride_pickup_sphere:SetSphereRadius(
+                    CONFIG.mounted_pickup_sphere_radius,
+                    true
+                )
+            end)
+        end
     end
     local live_speeds = false
     if self.state == HelicopterService.STATES.MOUNTED

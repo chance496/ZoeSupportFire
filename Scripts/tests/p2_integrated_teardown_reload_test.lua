@@ -31,8 +31,9 @@ for cycle = 1, reloads do
     local native_ready = rawget(_G, "ZSF_NativeBridgeOnReady")
     assert_true(type(native_ready) == "function" and native_ready() == true,
         "native bridge readiness " .. tostring(cycle))
-    -- 0.9.0+: +1 = 살보 투사체 피해 오버라이드 훅(활성 서비스 한정).
-    assert_equal(root.hooks:count("hook"), 5, "steady integrated hook count")
+    -- 투사체 피해 훅은 BP 클래스 로드 후에만 등록된다(0.9.3 static_find
+    -- 대기) - 목에는 그 클래스가 없어 여기 수에 안 잡힌다.
+    assert_equal(root.hooks:count("hook"), 4, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")
     -- 관찰 루프 + 근접 억제 감시견(0.7.5, 150ms 상시)의 둘이 정상이다.

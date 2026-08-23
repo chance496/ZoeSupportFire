@@ -1574,6 +1574,14 @@ function MissileSalvo:ensure_projectile_damage_hook()
     then
         return
     end
+    -- 투사체 BP 클래스는 첫 런처 스폰 전엔 로드돼 있지 않다 - 그 상태의
+    -- RegisterHook 은 dispatch_failed ERROR 로 찍힌다(12:30 실측 스팸).
+    -- 클래스가 보일 때까지 조용히 대기하고 프리웜마다 재시도한다
+    -- (native_target ensure_boundary 와 동일 계약).
+    local found = self.ue:static_find(PROJECTILE_BEGIN_PLAY_HOOK_PATH)
+    if not found.ok then
+        return
+    end
     local registered = self.hooks:register_hook(
         PROJECTILE_BEGIN_PLAY_HOOK_KEY,
         PROJECTILE_BEGIN_PLAY_HOOK_PATH,

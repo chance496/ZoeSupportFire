@@ -86,17 +86,37 @@ assert_equal(#schema.options, 14,
     "11 options plus 3 sections must be published")
 assert_true(schema.titles ~= nil and schema.titles.ko ~= nil,
     "the schema must carry the Korean title")
+-- 숫자 항목은 전부 enum 프리셋(타이핑 상자 금지 - 백스페이스가 메뉴를
+-- 닫는 실측 문제), 기본값은 안정 문자열이어야 한다.
+for _, option in ipairs(schema.options) do
+    if option.type ~= "section" and option.type ~= "boolean" then
+        assert_equal(option.type, "enum",
+            "numeric options must be preset dropdowns: " .. option.key)
+        assert_true(type(option.default) == "string",
+            "enum defaults must be stable strings: " .. option.key)
+        assert_true(#option.choices >= 5,
+            "presets must give a real spread: " .. option.key)
+        local default_listed = false
+        for _, choice in ipairs(option.choices) do
+            if choice.value == option.default then
+                default_listed = true
+            end
+        end
+        assert_true(default_listed,
+            "the default must be one of the choices: " .. option.key)
+    end
+end
 
--- [3] 등록 완료 콜백 -> 채택(클램프 포함).
+-- [3] 등록 완료 콜백 -> 채택(enum 문자열·클램프 포함).
 stub_client.callback({
-    dodge_chance = 0.6,
+    dodge_chance = "0.5",
     missile_damage = 2000,
     helicopter_flight_speed = 99999,
 })
 assert_true(root.mod_options_bridge.active == true,
     "successful registration must activate the bridge")
-assert_equal(DodgePolicy.CHANCE, 0.6,
-    "menu-delivered settings must apply live")
+assert_equal(DodgePolicy.CHANCE, 0.5,
+    "menu-delivered enum strings must apply live as numbers")
 assert_equal(root.missile_salvo_service.missile_damage_override, 2000,
     "menu-delivered missile damage must reach the salvo override")
 assert_equal(root.user_config.values.helicopter_flight_speed, 10000,
@@ -105,7 +125,7 @@ assert_equal(root.user_config.values.helicopter_flight_speed, 10000,
 -- [4] Apply 세대 증가 -> sync 채택 + 세대 추적 + 스로틀.
 now = now + 5
 stub_client.generation_value = 2
-stub_client.pending_values = { dodge_chance = 0.7 }
+stub_client.pending_values = { dodge_chance = "0.7" }
 assert_true(root.mod_options_bridge:sync() == true,
     "a new generation must be adopted by sync")
 assert_equal(DodgePolicy.CHANCE, 0.7, "synced values must apply live")

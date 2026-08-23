@@ -42,6 +42,29 @@ function ModOptionsBridge.new(root, logger, user_config, options)
     }, ModOptionsBridge)
 end
 
+-- 확률류는 % 표기가 읽기 좋다.
+local PERCENT_KEYS = {
+    rocket_chance = true,
+    dodge_chance = true,
+}
+
+local function choice_number_text(value)
+    return string.format("%.6g", value)
+end
+
+local function choice_label(entry, value)
+    local text
+    if PERCENT_KEYS[entry.key] then
+        text = string.format("%.6g%%", value * 100)
+    else
+        text = choice_number_text(value)
+    end
+    if value == entry.default then
+        text = text .. " *"
+    end
+    return text
+end
+
 function ModOptionsBridge:build_schema()
     local options = {}
     for _, entry in ipairs(UserConfig.SCHEMA) do
@@ -55,17 +78,32 @@ function ModOptionsBridge:build_schema()
                 labels = { ko = labels.ko },
             }
         end
-        local kind = entry.kind
         local option = {
             key = entry.key,
-            type = kind == "boolean" and "boolean"
-                or kind == "integer" and "integer"
-                or "number",
             label = entry.label,
             labels = { ko = entry.desc },
-            default = entry.default,
         }
-        if kind ~= "boolean" then
+        if entry.kind == "boolean" then
+            option.type = "boolean"
+            option.default = entry.default
+        elseif entry.choices ~= nil then
+            -- 숫자 입력 상자는 타이핑이 필요하고 백스페이스가 메뉴를
+            -- 닫는 문제가 있다(사용자 실측) - 프리셋 드롭다운(enum,
+            -- 클릭 선택)으로 대체한다. enum 값은 안정 문자열 계약이라
+            -- 십진 표기를 그대로 쓴다. '*' = 기본값.
+            option.type = "enum"
+            option.default = choice_number_text(entry.default)
+            local choices = {}
+            for _, value in ipairs(entry.choices) do
+                choices[#choices + 1] = {
+                    value = choice_number_text(value),
+                    label = choice_label(entry, value),
+                }
+            end
+            option.choices = choices
+        else
+            option.type = entry.kind == "integer" and "integer" or "number"
+            option.default = entry.default
             option.minimum = entry.min
             option.maximum = entry.max
         end
@@ -82,7 +120,8 @@ function ModOptionsBridge:build_schema()
         descriptions = {
             ko = "조이 강화 모드 설정: 헬기·살보·회피·수류탄·보이스.",
         },
-        version = 1,
+        -- v2(0.9.3): 숫자 항목 number/integer -> enum 프리셋 전환.
+        version = 2,
         apply_mode = "event",
         options = options,
     }

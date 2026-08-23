@@ -19,6 +19,7 @@ UserConfig.SCHEMA_VERSION = 1
 UserConfig.SCHEMA = {
     {
         key = "helicopter_flight_speed",
+        choices = { 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7000, 10000 },
         label = "Helicopter Flight Speed",
         alias = "speed",
         default = 2000.0,
@@ -29,6 +30,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "helicopter_sprint_speed",
+        choices = { 1500, 2000, 2500, 3000, 4000, 5000, 7000, 12000 },
         label = "Helicopter Sprint Speed",
         alias = "sprint",
         default = 2500.0,
@@ -39,6 +41,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_chance",
+        choices = { 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.7, 0.9 },
         label = "Bonus Rocket Chance",
         alias = "rocket",
         default = 0.10,
@@ -49,6 +52,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "rocket_damage",
+        choices = { 400, 800, 1200, 1600, 2400, 3200, 4800, 6400, 10000 },
         label = "Bonus Rocket Damage",
         alias = "rocketdmg",
         default = 1600,
@@ -59,16 +63,18 @@ UserConfig.SCHEMA = {
     },
     {
         key = "pickup_radius",
+        choices = { 0, 2500, 5000, 8000, 12000, 20000 },
         label = "Mounted Pickup Radius (cm)",
         alias = "pickup",
         default = 5000.0,
         min = 0,
         max = 20000,
         kind = "number",
-        desc = "탑승 중 아이템 수집 반경(cm, 다음 탑승부터 적용)",
+        desc = "탑승 중 아이템 수집 반경(cm)",
     },
     {
         key = "missile_damage",
+        choices = { 400, 800, 1200, 1600, 2400, 3200, 4800, 6400, 10000 },
         label = "Salvo Missile Damage",
         alias = "missile",
         default = 1600,
@@ -79,6 +85,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "salvo_cooldown_seconds",
+        choices = { 5, 10, 15, 20, 30, 45, 60, 120 },
         label = "Salvo Cooldown (seconds)",
         alias = "cooldown",
         default = 15,
@@ -89,6 +96,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "dodge_chance",
+        choices = { 0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.95 },
         label = "Dodge Chance",
         alias = "dodge",
         default = 0.2,
@@ -99,6 +107,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_damage",
+        choices = { 0, 60, 120, 240, 480, 960, 2000 },
         label = "Counter Grenade Damage",
         alias = "grenadedmg",
         default = 120,
@@ -109,6 +118,7 @@ UserConfig.SCHEMA = {
     },
     {
         key = "grenade_speed",
+        choices = { 1200, 1500, 1800, 2400, 3000, 6000 },
         label = "Grenade Throw Speed",
         alias = "grenadespeed",
         default = 1800.0,
@@ -187,7 +197,7 @@ local function serialize_value(entry, value)
     if entry.kind == "integer" then
         return string.format("%d", math.floor(value + 0.5))
     end
-    return string.format("%.4g", value)
+    return string.format("%.6g", value)
 end
 
 -- 값 라우팅. 전 표면이 라이브(매 사용 시 재판독) 또는 서비스가 즉시
