@@ -24,6 +24,18 @@
 - 사용자 지시에 따라 이번 소스 변경은 자동·실게임 테스트와 Steam 게시를
   수행하지 않았다. 아래 0.9.41 PASS, 배포 파일과 해시는 이 변경 이전의
   확정 기록이며 새 옵션 포함 소스의 검증 또는 배포 근거로 해석하지 않는다.
+- 2026-08-27 06:37 KST Palworld 프로세스 0개를 확인하고 새 옵션에 필요한
+  Lua 3개만 `Win64Mods`와 `NativeMods` 활성 설치에 동일하게 동기화했다.
+  `user_config.lua`는
+  `F78248930ADEE64227B4BBC96364B690F6C50D3E31BD5DED86473932B28D6C2D`,
+  `mod_options_bridge.lua`는
+  `ED4367CDBA49883904167A50932F91AF16E80FEDF620F31FB7D7534F2901E087`,
+  `helicopter/service.lua`는
+  `85AD611E7196EBEAACBA80C51CA2CA0070A49FD1723B86B0FB0A32DEC3C7570B`다.
+  직전 세 파일은
+  `Archive/runtime-backups/20260827-063709-8aa05eb-helicopter-option-lua-deploy`
+  에 보존했다. 이는 **미검증 로컬 동기화**이며 새 ZIP·PAK을 만들거나 Steam에
+  게시하지 않았다.
 
 ## 최신 배포 기록 (0.9.41)
 
