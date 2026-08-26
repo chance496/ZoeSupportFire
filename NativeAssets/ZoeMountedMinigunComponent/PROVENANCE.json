@@ -1,0 +1,70 @@
+{
+  "asset_path": "/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent",
+  "source_asset_path": "/Game/Pal/Blueprint/Character/Machine/CombatHeli/BP_CombatHeliRpidWeaponComponent",
+  "generated_class": "BP_ZSFMountedMinigunComponent_C",
+  "deployment_scope": "Zoe mounted session only; no stock CombatHeli package overlay",
+  "source": {
+    "game_pak": "E:\\SteamLibrary\\steamapps\\common\\Palworld\\Pal\\Content\\Paks\\Pal-Windows.pak",
+    "game_pak_bytes": 40527155723,
+    "game_pak_last_write_time_utc": "2026-08-14T04:42:06.2981516Z",
+    "uasset_sha256": "D4F04F4CBAEA9053DC52B946BAC8114E53377D43D3F779D07FE07A2191116D66",
+    "uexp_sha256": "E08369FB1CDBA161FB348E6929724A82DB4B1B34F36D66009B70FE6307CAEBF9",
+    "imports": 64,
+    "exports": 10,
+    "trigger_flags": "Net|NetReliable|NetMulticast|BlueprintCallable|BlueprintEvent",
+    "bullet_class": "/Game/Pal/Blueprint/OilRig/Cannon/BP_AAMachineGunBullet.BP_AAMachineGunBullet_C"
+  },
+  "patch": {
+    "trigger_functions": [
+      "PullTrigger",
+      "ReleaseTrigger"
+    ],
+    "removed_flags": [
+      "Net",
+      "NetReliable",
+      "NetMulticast"
+    ],
+    "retained_flags": [
+      "BlueprintCallable",
+      "BlueprintEvent"
+    ],
+    "removed_rep_offset_bytes_per_function": 2,
+    "local_function_serial_size": 52,
+    "local_function_extras_bytes": 8,
+    "timer_and_shoot_bullet_bytecode": "preserved",
+    "manual_ubergraph_entry_dispatch": false,
+    "stats_source": "blueprint_class_default_object",
+    "damage_mode": "fixed_no_user_option",
+    "shoot_interval": 0.05,
+    "fixed_damage": 48,
+    "bullet_speed": 30000.0,
+    "bullet_angle": 5.0,
+    "bullet_class": "/Game/Pal/Blueprint/Weapon/Bullet/BP_NormalBullet_NPC.BP_NormalBullet_NPC_C",
+    "bullet_target_filter": "stock_npc_owner_faction_damage_path",
+    "damage_presets": []
+  },
+  "output": {
+    "uasset_sha256": "96C048AF726601E68365EBD7CFA7FD3EBC47510BD9C15992CB7C465377BE6F48",
+    "uexp_sha256": "1A7DFBEF8F26705D7044304375175548164C1708F837CDCFBCDFDD9B9FC45CC0",
+    "imports": 64,
+    "exports": 10,
+    "bullet_class": "/Game/Pal/Blueprint/Weapon/Bullet/BP_NormalBullet_NPC.BP_NormalBullet_NPC_C"
+  },
+  "outputs": [
+    {
+      "damage": 48,
+      "shoot_interval": 0.05,
+      "bullet_speed": 30000.0,
+      "bullet_angle": 5.0,
+      "bullet_class": "/Game/Pal/Blueprint/Weapon/Bullet/BP_NormalBullet_NPC.BP_NormalBullet_NPC_C",
+      "asset_name": "BP_ZSFMountedMinigunComponent",
+      "asset_path": "/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent",
+      "generated_class": "BP_ZSFMountedMinigunComponent_C",
+      "uasset_sha256": "96C048AF726601E68365EBD7CFA7FD3EBC47510BD9C15992CB7C465377BE6F48",
+      "uexp_sha256": "1A7DFBEF8F26705D7044304375175548164C1708F837CDCFBCDFDD9B9FC45CC0",
+      "imports": 64,
+      "exports": 10
+    }
+  ],
+  "work_root": "E:\\SteamLibrary\\steamapps\\common\\Palworld\\Mods\\ModSources\\ZoeSupportFire\\Build\\ZSFMountedMinigunComponent-20260826-072727-ce9b0041"
+}

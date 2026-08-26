@@ -73,6 +73,7 @@ end
 local hook_before = nil
 local hook_after = nil
 local hook_registrations = 0
+local hook_unregistrations = 0
 local hooks = {}
 function hooks:register_hook(_key, _path, before, after)
     hook_registrations = hook_registrations + 1
@@ -81,6 +82,7 @@ function hooks:register_hook(_key, _path, before, after)
     return Result.ok(true, "registered", "test")
 end
 function hooks:unregister()
+    hook_unregistrations = hook_unregistrations + 1
     hook_before = nil
     hook_after = nil
     return Result.ok(true, "unregistered", "test")
@@ -149,6 +151,46 @@ assert_equal(before_calls, 2, "foreign actors never reach pre listeners")
 assert_equal(after_calls, 2, "foreign actors never reach post listeners")
 assert_equal(root.lifecycle.foreign_events, 1,
     "foreign lifecycle traffic is rejected centrally")
+
+-- UE4SS removes a UFunction hook lazily when that function next executes.
+-- Map transitions therefore suspend the callback gate while preserving the
+-- one process-lifetime registration, then resume it without registering a
+-- replacement that an old deferred removal could erase.
+character_id = "GrassBoss"
+local before_suspend_calls = before_calls
+local after_suspend_calls = after_calls
+local serial_before_suspend = dispatcher.after_serial or 0
+assert_true(dispatcher:suspend("map_pre_test").ok,
+    "map-pre suspension succeeds")
+assert_equal(dispatcher:is_registered(), true,
+    "suspension preserves the process-lifetime hook")
+assert_equal(hook_unregistrations, 0,
+    "map-pre suspension never asks UE4SS to remove the hook")
+assert_equal(#dispatcher.pending, 0,
+    "map-pre suspension releases all old-world pending contexts")
+assert_equal(dispatcher.after_serial, serial_before_suspend + 1,
+    "map-pre suspension invalidates every retired async stage")
+hook_before(holder, actor, true)
+hook_after(holder, actor, true)
+assert_equal(before_calls, before_suspend_calls,
+    "a suspended map-transition callback is inert")
+assert_equal(after_calls, after_suspend_calls,
+    "suspended after work is inert")
+assert_true(dispatcher:start().ok, "map-post resumes the dispatcher")
+assert_equal(hook_registrations, 1,
+    "map-post reuses rather than replaces the hook")
+hook_before(holder, actor, true)
+hook_after(holder, actor, true)
+assert_equal(before_calls, before_suspend_calls + 1,
+    "the preserved hook resumes Zoe delivery")
+assert_equal(after_calls, after_suspend_calls + 1,
+    "the preserved after callback resumes")
+assert_true(dispatcher:clear("first_dispatcher_complete").ok,
+    "process teardown removes the preserved hook")
+assert_equal(dispatcher:is_registered(), false,
+    "only process teardown clears registration ownership")
+assert_equal(hook_unregistrations, 1,
+    "the process-lifetime hook is unregistered exactly once")
 
 -- 1단계 최적화: 소환 팬아웃 계단 분산의 계약 검증. 예약 가능 환경에서는
 -- 소환 after 가 리스너별 조각+wake 로 예약되고, 회수는 단일 0ms 조각으로
@@ -259,7 +301,6 @@ assert_equal(read_file("zsf/combat/native_target_observer.lua")
 assert_equal(read_file("zsf/helicopter/service.lua"):find(path, 1, true), nil,
     "helicopter no longer registers the lifecycle route")
 
-assert_true(dispatcher:clear("test").ok, "dispatcher clears")
 assert_equal(dispatcher:is_registered(), false,
     "dispatcher registration is removed")
 

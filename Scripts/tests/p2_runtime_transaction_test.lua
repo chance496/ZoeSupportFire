@@ -329,7 +329,7 @@ do
             }
             return Result.ok(true, "scheduled", key)
         end
-        local observer = {}
+        local observer = { state = "NO_PARTY_ZOE" }
         function observer:scan()
             return Result.ok(nil, "zoe_absent", "test")
         end
@@ -392,6 +392,72 @@ do
         "the exact wake owns one new callback")
     assert_equal(bounded.party_recovery_attempts, 9,
         "the exact lifecycle wake grants one repair scan only")
+end
+
+-- A cold world can create PalPlayerController before its otomo holder. The
+-- finite five-second burst must slow down after its budget, not permanently
+-- halt before any settled party state has ever been observed.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    assert_true(root:configure_features({
+        party_watchdog_profile =
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+        performance_metrics_enabled = true,
+        missile_salvo_enabled = false,
+    }, "unused").ok, "cold-start watchdog configures")
+
+    local scheduled = {}
+    local actions = {}
+    function actions:schedule_unique(key, delay_ms)
+        scheduled[#scheduled + 1] = { key = key, delay_ms = delay_ms }
+        return Result.ok(true, "scheduled", key)
+    end
+    local ready = false
+    local context = { zoe_actor = {} }
+    local observer = { state = "WAITING_FOR_HOLDER" }
+    function observer:scan()
+        if not ready then
+            self.state = "WAITING_FOR_HOLDER"
+            return Result.ok(false, "holder_not_ready", "test")
+        end
+        self.state = "PARTY_ZOE_DEPLOYED"
+        root.zoe.deployment_baseline_committed = true
+        return Result.ok(context, "observed", "test")
+    end
+    local combat = {}
+    function combat:observe()
+        return Result.ok(false, "combat_idle", "test")
+    end
+    root:bind({
+        actions = actions,
+        combat_observer = combat,
+        observer = observer,
+        party_recovery_interval_ms = 500,
+        party_recovery_limit = 10,
+    })
+
+    for _ = 1, 10 do
+        assert_true(root:observe_tick({}).ok,
+            "unsettled cold-start observation succeeds")
+    end
+    assert_equal(#scheduled, 10,
+        "the tenth unresolved scan still owns a recovery callback")
+    assert_equal(scheduled[10].delay_ms, 10000,
+        "unresolved discovery switches to the low-frequency cadence")
+    assert_equal(root.party_watchdog_halted, false,
+        "unresolved holder discovery never enters permanent idle")
+    assert_equal(root.party_watchdog_discovery_degraded, true,
+        "status records the cold-start degraded retry")
+
+    ready = true
+    assert_true(root:observe_tick({}).ok,
+        "the delayed holder and Zoe context are eventually accepted")
+    assert_equal(root.observation_context, context,
+        "the delayed context becomes the active observation")
+    assert_equal(root.party_watchdog_halted, true,
+        "a settled lifecycle baseline can safely return to idle")
+    assert_equal(root.party_watchdog_discovery_degraded, false,
+        "settlement clears the cold-start degraded marker")
 end
 
 -- The former integrated watchdog fanned every service out on each scan. A

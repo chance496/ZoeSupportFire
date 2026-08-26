@@ -1,4 +1,4 @@
--- 사용자 설정 값 엔진(0.9.2): 값의 출처는 Mod Options Framework 메뉴
+-- 사용자 설정 값 엔진(0.9.8): 값의 출처는 Mod Options Framework 메뉴
 -- 하나다(사용자 지정 - 0.9.0 의 채팅 명령·Saved 설정 파일 표면은
 -- 은퇴). 프레임워크가 없으면 아래 스키마 기본값으로만 동작한다.
 -- 적용은 전부 라이브 표면(매 사용 시 재판독되는 모듈 테이블·서비스
@@ -13,10 +13,19 @@ local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 local UserConfig = {}
 UserConfig.__index = UserConfig
 
-UserConfig.SCHEMA_VERSION = 1
+UserConfig.SCHEMA_VERSION = 6
 
 -- 메뉴 표시 순서 = 이 배열 순서. label 은 영문, desc 는 한국어 라벨.
 UserConfig.SCHEMA = {
+    {
+        key = "helicopter_enabled",
+        i18n = { ja = "ヘリコプター機能を有効化", zh = "启用直升机功能", ru = "Включить вертолёт" },
+        label = "Enable Helicopter",
+        alias = "helicopter",
+        default = true,
+        kind = "boolean",
+        desc = "헬리콥터 기능 사용",
+    },
     {
         key = "helicopter_flight_speed",
         i18n = { ja = "ヘリの基本飛行速度", zh = "直升机基础飞行速度", ru = "Базовая скорость полёта вертолёта" },
@@ -205,6 +214,23 @@ end
 function UserConfig:apply()
     local v = self.values
     local root = self.root
+    pcall(function()
+        -- main.lua 의 기능 플래그는 빌드 단위 안전 스위치다. 사용자
+        -- 옵션은 그 허용 범위 안에서만 라이브 서비스를 켜고 끈다.
+        if self.helicopter_feature_base == nil then
+            self.helicopter_feature_base =
+                root.features.helicopter_enabled == true
+        end
+        if type(root.helicopter_service) == "table"
+            and type(root.helicopter_service.set_user_enabled) == "function"
+        then
+            root.helicopter_service:set_user_enabled(
+                self.helicopter_feature_base
+                    and v.helicopter_enabled == true,
+                "user_config"
+            )
+        end
+    end)
     pcall(function()
         DodgePolicy.CHANCE = v.dodge_chance
     end)

@@ -37,6 +37,7 @@ function WeaponDirectorRuntimeMock.options(overrides)
         actor_available = settings.actor_available,
         combat = combat,
         deployed = settings.deployed,
+        lifecycle_hook_loaded = settings.lifecycle_hook_loaded,
         party_zoe = settings.party_zoe,
         weapon = weapon,
         world_ready = settings.world_ready,

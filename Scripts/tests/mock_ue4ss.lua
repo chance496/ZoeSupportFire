@@ -77,6 +77,7 @@ function MockUE4SS.new(options)
         load_map_post_hooks = {},
         load_map_pre_hooks = {},
         hook_registration_counts = {},
+        hook_unregistration_counts = {},
         next_handle = 100,
         active_flag = settings.active_flag,
         active_flag_calls = 0,
@@ -119,6 +120,7 @@ function MockUE4SS.new(options)
         weapon_reload_completions = 0,
         weapon_reload_requests = 0,
         missile_actual_shots = 0,
+        missile_cooldown_reset_requests = 0,
         missile_pull_requests = 0,
         missile_release_requests = 0,
         missile_target_positions = {},
@@ -244,6 +246,8 @@ function MockUE4SS.new(options)
             weapon.remaining_bullets = weapon_settings.rocket_initial_bullets
                 or 4
             weapon.IsRequiredBullet = false
+            weapon.IsCoolTime =
+                weapon_settings.missile_initial_cool_time == true
             weapon.bSalvoActive_Zoe = false
             weapon.SalvoRemaining_Zoe = 0
             weapon.SalvoShotsFired_Zoe = 0
@@ -289,6 +293,12 @@ function MockUE4SS.new(options)
             return weapon_settings.cool_down_remaining or 0.0
         end
         if weapon_type == 14 then
+            function weapon:ResetCoolTime()
+                state.missile_cooldown_reset_requests =
+                    state.missile_cooldown_reset_requests + 1
+                self.IsCoolTime = false
+                return true
+            end
             function weapon:OnReleaseTrigger()
                 state.missile_release_requests =
                     state.missile_release_requests + 1
@@ -296,58 +306,64 @@ function MockUE4SS.new(options)
             function weapon:OnPullTrigger()
                 state.missile_pull_requests =
                     state.missile_pull_requests + 1
-                local sequence = weapon_settings.missile_shot_sequence
-                local burst_shots = weapon_settings.missile_burst_shots or 4
-                for shot = 1, burst_shots do
-                    local should_shoot =
-                        weapon_settings.missile_auto_shot ~= false
-                    if type(sequence) == "table" then
-                        should_shoot = sequence[shot] == true
+                local pull = state.missile_pull_requests
+                local sequence =
+                    weapon_settings.missile_pull_shot_sequence
+                        or weapon_settings.missile_shot_sequence
+                local should_shoot =
+                    weapon_settings.missile_auto_shot ~= false
+                        and self.IsCoolTime ~= true
+                if type(sequence) == "table" then
+                    should_shoot = sequence[pull] == true
+                        and self.IsCoolTime ~= true
+                end
+                if should_shoot then
+                    -- The cooked child owns exactly one inherited parent call.
+                    -- A successful parent shot enters cool time until Lua resets
+                    -- it before the next independently scheduled pulse.
+                    self.IsCoolTime = true
+                    local shoot_hook = state.hooks[MISSILE_SHOOT_PATH]
+                    if shoot_hook ~= nil and shoot_hook.before ~= nil then
+                        shoot_hook.before(wrapped_parameter(self))
                     end
-                    if should_shoot then
-                        local shoot_hook = state.hooks[MISSILE_SHOOT_PATH]
-                        if shoot_hook ~= nil and shoot_hook.before ~= nil then
-                            shoot_hook.before(wrapped_parameter(self))
-                        end
-                        local target_output = wrapped_parameter({
-                            X = -2100.0,
-                            Y = -1200.0,
-                            Z = -500.0,
-                        })
-                        local target_hook = state.hooks[MISSILE_TARGET_PATH]
-                        if target_hook ~= nil and target_hook.after ~= nil then
-                            target_hook.after(
-                                wrapped_parameter(self),
-                                target_output
-                            )
-                        end
-                        local target_position = target_output:get()
-                        state.missile_target_positions[
-                            #state.missile_target_positions + 1
-                        ] = {
-                            X = target_position.X,
-                            Y = target_position.Y,
-                            Z = target_position.Z,
-                        }
-                        state.missile_actual_shots =
-                            state.missile_actual_shots + 1
-                        -- 실게임처럼 발마다 OnShootBullet 경계가 발화하되,
-                        -- 관측자가 없는 구성(경계 미등록)도 허용한다.
-                        local shoot_boundary = state.hooks[
-                            "/Script/Pal.PalShooterComponent:OnShootBullet"
-                        ]
-                        if shoot_boundary ~= nil
-                            and shoot_boundary.after ~= nil
-                        then
-                            state:invoke_hook(
-                                "/Script/Pal.PalShooterComponent:OnShootBullet",
-                                "after",
-                                state.objects.shooter
-                            )
-                        end
-                        if shoot_hook ~= nil and shoot_hook.after ~= nil then
-                            shoot_hook.after(wrapped_parameter(self))
-                        end
+                    local target_output = wrapped_parameter({
+                        X = -2100.0,
+                        Y = -1200.0,
+                        Z = -500.0,
+                    })
+                    local target_hook = state.hooks[MISSILE_TARGET_PATH]
+                    if target_hook ~= nil and target_hook.after ~= nil then
+                        target_hook.after(
+                            wrapped_parameter(self),
+                            target_output
+                        )
+                    end
+                    local target_position = target_output:get()
+                    state.missile_target_positions[
+                        #state.missile_target_positions + 1
+                    ] = {
+                        X = target_position.X,
+                        Y = target_position.Y,
+                        Z = target_position.Z,
+                    }
+                    state.missile_actual_shots =
+                        state.missile_actual_shots + 1
+                    -- 실게임처럼 발마다 OnShootBullet 경계가 발화하되,
+                    -- 관측자가 없는 구성(경계 미등록)도 허용한다.
+                    local shoot_boundary = state.hooks[
+                        "/Script/Pal.PalShooterComponent:OnShootBullet"
+                    ]
+                    if shoot_boundary ~= nil
+                        and shoot_boundary.after ~= nil
+                    then
+                        state:invoke_hook(
+                            "/Script/Pal.PalShooterComponent:OnShootBullet",
+                            "after",
+                            state.objects.shooter
+                        )
+                    end
+                    if shoot_hook ~= nil and shoot_hook.after ~= nil then
+                        shoot_hook.after(wrapped_parameter(self))
                     end
                 end
                 return true
@@ -649,6 +665,14 @@ function MockUE4SS.new(options)
     end
     function parameter:GetCharacterID()
         return character_id
+    end
+    if settings.lifecycle_hook_loaded == true then
+        function parameter:GetIndividualParameter()
+            return self
+        end
+        function actor:GetCharacterParameterComponent()
+            return parameter
+        end
     end
     function parameter:GetLevel()
         return active_skill_settings.level or 39
@@ -1047,6 +1071,11 @@ function MockUE4SS.new(options)
         trainer.GetController = {}
     elseif controller_member ~= "missing" then
         error("unsupported mock controller_member: " .. controller_member)
+    end
+    if settings.lifecycle_hook_loaded == true then
+        function holder:TryGetOwnerControlledCharacter()
+            return trainer
+        end
     end
 
     local function evidence(mode, value, label)
@@ -1608,6 +1637,12 @@ function MockUE4SS.new(options)
         if path == "/Script/Pal.PalAIActionCombatBase:StartNextAction_Event" then
             return object({ path = path })
         end
+        if path ==
+            "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive"
+            and settings.lifecycle_hook_loaded == true
+        then
+            return object({ path = path })
+        end
         if path == "/Game/Pal/Blueprint/UI/UserInterface/MainMenu/Pal/"
             .. "WBP_MainMenu_PalSkillSwap."
             .. "WBP_MainMenu_PalSkillSwap_C:Setup"
@@ -1651,6 +1686,8 @@ function MockUE4SS.new(options)
         return before_id, after_id
     end
     function api.UnregisterHook(path)
+        state.hook_unregistration_counts[path] =
+            (state.hook_unregistration_counts[path] or 0) + 1
         state.hooks[path] = nil
         return true
     end

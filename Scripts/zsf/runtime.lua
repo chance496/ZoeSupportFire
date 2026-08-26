@@ -66,6 +66,7 @@ local function new_root(generation, logger)
         party_scan_count = 0,
         party_watchdog_halt_count = 0,
         party_watchdog_halted = false,
+        party_watchdog_discovery_degraded = false,
         party_watchdog_profile =
             Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
         party_lifecycle_hook_ready = false,
@@ -256,7 +257,7 @@ local function new_root(generation, logger)
         self.features.weapon_control_enabled = false
         self.features.missile_salvo_enabled = missile_enabled
         -- OnShootBullet 경계 소비자: 헬기 보너스 로켓 판정 + 장착 살보의
-        -- 버스트 발 관측(0.7 - 트리거 1회 후 무기 BP 의 4연발을 센다).
+        -- 실제 발사 확인을 한 경계에서 중계한다.
         self.features.shot_observer_enabled = helicopter_enabled
             or missile_enabled
         self.features.dodge_counter_enabled = dodge_enabled == true
@@ -1113,10 +1114,10 @@ local function new_root(generation, logger)
         return Result.combine("target_probe_tick", results)
     end
 
-    -- The full observer is a finite discovery/recovery service. With a valid
-    -- native lifecycle hook it becomes completely idle after the initial
-    -- budget or a stable Zoe cache. Only a failed lifecycle hook permits the
-    -- 10 s degraded fallback.
+    -- The full observer is a finite discovery/recovery service after it has
+    -- seen a settled holder state. A cold world can legitimately need longer
+    -- than the initial five-second burst to create its holder; that unresolved
+    -- state keeps a low-frequency retry until the lifecycle boundary is safe.
     function root:observe_tick(_token)
         -- Native Ride temporarily removes Zoe from the holder's ordinary
         -- deployed slot. Scanning that transient party state cannot repair the
@@ -1183,9 +1184,16 @@ local function new_root(generation, logger)
             and self.zoe.deployment_baseline_committed == true
         local initial_budget_spent = self.party_recovery_attempts
             >= self.party_recovery_limit
+        local observer_state = type(self.observer) == "table"
+            and self.observer.state or nil
+        local observation_settled =
+            self.zoe.deployment_baseline_committed == true
+            or observer_state == "NO_PARTY_ZOE"
+        local discovery_pending = not observation_settled
         local should_halt = bounded
             and self.party_watchdog_degraded ~= true
-            and (cache_ready or initial_budget_spent)
+            and (cache_ready
+                or (initial_budget_spent and observation_settled))
         if should_halt then
             if self.party_watchdog_halted ~= true then
                 if self.performance_metrics_enabled == true then
@@ -1194,6 +1202,7 @@ local function new_root(generation, logger)
                 end
             end
             self.party_watchdog_halted = true
+            self.party_watchdog_discovery_degraded = false
             -- 워치독이 멈추면 스캔이 캐시를 더 이상 검증하지 않는다.
             -- 검증 없는 UObject 참조는 GC 이후 IsValid 호출만으로도
             -- 네이티브 크래시를 낼 수 있으므로, halt 와 동시에 버린다.
@@ -1203,11 +1212,25 @@ local function new_root(generation, logger)
             end
         elseif self.active == true then
             local next_delay = self.party_recovery_interval_ms
-            if bounded and self.party_watchdog_degraded == true
-                and (cache_ready or initial_budget_spent)
+            local use_degraded_interval = bounded
+                and initial_budget_spent
+                and (self.party_watchdog_degraded == true
+                    or discovery_pending)
+            if use_degraded_interval
             then
                 next_delay = self.party_watchdog_degraded_interval_ms
             end
+            if discovery_pending and initial_budget_spent
+                and self.party_watchdog_discovery_degraded ~= true
+            then
+                self.logger:emit("WARN", "party_discovery_retry_degraded", {
+                    interval_ms = next_delay,
+                    observer_state = observer_state or "unknown",
+                    recovery_attempts = self.party_recovery_attempts,
+                })
+            end
+            self.party_watchdog_discovery_degraded =
+                discovery_pending and initial_budget_spent
             self.party_watchdog_halted = false
             watchdog_schedule = self:schedule_observation(next_delay)
         end
@@ -1253,6 +1276,7 @@ local function new_root(generation, logger)
             math.floor(budget)))
         self.party_recovery_attempts = self.party_recovery_limit - budget
         self.party_watchdog_halted = false
+        self.party_watchdog_discovery_degraded = false
         if self.performance_metrics_enabled == true then
             self.party_watchdog_wake_count = self.party_watchdog_wake_count + 1
             self.party_watchdog_last_wake_reason = reason or "unspecified"
@@ -1263,7 +1287,7 @@ local function new_root(generation, logger)
     function root:clear_world_services(reason)
         local results = {}
         if self.lifecycle_dispatcher then
-            results[#results + 1] = self.lifecycle_dispatcher:clear(
+            results[#results + 1] = self.lifecycle_dispatcher:suspend(
                 reason or "world_clear"
             )
         end
@@ -1313,6 +1337,7 @@ local function new_root(generation, logger)
             self.party_recovery_attempts = 0
         end
         self.party_watchdog_halted = false
+        self.party_watchdog_discovery_degraded = false
         self.party_lifecycle_hook_ready = false
         self.party_watchdog_degraded = false
         self:advance_actor_generation()
@@ -1570,6 +1595,8 @@ local function new_root(generation, logger)
             party_scan_count = self.party_scan_count or 0,
             party_watchdog_halt_count = self.party_watchdog_halt_count or 0,
             party_watchdog_halted = self.party_watchdog_halted == true,
+            party_watchdog_discovery_degraded =
+                self.party_watchdog_discovery_degraded == true,
             party_watchdog_degraded = self.party_watchdog_degraded == true,
             party_watchdog_last_wake_reason =
                 self.party_watchdog_last_wake_reason,

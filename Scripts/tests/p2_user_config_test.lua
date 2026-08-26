@@ -2,7 +2,7 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 
 -- 사용자 설정(0.9.2) 계약: ① 부팅 시 스키마 기본값이 라이브 표면에
 -- 적용된다(프레임워크 부재 = 기본값 전용), ② Mod Options 브리지가
--- 스키마(11옵션+섹션3·한국어 라벨)를 등록하고, ③ 등록 콜백·세대
+-- 스키마(11옵션+섹션3·다국어 라벨)를 등록하고, ③ 등록 콜백·세대
 -- sync 가 메뉴 값을 클램프해 라이브 채택한다, ④ 스로틀·세대 추적이
 -- 계약(상시 폴링 금지)대로 동작한다.
 local Bootstrap = require("zsf.bootstrap")
@@ -10,6 +10,7 @@ local Mock = require("tests.mocks.native_target_runtime_mock")
 local DodgePolicy = require("zsf.combat.dodge_policy")
 local DodgeCounter = require("zsf.combat.dodge_counter")
 local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
+local UserConfig = require("zsf.user_config")
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -76,14 +77,18 @@ assert_equal(
     "salvo cooldown default applies at boot")
 assert_equal(root.features.voice_enabled, true,
     "voice default keeps the boot feature flag")
+assert_equal(root.user_config.values.rocket_chance, 0.10,
+    "the existing ten-percent bonus rocket default is preserved")
 
 -- [2] 스키마 등록 형태.
 local schema = stub_client.registered_schema
 assert_true(schema ~= nil, "the bridge must register a schema")
 assert_equal(schema.id, "ZoeSupportFire", "schema id")
 assert_equal(schema.apply_mode, "event", "schema apply mode")
-assert_equal(#schema.options, 13,
-    "10 options plus 3 sections must be published")
+assert_equal(#schema.options, 14,
+    "11 options plus 3 sections must be published")
+assert_equal(schema.version, 9,
+    "the helicopter enable toggle requires the next settings generation")
 assert_equal(schema.title, "ZOE Overhaul",
     "the outward-facing brand name must be ZOE Overhaul")
 -- 숫자 항목은 전부 enum 프리셋(타이핑 상자 금지 - 백스페이스가 메뉴를
@@ -106,10 +111,24 @@ for _, option in ipairs(schema.options) do
             "the default must be one of the choices: " .. option.key)
     end
 end
+local rocket_option = nil
+for _, option in ipairs(schema.options) do
+    if option.key == "rocket_chance" then
+        rocket_option = option
+    end
+end
+assert_true(rocket_option ~= nil, "bonus rocket chance remains configurable")
+assert_equal(rocket_option.default, "0.1",
+    "the displayed bonus rocket default remains ten percent")
+for _, choice in ipairs(rocket_option.choices) do
+    assert_true(tonumber(choice.value) <= 0.9,
+        "the existing bonus rocket preset range is preserved")
+end
 
 -- [3] 등록 완료 콜백 -> 채택(enum 문자열·클램프 포함).
 stub_client.callback({
     dodge_chance = "0.5",
+    machinegun_damage = "80",
     missile_damage = 2000,
     helicopter_flight_speed = 99999,
 })
@@ -121,6 +140,22 @@ assert_equal(root.missile_salvo_service.missile_damage_override, 2000,
     "menu-delivered missile damage must reach the salvo override")
 assert_equal(root.user_config.values.helicopter_flight_speed, 10000,
     "over-range menu values must clamp to the schema maximum")
+local minigun_option = nil
+for _, option in ipairs(schema.options) do
+    if option.key == "machinegun_damage" then
+        minigun_option = option
+    end
+end
+assert_true(minigun_option == nil,
+    "the ineffective minigun damage option must not be published")
+assert_true(root.user_config.values.machinegun_damage == nil,
+    "a persisted legacy minigun value must be ignored")
+assert_equal(#UserConfig.SCHEMA, 11,
+    "the production value schema contains only published settings")
+for _, entry in ipairs(UserConfig.SCHEMA) do
+    assert_true(entry.feature == nil,
+        "the production value schema has no hidden feature settings")
+end
 
 -- [4] Apply 세대 증가 -> sync 채택 + 세대 추적 + 스로틀.
 now = now + 5

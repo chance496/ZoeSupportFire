@@ -201,6 +201,11 @@ foreach ($testScript in @(
     }
 }
 
+& (Join-Path $PSScriptRoot 'Test-PerformanceSnapshotReader.ps1')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Performance snapshot reader test failed'
+}
+
 $profileMainPath = Join-Path $repoRoot `
     'TestModes\PerformanceSnapshot\Scripts\main.lua'
 $profileMainText = Get-Content -LiteralPath $profileMainPath -Raw -Encoding UTF8
@@ -265,6 +270,49 @@ foreach ($required in @(
         throw "Performance snapshot artifact is missing: $required"
     }
 }
+$generatedNativePath = Join-Path $outputFull `
+    'evidence\zoe_damage_bridge.performance_snapshot.cpp'
+$generatedNativeText = Get-Content -LiteralPath $generatedNativePath `
+    -Raw -Encoding UTF8
+$onUpdateStart = $generatedNativeText.IndexOf(
+    'virtual void on_update()',
+    [StringComparison]::Ordinal
+)
+$onUpdateEnd = if ($onUpdateStart -ge 0) {
+    $generatedNativeText.IndexOf(
+        'virtual void on_unreal_init()',
+        $onUpdateStart,
+        [StringComparison]::Ordinal
+    )
+} else { -1 }
+$gameThreadStart = $generatedNativeText.IndexOf(
+    'void service_lua_requests_on_game_thread()',
+    [StringComparison]::Ordinal
+)
+$gameThreadEnd = if ($gameThreadStart -ge 0) {
+    $generatedNativeText.IndexOf(
+        'bool action_gate_blocks_class(',
+        $gameThreadStart,
+        [StringComparison]::Ordinal
+    )
+} else { -1 }
+if ($onUpdateStart -lt 0 -or $onUpdateEnd -le $onUpdateStart -or
+    $gameThreadStart -lt 0 -or $gameThreadEnd -le $gameThreadStart) {
+    throw 'Generated native performance source boundaries were not found'
+}
+$onUpdateBody = $generatedNativeText.Substring(
+    $onUpdateStart,
+    $onUpdateEnd - $onUpdateStart
+)
+$gameThreadBody = $generatedNativeText.Substring(
+    $gameThreadStart,
+    $gameThreadEnd - $gameThreadStart
+)
+if (-not $onUpdateBody.Contains('g_performance_publish_requested.store') -or
+    $onUpdateBody.Contains('notify_performance_on_update_work') -or
+    -not $gameThreadBody.Contains('notify_performance_on_update_work')) {
+    throw 'Native snapshot violated update-thread/game-thread Lua handoff'
+}
 if (Test-Path -LiteralPath (Join-Path $stage '.workshop.json')) {
     throw 'Local snapshot stage contains Workshop publishing metadata'
 }
@@ -294,7 +342,8 @@ if (@(Compare-Object @($expectedDifferences | Sort-Object) `
     throw "Profile difference allowlist failed: $($manifestDifferences -join ', ')"
 }
 if ($manifest.local_only -ne $true -or
-    $manifest.periodic_logging -ne $false -or
+    $manifest.periodic_logging -ne $true -or
+    $manifest.automatic_snapshot_seconds -ne 60 -or
     $manifest.workshop_mutated -ne $false -or
     $manifest.active_install_mutated -ne $false -or
     $manifest.save_mutated -ne $false) {
@@ -397,6 +446,6 @@ foreach ($releaseName in $protectedReleaseNames) {
 }
 
 Write-Output "PERFORMANCE_SNAPSHOT_TEST PASS output=$outputFull"
-Write-Output 'PERFORMANCE_SNAPSHOT_TEST output_policy=one-line-per-explicit-command periodic=none'
+Write-Output 'PERFORMANCE_SNAPSHOT_TEST output_policy=explicit-command-or-F8-plus-60s-automatic'
 Write-Output 'PERFORMANCE_SNAPSHOT_TEST production=unchanged workshop=clean active=unchanged save=untouched'
 Write-Output "PERFORMANCE_SNAPSHOT_TEST allowlist=$($expectedDifferences -join ',')"

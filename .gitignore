@@ -28,6 +28,7 @@ TestResults/
 .codex-gif-frames/
 Evidence/
 Intermediate/
+Assets/Zoemotorcycle/
 
 # SQLite transient files
 *.sqlite3-shm

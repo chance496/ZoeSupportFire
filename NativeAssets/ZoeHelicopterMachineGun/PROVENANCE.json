@@ -1,0 +1,29 @@
+{
+  "asset_path": "/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFHelicopterMachineGun",
+  "source_asset_path": "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss",
+  "generated_class": "BP_ZSFHelicopterMachineGun_C",
+  "deployment_scope": "mounted-only item swap; stock Zoe rifle is not overlaid",
+  "source": {
+    "game_pak": "E:\\SteamLibrary\\steamapps\\common\\Palworld\\Pal\\Content\\Paks\\Pal-Windows.pak",
+    "game_pak_bytes": 40527155723,
+    "game_pak_last_write_time_utc": "2026-08-14T04:42:06.2981516Z",
+    "uasset_sha256": "C7A4F88080431FDB60E90CA49844A0102A6B093AE4352325A520F663F8C733AF",
+    "uexp_sha256": "216E5F612C701D73BB58F9F2CE51387E9AA895130C7FFB8B801AD9DE3BDBED1D",
+    "imports": 58,
+    "exports": 20
+  },
+  "tuning": {
+    "fire_interval_seconds_stock": 0.2,
+    "fire_interval_seconds": 0.1,
+    "rounds_per_minute": 600.0,
+    "base_damage_stock": 40,
+    "base_damage": 48,
+    "blur_angle_stock": 4.0,
+    "blur_angle": 4.0
+  },
+  "output": {
+    "uasset_sha256": "1B762E5387C6E05231FF829BDFE13EE3E9B68917C41B79C907C137AD4F25C73C",
+    "uexp_sha256": "28BB97A90985705363BA6EBA4B4414538E42E279A00A51115050E7186D63EB6D"
+  },
+  "work_root": "E:\\SteamLibrary\\steamapps\\common\\Palworld\\Mods\\ModSources\\ZoeSupportFire\\Build\\ZoeHelicopterMachineGun-20260825-065714-435455ea"
+}

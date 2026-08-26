@@ -19,6 +19,11 @@ $sourceNativePak = Join-Path $projectRoot 'Paks\ZoeSupportFire_Native_P.pak'
 $mainLuaPath = Join-Path $projectRoot 'Scripts\main.lua'
 $bootstrapPath = Join-Path $projectRoot 'Scripts\zsf\bootstrap.lua'
 $runtimePath = Join-Path $projectRoot 'Scripts\zsf\runtime.lua'
+$userConfigPath = Join-Path $projectRoot 'Scripts\zsf\user_config.lua'
+$modOptionsBridgePath = Join-Path $projectRoot `
+    'Scripts\zsf\mod_options_bridge.lua'
+$shotObserverPath = Join-Path $projectRoot `
+    'Scripts\zsf\combat\shot_observer.lua'
 $missileSalvoPath = Join-Path $projectRoot `
     'Scripts\zsf\combat\missile_salvo.lua'
 $voiceCatalogPath = Join-Path $projectRoot 'Scripts\zsf\voice\catalog.lua'
@@ -29,11 +34,51 @@ $assetWarmupCookedUasset = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
 $assetWarmupCookedUexp = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uexp'
+$mountedMinigunUasset = Join-Path $projectRoot `
+    'NativeAssets\ZoeMountedMinigunComponent\PakRoot\Pal\Content\Mods\ZoeSupportFire\Helicopter\Weapons\BP_ZSFMountedMinigunComponent.uasset'
+$mountedMinigunUexp = Join-Path $projectRoot `
+    'NativeAssets\ZoeMountedMinigunComponent\PakRoot\Pal\Content\Mods\ZoeSupportFire\Helicopter\Weapons\BP_ZSFMountedMinigunComponent.uexp'
+$mountedMinigunAssetDirectory = Split-Path -Parent $mountedMinigunUasset
+$mountedMinigunVariants = @(
+    [pscustomobject]@{
+        Damage = 48
+        AssetName = 'BP_ZSFMountedMinigunComponent'
+        PackagePath =
+            '/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent'
+        UAsset = $mountedMinigunUasset
+        UExp = $mountedMinigunUexp
+        PakUAsset =
+            'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent.uasset'
+        PakUExp =
+            'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent.uexp'
+    }
+)
+$mountedMinigunProvenancePath = Join-Path $projectRoot `
+    'NativeAssets\ZoeMountedMinigunComponent\PROVENANCE.json'
+$missileSalvoSourceJson = Join-Path $projectRoot `
+    'NativeAssets\ZoeMultiGuidedMissileLauncher\BuildJson\BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.json'
+$missileSalvoUasset = Join-Path $projectRoot `
+    'NativeAssets\ZoeMultiGuidedMissileLauncher\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoeMultiGuidedMissileLauncher\Blueprints\BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset'
+$missileSalvoUexp = Join-Path $projectRoot `
+    'NativeAssets\ZoeMultiGuidedMissileLauncher\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoeMultiGuidedMissileLauncher\Blueprints\BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uexp'
+$missileSalvoAssetFiles = @($missileSalvoUasset, $missileSalvoUexp)
+$missileSalvoPakEntries = @(
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uasset',
+    'Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.uexp'
+)
+$uassetWriter = Join-Path $projectRoot `
+    'Tools\UAssetWriter\bin\Release\net8.0\UAssetWriter.exe'
+$uassetMappings = Join-Path $GameRoot `
+    'Mods\Tools\UAssetGUI\Mappings.usmap'
 $voiceWarmupProvenancePath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\PROVENANCE.json'
 $voiceWarmupIntrospectionPath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\INTROSPECTION.json'
 $luaSource = Join-Path $projectRoot 'Scripts\zsf\helicopter\service.lua'
+$motorcycleLuaPath = Join-Path $projectRoot `
+    'Scripts\zsf\motorcycle\service.lua'
+$motorcycleEvidencePath = Join-Path $projectRoot `
+    'Tools\Read-MotorcycleEvidence.ps1'
 $asyncRegistryPath = Join-Path $projectRoot 'Scripts\zsf\async_registry.lua'
 $apiPath = Join-Path $projectRoot 'Scripts\zsf\api.lua'
 $palSchemaPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill.json'
@@ -41,6 +86,8 @@ $partnerParameterPath = Join-Path $projectRoot `
     'PalSchema\raw\partner_skill_parameter.json'
 $partnerTextPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill_text.json'
 $humanParameterPath = Join-Path $projectRoot 'PalSchema\raw\human_parameter.json'
+$retiredMachineGunItemPath = Join-Path $projectRoot `
+    'PalSchema\items\zoe_helicopter_machine_gun.json'
 $retiredZoeRideClassPath = Join-Path $projectRoot `
     'PalSchema\npcs\zoe_ride_character.json'
 $globalTextPath = Join-Path $projectRoot `
@@ -133,15 +180,24 @@ foreach ($required in @(
     $mainLuaPath,
     $bootstrapPath,
     $runtimePath,
+    $userConfigPath,
+    $modOptionsBridgePath,
+    $shotObserverPath,
     $missileSalvoPath,
     $voiceCatalogPath,
     $voiceDirectorPath,
     $assetWarmupSourcePath,
     $assetWarmupCookedUasset,
     $assetWarmupCookedUexp,
+    $mountedMinigunProvenancePath,
+    $missileSalvoSourceJson,
+    $uassetWriter,
+    $uassetMappings,
     $voiceWarmupProvenancePath,
     $voiceWarmupIntrospectionPath,
     $luaSource,
+    $motorcycleLuaPath,
+    $motorcycleEvidencePath,
     $asyncRegistryPath,
     $apiPath,
     $palSchemaPath,
@@ -150,9 +206,130 @@ foreach ($required in @(
     $humanParameterPath,
     $globalTextPath,
     $koreanTextPath
-)) {
+) + @($mountedMinigunVariants | ForEach-Object {
+    @($_.UAsset, $_.UExp)
+}) + $missileSalvoAssetFiles
+) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         Add-Failure "required_file_missing path=$required"
+    }
+}
+
+if ((Test-Path -LiteralPath $missileSalvoSourceJson -PathType Leaf) -and
+    (Test-Path -LiteralPath $missileSalvoUasset -PathType Leaf) -and
+    (Test-Path -LiteralPath $missileSalvoUexp -PathType Leaf) -and
+    (Test-Path -LiteralPath $uassetWriter -PathType Leaf) -and
+    (Test-Path -LiteralPath $uassetMappings -PathType Leaf)) {
+    # This is the exact single-pulse asset that completed repeated four-shot
+    # live cycles in 0.2.39. Both serialization and bytecode shape are pinned:
+    # one inherited OnPullTrigger call, no latent Delay node.
+    $expectedMissileSalvoHashes = [ordered]@{
+        SourceJson =
+            'E3FDC96F05DA0A13F37B8662704324A82E9BA8436114FAE5AD0D3B3BDB8EC29F'
+        UAsset =
+            '6F625F51CCFEFB137ECF70D4F12E2758ED5F028103F59EB8D3A8E56006936289'
+        UExp =
+            'E2492BB67B44C7CEEFB5165FED4A072C9F92EFB35BEEBDBF18240D9DBB4FAC18'
+    }
+    $actualMissileSalvoHashes = [ordered]@{
+        SourceJson = (Get-FileHash -LiteralPath $missileSalvoSourceJson `
+            -Algorithm SHA256).Hash
+        UAsset = (Get-FileHash -LiteralPath $missileSalvoUasset `
+            -Algorithm SHA256).Hash
+        UExp = (Get-FileHash -LiteralPath $missileSalvoUexp `
+            -Algorithm SHA256).Hash
+    }
+    foreach ($artifact in $expectedMissileSalvoHashes.Keys) {
+        if ($actualMissileSalvoHashes[$artifact] -ne
+            $expectedMissileSalvoHashes[$artifact]) {
+            Add-Failure "missile_salvo_single_pulse_hash_mismatch artifact=$artifact"
+        }
+    }
+    $missileSalvoVerify = @(& $uassetWriter `
+        verify-zsf-salvo-single-pulse `
+        $missileSalvoUasset $uassetMappings 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        Add-Failure "missile_salvo_single_pulse_verify_failed output=$($missileSalvoVerify -join ' | ')"
+    }
+}
+
+if ((Test-Path -LiteralPath $mountedMinigunProvenancePath -PathType Leaf) -and
+    (Test-Path -LiteralPath $mountedMinigunUasset -PathType Leaf) -and
+    (Test-Path -LiteralPath $mountedMinigunUexp -PathType Leaf)) {
+    $mountedMinigunProvenance = Get-Content `
+        -LiteralPath $mountedMinigunProvenancePath -Raw -Encoding UTF8 |
+        ConvertFrom-Json
+    $mountedMinigunPackage =
+        '/Game/Mods/ZoeSupportFire/Helicopter/Weapons/' +
+        'BP_ZSFMountedMinigunComponent'
+    $mountedMinigunSourceBullet =
+        '/Game/Pal/Blueprint/OilRig/Cannon/' +
+        'BP_AAMachineGunBullet.BP_AAMachineGunBullet_C'
+    $mountedMinigunBullet =
+        '/Game/Pal/Blueprint/Weapon/Bullet/' +
+        'BP_NormalBullet_NPC.BP_NormalBullet_NPC_C'
+    if ($mountedMinigunProvenance.asset_path -ne $mountedMinigunPackage -or
+        $mountedMinigunProvenance.source.bullet_class -ne
+            $mountedMinigunSourceBullet -or
+        $mountedMinigunProvenance.patch.manual_ubergraph_entry_dispatch -ne
+            $false -or
+        [int]$mountedMinigunProvenance.patch.removed_rep_offset_bytes_per_function -ne 2 -or
+        [int]$mountedMinigunProvenance.patch.local_function_serial_size -ne 52 -or
+        [int]$mountedMinigunProvenance.patch.local_function_extras_bytes -ne 8 -or
+        $mountedMinigunProvenance.patch.timer_and_shoot_bullet_bytecode -ne
+            'preserved' -or
+        $mountedMinigunProvenance.patch.stats_source -ne
+            'blueprint_class_default_object' -or
+        $mountedMinigunProvenance.patch.damage_mode -ne
+            'fixed_no_user_option' -or
+        [int]$mountedMinigunProvenance.patch.fixed_damage -ne 48 -or
+        [double]$mountedMinigunProvenance.patch.shoot_interval -ne 0.05 -or
+        [double]$mountedMinigunProvenance.patch.bullet_speed -ne 30000.0 -or
+        [double]$mountedMinigunProvenance.patch.bullet_angle -ne 5.0 -or
+        $mountedMinigunProvenance.patch.bullet_class -ne
+            $mountedMinigunBullet -or
+        $mountedMinigunProvenance.patch.bullet_target_filter -ne
+            'stock_npc_owner_faction_damage_path' -or
+        $mountedMinigunProvenance.output.bullet_class -ne
+            $mountedMinigunBullet) {
+        Add-Failure 'mounted_minigun_provenance_contract_mismatch'
+    }
+    if (@($mountedMinigunProvenance.patch.damage_presets).Count -ne 0) {
+        Add-Failure 'mounted_minigun_damage_presets_not_removed'
+    }
+    $provenanceOutputs = @($mountedMinigunProvenance.outputs)
+    if ($provenanceOutputs.Count -ne $mountedMinigunVariants.Count) {
+        Add-Failure 'mounted_minigun_variant_count_mismatch'
+    }
+    foreach ($variant in $mountedMinigunVariants) {
+        $record = @($provenanceOutputs | Where-Object {
+            [int]$_.damage -eq $variant.Damage
+        })
+        if ($record.Count -ne 1 -or
+            $record[0].asset_path -ne $variant.PackagePath -or
+            [double]$record[0].shoot_interval -ne 0.05 -or
+            [double]$record[0].bullet_speed -ne 30000.0 -or
+            [double]$record[0].bullet_angle -ne 5.0 -or
+            $record[0].bullet_class -ne $mountedMinigunBullet) {
+            Add-Failure "mounted_minigun_variant_provenance_mismatch damage=$($variant.Damage)"
+            continue
+        }
+        $mountedUassetHash = (Get-FileHash -LiteralPath $variant.UAsset `
+            -Algorithm SHA256).Hash
+        $mountedUexpHash = (Get-FileHash -LiteralPath $variant.UExp `
+            -Algorithm SHA256).Hash
+        if ($mountedUassetHash -ne $record[0].uasset_sha256 -or
+            $mountedUexpHash -ne $record[0].uexp_sha256) {
+            Add-Failure "mounted_minigun_asset_hash_mismatch damage=$($variant.Damage)"
+        }
+        $mountedVerify = @(& $uassetWriter `
+            verify-zsf-mounted-minigun-component `
+            $variant.UAsset $uassetMappings $variant.PackagePath `
+            $variant.AssetName 0.05 $variant.Damage 30000.0 5.0 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            Add-Failure ("mounted_minigun_asset_verification_failed damage={0} output={1}" -f `
+                $variant.Damage, ($mountedVerify -join ' '))
+        }
     }
 }
 
@@ -167,9 +344,22 @@ foreach ($requiredEntry in @(
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uasset',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.ubulk',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp'
-)) {
+) + @($mountedMinigunVariants | ForEach-Object {
+    @($_.PakUAsset, $_.PakUExp)
+}) + $missileSalvoPakEntries) {
     if ($logicList -notmatch [regex]::Escape($requiredEntry)) {
         Add-Failure "logic_helicopter_asset_missing entry=$requiredEntry"
+    }
+}
+foreach ($forbiddenLogicWeaponAsset in @(
+    'Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.uasset',
+    'Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.uexp',
+    'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFHelicopterMachineGun.uasset',
+    'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFHelicopterMachineGun.uexp',
+    'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent_D'
+)) {
+    if ($logicList -match [regex]::Escape($forbiddenLogicWeaponAsset)) {
+        Add-Failure "retired_or_global_weapon_asset_present entry=$forbiddenLogicWeaponAsset"
     }
 }
 
@@ -195,6 +385,47 @@ $voiceLineIds = @(
     'capture_fail_01', 'capture_fail_02', 'capture_fail_03'
 )
 $expectedLogicEntries = [System.Collections.Generic.List[string]]::new()
+$motorcycleLogicEntries = @(
+    'Mods/ZoeSupportFire/Motorcycle/BP_ZSFMotorcycleVisualProxy.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/BP_ZSFMotorcycleVisualProxy.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/body_1_pack.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/body_1_pack.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/body_2.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/body_2.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike.ubulk',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.ubulk',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.ubulk',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.ubulk',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uasset',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uexp',
+    'Mods/ZoeSupportFire/Motorcycle/Meshes/SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.ubulk'
+)
+$motorcycleTexturePackages = @(
+    'Textures/T_ZSFMoto_Body01_AO/SK_RSG_Bike_Body_01_Clean_AO',
+    'Textures/T_ZSFMoto_Body01_BC/SK_RSG_Bike_Body_01_Clean_BC',
+    'Textures/T_ZSFMoto_Body01_M/SK_RSG_Bike_Body_01_Clean_M',
+    'Textures/T_ZSFMoto_Body01_N/SK_RSG_Bike_Body_01_Clean_N',
+    'Textures/T_ZSFMoto_Body01_R/SK_RSG_Bike_Body_01_Clean_R',
+    'Textures/T_ZSFMoto_Body02_AO/SK_RSG_Bike_Body_02_Clean_AO',
+    'Textures/T_ZSFMoto_Body02_BC/SK_RSG_Bike_Body_02_Clean_BC',
+    'Textures/T_ZSFMoto_Body02_M/SK_RSG_Bike_Body_02_Clean_M',
+    'Textures/T_ZSFMoto_Body02_N/SK_RSG_Bike_Body_02_Clean_N',
+    'Textures/T_ZSFMoto_Body02_R/SK_RSG_Bike_Body_02_Clean_R'
+)
+foreach ($texturePackage in $motorcycleTexturePackages) {
+    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
+        $motorcycleLogicEntries +=
+            "Mods/ZoeSupportFire/Motorcycle/$texturePackage.$extension"
+    }
+}
 foreach ($entry in @(
     'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uasset',
     'Mods/ZoeSupportFire/Helicopter/BP_ZoePartnerSkillParameterComponent.uexp',
@@ -203,6 +434,8 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uasset',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.ubulk',
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp',
+    'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent.uasset',
+    'Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent.uexp',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.uasset',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoDraw.uexp',
     'Mods/ZoeSupportFire/Animation/AM_ZoeSalvoFire.uasset',
@@ -259,6 +492,17 @@ foreach ($entry in @(
     'PalEditor/DataTable/DT_ItemActorClassDataTable.uexp'
 )) {
     $expectedLogicEntries.Add($entry)
+}
+foreach ($variant in $mountedMinigunVariants) {
+    if ($variant.Damage -ne 48) {
+        $expectedLogicEntries.Add($variant.PakUAsset)
+        $expectedLogicEntries.Add($variant.PakUExp)
+    }
+}
+foreach ($entry in $motorcycleLogicEntries) {
+    if ($logicList -match [regex]::Escape($entry)) {
+        Add-Failure "logic_motorcycle_asset_leaked entry=$entry"
+    }
 }
 foreach ($lineId in $voiceLineIds) {
     foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
@@ -413,6 +657,9 @@ $row = $partnerSkill.DT_PartnerSkill.ZoeSupportFire
 if ($null -eq $row -or $row.DevName -ne 'ZoeSupportFire') {
     Add-Failure 'palschema_partner_row_mismatch expected=ZoeSupportFire'
 }
+if (Test-Path -LiteralPath $retiredMachineGunItemPath -PathType Leaf) {
+    Add-Failure 'retired_palschema_helicopter_machinegun_item_present'
+}
 $partnerParameter = Get-Content -Raw -Encoding UTF8 $partnerParameterPath |
     ConvertFrom-Json
 $activeSkill = $partnerParameter.DT_PartnerSkillParameter.ZoeSupportFire.ActiveSkill
@@ -500,11 +747,139 @@ if ($koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
     Add-Failure 'korean_helicopter_ui_text_mismatch'
 }
 $luaText = Get-Content -Raw -Encoding UTF8 $luaSource
+foreach ($requiredMachineGunToken in @(
+    'MACHINEGUN_FIXED_DAMAGE = 48',
+    '/Game/Mods/ZoeSupportFire/Helicopter/Weapons/',
+    '/Script/Engine.StaticMeshComponent',
+    '/Game/Pal/Blueprint/Character/Machine/CombatHeli/TestMesh/CombatHeli_HeliMG.CombatHeli_HeliMG',
+    'HELICOPTER_MACHINE_GUN_MUZZLE_SOCKET = "Socket_Muzzle"',
+    'HELICOPTER_MACHINE_GUN_MUZZLE_LOCAL_OFFSET',
+    '346.2220925094973',
+    '"SetStaticMesh"',
+    '"DoesSocketExist"',
+    'function HelicopterService:verify_machinegun_muzzle_socket',
+    'function HelicopterService:ensure_mounted_machinegun_component',
+    'function HelicopterService:update_mounted_machinegun_input',
+    'function HelicopterService:update_mounted_machinegun_aim',
+    'function HelicopterService:camera_rotation',
+    'function HelicopterService:trace_machinegun_aim_point',
+    'function HelicopterService:start_mounted_machinegun_fire_loop',
+    'function HelicopterService:run_mounted_machinegun_fire_step',
+    'function HelicopterService:run_mounted_machinegun_due_steps',
+    'function HelicopterService:latch_mounted_machinegun_fire_fault',
+    'function HelicopterService:read_mounted_machinegun_shot_count',
+    'function HelicopterService:observe_mounted_machinegun_cadence',
+    'function HelicopterService:component_local_location',
+    'function HelicopterService:machinegun_guide_location',
+    'function HelicopterService:current_rocket_muzzle',
+    'function HelicopterService:advance_rocket_muzzle',
+    'function HelicopterService:stop_mounted_machinegun_fire',
+    'function HelicopterService:queue_mounted_machinegun_shot',
+    '"AddComponentByClass"',
+    'component:SetGunMesh(aim_mesh)',
+    'component:ReleaseTrigger()',
+    'MACHINEGUN_FIRE_KEY',
+    'MACHINEGUN_FIRE_POLL_MS = 20',
+    'MACHINEGUN_FIRE_CATCHUP_LIMIT = 2',
+    'self.ue:method(component, "ShootBullet", nil)',
+    'mod_local_blueprint_shootbullet_loop',
+    'MACHINEGUN_FIRE_INPUT_ACTIONS = { "WeaponUse" }',
+    '"GetActionMappingByName"',
+    'function HelicopterService:refresh_mounted_machinegun_fire_mapping',
+    'function HelicopterService:mounted_machinegun_fire_input_down',
+    'mapped_weapon_use_release',
+    'machinegun_shoot_interval = 0.05',
+    'bonus_rocket_trial_interval = 0.1',
+    'helicopter_machinegun_dispatch_cadence_observed',
+    'blueprint_cdo_fixed',
+    'machinegun_damage_option = "removed"',
+    'machinegun_bullet_speed = 30000.0',
+    'machinegun_bullet_angle = 5.0',
+    'manager:GetCameraRotation()',
+    'system:LineTraceSingle(',
+    'camera_visibility_trace_hit',
+    'local aim_ready = self:update_mounted_machinegun_aim()',
+    'CombatHeli_Gun_GEN_VARIABLE',
+    '240.5333727394957',
+    '59.38558602521957',
+    'Mzl1_L',
+    'Mzl1_R',
+    'component_unlimited_no_magazine',
+    'ground_weapon_equipment_preserved = true',
+    'ZSFHelicopterMountedBaseWeapon',
+    'function HelicopterService:quiesce_zoe_shooter_trigger',
+    'function HelicopterService:quiesce_all_zoe_shooter_triggers',
+    'shooter:ChangeIsShooting(false, false)',
+    'landing_assist_ai_restore',
+    'helicopter_post_dismount_idle_shooter_reset',
+    'function HelicopterService:refresh_mounted_zoe_shoot_block',
+    'function HelicopterService:release_mounted_zoe_shoot_blocks',
+    'AKE_GatlingGun_MiniGun_ShotLoop',
+    'AKE_GatlingGun_MiniGun_ShotEnd',
+    'bonus_rocket_chance = 0.10'
+)) {
+    if ($luaText -notmatch [regex]::Escape($requiredMachineGunToken)) {
+        Add-Failure "mounted_machinegun_contract_missing token=$requiredMachineGunToken"
+    }
+}
+$zoeShooterQuiesceMatch = [regex]::Match(
+    $luaText,
+    '(?s)function HelicopterService:quiesce_zoe_shooter_trigger\b' +
+        '(.*?)\r?\nend'
+)
+if (-not $zoeShooterQuiesceMatch.Success -or
+    $zoeShooterQuiesceMatch.Groups[1].Value -notmatch
+        'shooter:ReleaseTrigger\s*\(\s*\)' -or
+    $zoeShooterQuiesceMatch.Groups[1].Value -notmatch
+        'shooter:ChangeIsShooting\s*\(\s*false\s*,\s*false\s*\)') {
+    Add-Failure 'zoe_shooter_trigger_pair_missing'
+}
+foreach ($forbiddenMachineGunToken in @(
+    'ExecuteUbergraph_BP_CombatHeliRpidWeaponComponent',
+    'HELICOPTER_RAPID_WEAPON_PULL_ENTRY',
+    'HELICOPTER_RAPID_WEAPON_RELEASE_ENTRY',
+    'local_ubergraph_181_stock_timer',
+    'mod_local_blueprint_stock_timer',
+    'MACHINEGUN_DAMAGE_VARIANTS',
+    '%s_D%03d',
+    'mounted_machinegun_variant_damage',
+    'blueprint_cdo_damage_variant',
+    'values.machinegun_damage',
+    'self:key_down("LeftMouseButton")'
+)) {
+    if ($luaText -match [regex]::Escape($forbiddenMachineGunToken)) {
+        Add-Failure "unsafe_machinegun_ubergraph_dispatch_present token=$forbiddenMachineGunToken"
+    }
+}
+if ($luaText -match [regex]::Escape('ReloadWeaponImmediate_ToServer')) {
+    Add-Failure 'mounted_machinegun_reload_path_present'
+}
+foreach ($forbiddenMachineGunPattern in @(
+    'component:PullTrigger\s*\(',
+    'self\.ue:method\(component,\s*["'']PullTrigger["'']',
+    'self:boarding_machinegun_ready\s*\(',
+    'self:restore_ground_rifle_from_machinegun\s*\(',
+    'get_property\s*\(\s*weapon\s*,\s*["'']ownWeaponDynamicData["'']',
+    '\.ownWeaponDynamicData\s*=',
+    '\.RemainingBullets\s*=',
+    'Const_WeaponDamage\s*=',
+    'Const_ShootInterval\s*=',
+    'Const_BulletSpeed\s*=',
+    'Const_BulletAngle\s*='
+)) {
+    if ($luaText -match $forbiddenMachineGunPattern) {
+        Add-Failure "mounted_machinegun_dynamic_ammo_path_present pattern=$forbiddenMachineGunPattern"
+    }
+}
+$motorcycleLuaText = Get-Content -Raw -Encoding UTF8 $motorcycleLuaPath
 $asyncRegistryText = Get-Content -Raw -Encoding UTF8 $asyncRegistryPath
 $apiText = Get-Content -Raw -Encoding UTF8 $apiPath
 $mainLuaText = Get-Content -Raw -Encoding UTF8 $mainLuaPath
 $bootstrapText = Get-Content -Raw -Encoding UTF8 $bootstrapPath
 $runtimeText = Get-Content -Raw -Encoding UTF8 $runtimePath
+$userConfigText = Get-Content -Raw -Encoding UTF8 $userConfigPath
+$modOptionsBridgeText = Get-Content -Raw -Encoding UTF8 $modOptionsBridgePath
+$shotObserverText = Get-Content -Raw -Encoding UTF8 $shotObserverPath
 $missileSalvoText = Get-Content -Raw -Encoding UTF8 $missileSalvoPath
 $voiceCatalogText = Get-Content -Raw -Encoding UTF8 $voiceCatalogPath
 $voiceDirectorText = Get-Content -Raw -Encoding UTF8 $voiceDirectorPath
@@ -559,6 +934,22 @@ foreach ($enabledFlag in @(
         Add-Failure "full_system_feature_not_enabled flag=$enabledFlag"
     }
 }
+foreach ($releaseSharedSource in @(
+        [pscustomobject]@{ Path = $mainLuaPath; Text = $mainLuaText },
+        [pscustomobject]@{ Path = $bootstrapPath; Text = $bootstrapText },
+        [pscustomobject]@{ Path = $runtimePath; Text = $runtimeText },
+        [pscustomobject]@{ Path = $userConfigPath; Text = $userConfigText },
+        [pscustomobject]@{
+            Path = $modOptionsBridgePath
+            Text = $modOptionsBridgeText
+        },
+        [pscustomobject]@{ Path = $shotObserverPath; Text = $shotObserverText }
+    )) {
+    if ($releaseSharedSource.Text -match
+        '(?i)motorcycle|motorbike|bike|moto|오토바이|バイク|摩托车|Мотоцикл') {
+        Add-Failure "release_shared_excluded_feature_marker path=$($releaseSharedSource.Path)"
+    }
+}
 if ($mainLuaText -match
     '(?m)^\s*voice_event_only\s*=\s*true,\s*$') {
     Add-Failure 'voice_event_only_production_mode_enabled'
@@ -569,6 +960,125 @@ if ($mainLuaText -notmatch
 }
 $productionRuntimeText = $mainLuaText + "`n" + $bootstrapText + "`n" +
     $runtimeText + "`n" + $missileSalvoText
+foreach ($requiredMotorcycleToken in @(
+    '/Script/Pal.PalGliderComponent:CanGliding',
+    '/Script/Pal.PalGliderComponent:StartGliding',
+    '/Game/Pal/Blueprint/Component/Glider/BP_GliderComponent.BP_GliderComponent_C:OnStartGliding',
+    '/Script/Pal.PalJetpackGliderComponent',
+    '/Script/Pal.PalPlayerController:OnJump',
+    '/Game/Mods/ZoeSupportFire/Motorcycle/BP_ZSFMotorcycleVisualProxy',
+    'LOW_SPEED_THRESHOLD_CM_S = 50.0',
+    'LOW_SPEED_DISMOUNT_SECONDS = 2.0',
+    'SetNoFallDamageHeightLastJumpedLocation',
+    'IsEquipGlider',
+    'IsEquipJetpackGlider',
+    'current:ToString()',
+    'zsf_motorcycle_deferred_mount',
+    'mount_deferred_dispatch',
+    'mount_stage',
+    'SPACE_KEY_NAME = "SpaceBar"',
+    'IsInputKeyDown',
+    'space_release_observed',
+    'space_dismount_input',
+    'visual_class_lookup_begin',
+    'visual_class_lookup_complete',
+    'ordinary_glider_required',
+    'wingpack_excluded',
+    'player_native_preserved',
+    'RearWheelPivot',
+    'FrontWheelPivot',
+    'FrontSteerPivot',
+    'DriverSeatAnchor',
+    'PassengerSeatAnchor',
+    'MODEL_FORWARD_YAW_DEGREES = -90.0',
+    'VISUAL_ROOT_Z_CM = -86.0',
+    'VISUAL_ROOT_SCALE = 0.75',
+    'WHEEL_RADIUS_CM = 32.80875',
+    'WHEEL_ROLL_SIGN = -1.0',
+    'TURN_RATE_DEGREES_PER_SECOND = 120.0',
+    'TICK_MS = 16',
+    'DRIVE_CONTRACT_REVISION = "character_movement_frame_cadence_v2"',
+    'LEFT_KEY_NAME = "A"',
+    'RIGHT_KEY_NAME = "D"',
+    'ACCELERATE_KEY_NAME = "W"',
+    'BRAKE_KEY_NAME = "S"',
+    'SetIgnoreMoveInput',
+    'A_D_steer_W_boost_S_brake_auto_cruise',
+    'drive_mode = "boost"',
+    'drive_mode = "brake"',
+    'native_move_restored',
+    'K2_SetActorRotation',
+    'self.movement:AddInputVector',
+    'character_movement_add_input_vector',
+    'visual_pooling = true',
+    'tick_driver = "one_shot"',
+    'low_speed_2s',
+    'zsf_motorcycle_player_shot',
+    'weapon_shot',
+    'ZSFMOTO'
+)) {
+    if ($motorcycleLuaText -notmatch [regex]::Escape($requiredMotorcycleToken)) {
+        Add-Failure "lua_motorcycle_contract_missing token=$requiredMotorcycleToken"
+    }
+}
+if ($motorcycleLuaText -match
+    'self\.actions:schedule_loop\(\s*TICK_KEY') {
+    Add-Failure 'lua_motorcycle_unsafe_self_cancellable_native_loop_present'
+}
+if ($motorcycleLuaText -match 'GetKeyboardMoveValue\s*\(') {
+    Add-Failure 'lua_motorcycle_rotated_keyboard_axis_path_present'
+}
+if ($motorcycleLuaText -match
+    'apply\("Set(?:DriveMove|OrientToVelocity)Flag",\s*enabled\s*==\s*true\)') {
+    Add-Failure 'lua_motorcycle_native_forward_remap_flag_present'
+}
+if ($motorcycleLuaText -match 'self\.player:AddMovementInput') {
+    Add-Failure 'lua_motorcycle_controller_ignored_input_route_present'
+}
+$motorcycleEvidenceText = Get-Content -Raw -Encoding UTF8 `
+    $motorcycleEvidencePath
+foreach ($requiredEvidenceToken in @(
+    'visual_components',
+    'stock_glider_suppressed',
+    'ordinary_glider_gate',
+    'mounted_from_ordinary_glider',
+    'direction_contract',
+    'control_ownership_contract',
+    'seat_anchors_ready',
+    'steering_rotation_observed',
+    'physical_steering_input_observed',
+    'boost_input_observed',
+    'brake_input_observed',
+    'powered_motion_observed',
+    'drive_continuity_observed',
+    'visual_height_contract',
+    'lifecycle_safety_contract',
+    'pooled_dismount_observed',
+    'ordinary_glider_boundary',
+    'mount_deferred_from_hook',
+    'MOTORCYCLE_EVIDENCE PIPELINE',
+    'wheel_motion_observed',
+    'weapon_shot_observed',
+    'space_controller_poll_observed',
+    'airborne_space_dismount_guard',
+    'low_speed_dismount_observed',
+    'native_move_restored_on_dismount'
+)) {
+    if ($motorcycleEvidenceText -notmatch
+        [regex]::Escape($requiredEvidenceToken)) {
+        Add-Failure "motorcycle_evidence_contract_missing token=$requiredEvidenceToken"
+    }
+}
+$evidenceTokens = $null
+$evidenceParseErrors = $null
+[void][Management.Automation.Language.Parser]::ParseFile(
+    $motorcycleEvidencePath,
+    [ref]$evidenceTokens,
+    [ref]$evidenceParseErrors
+)
+if ($evidenceParseErrors.Count -ne 0) {
+    Add-Failure "motorcycle_evidence_parser_invalid errors=$($evidenceParseErrors.Count)"
+}
 foreach ($retiredMissileToken in @(
     'zsf.combat.missile_action',
     'missile_action_service',
@@ -646,6 +1156,14 @@ $expectedPartnerComponentEntry =
 if ($logicList -notmatch [regex]::Escape($expectedPartnerComponentEntry)) {
     Add-Failure "lua_partner_component_path_not_packaged entry=$expectedPartnerComponentEntry"
 }
+if ($luaText -notmatch [regex]::Escape(
+        '.BP_PalPlayerController_C:OnStartCoopRequest')) {
+    Add-Failure 'partner_coop_request_boundary_missing'
+}
+if ($luaText -match [regex]::Escape(
+        'path = "/Script/Pal.PalPartnerSkillParameterComponent:OnExec"')) {
+    Add-Failure 'downstream_partner_exec_hook_present'
+}
 # The stock map widget package must never ship in a mod PAK: replacing it
 # crashed boot (AsyncLoading zero-prerequisite assert). The runtime hook on
 # the widget's UpdateMapInfo is the only sanctioned map-heading path.
@@ -677,7 +1195,6 @@ foreach ($forbidden in @(
     'function HelicopterService:update_non_aim_machinegun_input()'
     'function HelicopterService:release_non_aim_machinegun('
     'self.non_aim_machinegun_'
-    'self:key_down("LeftMouseButton")'
     'self.ue:method(shooter, "PullTrigger", nil)'
     '"GetBulletShootRootLocation"'
     'function HelicopterService:on_active_skill_can_use('
@@ -745,13 +1262,19 @@ foreach ($requiredInputGuard in @(
     'pawn_vs_zoe_delta',
     'zoe_root_yaw',
     'partner_hold_seconds = 0.65',
-    'update_partner_hold_adapter',
-    'human_partner_guarded_hold',
+    'OnStartCoopRequest',
+    'PRIMARY_INTERACT_ACTION_TYPE = 1',
+    'PRIMARY_INTERACT_INPUT_ACTIONS = { "Coop", "ReloadAndCoop" }',
+    'function HelicopterService:primary_interact_keys',
+    'GetActionMappingByName',
     'partner_interaction_latched',
     'self.actions:schedule_unique(',
     'self.actions:schedule_loop(',
     'suppress_mounted_ai_action_component_tick',
     'restore_mounted_ai_action_component_tick',
+    'landing_assist_active',
+    'helicopter_post_dismount_landing_assist_coalesced',
+    'ai_reassertions',
     '"GetAIActionComponent"',
     'ai_action_component_tick_isolated',
     'CallOnToggleExecute_ToAll',
@@ -781,7 +1304,7 @@ foreach ($requiredInputGuard in @(
     'WBP_PalSkillEntry_Aim',
     'entry:SetSkillText(text_value)',
     'shooter:ReleaseTrigger()',
-    'ShooterStateLease.capture',
+    'ground_weapon_untouched = true',
     'RIDE_MARKER_COMPONENT_CLASS',
     '/Script/Pal.PalRideMarkerComponent',
     'AddComponentByClass',
@@ -795,9 +1318,9 @@ foreach ($requiredInputGuard in @(
     'current ~= snapshot.disabled_written',
     'mounted_ride_loss_timeout_seconds = 0.3',
     'PLAYER_SHOOT_DISABLE_FLAG = "ZSFHelicopterMounted"',
-    'mounted_machinegun_shooter',
+    'mounted_machinegun_component',
     'SetDisableShootFlag',
-    'is_mounted_machinegun_shooter',
+    'queue_mounted_machinegun_shot',
     'restore_native_zoe_dismount_collision',
     '"SetOtomoCollisionProfile",',
     'zsf_helicopter_zoe_visual_restore',
@@ -847,10 +1370,10 @@ if ($runtimeText -notmatch [regex]::Escape(
         'weapon_service_suspended_for_helicopter')) {
     Add-Failure 'runtime_helicopter_weapon_service_gate_missing'
 }
-# E2 장착 살보의 핵심 계약(0.7): 살보 창 동안 패키지 런처를 게임 장착
-# 파이프라인으로 실장착하고, 트리거 1회로 무기 BP 가 4연발을 스스로
-# 발사하며, 복귀 꼬리(소총 재생성 -> 재바인드 검증 -> 재점화 -> 프로브)
-# 가 모든 종단 경로에서 실행되어야 한다.
+# E2 장착 살보의 핵심 계약: 살보 창 동안 패키지 런처를 게임 장착
+# 파이프라인으로 실장착한다. 단발 어댑터 BP 에는 Lua 가 실제 발사 확인
+# 뒤 다음 펄스를 전달하며, 확인된 4발만 성공이다. 복귀 꼬리(소총 재생성
+# -> 재바인드 검증 -> 재점화 -> 프로브)는 모든 종단 경로에서 실행한다.
 foreach ($requiredMissileSalvoToken in @(
     'EQUIPPED_SALVO_WINDOW',
     'missile_salvo_start',
@@ -886,8 +1409,20 @@ foreach ($requiredMissileSalvoToken in @(
     'generator_weapon_class',
     'fname_text',
     'patched_unverified_text',
-    'burst_stalled',
-    'BURST_STALL_MS',
+    'MISSILE_NEXT_PULSE_KEY',
+    'MISSILE_SHOT_TIMEOUT_KEY',
+    'BURST_TERMINAL_KEY',
+    'MISSILE_SHOT_TIMEOUT_MS',
+    'MISSILE_MAX_RETRIES_PER_SHOT',
+    'request_burst_pulse',
+    'schedule_burst_terminal',
+    'make_burst_timer_token',
+    'cleanup_unrestorable_burst',
+    'launcher_binding_current',
+    'shot_confirmation_retry',
+    'actual_shot_confirmed',
+    'all_shots_fired',
+    'ResetCoolTime',
     'missile_salvo_anim_prewarm',
     'launcher_magazine',
     'restore_route',
@@ -998,6 +1533,14 @@ foreach ($retiredTogglePath in @(
     'MOVEMENT_MODE_FALLING',
     'is_owned_mounted_shooter',
     'suspend_zoe_native_combat',
+    'update_partner_hold_adapter',
+    'human_partner_guarded_hold',
+    'self:key_down("F")',
+    'observe_assault_rifle_weapon',
+    'ensure_mounted_machinegun_equipped',
+    'recover_mounted_machinegun_weapon',
+    'on_mounted_machinegun_shot',
+    'ShooterStateLease',
     'idle_tick_ms',
     'next_tick_delay'
 )) {
@@ -1009,6 +1552,7 @@ foreach ($requiredRocketToken in @(
     '/Game/Pal/Blueprint/Weapon/Bullet/BP_RocketBullet_NPC',
     '/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_RocketLauncher_NPC',
     '/Game/Pal/Blueprint/System/BP_PalBulletCreator',
+    'Mzl1_L',
     'Mzl1_R',
     'bonus_rocket_chance = 0.10',
     'ROCKET_INITIAL_SPEED = 6000.0',
@@ -1026,7 +1570,7 @@ foreach ($requiredRocketToken in @(
     'helicopter_bonus_rocket_dependency_unavailable',
     '"SpawnBullet"',
     'SetWeaponDamage',
-    'bonus_rocket_wrong_shooter',
+    'component_address = self.mounted_machinegun_component_address',
     'session_token = session.token'
 )) {
     if ($luaText -notmatch [regex]::Escape($requiredRocketToken)) {
@@ -1084,6 +1628,14 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
                 'PASS p3_helicopter_finish_details_test') {
             Add-Failure "lua_helicopter_finish_test_failed output=$($finishOutput -join ' | ')"
         }
+        $userConfigOutput = @(
+            & $LuaInterpreter 'tests\p2_user_config_test.lua' 2>&1
+        )
+        if ($LASTEXITCODE -ne 0 -or
+            ($userConfigOutput -join "`n") -notmatch
+                'P2_USER_CONFIG_TEST PASS') {
+            Add-Failure "lua_user_config_test_failed output=$($userConfigOutput -join ' | ')"
+        }
         $voiceOutput = @(
             & $LuaInterpreter 'tests\p2_voice_director_test.lua' 2>&1
         )
@@ -1112,13 +1664,29 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
                 'PASS p2_runtime_transaction_test') {
             Add-Failure "lua_runtime_transaction_test_failed output=$($transactionOutput -join ' | ')"
         }
-        $leaseOutput = @(
-            & $LuaInterpreter 'tests\p2_shooter_state_lease_test.lua' 2>&1
+        $lifecycleDispatcherOutput = @(
+            & $LuaInterpreter 'tests\p2_lifecycle_dispatcher_test.lua' 2>&1
         )
         if ($LASTEXITCODE -ne 0 -or
-            ($leaseOutput -join "`n") -notmatch
-                'PASS p2_shooter_state_lease_test') {
-            Add-Failure "lua_shooter_state_lease_test_failed output=$($leaseOutput -join ' | ')"
+            ($lifecycleDispatcherOutput -join "`n") -notmatch
+                'PASS p2_lifecycle_dispatcher_test') {
+            Add-Failure "lua_lifecycle_dispatcher_test_failed output=$($lifecycleDispatcherOutput -join ' | ')"
+        }
+        $mapLifecycleOutput = @(
+            & $LuaInterpreter 'tests\p2_map_lifecycle_test.lua' 2>&1
+        )
+        if ($LASTEXITCODE -ne 0 -or
+            ($mapLifecycleOutput -join "`n") -notmatch
+                'PASS p2_map_lifecycle_test') {
+            Add-Failure "lua_map_lifecycle_test_failed output=$($mapLifecycleOutput -join ' | ')"
+        }
+        $motorcycleOutput = @(
+            & $LuaInterpreter 'tests\p4_motorcycle_service_test.lua' 2>&1
+        )
+        if ($LASTEXITCODE -ne 0 -or
+            ($motorcycleOutput -join "`n") -notmatch
+                'P4_MOTORCYCLE_SERVICE_TEST PASS') {
+            Add-Failure "lua_motorcycle_test_failed output=$($motorcycleOutput -join ' | ')"
         }
     } finally {
         $env:LUA_PATH = $previousLuaPath
@@ -1200,6 +1768,9 @@ if (-not $SourceOnly) {
     }
     if ($activeLogicList -notmatch [regex]::Escape($expectedTextureEntry)) {
         Add-Failure 'active_logic_zoe_helicopter_texture_missing'
+    }
+    if ($activeLogicList -match 'Mods/ZoeSupportFire/Motorcycle/') {
+        Add-Failure 'active_logic_motorcycle_assets_leaked'
     }
     if (Test-Path -LiteralPath $canonicalNativePak -PathType Leaf) {
         $sourceHash = (Get-FileHash -LiteralPath $sourceNativePak -Algorithm SHA256).Hash

@@ -186,6 +186,7 @@ function New-PerformanceNativeSource {
     std::atomic<std::uint64_t> g_lua_failures{};
 #if ZSF_PERF_SNAPSHOT_PROFILE
     std::atomic<std::uint64_t> g_on_update_work{};
+    std::atomic<bool> g_performance_publish_requested{};
 #endif
 '@ 'on_update_counter'
     $text = Replace-ExactlyOnce $text @'
@@ -237,29 +238,35 @@ function New-PerformanceNativeSource {
     bool try_attach_lua_state()
 '@ 'on_update_publisher'
     $text = Replace-ExactlyOnce $text @'
-            g_next_attach_attempt_ms.store(
-                now + kLuaAttachRetryMs,
-                std::memory_order_release);
+            if (!g_bridge_operational.load(std::memory_order_acquire))
+            {
+                return;
+            }
 '@ @'
-            g_next_attach_attempt_ms.store(
-                now + kLuaAttachRetryMs,
-                std::memory_order_release);
+            if (!g_bridge_operational.load(std::memory_order_acquire))
+            {
+                return;
+            }
 #if ZSF_PERF_SNAPSHOT_PROFILE
             g_on_update_work.fetch_add(1, std::memory_order_relaxed);
+            g_performance_publish_requested.store(
+                true, std::memory_order_release);
 #endif
 '@ 'on_update_work_increment'
     $text = Replace-ExactlyOnce $text @'
-            notify_lua_ready();
-        }
-        virtual void on_unreal_init() {}
+        if (g_ready_notify_requested.exchange(
+                false, std::memory_order_acq_rel))
 '@ @'
-            notify_lua_ready();
 #if ZSF_PERF_SNAPSHOT_PROFILE
+        if (g_performance_publish_requested.exchange(
+                false, std::memory_order_acq_rel))
+        {
             notify_performance_on_update_work();
-#endif
         }
-        virtual void on_unreal_init() {}
-'@ 'on_update_publish_call'
+#endif
+        if (g_ready_notify_requested.exchange(
+                false, std::memory_order_acq_rel))
+'@ 'game_thread_on_update_publish_call'
     $directory = Split-Path -Parent $DestinationPath
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     [IO.File]::WriteAllText(
@@ -445,8 +452,9 @@ try {
         profile_id = 'local-readonly-snapshot'
         local_only = $true
         command = 'zsf_perf_snapshot'
+        automatic_snapshot_seconds = 60
         output_lines_per_command = 1
-        periodic_logging = $false
+        periodic_logging = $true
         production_install_mutated = $false
         save_mutated = $false
     } | ConvertTo-Json -Depth 10 |
@@ -547,7 +555,8 @@ try {
         generated_native_source_sha256 = (Get-FileHash `
             -LiteralPath $generatedNative -Algorithm SHA256).Hash
         zip_sha256 = $zipHash
-        periodic_logging = $false
+        automatic_snapshot_seconds = 60
+        periodic_logging = $true
         workshop_mutated = $false
         active_install_mutated = $false
         save_mutated = $false

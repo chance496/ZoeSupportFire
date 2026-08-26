@@ -4,18 +4,19 @@ local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 
 -- 조이 전용 4연장 미사일의 단독 소유자 (E2: 장착 살보 창).
 --
--- 0.7 세대 계약: 살보 창 동안 조이는 패키지 런처를 **게임 자체의 장착
--- 파이프라인으로 실제 장착**하고, 트리거 1회로 무기 BP 가 4연발을
--- 스스로 발사한다(쿡드 바이트코드 검증: 부모 발사 4회 + 0.5초 지연 -
--- Knowledge 2026-08-09, 실게임 4연발 6사이클 관측). 자세·반동·발사
+-- 현재 계약: 살보 창 동안 조이는 패키지 런처를 **게임 자체의 장착
+-- 파이프라인으로 실제 장착**한다. 무기 BP 의 OnPullTrigger 는 부모
+-- 발사를 정확히 한 번만 호출하고, Lua 가 실제 OnShootBullet 확인 뒤
+-- 다음 1발을 요청한다. 발마다 최대 3회 재시도하며 실제 4발이 모두
+-- 확인돼야만 성공이다(0.2.39 실게임 검증 경로 복원). 자세·반동·발사
 -- 이펙트·투사체 전부가 네이티브다 - 0.6 세대의 비장착 연출 탑(소품
 -- 런처·몽타주·오버라이드·수동 연막·근접 신관)은 애니메이션 시스템과
 -- 싸우는 구조라 통째로 은퇴했다.
 --
 -- 과거(무기 디렉터)가 죽은 원인은 장착이 아니라 그 위의 22-상태 관리
 -- 기계였다(원장 08-19: "소총은 실제로 장착돼 있었음 - 부기만 붕괴").
--- 이 모듈은 상태기계 없이 "장착 -> 트리거 1회 -> 복귀"의 직선 예약
--- 콜백 사슬로만 진행하며, 모든 실패는 복귀 꼬리로 떨어진다(fail-open,
+-- 이 모듈은 상태기계 없이 "장착 -> 확인 기반 4회 트리거 -> 복귀"의
+-- 직선 예약 콜백 사슬로만 진행하며, 모든 실패는 복귀 꼬리로 떨어진다(fail-open,
 -- 어떤 종단도 맨손으로 끝나지 않는다).
 --
 -- AI 복귀(1급 요구): 소총 재생성 후 (1) 슈터 재바인드를 클래스 대조로
@@ -73,15 +74,16 @@ local EQUIP_STEP_MS = 100
 local QUIET_MAX_SAMPLES = 10
 local GENERATE_MAX_SAMPLES = 20
 local EQUIP_MAX_SAMPLES = 20
--- 발사 워치독: 트리거 후 이 시간 안에 다음 발이 관측되지 않으면 복귀.
--- 첫 발 관측 시 재무장한다(BP 지연 0.5초 x4 를 넉넉히 덮는다).
+-- 확인 기반 4발 시퀀서. 쿡드 BP 는 호출당 부모 발사를 정확히 한 번만
+-- 수행한다. 실제 발사 경계가 확인된 뒤에만 다음 펄스를 예약한다.
+local MISSILE_NEXT_PULSE_KEY = "missile_salvo:next_pulse"
+local MISSILE_SHOT_TIMEOUT_KEY = "missile_salvo:shot_timeout"
+local BURST_TERMINAL_KEY = "missile_salvo:burst_terminal"
 local BURST_WATCHDOG_KEY = "missile_salvo:burst_watchdog"
 local BURST_WATCHDOG_MS = 5000
--- 발사 간격은 ~0.65초다. 마지막 탄 후 이 시간 안에 다음 탄이 없으면
--- 버스트는 정체된 것(탄창 고갈로 지연 발사 무산)이다 - 5초 감시견을
--- 통째로 기다리며 장전 모션을 재생하지 않는다(2026-08-22 라이브:
--- 살보 4회 중 3회가 3발 후 정체, 매번 5.1초 동결 꼬리).
-local BURST_STALL_MS = 1600
+local MISSILE_INTER_SHOT_DELAY_MS = 500
+local MISSILE_SHOT_TIMEOUT_MS = 450
+local MISSILE_MAX_RETRIES_PER_SHOT = 3
 local SHOT_OBSERVER_KEY = "missile_salvo_burst"
 -- 복귀 꼬리: 소총 재생성 후 재바인드를 유계 폴링으로 검증한다.
 local RESTORE_STEP_KEY = "missile_salvo:restore_step"
@@ -148,8 +150,8 @@ local LAUNCHER_MATERIAL_PACKAGE =
     .. "/Materials/MI_ZoeMultiGuidedMissileLauncher"
 local LAUNCHER_MATERIAL_OBJECT =
     LAUNCHER_MATERIAL_PACKAGE .. ".MI_ZoeMultiGuidedMissileLauncher"
--- 무기 BP 의 살보 상태 필드(쿡드 바이트코드가 소비). 기록 후 재판독으로
--- 검증한다.
+-- 무기 BP 의 살보 상태 필드. 실행 제어는 Lua 가 소유하고 이 값은
+-- 실게임 판독·회귀 진단을 위한 동기화 표면이다.
 local BP_FIELD_ACTIVE = "bSalvoActive_Zoe"
 local BP_FIELD_REMAINING = "SalvoRemaining_Zoe"
 local BP_FIELD_SHOTS_FIRED = "SalvoShotsFired_Zoe"
@@ -643,6 +645,25 @@ function MissileSalvo:get_shooter(zoe_actor)
     return shooter.ok and shooter.value or nil
 end
 
+-- PalShooter has two independent fire states. ReleaseTrigger stops the
+-- weapon-level request, while ChangeIsShooting clears the component latch.
+-- The shipping game can report a successful release without clearing
+-- bIsShooting, so every salvo-owned release boundary must execute both calls.
+function MissileSalvo:quiesce_shooter_trigger(shooter)
+    if shooter == nil or not self.ue:is_valid(shooter).ok then
+        return false, false
+    end
+    local released = self.ue:method(shooter, "ReleaseTrigger", nil)
+    local state_reset = self.ue:method(
+        shooter,
+        "ChangeIsShooting",
+        nil,
+        false,
+        false
+    )
+    return released.ok, state_reset.ok
+end
+
 function MissileSalvo:get_generator(zoe_actor)
     if zoe_actor == nil or not self.ue:is_valid(zoe_actor).ok then
         return nil
@@ -672,6 +693,37 @@ function MissileSalvo:current_weapon_class_name(shooter)
         return nil
     end
     return tostring(unwrap(name.value)), weapon.value
+end
+
+-- 살보 중에는 클래스가 같은 새 런처도 같은 무기로 취급하지 않는다.
+-- 생성 때 기록한 정확한 UObject 주소와 Shooter의 현재 장착 주소가
+-- 일치해야만 다음 펄스와 실제 발사 확인을 받아들인다.
+function MissileSalvo:launcher_binding_current(record)
+    if type(record) ~= "table"
+        or record.shooter == nil
+        or record.launcher == nil
+        or record.launcher_address == nil
+        or not self.ue:is_valid(record.launcher).ok
+    then
+        return false, "launcher_record_invalid"
+    end
+    local equipped = self.ue:method_object(record.shooter, "GetHasWeapon")
+    if not equipped.ok then
+        return false, "equipped_weapon_unavailable"
+    end
+    local address = self.ue:address(equipped.value)
+    if not address.ok
+        or tostring(address.value) ~= tostring(record.launcher_address)
+    then
+        return false, "launcher_address_changed"
+    end
+    local class_name = self:current_weapon_class_name(record.shooter)
+    if class_name == nil
+        or class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil
+    then
+        return false, "launcher_class_changed"
+    end
+    return true, class_name
 end
 
 -- 네이티브 표적 이벤트가 호출하는 살보 예약 진입점. 기존 디렉터의
@@ -1224,11 +1276,15 @@ function MissileSalvo:arm_salvo(context, target, now)
         restore_retry = 0,
         restore_samples = 0,
         serial = state.salvo_serial,
+        attempts_for_shot = 0,
+        awaiting_shot = false,
+        retries_for_shot = 0,
         shots_fired = 0,
         started_at = now,
         start_snapshot = start_snapshot,
         target_address = target.target_address,
         target_presence_epoch = target.target_presence_epoch,
+        terminal_pending = false,
         token = self.root:make_actor_token(state.action_id),
         trainer = context.trainer,
         triggered = false,
@@ -1328,7 +1384,7 @@ function MissileSalvo:step_quiet_gate(record)
         if record.quiet_samples > QUIET_MAX_SAMPLES then
             return self:finish_salvo(record, "CANCELLED", "quiet_gate_timeout")
         end
-        self.ue:method(shooter, "ReleaseTrigger", nil)
+        self:quiesce_shooter_trigger(shooter)
         return self:schedule_equip_step(record, EQUIP_STEP_MS, function()
             return self:step_quiet_gate(record)
         end)
@@ -1969,8 +2025,11 @@ function MissileSalvo:step_verify_generate(record)
             end
         end
     end
+    local launcher_address = weapon ~= nil and self.ue:address(weapon) or nil
     if class_name == nil
         or class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil
+        or launcher_address == nil
+        or not launcher_address.ok
     then
         record.generate_samples = record.generate_samples + 1
         if record.generate_samples > GENERATE_MAX_SAMPLES then
@@ -1985,6 +2044,7 @@ function MissileSalvo:step_verify_generate(record)
         end)
     end
     record.launcher = weapon
+    record.launcher_address = tostring(launcher_address.value)
     return self:step_equip(record)
 end
 
@@ -2096,9 +2156,7 @@ end
 
 function MissileSalvo:step_verify_equip(record)
     local shooter = record.shooter
-    local class_name = self:current_weapon_class_name(shooter)
-    local bound = class_name ~= nil
-        and class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) ~= nil
+    local bound, class_name = self:launcher_binding_current(record)
     local interp_done = false
     if bound then
         pcall(function()
@@ -2148,9 +2206,364 @@ function MissileSalvo:step_verify_equip(record)
     return self:step_trigger(record)
 end
 
--- 4단계: BP 살보 필드 기록(재판독 검증) 후 트리거 1회. 구르기 중엔
--- 트리거만 유계 지연한다. 트리거 이후 버스트는 원자적이다(표적 소실도
--- 취소하지 않는다 - BP 잠재 시퀀스 보호).
+function MissileSalvo:set_burst_blueprint_state(
+    record,
+    active,
+    awaiting_shot,
+    failed
+)
+    local weapon = record.launcher
+    if weapon == nil or not self.ue:is_valid(weapon).ok then
+        return false
+    end
+    local remaining = math.max(0, SHOTS_REQUIRED - record.shots_fired)
+    local written = false
+    local ok = pcall(function()
+        weapon[BP_FIELD_ACTIVE] = active == true
+        weapon[BP_FIELD_REMAINING] = remaining
+        weapon[BP_FIELD_SHOTS_FIRED] = record.shots_fired
+        weapon[BP_FIELD_AWAITING] = awaiting_shot == true
+        weapon[BP_FIELD_FAILED] = failed == true
+        written = unwrap(weapon[BP_FIELD_ACTIVE]) == (active == true)
+            and tonumber(unwrap(weapon[BP_FIELD_REMAINING])) == remaining
+            and tonumber(unwrap(weapon[BP_FIELD_SHOTS_FIRED]))
+                == record.shots_fired
+            and unwrap(weapon[BP_FIELD_AWAITING])
+                == (awaiting_shot == true)
+            and unwrap(weapon[BP_FIELD_FAILED]) == (failed == true)
+    end)
+    return ok and written
+end
+
+function MissileSalvo:cancel_burst_timers(reason)
+    if self.root.actions == nil
+        or type(self.root.actions.cancel) ~= "function"
+    then
+        return
+    end
+    local why = reason or "missile_salvo_burst_cancel"
+    self.root.actions:cancel(MISSILE_NEXT_PULSE_KEY, why)
+    self.root.actions:cancel(MISSILE_SHOT_TIMEOUT_KEY, why)
+    self.root.actions:cancel(BURST_TERMINAL_KEY, why)
+    self.root.actions:cancel(BURST_WATCHDOG_KEY, why)
+end
+
+-- AsyncRegistry 는 같은 key의 현재 항목을 action_id로 구별한다. 취소된
+-- 네이티브 콜백이 늦게 도착해도 새 확인 타이머를 지우지 못하도록 각
+-- 예약에 고유 action_id를 준다(살보 소유권은 callback의 record 비교가
+-- 계속 담당한다).
+function MissileSalvo:make_burst_timer_token()
+    return self.root:make_actor_token(self.root:next_action_id())
+end
+
+-- BP_MultiGuidedMissileLauncher 는 IsCoolTime 이 true 면 OnPullTrigger 를
+-- 조용히 버린다. 장착 직후 첫 호출이 이 창과 겹쳐 사라진 실게임 로그가
+-- 있으므로 매 펄스 전에 공개 ResetCoolTime 을 호출하고 읽기 가능한 경우
+-- false 를 확인한다. 호출이 없는 비정상 자산에만 멤버 쓰기를 보조로 쓴다.
+function MissileSalvo:reset_launcher_cooldown(record)
+    local weapon = record.launcher
+    if weapon == nil or not self.ue:is_valid(weapon).ok then
+        return false, "launcher_invalid"
+    end
+    local reset = self.ue:method(weapon, "ResetCoolTime", nil)
+    local readback = self.ue:member(weapon, "IsCoolTime", function(value)
+        return unwrap(value) == false, "launcher cooldown remains active"
+    end)
+    local fallback = false
+    if not readback.ok then
+        local written = self.ue:set_member(
+            weapon,
+            "IsCoolTime",
+            false,
+            function(value)
+                return unwrap(value) == false,
+                    "launcher cooldown write did not clear"
+            end
+        )
+        fallback = written.ok
+        readback = written
+    end
+    local verified = readback.ok
+    self.logger:emit(verified and "DEBUG" or "WARN",
+        "missile_salvo_cooldown_reset", {
+            fallback = fallback,
+            reset_ok = reset.ok,
+            serial = record.serial,
+            shot = record.shots_fired + 1,
+            verified = verified,
+        })
+    return verified, reset.ok and "reset_method" or "member_fallback"
+end
+
+function MissileSalvo:arm_burst_watchdog(record)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return Result.err(
+            "missile_salvo_scheduler_unavailable",
+            "whole-salvo deadline cannot be armed",
+            "missile_salvo_watchdog"
+        )
+    end
+    self.root.actions:cancel(BURST_WATCHDOG_KEY, "missile_salvo_watchdog")
+    return self.root.actions:schedule(
+        BURST_WATCHDOG_KEY,
+        BURST_WATCHDOG_MS,
+        self:make_burst_timer_token(),
+        function()
+            if self.record ~= record then
+                return Result.ok(
+                    false,
+                    "missile_salvo_watchdog_stale",
+                    "missile_salvo_watchdog"
+                )
+            end
+            if record.terminal_pending == true then
+                return self:finish_salvo(
+                    record,
+                    record.deferred_terminal_status or "CANCELLED",
+                    record.deferred_terminal_reason
+                        or "deferred_terminal_watchdog"
+                )
+            end
+            return self:finish_salvo(
+                record,
+                "CANCELLED",
+                "salvo_deadline_timeout"
+            )
+        end
+    )
+end
+
+-- OnShootBullet after-hook 안에서는 발사한 런처의 상위 OnPullTrigger BP
+-- 스택이 아직 돌아오는 중이다. 여기서 GenerateWeapn으로 소총을 만들면
+-- 실행 중 UObject를 교체·파괴할 수 있으므로 종단/복귀는 반드시 0ms
+-- 다음 게임 스레드 경계로 넘긴다(0.2.39 실게임 검증 순서 복원).
+function MissileSalvo:schedule_burst_terminal(record, status, reason)
+    if self.record ~= record then
+        return Result.ok(
+            false,
+            "missile_salvo_terminal_stale",
+            "missile_salvo_terminal"
+        )
+    end
+    record.awaiting_shot = false
+    record.terminal_pending = true
+    record.deferred_terminal_status = status
+    record.deferred_terminal_reason = reason
+    self:set_burst_blueprint_state(
+        record,
+        false,
+        false,
+        status ~= "COMPLETED"
+    )
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        self.logger:emit("ERROR", "missile_salvo_terminal_defer_failed", {
+            reason = "scheduler_unavailable",
+            serial = record.serial,
+            status = status,
+        })
+        -- 기존 전체 watchdog이 훅 밖에서 동일 종단을 이어받는다.
+        return Result.ok(
+            false,
+            "missile_salvo_terminal_waiting_for_watchdog",
+            "missile_salvo_terminal"
+        )
+    end
+    self.root.actions:cancel(BURST_TERMINAL_KEY, "missile_salvo_terminal")
+    local scheduled = self.root.actions:schedule(
+        BURST_TERMINAL_KEY,
+        0,
+        self:make_burst_timer_token(),
+        function()
+            if self.record ~= record or record.terminal_pending ~= true then
+                return Result.ok(
+                    false,
+                    "missile_salvo_terminal_stale",
+                    "missile_salvo_terminal"
+                )
+            end
+            return self:finish_salvo(record, status, reason)
+        end
+    )
+    if not scheduled.ok then
+        self.logger:result(
+            "ERROR",
+            "missile_salvo_terminal_defer_failed",
+            scheduled,
+            { serial = record.serial, status = status }
+        )
+        -- 예약 실패도 동기 무기 교체로 폴백하지 않는다. 이미 무장된
+        -- 전체 watchdog이 안전한 비훅 경계에서 종단한다.
+        return Result.ok(
+            false,
+            "missile_salvo_terminal_waiting_for_watchdog",
+            "missile_salvo_terminal"
+        )
+    end
+    return Result.ok(
+        true,
+        "missile_salvo_terminal_deferred",
+        "missile_salvo_terminal"
+    )
+end
+
+function MissileSalvo:schedule_shot_timeout(record, expected_shots)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return Result.err(
+            "missile_salvo_scheduler_unavailable",
+            "shot confirmation timeout cannot be armed",
+            "missile_salvo_shot_timeout"
+        )
+    end
+    self.root.actions:cancel(
+        MISSILE_SHOT_TIMEOUT_KEY,
+        "missile_salvo_shot_timeout"
+    )
+    return self.root.actions:schedule(
+        MISSILE_SHOT_TIMEOUT_KEY,
+        MISSILE_SHOT_TIMEOUT_MS,
+        self:make_burst_timer_token(),
+        function()
+            return self:on_burst_shot_timeout(record, expected_shots)
+        end
+    )
+end
+
+function MissileSalvo:schedule_next_burst_pulse(record)
+    if self.root.actions == nil
+        or type(self.root.actions.schedule) ~= "function"
+    then
+        return Result.err(
+            "missile_salvo_scheduler_unavailable",
+            "next missile pulse cannot be scheduled",
+            "missile_salvo_next_pulse"
+        )
+    end
+    self.root.actions:cancel(MISSILE_NEXT_PULSE_KEY, "missile_salvo_next_pulse")
+    return self.root.actions:schedule(
+        MISSILE_NEXT_PULSE_KEY,
+        MISSILE_INTER_SHOT_DELAY_MS,
+        self:make_burst_timer_token(),
+        function()
+            return self:request_burst_pulse(record, "actual_shot_confirmed")
+        end
+    )
+end
+
+function MissileSalvo:request_burst_pulse(record, reason)
+    if self.record ~= record
+        or record.triggered ~= true
+        or record.terminal_pending == true
+    then
+        return Result.ok(
+            false,
+            "missile_salvo_pulse_stale",
+            "missile_salvo_pulse"
+        )
+    end
+    local weapon = record.launcher
+    if weapon == nil or not self.ue:is_valid(weapon).ok then
+        return self:finish_salvo(record, "CANCELLED", "launcher_lost")
+    end
+    local bound, binding_reason = self:launcher_binding_current(record)
+    if not bound then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "launcher_unbound:" .. tostring(binding_reason)
+        )
+    end
+    if record.awaiting_shot == true then
+        return Result.ok(
+            false,
+            "missile_salvo_shot_already_pending",
+            "missile_salvo_pulse"
+        )
+    end
+
+    record.attempts_for_shot = record.attempts_for_shot + 1
+    record.retries_for_shot = math.max(0, record.attempts_for_shot - 1)
+    record.awaiting_shot = true
+    local fields_ok = self:set_burst_blueprint_state(
+        record,
+        true,
+        true,
+        false
+    )
+    local timeout = self:schedule_shot_timeout(record, record.shots_fired)
+    if not timeout.ok then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "shot_confirmation_timer_failed"
+        )
+    end
+
+    local cooldown_reset, cooldown_route =
+        self:reset_launcher_cooldown(record)
+    local requested_shot = record.shots_fired + 1
+    local attempt = record.attempts_for_shot
+    local pulled = self.ue:method(weapon, "OnPullTrigger", nil)
+    self.logger:emit(pulled.ok and "INFO" or "WARN",
+        "missile_salvo_pulse_requested", {
+            attempt = attempt,
+            cooldown_reset = cooldown_reset,
+            cooldown_route = cooldown_route,
+            fields_verified = fields_ok,
+            pull_ok = pulled.ok,
+            reason = reason or "unspecified",
+            serial = record.serial,
+            shot = requested_shot,
+        })
+    -- OnPullTrigger 실패도 확인 타임아웃이 같은 유계 재시도 경로로
+    -- 처리한다. 즉시 종단하면 일시적인 BP 준비 창을 회복할 수 없다.
+    return Result.ok(
+        pulled.ok,
+        pulled.ok and "missile_salvo_pulse_requested"
+            or "missile_salvo_pulse_waiting_for_retry",
+        "missile_salvo_pulse"
+    )
+end
+
+function MissileSalvo:on_burst_shot_timeout(record, expected_shots)
+    if self.record ~= record
+        or record.triggered ~= true
+        or record.awaiting_shot ~= true
+        or record.shots_fired ~= expected_shots
+    then
+        return Result.ok(
+            false,
+            "missile_salvo_shot_timeout_stale",
+            "missile_salvo_shot_timeout"
+        )
+    end
+    record.awaiting_shot = false
+    self:set_burst_blueprint_state(record, true, false, false)
+    if record.retries_for_shot >= MISSILE_MAX_RETRIES_PER_SHOT then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "shot_" .. tostring(expected_shots + 1)
+                .. "_confirmation_timeout"
+        )
+    end
+    self.logger:emit("WARN", "missile_salvo_shot_retry", {
+        retry = record.retries_for_shot + 1,
+        serial = record.serial,
+        shot = expected_shots + 1,
+    })
+    return self:request_burst_pulse(record, "shot_confirmation_retry")
+end
+
+-- 4단계: 관측자를 먼저 열고 5초 전체 제한을 건 뒤 첫 1발을 요청한다.
+-- 구르기 중엔 진입만 유계 지연한다. 이후에는 실제 발사 확인만 다음
+-- 펄스를 열며, 표적 캐시 소실만으로 진행 중인 원자적 살보를 취소하지
+-- 않는다.
 function MissileSalvo:step_trigger(record)
     if self:is_dodge_rolling() then
         record.defer_count = record.defer_count + 1
@@ -2168,57 +2581,64 @@ function MissileSalvo:step_trigger(record)
         return self:finish_salvo(record, "CANCELLED", "launcher_lost")
     end
     -- 무기 정체 재확인: 트리거 직전 GetHasWeapon 이 여전히 런처여야 한다.
-    local class_name = self:current_weapon_class_name(record.shooter)
-    if class_name == nil
-        or class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil
-    then
-        return self:finish_salvo(record, "CANCELLED", "launcher_unbound")
-    end
-    local fields_ok = true
-    pcall(function()
-        weapon[BP_FIELD_ACTIVE] = true
-        weapon[BP_FIELD_REMAINING] = SHOTS_REQUIRED
-        weapon[BP_FIELD_SHOTS_FIRED] = 0
-        weapon[BP_FIELD_AWAITING] = true
-        weapon[BP_FIELD_FAILED] = false
-        fields_ok = unwrap(weapon[BP_FIELD_ACTIVE]) == true
-            and tonumber(unwrap(weapon[BP_FIELD_REMAINING]))
-                == SHOTS_REQUIRED
-    end)
-    -- 발 관측: OnShootBullet 릴레이. 슈터 주소 일치 + 무기 정체 재확인.
-    local observer = self.root.shot_observer_service
-    if observer ~= nil
-        and type(observer.add_shot_observer) == "function"
-    then
-        local shooter_address = self.ue:address(record.shooter)
-        record.shooter_address = shooter_address.ok
-            and tostring(shooter_address.value) or nil
-        observer:add_shot_observer(
-            SHOT_OBSERVER_KEY,
-            function(shooter, address)
-                return self:on_burst_shot(record, shooter, address)
-            end,
-            function()
-                return self.record == record and record.triggered == true
-            end,
-            true
+    local bound, binding_reason = self:launcher_binding_current(record)
+    if not bound then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "launcher_unbound:" .. tostring(binding_reason)
         )
     end
-    -- 트리거 전에 관측 상태를 연다: 쿡드 BP 가 첫 발을 동기 발사해도
-    -- 릴레이가 받는다. 감시견도 풀 이전에 무장한다 - 풀이 동기로
-    -- 버스트를 완주(종결)한 뒤에 무장하면 종결된 기록 위로 감시견이
-    -- 되살아나고, 발마다 재무장한 정체 창(1.6초)을 5초로 되덮는다.
+    -- 발 관측: OnShootBullet 릴레이. 슈터 주소 일치 + 무기 정체 재확인.
+    local observer = self.root.shot_observer_service
+    if observer == nil
+        or type(observer.add_shot_observer) ~= "function"
+    then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "shot_observer_unavailable"
+        )
+    end
+    local shooter_address = self.ue:address(record.shooter)
+    record.shooter_address = shooter_address.ok
+        and tostring(shooter_address.value) or nil
+    local observed = observer:add_shot_observer(
+        SHOT_OBSERVER_KEY,
+        function(shooter, address)
+            return self:on_burst_shot(record, shooter, address)
+        end,
+        function()
+            return self.record == record and record.triggered == true
+        end,
+        true
+    )
+    if not observed.ok or record.shooter_address == nil then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "shot_observer_registration_failed"
+        )
+    end
+
+    record.attempts_for_shot = 0
+    record.retries_for_shot = 0
+    record.awaiting_shot = false
     record.triggered = true
     self.root.missile_salvo.state = S.FIRING
-    self:arm_burst_watchdog(record)
-    local pulled = self.ue:method(weapon, "OnPullTrigger", nil)
-    self.logger:emit("INFO", "missile_salvo_triggered", {
-        fields_verified = fields_ok,
-        pull_ok = pulled.ok,
-        serial = record.serial,
-    })
-    if not pulled.ok then
-        return self:finish_salvo(record, "CANCELLED", "pull_trigger_failed")
+    local fields_ok = self:set_burst_blueprint_state(
+        record,
+        true,
+        false,
+        false
+    )
+    local watchdog = self:arm_burst_watchdog(record)
+    if not watchdog.ok then
+        return self:finish_salvo(
+            record,
+            "CANCELLED",
+            "salvo_deadline_timer_failed"
+        )
     end
     -- 조준 추적 복원(0.8.3): 트리거가 당겨진 순간 정지 리스를 조기
     -- 해제한다. 정지는 장착 창의 액션 경합 방지용인데 버스트까지
@@ -2242,59 +2662,59 @@ function MissileSalvo:step_trigger(record)
             serial = record.serial,
         })
     end
-    return Result.ok(true, "missile_salvo_triggered", "missile_salvo_trigger")
-end
-
-function MissileSalvo:arm_burst_watchdog(record, delay_ms)
-    if self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return
-    end
-    self.root.actions:cancel(BURST_WATCHDOG_KEY, "missile_salvo_watchdog")
-    self.root.actions:schedule(
-        BURST_WATCHDOG_KEY,
-        delay_ms or BURST_WATCHDOG_MS,
-        record.token,
-        function()
-            if self.record ~= record then
-                return Result.ok(
-                    false,
-                    "missile_salvo_watchdog_stale",
-                    "missile_salvo_watchdog"
-                )
-            end
-            -- 정체 종단: 탄이 하나라도 나갔으면 부분 버스트를 성공으로
-            -- 닫고 즉시 소총 복귀로 넘어간다. 트리거 후 무발사만이
-            -- 취소다.
-            if record.shots_fired >= 1 then
-                return self:finish_salvo(record, "COMPLETED", "burst_stalled")
-            end
-            return self:finish_salvo(record, "CANCELLED", "burst_watchdog")
-        end
-    )
+    self.logger:emit("INFO", "missile_salvo_triggered", {
+        fields_verified = fields_ok,
+        serial = record.serial,
+        sequencing = "ACTUAL_SHOT_CONFIRMED_FOUR_PULSES",
+    })
+    return self:request_burst_pulse(record, "salvo_start")
 end
 
 function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
-    if self.record ~= record or record.triggered ~= true then
+    if self.record ~= record
+        or record.triggered ~= true
+        or record.terminal_pending == true
+    then
         return false
     end
-    if record.shooter_address ~= nil
-        and shooter_address ~= nil
-        and tostring(shooter_address) ~= record.shooter_address
+    if record.shooter_address == nil
+        or shooter_address == nil
+        or tostring(shooter_address) ~= record.shooter_address
     then
         return false
     end
     -- 발마다 무기 정체를 재확인한다(교체 경합 방어).
-    local class_name = self:current_weapon_class_name(record.shooter)
-    if class_name == nil
-        or class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil
-    then
+    local bound = self:launcher_binding_current(record)
+    if not bound then
         return false
     end
+    if record.awaiting_shot ~= true then
+        return false
+    end
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(
+            MISSILE_SHOT_TIMEOUT_KEY,
+            "actual_shot_observed"
+        )
+        self.root.actions:cancel(
+            MISSILE_NEXT_PULSE_KEY,
+            "actual_shot_observed"
+        )
+    end
+    record.awaiting_shot = false
     record.shots_fired = record.shots_fired + 1
+    record.attempts_for_shot = 0
+    record.retries_for_shot = 0
     self.root.missile_salvo.shots_fired_total =
         self.root.missile_salvo.shots_fired_total + 1
+    self:set_burst_blueprint_state(
+        record,
+        record.shots_fired < SHOTS_REQUIRED,
+        false,
+        false
+    )
     local fire_sound = self:play_fire_sound(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
@@ -2304,10 +2724,21 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
         shot = record.shots_fired,
         shots_required = SHOTS_REQUIRED,
     })
-    if record.shots_fired >= SHOTS_REQUIRED then
-        self:finish_salvo(record, "COMPLETED", "all_shots_fired")
+    if record.shots_fired == SHOTS_REQUIRED then
+        self:schedule_burst_terminal(
+            record,
+            "COMPLETED",
+            "all_shots_fired"
+        )
     else
-        self:arm_burst_watchdog(record, BURST_STALL_MS)
+        local scheduled = self:schedule_next_burst_pulse(record)
+        if not scheduled.ok then
+            self:schedule_burst_terminal(
+                record,
+                "CANCELLED",
+                "next_shot_timer_failed"
+            )
+        end
     end
     return true
 end
@@ -2336,15 +2767,15 @@ function MissileSalvo:release_trigger_chain(record)
         shooter = self:get_shooter(record.zoe_actor)
     end
     local shooter_released = false
+    local shooter_state_reset = false
     if shooter ~= nil then
-        shooter_released = self.ue:method(shooter, "ReleaseTrigger", nil).ok
-        if not shooter_released then
-            self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
-        end
+        shooter_released, shooter_state_reset =
+            self:quiesce_shooter_trigger(shooter)
     end
     self.logger:emit("INFO", "missile_salvo_trigger_released", {
         serial = record.serial,
         shooter_released = shooter_released,
+        shooter_state_reset = shooter_state_reset,
         weapon_released = weapon_released,
     })
     return weapon_released, shooter_released
@@ -2360,19 +2791,34 @@ function MissileSalvo:finish_salvo(record, status, reason)
             "missile_salvo_finish"
         )
     end
+    -- 부분 점사는 성공이 아니다. 이 방어는 향후 호출자가 잘못된 성공
+    -- 상태를 넘겨도 4발 계약을 우회하지 못하게 한다.
+    if status == "COMPLETED" and record.shots_fired ~= SHOTS_REQUIRED then
+        status = "CANCELLED"
+        reason = "incomplete_salvo_"
+            .. tostring(record.shots_fired) .. "_of_" .. tostring(SHOTS_REQUIRED)
+    end
     local state = self.root.missile_salvo
     if self.root.actions ~= nil
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(EQUIP_STEP_KEY, "missile_salvo_finished")
-        self.root.actions:cancel(BURST_WATCHDOG_KEY, "missile_salvo_finished")
     end
+    self:cancel_burst_timers("missile_salvo_finished")
     local observer = self.root.shot_observer_service
     if observer ~= nil
         and type(observer.remove_shot_observer) == "function"
     then
         observer:remove_shot_observer(SHOT_OBSERVER_KEY)
     end
+    record.awaiting_shot = false
+    record.terminal_pending = false
+    self:set_burst_blueprint_state(
+        record,
+        false,
+        false,
+        status ~= "COMPLETED"
+    )
     if record.triggered then
         self:release_trigger_chain(record)
     end
@@ -2387,6 +2833,30 @@ function MissileSalvo:finish_salvo(record, status, reason)
         state.salvos_cancelled = state.salvos_cancelled + 1
     end
     return self:restore_begin(record)
+end
+
+-- 세대 교체·액터 소멸은 일반 복귀를 실행할 수 없는 종단이다. 그래도
+-- 발사 소유권(타이머·관측자·트리거)은 반드시 먼저 반납해야 다음 조이가
+-- 이전 세션의 bIsShooting 또는 늦은 펄스를 상속하지 않는다.
+function MissileSalvo:cleanup_unrestorable_burst(record, reason)
+    if self.root.actions ~= nil
+        and type(self.root.actions.cancel) == "function"
+    then
+        self.root.actions:cancel(EQUIP_STEP_KEY, reason)
+        self.root.actions:cancel(RESTORE_STEP_KEY, reason)
+    end
+    self:cancel_burst_timers(reason)
+    local observer = self.root.shot_observer_service
+    if observer ~= nil
+        and type(observer.remove_shot_observer) == "function"
+    then
+        observer:remove_shot_observer(SHOT_OBSERVER_KEY)
+    end
+    record.awaiting_shot = false
+    self:set_burst_blueprint_state(record, false, false, true)
+    if record.triggered then
+        self:release_trigger_chain(record)
+    end
 end
 
 -- 복귀 꼬리 1: 소총 재생성. 생성기 경로는 항상 새 인스턴스를 만든다 -
@@ -2626,7 +3096,10 @@ function MissileSalvo:restore_end(record, restore_mode)
     -- 그쪽 소유자가 이어받는다.
     local nudged = false
     local ai_actions_restarted = false
-    if restore_mode ~= "quiesced" then
+    if restore_mode ~= "quiesced"
+        and restore_mode ~= "stale_generation"
+        and restore_mode ~= "actor_invalid"
+    then
         -- AI 액션 재시작(0.7.9): 재생성된 신품 소총은 기존 Combat_
         -- Standard 의 무기 핸들과 어긋날 수 있고, 어긋나면 조준만 하고
         -- 발사가 없는 정체가 세션 끝까지 고착된다(0.7.5 serial 3 실증;
@@ -3052,14 +3525,12 @@ function MissileSalvo:sweep_orphan_trigger(reason, delay)
         end
         weapon_state = "empty"
     end
-    local released = self.ue:method(shooter, "ReleaseTrigger", nil)
-    if not released.ok then
-        self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
-    end
+    local released, state_reset = self:quiesce_shooter_trigger(shooter)
     self.logger:emit("INFO", "missile_salvo_orphan_trigger_swept", {
         delay_ms = delay,
-        released = released.ok,
+        released = released,
         route = tostring(reason),
+        state_reset = state_reset,
         weapon_state = weapon_state,
     })
     return Result.ok(true, "sweep_released", "missile_salvo_sweep")
@@ -3209,11 +3680,9 @@ function MissileSalvo:emit_post_release_probe(serial)
             if shooter == nil then
                 return
             end
-            local released = self.ue:method(shooter, "ReleaseTrigger", nil)
-            if not released.ok then
-                self.ue:method(shooter, "ChangeIsShooting", nil, false, false)
-            end
-            trigger_repair = true
+            local released, state_reset =
+                self:quiesce_shooter_trigger(shooter)
+            trigger_repair = released or state_reset
         end)
     end
     -- 조준-정체 대응(0.8.24 개정): 소프트 넛지는 핸들 불일치 정체에
@@ -3334,9 +3803,9 @@ function MissileSalvo:quiesce_for_helicopter(reason)
         and type(self.root.actions.cancel) == "function"
     then
         self.root.actions:cancel(EQUIP_STEP_KEY, "missile_salvo_quiesce")
-        self.root.actions:cancel(BURST_WATCHDOG_KEY, "missile_salvo_quiesce")
         self.root.actions:cancel(RESTORE_STEP_KEY, "missile_salvo_quiesce")
     end
+    self:cancel_burst_timers("missile_salvo_quiesce")
     local observer = self.root.shot_observer_service
     if observer ~= nil
         and type(observer.remove_shot_observer) == "function"
@@ -3344,6 +3813,8 @@ function MissileSalvo:quiesce_for_helicopter(reason)
         observer:remove_shot_observer(SHOT_OBSERVER_KEY)
     end
     if record.triggered then
+        record.awaiting_shot = false
+        self:set_burst_blueprint_state(record, false, false, true)
         self:release_trigger_chain(record)
     end
     local generator = record.generator or self:get_generator(record.zoe_actor)
@@ -3380,6 +3851,7 @@ function MissileSalvo:observe(context)
         if record.token.actor_generation ~= self.root.actor_generation
             or record.token.runtime_generation ~= self.root.runtime_generation
         then
+            self:cleanup_unrestorable_burst(record, "stale_generation")
             record.terminal_status = "CANCELLED"
             record.terminal_reason = "stale_generation"
             local state = self.root.missile_salvo
@@ -3390,6 +3862,7 @@ function MissileSalvo:observe(context)
         end
         local zoe_valid = self.ue:is_valid(record.zoe_actor)
         if not zoe_valid.ok then
+            self:cleanup_unrestorable_burst(record, "zoe_actor_invalid")
             record.terminal_status = "CANCELLED"
             record.terminal_reason = "zoe_actor_invalid"
             local state = self.root.missile_salvo
@@ -3427,10 +3900,6 @@ function MissileSalvo:clear(reason)
     then
         self.root.actions:cancel(EQUIP_STEP_KEY, reason or "missile_salvo_clear")
         self.root.actions:cancel(
-            BURST_WATCHDOG_KEY,
-            reason or "missile_salvo_clear"
-        )
-        self.root.actions:cancel(
             RESTORE_STEP_KEY,
             reason or "missile_salvo_clear"
         )
@@ -3444,6 +3913,7 @@ function MissileSalvo:clear(reason)
             reason or "missile_salvo_clear"
         )
     end
+    self:cancel_burst_timers(reason or "missile_salvo_clear")
     local observer = self.root.shot_observer_service
     if observer ~= nil
         and type(observer.remove_shot_observer) == "function"
@@ -3454,6 +3924,8 @@ function MissileSalvo:clear(reason)
     if record ~= nil then
         -- 월드 소멸 중의 회수: 동기 최선 복귀(폴링 없음).
         if record.triggered then
+            record.awaiting_shot = false
+            self:set_burst_blueprint_state(record, false, false, true)
             self:release_trigger_chain(record)
         end
         local generator = record.generator

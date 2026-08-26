@@ -1,11 +1,1260 @@
 # 헬리콥터 작업 기준 및 회귀 기록
 
-마지막 갱신: 2026-08-20 23:25 KST
+마지막 갱신: 2026-08-27 KST
 
 이 문서는 헬리콥터 관련 수정을 처음부터 다시 시작하기 위한 문서가 아니다.
 현재 설치본에서 이미 정상인 기능을 보존하면서 남은 결함만 고치기 위한 연속성
 기록이다. 실제 소스, 현재 설치본, 최신 실게임 관찰이 이 문서보다 우선하며,
 관찰이 바뀌면 이 문서를 함께 갱신한다.
+
+## 현재 소스 변경 (미검증·미게시)
+
+- Mod Options의 Helicopter 섹션 맨 앞에 기본값 `true`인
+  `Enable Helicopter`를 추가하고 사용자 설정 세대를 6, 프레임워크 스키마
+  세대를 9로 올렸다. `main.lua`의 기존 기능 플래그는 빌드 단위 상한으로
+  유지하므로 사용자가 꺼진 빌드 기능을 메뉴로 다시 활성화할 수 없다.
+- 라이브 OFF는 헬기 서비스를 `clear()`하지 않는다. 서비스 수명과 훅은
+  유지한 채 별도 사용자 게이트로 신규 UI·소환·탑승·재소환과 전용 입력을
+  차단한다. `APPROACHING`·`BOARDING`·`MOUNTED`는 기존 `begin_return()`을,
+  `DISMOUNTING`·`RETURNING`·`DESTROYED`는 기존 종료 이유와 재시도를 그대로
+  사용한다. `ABSENT`가 된 뒤에만 임시 파트너 스킬 컴포넌트를 제거한다.
+- 다시 ON으로 바꾸면 현재 관찰 중인 조이를 한 번 재연결해 전용 파트너
+  스킬 표면만 복구하며 헬리콥터를 자동 소환하지 않는다. 미사일·회피·수류탄·
+  보이스 기능 플래그는 변경하지 않는다.
+- 사용자 지시에 따라 이번 소스 변경은 자동·실게임 테스트와 Steam 게시를
+  수행하지 않았다. 아래 0.9.41 PASS, 배포 파일과 해시는 이 변경 이전의
+  확정 기록이며 새 옵션 포함 소스의 검증 또는 배포 근거로 해석하지 않는다.
+
+## 최신 배포 기록 (0.9.41)
+
+- 0.9.40 사용자 실게임에서 비전투 중 허공 사격이 다시 재현됐다. 헬기
+  종료 경계는 stock `PalShooter`의 `ReleaseTrigger()`와
+  `ChangeIsShooting(false, false)`를 함께 실행했지만, 별도 미사일 살보
+  종단 경계는 성공한 `ReleaseTrigger()` 뒤 내부 `bIsShooting` 래치를
+  그대로 둘 수 있었다. 이 경로가 마지막 헬기 조준 방향을 다시 소비할 수
+  있었으므로 오류로 판정했다.
+- 0.9.41은 미사일 살보의 조용한 시작 게이트, 정상·취소 종단, 고아 정리와
+  사후 확인 모두에서 정확한 런처 트리거 해제와 정확한 조이 Shooter의 내부
+  사격 상태 해제를 항상 한 쌍으로 실행한다. 런처나 Shooter의 객체 주소가
+  현재 세대와 다르면 닫힌 상태로 실패하며, 세대 교체·액터 소멸에서도 남은
+  타이머·관측자·트리거·사격 래치를 정리한다.
+- 장전 모션 부재는 오류가 아니다. 전용 미사일 런처의 재장전 시작 이벤트는
+  비어 있고 필수 탄약 0·무한 탄창이며, 탑승 기관총도 탄창을 소비하지 않는
+  컴포넌트다. 지상 소총의 네이티브 장전 경로는 모드가 억제하지 않는다.
+  따라서 장전 동작은 변경하지 않았다.
+- 미사일 자산은 부모 발사 1회·지연 0개인 검증된 단발 어댑터로 복원했다.
+  Lua가 실제 `OnShootBullet` 확인 뒤 다음 펄스를 500 ms 간격으로 전달하고,
+  각 발은 450 ms 확인 제한과 발당 최대 3회 재시도를 갖는다. 실제 4발이 모두
+  확인된 경우에만 별도 0 ms 종단 경계에서 성공 처리하며, 1~3발 부분 발사는
+  성공으로 기록하지 않는다. 전체 살보 제한은 5초다.
+- 미사일 집중 검사 3종, 미사일 관련 검사 13종, 전체 Lua 모의 검사 39개,
+  단발 Blueprint 구조·PAK 검사와 소스·활성 설치 헬기 릴리스 검사가 모두
+  PASS했다. 이후 전용 월드 `조이 vs 릴린 모드 테스트`에서 완전한 4발 살보
+  7회를 연속 확인했다. 말미의 serial 8은 3발 뒤 활성 hate와 장착 런처
+  컨텍스트를 잃어 CANCELLED됐으며, 앞선 7회 완료와 구분되는 정상 취소다.
+- 같은 전투 세션에서 네이티브 피해 경계 이전 무효화, LEFT/RIGHT 구르기,
+  전용 `BP_ZoePinkFragGrenade_NPC_C` 생성과 반격 종단 완료를 8회 확인했다.
+  헬기 전용 필드에서는 소환·자동 탑승·하차·안전 착지·재소환·재탑승을
+  확인했고, 두 번의 1.5초 입력에서 실제 `ShootBullet` 디스패치가 누적
+  56회로 증가했으며 관측 주기는 18.22~22.23발/초, 호출 실패는 0회였다.
+- Steam용 0.9.41 Workshop 스테이지는 53개 파일/33개 Lua로 생성했다.
+  스테이지·ZIP의 경로와 내용, Logic/Native PAK 항목명에서 오토바이 관련
+  표기는 모두 0건이며 배포 공용 코드·설정·메뉴 연결도 제거했다. 개발용
+  전용 소스와 과거 기록은 릴리스에 포함되지 않는다.
+- 운영 `OFF` 경로에서는 매초 실행되던 진단 전용
+  `mounted_interact_census`를 생략한다. 실제 상호작용 입력 전달과 0.5초
+  비활성 플래그 복구는 유지한다. 성능 프로필의 60.002초 탑승 유휴 구간에서
+  이 진단은 계측 래퍼를 포함해 57회·160ms, 초당 2.667ms로 관측됐다.
+  다른 범위와 합산하거나 정확한 CPU 절감치로 해석하지 않는다. 일반 배포 A/B 3회
+  중앙값은 게임 CPU -0.106%p였고 20Hz 화면 캡처 프로브 간격은 p95
+  +0.316ms, p99 -0.211ms로 혼재해 이 표본에서는 회귀를 식별하지
+  못했으며 체감 FPS 향상은 주장하지 않는다.
+- 확장 계측에서 매 tick 실행하던 `Coop`·`ReloadAndCoop` 키 매핑 반사
+  조회가 최대 병목으로 확인됐다. 키 이름만 보관하는 1초 캐시로 바꾸고 완전한
+  두 액션 조회만 커밋했다. 같은 입력 객체의 일시 실패에는 마지막 완전한
+  매핑과 홀드 주기를 유지하고, 입력 객체 소멸·교체 시에는 둘 다 즉시
+  폐기한다. 운영 OFF에서는 순수 진단인 `mounted_control_watchdog`도
+  생략하며, 방향을 이미 확보한 경우 후속 컨트롤러·비주얼 조회와 INFO 진단
+  할당을 중단한다. 기준선 59.797초와 후보 60.000초의 같은 전용 월드 탑승
+  유휴 비교에서 헬기 tick 초당 포괄 비용은 36.072→14.400ms/s(-60.1%),
+  키 매핑은 22.426→2.217ms/s(-90.1%)였다. 이는 중첩 계측 범위의 Lua
+  비용으로, FPS나 전체 게임 CPU 개선율로 해석하지 않는다.
+- 3차 계측은 `profile_semantics=shipping_parity`,
+  `diagnostic_gates_enabled=false`인 같은 조건만 비교했다. 안정 탑승 구간은
+  기준선 serial 3→6의 92.312초와 후보 serial 2→5의 130.267초다. 헬기
+  tick은 10.616→10.463ms/s(-1.4%), 전투 컨텍스트 갱신은
+  1.278→0.890ms/s(-30.4%), 캐시 본체는 0.932→0.368ms/s(-60.5%)였고,
+  안정 유휴 조준 갱신은 172회·0.509ms/s에서 0회로 줄었다. 중첩 범위를
+  제외한 상호작용 입력 고유 비용은 0.715→0.299ms/s(-58.2%), 기관총
+  폴링 고유 비용은 0.151→0.093ms/s(-38.4%)였다. 전체 tick 변화에는
+  매핑·방향 계측 변동이 섞이므로 큰 FPS 향상을 주장하지 않는다.
+- 상호작용 입력은 키가 눌리지 않은 정상 경로에서 held-time 조회를 생략하고,
+  눌림 또는 down-query 실패 때는 기존 폴백을 유지한다. 기관총 입력은
+  컨트롤러를 한 번만 검증한 뒤 각 매핑 키를 직접 확인하며, 비활성
+  트리거에서는 컴포넌트·조준 유효성 검사 전에 반환한다. 전투 컨텍스트는
+  최초 확보, 준비 실패 복구, 컴포넌트 주소 또는 재사용 route 변경 때만
+  조준을 다시 적용한다. 안정 재사용 경로에서는 반복 조준과 활성 슬롯
+  텔레메트리를 생략하되 객체·route 교체 감시는 유지한다.
+- 최종 성능 프로필 전용 F9 1.2초 입력에서 snapshot serial 2의 활성화·발사
+  0회가 serial 3에서 활성화 1회, 루프 시작·정지·트리거 해제 각 1회,
+  직접탄과 실제 `ShootBullet` 디스패치 각 21회로 증가했다. 관련 오류는
+  0회였고 serial 4와 5에서도 발사 수가 21회로 유지돼 해제 뒤 추가 발사
+  0회를 확인했다. F9 구간은 성능 A/B에서 제외했다.
+- 미사일 Lua SHA-256은
+  `BA509736CD066D898D4F3038D9745C31995EEBAA6A3DFE39B92404F978CD3A72`,
+  헬기 서비스 Lua는
+  `FB60AC3622BFE404DA58A59F4A0CA7CA0EA8152803FE01D726B798EE64026722`,
+  Logic PAK은
+  `E3735B460117CBB48E8D0462DDB601F1063FD2AB58CB6AF7CD9671121E35CF8E`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  ZIP은
+  `5E46FCAFAACB855F54C3DD147B4C31D0CAE3D1C4B6F4582AE4EDFC2206093C55`,
+  성능 스냅샷 ZIP은
+  `F620FAD6BC6FB0E8EC1C40DE0FE0937D88BC46CFE6A09337FA422BDCA491D8B9`,
+  F9 회귀 로그는
+  `431996D18E9CE2914D862B92089295D67EAC751C33FB8F075607880107B84C48`다.
+- 2026-08-26 23:38 KST 게임이 꺼진 상태에서 최종 0.9.41을 두 활성 Lua
+  설치와 게임 PAK 위치에 운영 `log_level=OFF`로 배포했다. 직전 설치
+  117개 파일은
+  `Archive/runtime-backups/20260826-233803-c6332b30-local-full-check-deploy`에
+  보존했다. 최종 ZIP은
+  `Build/PerformanceFinal-20260826-233800/ZoeSupportFire-0.9.41-Workshop.zip`이다.
+  스테이지와 두 설치본의 33개 Lua 스크립트 트리는 완전히 일치하고 서비스,
+  DLL, Logic/Native PAK 복사본도 각각 단일 해시다. 성능 프로필은 활성 설치에
+  0개이고 Runtime Inspector·전투실·헬기실은 모두 0, Palworld 프로세스도
+  0이다. Steam 항목 `3774098973`의 `last_published_version`은 0.8.32이며
+  로컬 Workshop 콘텐츠 폴더도 없어 0.9.41은 미게시 상태다.
+
+## 이전 배포 기록 (0.9.40)
+
+- 0.9.39 사용자 실게임에서 전투 중이 아닌 조이가 하차 뒤 지상에서 현재
+  조준과 무관하게 마지막 헬기 조준 방향으로 계속 탄환을 발사했다. 첨부 화면
+  시각과 07:31~07:33 로그가 같은 세션으로 일치한다.
+- 헬기 커스텀 기관총은 원인이 아니다. 마지막 `WeaponUse`가 눌린 상태에서
+  07:32:35 `native_ride_lost`가 시작됐지만, 커스텀 루프는 누적 438회
+  `ShootBullet`에서 즉시 취소·해제됐고 이후 로그 종료까지 약 25초 동안
+  추가 디스패치가 0회였다. 조준 오버라이드도 하차 때
+  `IsOverrideTarget=false`로 정상 해제됐다.
+- 실제 소유자는 조이 기본 `PalShooter`였다. 하차 후 +1초와 +2.5초에는
+  `IsShooting=false`였지만 착지 보조가 AI 틱을 복구한 뒤 +5초부터
+  `OtomoFollow`, +9초 `OtomoFollow`, +15초 `PalAIActionOtomoStandby`인
+  비전투 상태에서도 `IsShooting=true`가 유지됐다. 기존 종료 코드는
+  `ReleaseTrigger()` 호출 자체가 실패했을 때만
+  `ChangeIsShooting(false, false)`를 실행했다. 그러나 무기 트리거 해제와
+  `PalShooter` 내부 사격 래치는 별도 상태라, 성공한 Release 뒤 내부 래치만
+  남아 마지막 라이드 조준 방향을 다시 소비할 수 있었다.
+- 0.9.40은 모든 정확한 조이 stock `PalShooter` 세대에
+  `ReleaseTrigger()`와 `ChangeIsShooting(false, false)`를 무조건 한 쌍으로
+  실행한다. 탑승 중 기본 무기 차단 갱신, 차단 플래그 해제 전·후, raw shooter
+  복원, 세션 종료 안전장치와 착지 보조의 첫 AI 복구 직전에 같은 종료 경계를
+  적용했다. 착지 보조가 오래 살아 조이가 교체된 경우에는 캡처한 원래 조이만
+  정리해 새 조이의 정상 사격을 건드리지 않는다.
+- 즉시 경계를 빠져나온 네이티브 요청을 위한 제한 안전장치도 추가했다. 하차
+  진단 중 AI가 `Follow/Standby`, 캐릭터 액션이 `none`, stock Shooter만
+  `IsShooting=true`일 때 한 번만 종료한다. 실패하면 다음 진단에서 재시도하고
+  성공한 뒤에만 완료한다. 전투 액션에는 작동하지 않으며 유효한 적이 생기면
+  AI는 다음 틱에 정상 발사를 다시 요청할 수 있다.
+- 커스텀 1200 RPM 기관총은 `ActorComponent`라 stock
+  `PalShooterComponent` 열거에 포함되지 않는다. 커스텀 기관총 루프·탄환·피해,
+  `WeaponUse` 매핑, 타깃 오버라이드와 저장된 조준 좌표, 지상 무기, 미사일과
+  보너스 로켓 경로는 변경하지 않았다. 과거의 비행/조준 오버라이드 고착과
+  이번 stock Shooter 래치 고착은 서로 다른 원인이다.
+- `p2_map_lifecycle_test`, `p2_lifecycle_dispatcher_test`,
+  `p2_runtime_transaction_test`, `p3_helicopter_service_test`,
+  `p3_helicopter_finish_details_test`, `p3_helicopter_flight_snapshot_test`와
+  소스·활성 설치 헬기 릴리스 검사가 모두 PASS했다. 테스트에는 성공한
+  Release 뒤 `bIsShooting`이 남는 모형, 복수 Shooter 중복 제거, 커스텀
+  기관총 제외, `Release -> ChangeIsShooting -> AI enable` 순서, 조이 세대
+  교체, 유휴 안전장치 실패 재시도를 포함했다.
+- 0.9.40 Workshop 패키지는 53개 파일/33개 Lua로 생성됐다. 서비스 Lua
+  SHA-256은
+  `5599E07438AFFB0D26EF473116E0715BB677BBF0EE49BC73A734483EA183B827`,
+  Logic PAK은
+  `A8D842D24B0CAF174080AEF75EF5B6113B11A4B8A77EFF6271B7B438DA370B26`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  ZIP은
+  `08C03C2B783FFC4979725CEC897FC43F0877974FC72283361A1CBFE5EEBAAB56`다.
+- 2026-08-26 07:51 KST 두 활성 Lua 설치와 게임 PAK 위치에 INFO 기록으로
+  배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260826-075137-ed19ee75-local-full-check-deploy`에
+  보존했다. 소스·스테이지·두 설치본 서비스 해시는 일치하고 설치 후 전체
+  릴리스 검사도 PASS했다. 게임은 실행하지 않았고 Palworld 프로세스는 0개다.
+  남은 실게임 판정은 사용자가 수행할 하차 뒤 허공 사격, 소환 UI,
+  게임패드 RT·마우스 LMB 사격, 실제 피해, 하차·재소환 회귀다.
+
+## 이전 배포 기록 (0.9.39)
+
+- 0.9.38 사용자 실게임에서 헬기 소환과 탑승 기관총 입력·연사는 다시
+  동작했다. 최신 세션 로그는 커스텀 `ShootBullet` 누적 488회와 증가하는
+  Blueprint 카운터, 호출 실패 0회를 기록했다. 그러나 보이는 탄환이 적을
+  통과하는 것처럼 보였고 실제 피해는 없었다. 따라서 0.9.38 최종 판정은
+  소환·입력·연사 전달 PASS, 기관총 명중·피해 FAIL이다.
+- 원인은 충돌이나 총구가 아니라 복제 원본에 남은 탄환 클래스였다. 커스텀
+  컴포넌트의 `Const_BulletClass`가 적 헬기용
+  `BP_AAMachineGunBullet_C`를 그대로 가리켰다. 이 탄환의
+  `OnHitToActor`는 `IsWildNPC(OtherActor)`가 참이면 `MakeDamageInfo`와
+  실제 피해 처리를 모두 건너뛴다. 릴린 같은 야생 Pal/NPC에게 탄환은
+  닿아도 피해가 없는 사용자 관찰과 정확히 일치한다.
+- 0.9.39는 커스텀 컴포넌트의 탄환 클래스만 조이 기본 NPC 소총이 실제
+  사용하는 `BP_NormalBullet_NPC_C`로 교체했다. 이 탄환은 일반
+  소유자·진영·피해 경로를 상속한다. 조이 소유권, 기관총 메시와
+  `Socket_Muzzle`, 카메라 조준, `WeaponUse` 입력, 직접 `ShootBullet`
+  단일 루프, 피해 48, 간격 0.05초, 탄속 30000, 산포 5도는 변경하지
+  않았다. 대공 탄환 바이트코드나 게임 기본 자산은 오버레이하지 않았다.
+- 생성기와 릴리스 검사는 원본 대공 탄환을 정확히 확인한 뒤 정상 NPC 탄환으로
+  치환하며, 결과 자산에 정상 탄환 패키지·클래스·CDO가 각각 한 번만 있고
+  대공 탄환 이름은 하나도 없음을 강제한다. import/export 폐쇄는 64/10으로
+  유지됐다. 생성 자산 SHA-256은 uasset
+  `96C048AF726601E68365EBD7CFA7FD3EBC47510BD9C15992CB7C465377BE6F48`,
+  uexp
+  `1A7DFBEF8F26705D7044304375175548164C1708F837CDCFBCDFDD9B9FC45CC0`다.
+- 헬기 Lua 자동 테스트 5개와 소스·활성 설치 릴리스 검사가 모두 PASS했다.
+  0.9.39 Workshop 패키지는 53개 파일/33개 Lua로 생성됐다. Logic PAK
+  SHA-256은
+  `A8D842D24B0CAF174080AEF75EF5B6113B11A4B8A77EFF6271B7B438DA370B26`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  ZIP은
+  `C592E841FF28E6B33EE7A6F7EA67127B2208BBE2DC8E22D00D48E616D22A97BF`다.
+- 2026-08-26 07:28 KST 두 활성 Lua 설치와 게임 PAK 위치에 INFO 기록으로
+  배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260826-072841-e948a484-local-full-check-deploy`에
+  보존했다. 게임은 실행하지 않았다. 남은 사용자 실게임 판정은 소환 UI,
+  게임패드 RT·마우스 LMB 발사, 릴린에게 실제 피해와 피격 반응이 생기는지,
+  관통처럼 보이던 현상이 사라지는지, 하차·재소환 회귀다.
+- 같은 0.9.38 로그에서 보너스 로켓은 `SpawnBullet returned an invalid
+  UObject`로 9회 실패했다. 기관총 무피해와는 별도 결함이며 이번 탄환 클래스
+  수정에는 섞지 않았다.
+
+## 이전 배포 기록 (0.9.38)
+
+- 0.9.37 사용자 실게임에서 게임패드 소환은 정상 동작했지만 탑승 기관총은
+  게임패드로 발사되지 않았다. 마우스 확인을 위해 게임을 재시작한 다음에는
+  헬기 소환 UI 자체가 나타나지 않아 마우스 사격은 판정하지 못했다. 따라서
+  0.9.37의 최종 판정은 소환 입력 PASS, 게임패드 기관총 FAIL, 재시작 UI
+  FAIL이다.
+- 06:55 KST 재시작 로그에서 0.9.37 Lua·PAK 해시는 활성 설치와 일치했고
+  PalSchema의 헬기 아이콘·이름·파트너 스킬·파라미터 행도 모두 오류 없이
+  등록됐다. UI 자산 또는 설치 실패가 아니라, 월드 진입 뒤 조이 관찰자가
+  `WAITING_FOR_HOLDER`에 머문 채 파트너 컴포넌트 준비 이벤트를 다시 받지 못한
+  것이 직접 증거다.
+- 원인은 두 조건의 결합이었다. 맵 진입 전에
+  `OnChangeOtomoActive` 수명주기 훅을 해제하고 진입 직후 같은 훅을 다시
+  등록했는데, 현재 UE4SS는 훅 제거를 해당 함수가 다음에 실행될 때까지
+  미룰 수 있다. 이 경우 예전 제거 요청이 새 등록까지 지운다. 동시에 초기
+  관찰자는 홀더 준비 여부와 관계없이 0.5초 간격 10회 뒤 영구 정지해 복구
+  경로도 사라졌다.
+- 0.9.38은 수명주기 훅을 프로세스 동안 한 번만 유지한다. 맵 전환 중에는
+  콜백만 정지시키고 맵 진입 뒤 같은 등록을 재활성화하므로 지연 해제가 새 훅을
+  지울 수 없다. 초기 5초가 지나도 홀더가 아직 준비되지 않았으면 영구 정지하지
+  않고 10초 저빈도 탐색을 계속하며, 실제 조이 상태가 확정된 뒤에만 유휴로
+  전환한다.
+- 게임 기본 입력은 `WeaponUse` 하나에 `LeftMouseButton`과
+  `Gamepad_RightTrigger`를 함께 연결하고, 키 설정 UI도 `WeaponUse`를 사용자
+  리맵의 소유자로 사용한다. 이전 서비스가 물리 `LeftMouseButton`만 세 곳에서
+  직접 검사한 것이 게임패드 무반응의 원인이다. 0.9.38은 현재
+  `PalPlayerInput`의 `WeaponUse` 매핑을 읽어 마우스·게임패드·사용자 리맵을
+  같은 커스텀 1200 RPM 발사 루프로 전달한다. 매핑은 1초마다 갱신하고 중복
+  키를 합치며, 얻지 못하면 임의 물리 키 폴백 없이 실패 닫힘으로 남는다.
+- 조이 기본 `PalShooter` 차단과 커스텀 컴포넌트의 직접 `ShootBullet` 단일
+  발사 권한은 그대로 보존했다. 서비스의 물리 LMB 호출과 `PullTrigger` 호출은
+  릴리스 검사에서 금지된다. 따라서 이번 변경은 두 기관총을 다시 겹치게 하지
+  않고 입력 경계만 게임의 정식 액션 매핑으로 바꾼다. Blueprint·Logic PAK·
+  Native PAK은 변경하지 않았다.
+- `p2_map_lifecycle_test`, `p2_lifecycle_dispatcher_test`,
+  `p2_runtime_transaction_test`, `p3_helicopter_service_test`,
+  `p3_helicopter_finish_details_test`와 소스·활성 설치 헬기 릴리스 검사가 모두
+  PASS했다. 0.9.38 Workshop 패키지는 53개 파일/33개 Lua로 생성됐다.
+  서비스 Lua SHA-256은
+  `1B0E160E751F5AB837E5A963279335C9D38EE33D475453D734945B32B957EB29`,
+  수명주기 디스패처는
+  `992094118120DB7B5AA042DD2DD8D99B05A44609BFCC9C485EC503223D1B2E5A`,
+  런타임은
+  `4C5F573637295FE9F4BEFBC6FF7204724AA3D28AA7C74C2E2F37253915CC52EA`,
+  Logic PAK은
+  `C260082D1CFC7533C83A625A0F7C457B3E07E6FB411DD40F79B2CB43D28CC0CB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  ZIP은
+  `1B11C24EAD90EC3227B80D71368E0D090905BC8FE650027B709EF6C0678B3C0B`다.
+- 2026-08-26 07:14 KST 두 활성 Lua 설치와 게임 PAK 위치에 INFO 기록으로
+  배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260826-071434-57d4fb27-local-full-check-deploy`에
+  보존했다. 소스·스테이지·두 설치본 해시는 일치하고 설치 회귀 검사도
+  PASS했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았다. 남은 실게임
+  판정은 재시작 직후 소환 UI, 게임패드 RT와 마우스 LMB 기관총, 커스텀
+  1200 RPM 단일 탄도, 하차·재소환이다.
+
+## 이전 배포 기록 (0.9.37)
+
+- 0.9.36 사용자 실게임에서 게임패드 기본 파트너 스킬 요청은
+  `helicopter_native_partner_request_queued` →
+  `source=native_partner_skill_request`로 기존 큐에 전달됐고 실제 소환도
+  정상 동작했다. 따라서 소환 입력 결함은 PASS다. 다만 RMB 조준 뒤 LMB에서
+  사용자에게 보인 것은 기본 기관총뿐이고 추가한 1200 RPM 탄은 보이지 않아
+  사격 판정은 **FAIL**이다.
+- 같은 06:19 로그는 커스텀 컴포넌트가 피해 48, 간격 0.05초로 준비되고
+  0.8566초 동안 직접 `ShootBullet`을 16회 호출했으며 Blueprint 카운터도
+  정확히 16임을 보였다. 입력·루프·Blueprint 본문 디스패치까지는 살아 있다.
+  `PullTrigger`는 실제로 자체 반복 타이머를 만들지만 0.9.27 이후 서비스는
+  이를 호출하지 않는다. 타이머가 겹쳤다면 카운터가 약 32여야 하므로 사용자가
+  의심한 두 기관총은 커스텀 타이머+직접 루프 중첩이 아니다. 0.9.37도 직접
+  `ShootBullet` 루프 하나만 발사 권한으로 유지하고 `PullTrigger` 호출을
+  릴리스 검사에서 금지한다. `ReleaseTrigger`는 생성·종료 시 잔여 타이머를
+  지우는 안전장치로만 남긴다.
+- 원본 `BP_CombatHeli`와 기관총 자산을 현재 게임 파일에서 다시 추출해 확인한
+  결과, 기존 `(240.5333727, 0, 59.3855860)`은 총구가 아니라 숨겨진
+  `CombatHeli_Gun_GEN_VARIABLE` 기관총 부품의 장착 기준점이다. 그 부품은
+  `StaticMeshComponent`이고 원본 메시
+  `/Game/Pal/Blueprint/Character/Machine/CombatHeli/TestMesh/CombatHeli_HeliMG`
+  안에 실제 `Socket_Muzzle`이 있으며 로컬 위치는
+  `(346.2220925, 0, 0)`이다. 헬기 본체 Skeleton에는 미사일 소켓만 있고
+  기관총 소켓은 없다.
+- 이전 구현은 빈 `SkeletalMeshComponent`를 장착 기준점에 놓고 `GunMesh`로
+  넘겼다. 따라서 `ShootBullet` 본문이 호출돼도 `Socket_Muzzle`을 해석할 실제
+  메시가 없었고, 탄 생성 위치가 동체 안쪽 기준점으로 무너지는 것이 이번
+  관찰과 맞는다. 0.9.37은 원본 `CombatHeli_HeliMG`를 넣은 숨김
+  `StaticMeshComponent`를 만들고, `DoesSocketExist`와 component-space
+  `GetSocketTransform`으로 이름과 정확한 오프셋을 검증한 뒤에만 커스텀
+  컴포넌트를 활성화한다. 검증 실패 시 잘못된 위치에서 쏘지 않고 닫힌다.
+- 퇴역 기관총 함수는 과거 조이 `PalShooter` 무기를 Gatling으로 바꿨다가
+  복구하던 실패 경로의 중복·미사용 정의들이다. 현재 직접 컴포넌트 경로에서는
+  호출되지 않았으며, 두 번째로 발사되는 기관총의 정체도 아니었다. 해당 함수와
+  더는 참조되지 않는 `shooter_state_lease.lua`, `weapon_identity.lua` 및 전용
+  테스트를 삭제해 현재 기관총 경로가 하나만 남도록 정리했다. 서비스 메서드
+  이름 296개를 재검사해 중복 정의는 0개다.
+- 보너스 로켓 5%/10%는 확률 판정을 두 번 하거나 서로 다른 로켓 두 종류가
+  있다는 뜻이 아니다. 정상 설정 기본값은 10%였지만 설정 객체가 없을 때만 쓰는
+  서비스 내부 예비값이 오래된 5%로 남아 있던 단순 불일치였다. 예비값도 10%로
+  맞춰 어느 진입 경로든 동일하다.
+- 헬기 소환 토글은 사용자가 지정한 대로 자식 플레이어 컨트롤러의 기본
+  `OnStartCoopRequest`만 관찰해 기존 큐로 넘긴다. 물리 F hold 소환 폴백과 관련
+  상태·카운터를 제거해 같은 요청이 두 경로에서 중복될 수 없게 했다.
+- 탑승 중 짧은 상호작용의 `Interact1=1`은 F 키 코드가 아니라 현재 빌드의
+  `EPalInteractiveObjectActionType::Interact1` enum 값이다. 이 값은 엔진 함수
+  인자라 유지한다. 실제 물리 키 판독은 제거하고 `PalPlayerInput`의 현재
+  `Coop`/`ReloadAndCoop` 액션 매핑을 매 사이클 읽어 키보드·게임패드·사용자
+  리맵을 같은 짧은 탭 어댑터로 전달한다. 매핑을 얻지 못하면 임의 F 폴백 없이
+  실패 닫힘으로 남는다.
+- `p3_helicopter_service_test`, `p3_helicopter_finish_details_test`,
+  `p2_user_config_test`, 소스 및 설치 헬기 릴리스 검사가 PASS했다. 0.9.37
+  Workshop 패키지는 53개 파일/33개 Lua로 생성됐고 서비스 Lua SHA-256은
+  `408771A4BA65356670BEF1FC81F152B6E6A44CB458BACBCDB2050132E9702368`,
+  Logic PAK은
+  `C260082D1CFC7533C83A625A0F7C457B3E07E6FB411DD40F79B2CB43D28CC0CB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  ZIP은
+  `38CE316AB676EA185506FAE4B046379A7F50DA06AB310AB2077FE154D7FEC010`다.
+- 2026-08-26 06:49 KST 두 활성 Lua 설치와 게임 PAK 위치에 INFO로
+  배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260826-064904-6d299110-local-full-check-deploy`에
+  보존했다. 소스·스테이지·두 설치본 서비스 해시는 정확히 일치하고 퇴역 모듈은
+  세 위치 모두 0개다. 사용자 지시에 따라 게임·PIE는 실행하지 않았으며
+  Palworld 프로세스는 0개다. 남은 실게임 판정은 RMB+LMB에서 실제 기관총
+  총구로 커스텀 1200 RPM 탄만 나오는지, 짧은 상호작용의 게임패드/리맵,
+  E/C·하차·재소환 회귀다.
+
+## 이전 배포 기록 (0.9.36)
+
+- 0.9.35 사용자 실게임 판정은 **FAIL**이다. 게임패드 파트너 입력에서 UI
+  반응은 있었지만 `OnExec` 훅은 한 번도 발화하지 않았고
+  `helicopter_native_partner_request_queued`도 없었다. 반대로 키보드 F 소환은
+  `source=human_partner_guarded_hold`로 정상 동작했다. 따라서 `OnExec`는 입력
+  요청이 아니라 그보다 뒤의 실행 lifecycle이라 이 빌드의 게임패드 경계로
+  사용할 수 없다.
+- 현재 게임 빌드의 `BP_PalPlayerController` cooked bytecode에서
+  `OnStartCoopRequest`가 공개 Blueprint event로 존재하고 자식 Ubergraph로
+  연결되는 것을 확인했다. 0.9.36은 로컬 플레이어 컨트롤러가 실제 발견된 뒤
+  정확한 자식 경로
+  `/Game/Pal/Blueprint/Controller/BP_PalPlayerController.BP_PalPlayerController_C:OnStartCoopRequest`
+  관찰 훅만 지연 등록한다. 키보드·게임패드·리맵이 공유하는 기본 협동 요청을
+  관찰하되 훅 안에서는 컨트롤러/현재 조이 컴포넌트 주소와 세대만 저장하고,
+  다음 안정 틱이 기존 `schedule_partner_toggle` 큐로 전달한다. 다운스트림
+  `OnExec/Start/Stop`, 전역 `OnOtomo_LongPressed`, 키 바인드 훅은 사용하지
+  않는다. 대기 중인 네이티브 요청이 있으면 기존 F 안전 폴백은 앞질러
+  디스패치할 수 없다.
+- 같은 0.9.35 실게임 로그는 커스텀
+  `BP_ZSFMountedMinigunComponent_C`가 0.05초/피해 48로 준비되고 약
+  1.0396초 동안 `ShootBullet` 20회(약 19.24발/초)를 정상 디스패치했음을
+  증명했다. 사용자에게 기본 기관총만 보였다는 판정과 함께 보면 커스텀 루프
+  실패가 아니라 Native Ride가 다시 연 조이의 기존 `PalShooter + 지상 소총`이
+  같은 LMB를 병행 처리한 것이 가장 타당하다. 커스텀 BP 내부에는 호출당 탄
+  생성 경로가 하나이고 세션 컴포넌트도 하나뿐이다.
+- 0.9.36은 탑승 확정과 2 Hz 전투 컨텍스트 갱신에서 정확한 현재 조이
+  `PalShooter`에 전용 `SetDisableShootFlag(ZSFHelicopterMountedBaseWeapon)`
+  lease를 적용한다. Shooter가 교체되면 새 세대도 차단하고, 하차 때 이 모드가
+  소유한 FName 플래그만 모든 세대에서 해제한다. 조이의 지상 소총 장비,
+  E/C ActiveSkillSlot, 조준 상태는 바꾸지 않는다. 따라서 탄 생성 권한은
+  커스텀 1200 RPM 컴포넌트 하나이고 기존 pre-Ride raw trigger quiesce는
+  이미 눌린 AI 연발을 끊는 용도로만 남는다.
+- 실제 조작 계약은 **RMB 조준 + LMB 기관총 사격**, E/C 네이티브 탑승 스킬
+  보존이다. 과거 원장 일부의 `RMB=기관총 발사`, `LMB=네이티브` 표현은 현재
+  코드 및 사용자 실측과 맞지 않는 구기준이므로 보호 기준으로 사용하지 않는다.
+  다만 커스텀 기관총 입력은 아직 물리 `LeftMouseButton` 폴링이다. 그래서
+  이번 LMB 중첩 수정과 별개로 게임패드/리맵 기관총은 미검증이며, 다음 후보는
+  정확한 조이 Shooter의 `PullTrigger/ReleaseTrigger` 요청을 세션 한정으로
+  관찰해 기존 루프에 전달하는 것이다. 탑승 중 짧은 상호작용의 F/Interact1
+  어댑터, 고정 기관총 총구 좌표, 퇴역 중복 함수 정의와 서비스 5%/설정 10%
+  보너스 로켓 기본값 차이도 별도 정리 백로그다.
+- 조이 Shooter 전용 플래그는 정상 종료 경로에서 두 차례 해제를 시도하고,
+  실패한 lease를 버리지 않아 같은 종료 흐름 안의 일시 실패는 재시도된다. 다만
+  `SetDisableShootFlag(false)`가 엔진 쪽에서 계속 실패하면 종료 뒤 별도 재시도
+  스케줄은 없으므로 지상 사격 차단이 남을 수 있다. 배포 차단 결함은 아니지만
+  사용자 하차 검증 때 함께 관찰할 P2 잔여 위험이다.
+- 재현 단위 테스트는 자식 컨트롤러 요청 한정, 다른 컨트롤러 무개입, 다음 틱
+  단일 디스패치, 같은 프레임 합치기, F 폴백 경합 차단, stale 컨트롤러·조이
+  세대 거부, 조이 Shooter 플래그 재적용·교체 세대 추적·전수 복원을 검증한다.
+  독립 Lua 테스트 27개, 모의 테스트 39개, 소스 및 스테이지 Lua 구문 검사,
+  소스·두 활성 설치 릴리스 게이트가 모두 PASS했다. Blueprint/PAK 자산은
+  변경하지 않았다.
+- 서비스 Lua SHA-256은
+  `3ED85B2D3174E95851645831DAD76BE74E3A0738445BF1859F0E2D88CCC23903`,
+  Logic PAK은
+  `C260082D1CFC7533C83A625A0F7C457B3E07E6FB411DD40F79B2CB43D28CC0CB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  Workshop ZIP은
+  `F731232618042B9C3206B90BA41A85FD7884D2EEE32602A2733B1B21F68ACC37`다.
+- 2026-08-26 00:15 KST 0.9.36을 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260826-001523-0c5fab8b-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 게임패드 소환 1회, RMB+LMB에서
+  커스텀 1200 RPM만 보이는지, E/C·하차·재소환 회귀가 없는지다.
+
+## 이전 배포 기록 (0.9.35)
+
+- 사용자 실측은 키보드 헬기 소환은 정상이나 게임패드 파트너 스킬 입력은
+  UI 반응만 있고 기존 Lua 소환 큐에 도달하지 않는 상태였다. 원인은 헬기
+  토글이 `IsInputKeyDown(F)` 물리 키 폴링만 진입점으로 사용해, 게임이 이미
+  처리한 컨트롤러·리맵 파트너 스킬 요청을 관찰하지 않았기 때문이다.
+- 정확한 현재 조이의 임시 `PalPartnerSkillParameterComponent`에서 발생한
+  `/Script/Pal.PalPartnerSkillParameterComponent:OnExec` 요청만 관찰한다.
+  훅 안에서는 소환·하차나 네이티브 `OnExec/Start/Stop`을 호출하지 않고,
+  컴포넌트 주소와 runtime/actor 세대만 저장한다. 다음 100 ms 안정 서비스
+  틱이 기존 `schedule_partner_toggle` 큐로 전달하므로 기존 접근·탑승·하차·
+  재소환 상태 기계와 0초 쿨다운 회피 계약을 그대로 사용한다.
+- 다른 Pal 컴포넌트, 교체된 조이 세대, 맵 전환과 파괴 중 요청은 거부한다.
+  같은 프레임의 중복 `OnExec`는 합치고, 동일 물리 입력이 기존 F 폴링에도
+  보이면 native 요청이 해당 사이클을 소유해 한 번만 토글한다. 직접 F 경로는
+  키보드 안전 폴백으로 보존했다.
+- 재현 단위 테스트는 현재 조이 한정, 다른 컴포넌트 무개입, 훅 안 무소환,
+  다음 틱 단일 디스패치, 같은 프레임 합치기, F 중복 방지, 탑승 중 stop,
+  stale 세대 거부와 네이티브 lifecycle 무호출을 검증한다. 독립 Lua 테스트
+  27개, 모의 테스트 39개, 소스 Lua 76개 구문 검사, 소스·스테이지·두 활성
+  설치 릴리스 게이트가 모두 PASS했다. Blueprint/PAK 자산은 변경하지 않았다.
+- 서비스 Lua SHA-256은
+  `BEC3CA6A62658C1B42A93BD007B1E9AB742425013047C5E1EF0454DC97A9CC13`,
+  Logic PAK은
+  `C260082D1CFC7533C83A625A0F7C457B3E07E6FB411DD40F79B2CB43D28CC0CB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  DLL은
+  `D0536E23DB106C0D9ECA1735E39C52038C894CE561713DDFE99CC4B2B4DE87F3`,
+  Workshop ZIP은
+  `72AA38088A4C37B1167D031BFE925E1C7E013D1DABEF8B02AE13A5D5E1388B8A`다.
+- 2026-08-25 23:46 KST 0.9.35를 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-234644-13ba8b33-local-full-check-deploy`에
+  보존했다. 실게임 판정은 사용자가 수행한다. 도구가 띄운 게임 창은 사용자
+  지시 직후 월드 진입 없이 정상 종료했다. 이후 23:47:40 KST에 새 Palworld
+  세션이 시작됐으며 사용자 테스트 세션으로 보고 어떤 입력·종료도 하지 않았다.
+  게임패드 1회 입력에서 `helicopter_native_partner_request_queued` 다음
+  `helicopter_partner_toggle_dispatched source=native_partner_skill_request`와
+  실제 헬기 도착을 함께 확인하면 최종 PASS다.
+
+## 이전 배포 기록 (0.9.34)
+
+- 2026-08-25 23:28 KST 사용자가 기관총 연사 속도를 최종적으로
+  **1200 RPM**으로 지정했다. 조이 탑승 전용 단일 Blueprint CDO와 Lua의
+  발사 간격을 `Const_ShootInterval=0.05` / 0.05초로 함께 변경했다. 20 ms
+  폴링과 절대 마감, 최대 2발 따라잡기 구조는 유지하며 3초에 정확히 60회의
+  `ShootBullet`을 디스패치하는 계약이다.
+- 이번 변경은 연사 속도만 대상으로 했다. 탄퍼짐 5도, 고정 피해 48, 탄속
+  30000, 무한 탄약, 카메라 중앙선·Visibility trace 조준 보정, 하단 기관총
+  총구, 좌우 로켓 발사 위치와 기관총과 독립된 기존 보너스 로켓 설정을 모두
+  보존했다. 0.9.33의 중복 착지 보조 lease 병합·AI Tick 재차단 수정도 그대로
+  유지했다.
+- UAssetWriter가 CDO 0.05/48/30000/5와 로컬 trigger 52-byte 직렬화를
+  검증했고, `unreal_mcp`가 cooked Blueprint의 `ShootBullet` 공개 함수 구조를
+  확인했다. Lua 76개 구문 검사, 헬기 종료·비행 스냅샷·서비스·사용자 설정
+  테스트, 전체 모의 테스트 39개와 소스·스테이지·활성 설치 회귀 게이트가
+  모두 PASS했다.
+- 서비스 Lua SHA-256은
+  `E9306370C0B04DC49E62193AC8E39912FFEDE7FAD42F3C8592456FA6C912BD42`,
+  minigun UAsset/UExp는 각각
+  `A1F64552EF217A8BF0F8BB1A0DCE8BE4959541F10C0656DF51A7415E728F2DC8` /
+  `1A7DFBEF8F26705D7044304375175548164C1708F837CDCFBCDFDD9B9FC45CC0`,
+  Logic PAK은
+  `C260082D1CFC7533C83A625A0F7C457B3E07E6FB411DD40F79B2CB43D28CC0CB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `D9100C0A4C447E631683A2276B8184007E6747BF06AA512A39438619E00C8B17`다.
+- 2026-08-25 23:30 KST 0.9.34를 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-233011-dbd10fad-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 1200 RPM 체감과 기존 하차·조준·
+  몸 회전 수정에 회귀가 없는지다.
+
+## 이전 배포 기록 (0.9.33)
+
+- 2026-08-25 23:14 KST 사용자가 0.9.32 실게임에서 하차 뒤 조이가
+  헬기의 마지막 조준점으로 계속 공격하고, 몸을 돌리지 못하며, 공중에
+  한참 머무는 세 증상의 재발을 확인했다. 이번 로그에서 하차 직후
+  `IsOverrideTarget=false`, `MovementType=0`, 중력 1, 이동 Tick 활성은
+  정상이라 과거의 조준 플래그 잔존·비행형 오염 재발은 기각했다.
+- 직접 원인은 같은 하차에 착지 보조가 두 번 생성되는 수명주기 경합이었다.
+  23:13:59.798 `native_ride_lost` 보조가 시작된 뒤 4 ms 만에
+  `session_finish_airborne` 보조가 다시 시작됐다. 첫 보조의 예약 콜백은
+  자신이 교체됐다고 판단하며 새 보조가 소유한 조이 `ActionsComp` Tick을
+  다시 켰다. 이후 공중에서 `BP_AIAction_FrontDashForLeave` 등의 전투
+  루트모션이 재개되어 낙하 속도가 -31, -922, -68 등으로 반복 초기화됐고,
+  31회·약 9.2초 뒤에야 워프 예비 경로로 착지했다. 이 공중 전투 상태가
+  몸 회전·새 조준 갱신을 막아 세 증상을 한꺼번에 만들었다.
+- 같은 조이에게 활성 착지 보조가 있으면 두 번째 호출은 새 owner를 만들지
+  않고 정확한 기존 lease에 합친다. 교체된 옛 콜백은 새 owner의 AI Tick을
+  복원할 수 없으며, 활성 보조는 공중 0.3초 샘플마다 `ActionsComp` Tick이
+  다시 켜졌는지 재확인하고 즉시 끈다. 착지 확인, 조이 소실, 새 세션,
+  전체 clear의 모든 출구에서 lease와 AI Tick을 함께 정리한다. 중복 호출은
+  `helicopter_post_dismount_landing_assist_coalesced`, 네이티브 재활성화 수선은
+  최종 요약의 `ai_reassertions`로 관찰한다.
+- 재현 단위 테스트는 두 하차 호출이 동일 lease·단일 예약을 공유하는지,
+  중간에 AI Tick을 강제로 다시 켜도 다음 샘플에서 꺼지는지, 착지 뒤에만
+  AI가 복원되는지와 지상 하차가 stale lease를 남기지 않는지를 검증한다.
+  Lua 76개 구문 검사, 헬기 종료·비행 스냅샷·서비스 테스트, 전체 모의
+  테스트 39개, 소스·스테이지·활성 설치 회귀 게이트가 모두 PASS했다.
+- 기관총 계약은 0.9.32와 동일한 탄퍼짐 5도, 1000 RPM, 고정 피해 48,
+  무한 탄약이며 카메라 조준 보정과 기존 보너스 로켓 설정도 변경하지 않았다.
+  서비스 Lua SHA-256은
+  `13673B1FAE7B1DE645B006074CB789614542B2217BE54A6D4FA4FD1B50C17004`,
+  Logic PAK은
+  `1FDAB653E2C5FD5B3DEC36689BE993FC4541B1D5B9B63198A574CE488CEDE52B`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `555001026B187C92830CE652C9D7B937486D2DCCF16AAB4DBAF3498E0B56C80A`다.
+- 2026-08-25 23:22 KST 0.9.33을 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-232237-74ef20cb-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 공중 하차 직후 함께 낙하하는지,
+  착지 뒤 조이가 새 표적으로 몸을 돌리고 새 조준점으로 공격하는지다.
+
+## 이전 배포 기록 (0.9.32)
+
+- 2026-08-25 23:07 KST 사용자가 기관총 탄퍼짐을 1도에서 5도로 올리도록
+  지정했다. 조이 전용 단일 Blueprint CDO와 Lua 계약을
+  `Const_ShootInterval=0.06`, `Const_WeaponDamage=48`,
+  `Const_BulletSpeed=30000`, `Const_BulletAngle=5`로 생성·동기화했다.
+  따라서 1000 RPM, 고정 피해 48, 무한 탄약, 카메라 중앙선·Visibility
+  trace 조준 보정과 하단 기관총 총구는 그대로이며 탄퍼짐만 5도로 바뀌었다.
+- 보너스 로켓은 직전 사용자 정정대로 기존 설정을 보존했다. 기관총과 독립된
+  0.1초 판정 주기, Mod Options 기본 확률 10%와 선택지 0~90%, 서비스
+  폴백 5%를 변경하지 않았다.
+- cooked Blueprint의 `ShootBullet` 구조를 `unreal_mcp`로 확인했고,
+  UAssetWriter가 CDO 0.06/48/30000/5와 로컬 trigger 52-byte 직렬화를
+  검증했다. Lua 76개 구문 검사, 3초 50발(1000 RPM), 탄퍼짐 5도와 기존
+  로켓 설정 보존, 헬기 종료·비행 스냅샷, 전체 모의 테스트 39개 및 소스·
+  스테이지·활성 설치 회귀 게이트가 모두 PASS했다.
+- 서비스 Lua SHA-256은
+  `F0F62379485CABB496E662C42C33339C3BA776E2AE26DAF202A42E922E03248C`,
+  minigun UAsset/UExp는 각각
+  `A1F64552EF217A8BF0F8BB1A0DCE8BE4959541F10C0656DF51A7415E728F2DC8` /
+  `9CDC1DF620A1CE2DD651CC7538F1D0615C800590EB3824B992A348634805D316`,
+  Logic PAK은
+  `12FF274AC5E84FA4182079E5DB3C662FEAC591DC5D0245229C97ACD11B7BA749`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `685F31A88D2E0270317FCCDB120D9F34BF789F5E4956EAACE7FB621AB35DC9A1`다.
+- 2026-08-25 23:11 KST 0.9.32를 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-231109-fa7f0cc3-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 1000 RPM과 5도 탄퍼짐의 체감뿐이다.
+
+## 이전 배포 기록 (0.9.31)
+
+- 2026-08-25 22:58 KST 사용자가 0.9.30의 1500 RPM은 빠르다고 판정해
+  기관총을 1000 RPM으로 낮추고, 조준 보정 위에 의도적인 탄퍼짐 1도를
+  복원하도록 지정했다. 단일 조이 전용 Blueprint CDO를
+  `Const_ShootInterval=0.06`, `Const_WeaponDamage=48`,
+  `Const_BulletSpeed=30000`, `Const_BulletAngle=1`로 다시 생성했다. Lua의
+  절대 60ms 마감과 20ms 폴링·최대 2발 따라잡기도 같은 계약을 사용한다.
+- 사용자는 처음에 보너스 로켓 확률을 종전의 10분의 1로 낮추도록 요청했지만,
+  기관총 RPM과 로켓 판정의 관계를 확인한 뒤 **기존 설정 유지**로 정정했다.
+  보너스 로켓은 기관총 탄환마다 판정하지 않고 독립된 0.1초 주기(10 Hz)로
+  판정한다. 따라서 기관총 1500→1000 RPM 변경은 로켓 판정 횟수를 바꾸지
+  않는다. Mod Options의 기존 확률 기본 10%, 선택지 0~90%, 저장 세대 v8과
+  서비스 폴백 5%를 모두 0.9.30과 동일하게 보존했다.
+- cooked Blueprint의 `ShootBullet` 구조를 `unreal_mcp`로 다시 확인했고,
+  UAssetWriter가 CDO 0.06/48/30000/1과 로컬 trigger 52-byte 직렬화를
+  검증했다. Lua 76개 구문 검사, 3초 50발(1000 RPM), 120ms 구간의 2발
+  따라잡기, 탄퍼짐 1도, 기존 로켓 설정 보존, 헬기 종료 경로, 전체 모의
+  테스트 39개와 소스·스테이지·활성 설치 회귀 게이트가 PASS했다.
+- 서비스 Lua SHA-256은
+  `4598A5297004B2CC8C3AF7E6CC2AB080BCE02A5E88B6C54B51FD9D2CC0D98630`,
+  minigun UAsset/UExp는 각각
+  `A1F64552EF217A8BF0F8BB1A0DCE8BE4959541F10C0656DF51A7415E728F2DC8` /
+  `A16A3B21273FA6BBAB96A8A1372407CA95DE40D82F667CEA0113A5F3F3A8ED2B`,
+  Logic PAK은
+  `002C7185CECD9AE122EF9F6FC712C4345425BE88DB6C09226A68A813254015EB`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `D8D087143ED2F797CDECB274E2ED0E519230BD6B31990280D55C1CF0F13937C2`다.
+- 2026-08-25 23:06 KST 0.9.31을 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-230623-479f8d06-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 약 1000 RPM 체감, 조준 보정 위의
+  1도 탄퍼짐, 기존 보너스 로켓 확률 설정 유지다.
+
+## 이전 배포 기록 (0.9.30)
+
+- 2026-08-25 22:37~22:38 KST 0.9.29 사용자 실게임 판정은 **기관총
+  연사 속도 자체는 빨라졌지만, 피해 설정을 바꾼 뒤에는 다시 느려진 것처럼
+  체감됐고 설정 피해량은 실제 피해에 영향을 주지 않았으며 조준점과 실제
+  탄착점도 크게 어긋났다**는 것이다. 같은 세션 로그에는 약 19~20회/초의
+  `ShootBullet` 디스패치와 피해 800→10→800 변경 때마다 D800/D010
+  컴포넌트를 해제·재생성한 기록이 있다. 로그의 호출 수보다 사용자 화면
+  판정을 우선하며, 설정 변경이 발사 컴포넌트 수명까지 끊던 구조를 폐기했다.
+- 미니건 피해량을 Mod Options와 사용자 설정 스키마에서 완전히 제거했다
+  (프레임워크 스키마 v8). 예전 저장 파일의 `machinegun_damage` 키가 남아
+  서비스로 전달돼도 무시되며, 기관총 컴포넌트를 교체하거나 연사 시계를
+  초기화하지 않는다. 피해별 `BP_ZSFMountedMinigunComponent_Dxxx` 12개
+  자산과 런타임 선택표도 Logic PAK에서 제거했다. 기관총은 조이 탑승 세션에
+  붙는 단 하나의 전용 Blueprint만 사용하고 피해는 CDO의 고정값 48이다.
+  PalSchema 아이템 무기 경로는 사용하지 않으며 무한 탄약 계약도 유지한다.
+- 단일 Blueprint CDO를 `Const_ShootInterval=0.04`,
+  `Const_WeaponDamage=48`, `Const_BulletSpeed=30000`,
+  `Const_BulletAngle=0`으로 다시 생성했다. 20ms 폴링과 절대 40ms 마감,
+  최대 2발 따라잡기로 목표 25발/초(1500 RPM)를 유지한다. 이제 어떤 설정
+  변경도 기관총 클래스를 바꾸지 않으므로 체감 공속이 설정 변경으로 되돌아갈
+  경로가 없다.
+- 정확도는 두 겹으로 수정했다. Blueprint의 피치·요 랜덤 탄퍼짐 ±4도를
+  0도로 없앴고, 기존 `PlayerController:GetControlRotation()` 대신 실제
+  화면을 그리는 `PlayerCameraManager:GetCameraRotation()`과 카메라 위치로
+  중앙선을 만든다. 그 중앙선에 Visibility trace를 실행해 실제 충돌점을
+  고른 뒤, 매 발사 마감 직전에 하단 기관총의 숨김 `GunMesh` 변환을
+  `총구→충돌점` 방향으로 갱신한다. 100ms 헬기 틱 사이의 카메라 이동 때문에
+  발사축이 뒤처지던 경로도 함께 제거했다. 트레이스가 실패하면 같은 카메라
+  중앙선의 원거리 점으로 안전 폴백한다.
+- 새 cooked Blueprint를 `unreal_mcp`로 검사해 `ShootBullet`, `PullTrigger`,
+  `GetMuzzleTransform` 함수 구조가 유효함을 확인했다. `GetMuzzleTransform`은
+  `GunMesh:GetSocketTransform("Socket_Muzzle")`를 사용하며, 현재 숨김
+  SkeletalMeshComponent에는 실제 메시가 없어 Unreal의 표준 폴백으로 그
+  컴포넌트 월드 변환이 총구 변환이 된다. 따라서 기존 하단 FrontMG 가이드
+  위치와 좌우 로켓 `Mzl1_L`/`Mzl1_R` 위치는 보존했다.
+- UAssetWriter 빌드·고정 CDO/직렬화 검증, Lua 76개 구문 검사, 1초 25발,
+  지연 프레임 2발 따라잡기, 과거 피해 키 입력 뒤 동일 컴포넌트 유지,
+  카메라 회전·Visibility 충돌점·발사 직전 조준 갱신, 헬기 종료 경로,
+  전체 모의 테스트 39개, 소스·스테이지·활성 설치 회귀 게이트가 모두
+  PASS했다. 서비스 Lua SHA-256은
+  `63E991952D831939810552824F4A22F7D33C1C1F136FCA885FD716E35E18948B`,
+  단일 minigun UAsset은
+  `A1F64552EF217A8BF0F8BB1A0DCE8BE4959541F10C0656DF51A7415E728F2DC8`,
+  Logic PAK은
+  `1C350A369ECC4A7D8209AFC41341A231DCDDE7ABBF8F88E24CDEF6A4069F0441`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `EF293B690B8D2C564BA41531036766717FBF78C23DD1DA60DEB1A9D0EF9DECCC`다.
+- 2026-08-25 22:55 KST 0.9.30을 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-225551-98abc1ed-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 설정 메뉴에서 미니건 피해 항목이
+  사라졌는지, 설정 변경 뒤에도 약 25발/초가 유지되는지, 조준점과 탄착점이
+  일치하는지다.
+
+## 이전 배포 기록 (0.9.29)
+
+- 2026-08-25 22:16 KST 0.9.28 사용자 실게임에서 탄환은 계속 발사됐지만,
+  설정 피해량을 800으로 바꿔도 체감 피해가 달라지지 않았고 연사 속도도
+  기대보다 낮다는 결과를 받았다. 같은 세션 로그에는 Lua 설정값과 생성된
+  인스턴스 판독값이 800으로 바뀐 반면, 실제 디스패치 캐던스는 대체로
+  초당 17~19회였다. 따라서 로그의 인스턴스 판독값만으로 실제 탄환 피해와
+  20발/초를 보장했다는 이전 판단을 철회한다.
+- 조이 전용 복제 자산을 다시 덤프하고 `ShootBullet` bytecode를 검사한 결과,
+  복제 Blueprint CDO에는 원본 값인 `Const_ShootInterval=0.1`,
+  `Const_WeaponDamage=100`, `Const_BulletSpeed=30000`,
+  `Const_BulletAngle=1`이 그대로 들어 있었다. 이 속성들은 인스턴스 편집
+  비활성 플래그를 가지며, 0.9.28까지는 컴포넌트를 만든 뒤 Lua에서 값을
+  덮어쓰고 판독하는 방식이었다. 0.9.29은 이 사후 덮어쓰기를 제거하고
+  복제 무기 자산 자체의 CDO를 수정한다.
+- 설정이 허용하는 피해량 `10, 20, 30, 40, 48, 60, 80, 100, 150, 200,
+  300, 500, 800`마다 별도 Blueprint 클래스를 만들었다. 모든 클래스는
+  CDO에 발사 간격 0.05초, 해당 피해량, 탄속 30000, 탄퍼짐 4를 직접
+  저장한다. 설정 변경 시 현재 컴포넌트 속성을 쓰지 않고 해당 피해 클래스의
+  컴포넌트로 교체하며, 생성 직후 네 CDO 값을 다시 읽어 계약과 다르면
+  발사를 닫는다. 기본 피해 48은 기존 클래스 이름을 유지하고 나머지는
+  `BP_ZSFMountedMinigunComponent_Dxxx` 이름을 사용한다.
+- 이 탑승 기관총은 PalSchema 아이템 무기나 `PalShooter` 장착 무기가 아니다.
+  조이 액터에 직접 붙이는 적 무장헬기 계열 `ActorComponent` 복제본이며,
+  그 공개 `ShootBullet` 함수가 `BP_AAMachineGunBullet`을 생성한 뒤
+  `SetWeaponDamage(Const_WeaponDamage)`를 호출한다. PalSchema는 모드의
+  지상 소총·미사일 아이템에는 계속 필요하지만 이 기관총의 피해·연사 계약에는
+  관여하지 않는다. Native Ride 입력이 별도 PalShooter 무기로 연결되지 않았던
+  과거 전용 아이템 무기 경로는 다시 사용하지 않았다.
+- 고정 지연 50ms 반복은 한 프레임이 늦을 때 그 지연이 계속 누적되어 실제
+  호출이 초당 17~19회로 떨어질 수 있었다. 0.9.29은 25ms마다 상태를 확인하고
+  절대 50ms 발사 시점을 전진시킨다. 늦어진 프레임에서는 최대 두 발까지
+  따라잡아 목표 20회/초를 유지하며, 긴 멈춤 뒤 무제한 몰아쏘기는 막는다.
+  무한 탄약, 조이 탑승 전용, 총구·좌우 로켓 위치, 사운드와 10Hz 보너스
+  로켓 판정은 유지한다.
+- UAssetWriter 빌드 및 13개 자산 CDO/직렬화 검증, Lua 구문 검사, 이상적
+  1초 20발과 110ms 지연 프레임의 2발 따라잡기 단위 테스트, 피해 80→500→48
+  실시간 클래스 교체, 헬기 종료 경로, 전체 모의 테스트 39개, 소스·스테이지·
+  활성 설치 회귀 게이트가 PASS했다. 서비스 Lua SHA-256은
+  `257EACE965FC8C961DE1DA7DFA093059FE5D2906C42373F6D7BAF38520E1B78E`,
+  Logic PAK은
+  `594396A12F0707956C6A49739DA5A9419E5A6CE931A47F580EB8672CF5057BCC`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `42C58532FDB8662F32951D7115D4F75DE74746BEA5004E2F92132637F22840FB`다.
+- 2026-08-25 22:33 KST 0.9.29을 두 활성 Lua 설치와 게임 PAK 위치에
+  INFO 기록으로 배포했다. 직전 설치 117개 파일은
+  `Archive/runtime-backups/20260825-223316-b1818849-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았다. 남은 실게임
+  판정은 피해 10과 800의 명확한 차이, 설정 변경 뒤 새 클래스 적용,
+  LMB 유지 중 약 20발/초, 총구·좌우 로켓 위치와 정상 종료다.
+
+## 이전 배포 기록 (0.9.28)
+
+- 2026-08-25 21:56~21:57 KST 0.9.27 사용자 실게임 뒤 제공된 화면과
+  설명으로 **탄환은 실제로 발사되고 있었고**, 결함은 총구 위치 불일치와
+  기대보다 낮은 연사 속도였음이 확인됐다. 이전 판정은
+  `CurrentShootCount=0`을 화면의 실제 탄환 유무와 동일시해 서로 다른
+  관측 경로를 섞은 오판이다. 이 카운터는 현재 직접 디스패치 경로에서
+  권위 있는 발사 성공 지표가 아니며, 탄환 부재의 증거로 사용하지 않는다.
+- 0.9.27은 `ShootBullet` 호출 자체가 성공한 뒤에도 카운터가 그대로라는
+  이유로 연속 3회 실패로 판정해, LMB를 누를 때마다 약 3회의 디스패치만
+  보내고 루프를 강제 종료했다. 0.9.28은 이 차단을 제거했다. 게임 스레드의
+  50ms 반복 호출은 디스패치가 성공하면 카운터 값과 무관하게 계속되며,
+  실제 UFunction 호출 예외가 연속 3회 발생할 때만 안전 차단한다. 목표
+  명령 캐던스는 초당 20회(1200 RPM, 원본 0.1초 기준의 2배)다.
+  `helicopter_machinegun_dispatch_cadence_observed`는 이 모드가 소유한
+  디스패치 수를 기록할 뿐, 실제 탄환 수의 대체 증거로 과장하지 않는다.
+- 기관총 발사 위치는 중앙 폭장 소켓 `Mzl_Bomb`에서 제거했다. 현재 게임의
+  원본 `BP_CombatHeli`를 다시 추출해 FrontMG가 `SetGunMesh`로 받는 숨김
+  가이드 `CombatHeli_Gun_GEN_VARIABLE`을 확인했고, 그 정확한 헬기 로컬
+  위치 `(X=240.5333727394957, Y=0, Z=59.38558602521957)`를 기체의
+  전방·우측·상단 축으로 월드 변환해 사용한다. 좌우 로켓은 계속
+  `Mzl1_L`/`Mzl1_R`에서 번갈아 발사한다.
+- 조이 전용 헬기 한정, 무한 탄약, 설정의 미니건 피해량, 미니건 사운드,
+  10Hz 보너스 로켓 판정은 유지했다. 조이 전용 컴포넌트와 Logic/Native
+  PAK은 다시 생성하지 않아 0.9.26 이후 검증된 자산 직렬화를 보존했다.
+- Lua 구문 검사, 카운터가 0인 채로 20회 연속 직접 디스패치되는 단위
+  테스트, 실제 호출 예외 3회 시 안전 차단, 해제 뒤 낡은 콜백 무효화,
+  헬기 종료 경로, 전체 모의 테스트 39개, 소스·스테이지·활성 설치 전용
+  회귀 게이트가 PASS했다. 서비스 Lua SHA-256은
+  `B4236094E628C33C0FDD557333E56BC677E42A9D34F654D59F01E8C08118C134`,
+  Logic PAK은
+  `9C8B8784DC00E24C4ABC5634A4F1612D003F366AB5E9F46BB673F1E10F4FA795`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `441D597C2A8A1CF1EBB853A773E677A3B3F99C2D73FE1A7B987A6573EBA248B6`다.
+- 2026-08-25 22:11 KST 0.9.28을 두 활성 Lua 설치와 게임 PAK 위치에
+  배포했다. 직전 설치는
+  `Archive/runtime-backups/20260825-221109-dfe09bda-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 남은 실게임 판정은 LMB 유지 중 실제 탄환이 끊기지
+  않고 약 20발/초로 보이는지, 탄환이 하단 기관총과 맞는 위치에서 나오는지,
+  LMB 해제 시 정지하는지, 로켓이 좌우 발사구와 일치하는지다.
+
+## 이전 배포 기록 (0.9.27)
+
+- 0.9.26 실게임에서 `PullTrigger` 디스패치는 성공했지만 9.59초 동안
+  노출된 발사 카운터가 0이어서, 당시에는 Blueprint 타이머 래퍼가 탄환을
+  만들지 못했다고 해석했다. 0.9.27은 LMB 상승 에지에서 별도 게임 스레드
+  반복 액션 하나를 만들고, 50ms마다 조이 전용 컴포넌트의 공개된 무매개변수
+  `ShootBullet` Blueprint 본문을 직접 호출한다. 숫자 Ubergraph entry,
+  고빈도 UFunction 훅, 수동 탄환 클래스 스폰은 사용하지 않는다.
+- 0.9.27 배포 당시에는 각 발의 호출 전후 `CurrentShootCount`가 실제로
+  달라져야 성공으로 기록했다. 디스패치만 성공하고 카운터가 움직이지 않으면
+  실패로 처리해 연속 3회 뒤 발사 루프·사운드·트리거를 자동 종료했다.
+  이후 사용자 화면에서 탄환 발사가 확인됐으므로 이 성공 조건은 잘못된
+  진단 기준이었으며 0.9.28에서 폐기했다. 1초 단위 카운터 계측 또한 실제
+  탄환이나 캐던스를 확정하는 자료가 아니라 참고용 진단값으로 강등했다.
+  이 오류는 같은 LMB 유지 중에는 잠겨 100ms 감시 루프가 재시작하지 못하고,
+  사용자가 LMB를 실제로 놓은 뒤에만 다음 시도를 허용한다.
+  최종 자산의 `ShootBullet` bytecode를 다시 순회해
+  `BeginDeferredActorSpawnFromClass`→`FinishSpawningActor`→`SetWeaponDamage`와
+  `Add_IntInt` 카운터 증가가 함수 본문에 직접 있고 별도 사격 상태 게이트가
+  없음을 확인했다.
+- 발사 루프는 runtime/actor 세대 토큰 외에도 탑승 session token,
+  mount serial, 컴포넌트 주소를 함께 캡처한다. 해제 시 스칼라 소유권을 먼저
+  지우고 반복 액션을 취소한 다음 `ReleaseTrigger`와 사운드를 정리하므로,
+  하차·재소환 뒤 취소 유예 중인 낡은 콜백은 새 세션을 발사하거나 멈출 수
+  없다. 50ms 콜백 자체도 LMB 해제를 읽어 최대 한 주기 안에 멈춘다.
+- 탄창·재장전 없는 무한 탄약, 설정의 미니건 피해량, 하단 중앙
+  `Mzl_Bomb` 총구, 좌우 `Mzl1_L`/`Mzl1_R` 로켓 발사구, 미니건 사운드와
+  10Hz 보너스 로켓 판정은 그대로 유지한다. 0.9.26에서 로드 안정성이
+  확인된 조이 전용 자산과 Logic PAK은 바꾸지 않았다.
+- Lua 구문 검사, 직접 발사/카운터 검증/3회 실패 차단/해제 후 낡은 콜백
+  무효화 단위 테스트, 헬기 종료 경로 테스트, 전체 모의 테스트 39개,
+  소스·스테이지·활성 설치 전용 회귀 게이트가 PASS했다. 서비스 Lua
+  SHA-256은
+  `9990AE4C86C5A58E82E9FD5ECEB4959A84A36CA42CCF28287A654209E5840FFC`,
+  Logic PAK은
+  `9C8B8784DC00E24C4ABC5634A4F1612D003F366AB5E9F46BB673F1E10F4FA795`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `48B62B07D58C249BC9F229CC56023C5F758C9A3B5ACB934BC70A31DB0B252665`다.
+  소스·스테이지·두 활성 Lua 사본과 0.9.27 버전이 일치한다.
+- 2026-08-25 21:42 KST 최종 활성 설치를 INFO 기록으로 갱신했다. 직전
+  0.9.27 1차 후보 117개 파일은
+  `Archive/runtime-backups/20260825-214243-ddd0b492-local-full-check-deploy`,
+  그 전 0.9.26 설치는
+  `Archive/runtime-backups/20260825-213954-e06017bd-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임·PIE는 실행하지 않았고 Palworld
+  프로세스는 0개다. 사용자 실게임 판정 항목은 탑승 무크래시, 실제 탄환,
+  약 20발/초, 하단 총구·좌우 로켓, LMB 해제 즉시 정지다.
+
+## 이전 배포 기록 (0.9.26)
+
+- 2026-08-25 21:30 KST 사용자 실게임에서 0.9.26은 부팅·월드 진입·
+  헬리콥터 탑승을 통과했고, 0.9.25의 `Serial size mismatch`는 재발하지
+  않았다. 게임도 테스트 뒤 정상 종료됐으며 새 크래시 폴더가 생기지 않았다.
+  따라서 0.9.26 자산의 로드·탑승 안정성은 PASS다.
+- 같은 세션에서 LMB는 21:30:02.297부터 21:30:11.884까지 약 9.59초
+  유지됐고, 조이 전용 컴포넌트는 `Const_ShootInterval=0.05`, 피해 48,
+  무탄창·무한 탄약 상태로 준비됐다. `AKE_GatlingGun_MiniGun_Shot` 루프와
+  종료음, `PullTrigger`/`ReleaseTrigger` 디스패치는 모두 성공했다.
+  그러나 1초 간격 계측 표본 전부에서 `CurrentShootCount=0`,
+  `observed_shots=0`, `observed_shots_per_second=0.0`이었다. 당시에는 이를
+  **FAIL(소리만 재생)**로 분류했지만, 이후 사용자 화면·설명으로 카운터가
+  실제 탄환을 대표하지 않음이 드러났다. 따라서 이 표본으로 탄환 부재까지
+  단정한 판정은 철회하며, 확정된 사실은 노출 카운터가 0이었다는 것뿐이다.
+- 당시 결론: 동적으로 추가한 컴포넌트의 로컬 `PullTrigger` UFunction은
+  `ProcessEvent` 자체는 반환하지만 노출 카운터를 올리지 않았다. 다음 후보는 숫자
+  Ubergraph entry나 고빈도 훅을 쓰지 않고, 안전한 게임 스레드 반복 액션에서
+  공개된 무매개변수 Blueprint `ShootBullet`을 0.05초마다 직접 호출하며
+  호출을 모드 소유 캐던스로 관리하는 것이다. 카운터 증가는 성공 조건으로
+  다시 사용하지 않는다.
+
+- 0.9.25는 부팅·월드 진입까지는 통과했지만, 2026-08-25 20:13 KST
+  사용자 실게임에서 헬리콥터 탑승 시 시작 60초 만에
+  `LowLevelFatalError`로 종료됐다. 크래시 ID는
+  `UECC-Windows-37AE70E541EF65D08B22FDA4305308D6_0000`이고,
+  `FAsyncLoadingThread`가 조이 전용
+  `BP_ZSFMountedMinigunComponent_C:PullTrigger`를 읽을 때
+  `Serial size mismatch: Got 52, Expected 54`를 보고했다. 따라서
+  0.9.25의 헬기 탑승 판정은 FAIL이며 해당 자산은 폐기한다.
+- 원인은 0.9.25 생성기가 `PullTrigger`/`ReleaseTrigger`에서 `FUNC_Net`
+  계열 플래그를 제거하면서 UFunction의 네트워크 전용 2바이트
+  `RepOffset` 꼬리를 남긴 것이다. 현재 게임 원본의 두 함수는 각각
+  export 54바이트·미해석 꼬리 10바이트이고, 로컬 함수로 바꾼 뒤에는
+  52바이트·8바이트여야 한다. 0.9.25는 플래그만 로컬이면서 export 크기와
+  꼬리는 여전히 54·10이라 비동기 로더가 정확히 2바이트 차이로 중단됐다.
+- 사용자 크래시 직후 작업 폴더 전체를 되돌리지 않고 0.9.25에서 달라진
+  `Info.json`, 헬기 `service.lua`, Logic PAK의 활성 사본 7개만 0.9.23
+  값으로 복구했다. 복구 전 파일은
+  `Archive/runtime-backups/20260825-201506-0925-serialization-crash-targeted-restore`에
+  보존했다. 저장 파일과 다른 모드는 건드리지 않았다.
+- 0.9.26 생성기는 두 트리거의 원본 플래그·10바이트 꼬리·0값을 먼저
+  확인한 뒤 네트워크 플래그와 함수별 `RepOffset` 2바이트를 함께 제거한다.
+  검증기는 두 함수가 로컬 플래그, export 52바이트, 꼬리 8바이트인지
+  강제한다. Unreal MCP의 cooked Blueprint 함수 검사에서도 두 함수 모두
+  조이 전용 패키지의 매개변수 없는 로컬 `BlueprintCallable`/
+  `BlueprintEvent`로 확인됐다. 원본 발사 타이머와 `ShootBullet` bytecode,
+  import 64개/export 10개는 유지했다.
+- 수정 자산 UAsset SHA-256은
+  `A1F64552EF217A8BF0F8BB1A0DCE8BE4959541F10C0656DF51A7415E728F2DC8`,
+  UExp는
+  `265DB3E443D1587DD9BD8C1D1F3D080D422746E189672F80576B5B8871C450D6`다.
+  최종 Workshop PAK에서 두 파일을 다시 추출해 같은 해시와 52바이트
+  로컬 함수 계약을 재검증했다. Logic PAK SHA-256은
+  `9C8B8784DC00E24C4ABC5634A4F1612D003F366AB5E9F46BB673F1E10F4FA795`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `FAF92657C6159622ED90E261F1ED494D1ECDC86BAC9CAB2922FDDF0F56B0D7E3`다.
+  활성 `service.lua`는 기능 변경 없이
+  `4A6E170670D001A5C2DF88EFC45118FFFC3FA111DC561A1175F5CADB28908827`다.
+- UAssetWriter Release 빌드, 자산 재읽기, Unreal cooked 함수 구조 검사,
+  최종 PAK 재추출, Lua 헬기 단위 테스트, 전체 모의 테스트 39개,
+  소스·스테이지·활성 설치 릴리스 게이트가 PASS했다. 활성 설치 버전은
+  0.9.26이고 배포 직전 0.9.23 안전본은
+  `Archive/runtime-backups/20260825-201946-ea9bb5c0-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임은 실행하지 않았고 Palworld 프로세스
+  0개를 확인했다. 부팅·월드 진입·헬기 탑승·미니건 발사 및 실제 초당
+  발사 수는 사용자 실게임 재검증 대기다.
+
+## 이전 배포 기록 (0.9.25)
+
+- 0.9.24 사용자 실게임 판정은 시작 불가 FAIL이다. 2026-08-25 19:57 KST,
+  실행 23초 만에 `EXCEPTION_ACCESS_VIOLATION`이 주소 `0x10` 읽기에서
+  발생했고 호출 스택 대부분이 UE4SS였다. 크래시 ID는
+  `UECC-Windows-48FCF9764A74F29C70187EBB6B5ADB89_0000`이며, 이번에는
+  강제 종료가 아닌 정상 실행 중 크래시다. 0.9.24를 즉시 폐기하고 활성본을
+  0.9.23으로 정확히 복구했으며 저장 파일과 다른 모드는 건드리지 않았다.
+  실패 설치는
+  `Archive/runtime-backups/20260825-195928-c8b790de-local-full-check-deploy`와
+  UE4SS/게임 크래시 덤프에 보존했다.
+- 0.9.25는 위험했던 숫자 Ubergraph entry 181/186 직접 호출을 소스와
+  설치본에서 완전히 제거한다. 현재 게임의
+  `/Game/Pal/Blueprint/Character/Machine/CombatHeli/`
+  `BP_CombatHeliRpidWeaponComponent`를 조이 전용
+  `/Game/Mods/ZoeSupportFire/Helicopter/Weapons/`
+  `BP_ZSFMountedMinigunComponent`로 복제했다. 원본의 import 64개/export
+  10개와 발사 타이머·`ShootBullet` bytecode는 그대로 보존하고,
+  `PullTrigger`/`ReleaseTrigger`에서 `Net`, `NetReliable`, `NetMulticast`
+  플래그만 제거했다. 따라서 Lua는 숫자 진입점이나 수동 탄환 스폰 없이
+  조이 전용 Blueprint의 일반 로컬 함수를 호출한다. stock 적 헬기 패키지는
+  오버레이하지 않는다.
+- 전용 자산 UAsset SHA-256은
+  `A4D3DF210EFA066A507A989C0148E1571E3429087CDAAE37B0C3E2F21CA41D2E`,
+  UExp는
+  `4DA67EF23C70B13E8BCEAFE4FDD39BACD14123F26D52F026F489DA28F7B44BD4`다.
+  0.05초(목표 1200 RPM), 조이 전용 피해량 설정, 구조적 무제한 탄약,
+  동체 하단 `Mzl_Bomb` 발사점, 보너스 로켓의 0.1초 판정과
+  `Mzl1_L`/`Mzl1_R` 교대 발사, 실제 `CurrentShootCount` 계측은 유지했다.
+- 자산 재생성·함수 플래그·PAK 폐쇄 검증, Lua 구문 검사, 헬기 서비스와
+  마무리 단위 테스트, 전체 모의 테스트 39개, 소스·스테이지·활성 설치
+  릴리스 게이트가 PASS했다. 활성 `service.lua` SHA-256은
+  `4A6E170670D001A5C2DF88EFC45118FFFC3FA111DC561A1175F5CADB28908827`,
+  Logic PAK은
+  `F4BE47626967D1D29CCE4A5AF2FA8583DD9B7867C06AEC0171466ED93C715D76`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `CF5B7EC756F4B9F2AA91110D83017AF0F2CC80C366C0146BA87920CB43B28D56`다.
+  복구된 0.9.23 설치는
+  `Archive/runtime-backups/20260825-200716-e74148c6-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 인게임 테스트는 하지 않았고 Palworld
+  프로세스 0개를 확인했다.
+- 2026-08-25 20:09~20:10 KST 사용자 실게임에서 0.9.25의 게임 부팅,
+  월드 진입, 정상 종료가 PASS했다. 같은 세션 UE4SS 로그에서
+  `runtime_started`, 맵 전환별 서비스 재개, `MainWorld_5` 플레이어 발견,
+  자산 워밍업 완료를 확인했고 ZSF 오류와 새 크래시는 없었다. 종료 뒤
+  Palworld 프로세스는 0개이며 최신 크래시 폴더는 여전히 19:57 KST의
+  폐기된 0.9.24 크래시다. 이 세션에는 헬리콥터 생성·탑승·트리거 기록이
+  없으므로 미니건 발사와 실제 초당 발사 수 판정만 사용자 테스트 대기다.
+
+## 이전 배포 기록 (0.9.24)
+
+- 0.9.23은 19:51:53부터 약 5초간 트리거가 유지됐음에도 실제
+  `ShootBullet` 콜백과 `CurrentShootCount` 증가가 모두 0회였다. 이에
+  cooked Blueprint에서 확인한 로컬 Ubergraph entry 181/186을 Lua가 직접
+  호출하도록 만들었으나, 사용자 실행에서 위 UE4SS 시작 크래시가 발생했다.
+  이 방식은 단위 테스트 통과 여부와 관계없이 안전하지 않은 실패 경로로
+  분류하며 다시 사용하지 않는다.
+- 실패 설치의 `service.lua` SHA-256은
+  `6B66B7FD1899B6AA0EF649A80A81F17936D295D26B27C017A86C02225D5CBC79`,
+  Logic PAK은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Workshop ZIP은
+  `5F3B44714D6D0F0A77824AAF084157736C00DBCE3E3C97BD19DE39F983899DDF`다.
+
+## 이전 배포 기록 (0.9.23)
+
+- 0.9.22 사용자 실게임 판정은 미니건이 육안상 초당 5발도 되지 않는 것
+  같아 FAIL이다. 같은 세션 로그는 컴포넌트가 `shoot_interval=0.05`로
+  생성됐고 19:41:32.239부터 19:42:02.700까지 같은 주소의 트리거가 중단
+  없이 유지됐음을 보여 입력 에지나 반복 Release가 원인은 아니다. 함께
+  제출된 EXCEPTION_ACCESS_VIOLATION 창은 사용자가 게임을 강제 종료한 뒤
+  나온 것이라고 확인했으므로 모드 크래시 증거에서는 제외한다.
+- 현재 게임의 cooked `BP_CombatHeliRpidWeaponComponent`를 직접 추출해
+  bytecode를 확인했다. `PullTrigger`는 `Const_ShootInterval`을 float로
+  변환해 `K2_SetTimerDelegate(ShootBullet, loop=true)`에 넘기며,
+  `ShootBullet`는 실제 실행마다 `CurrentShootCount`를 1 올린다. 따라서
+  설정 로그만으로 발사 수를 추측하지 않고 이 BP 소유 누적값을 1초마다
+  읽어 `helicopter_machinegun_cadence_observed`에 실제 콜백 수와 초당
+  발사 수를 기록한다. 생성 직후 `Const_ShootInterval` 실값도
+  `shoot_interval_readback`으로 남긴다. 고빈도 UE4SS 훅, 추가 투사체 스폰,
+  직접 `ShootBullet` 호출은 추가하지 않았다.
+- Lua 구문 검사, 헬기 단위 테스트, 전체 모의 테스트 39개와
+  소스·스테이지·활성 설치 릴리스 게이트가 PASS했다. 소스와 활성 설치
+  두 곳의 `service.lua` SHA-256은
+  `DF7DBB0ABB8F5070342744D05A1908F3B2E4AD05E447F598DD6803219074F704`,
+  Logic PAK은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `2BDEBEEBB00819BAA872D6A90306F1B0F818051D9E51860534219382726B5007`다.
+  0.9.22 설치는
+  `Archive/runtime-backups/20260825-194725-30133e8f-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 인게임 테스트는 하지 않았고 Palworld
+  프로세스 0개를 확인했다.
+
+## 이전 배포 기록 (0.9.22)
+
+- 조이 탑승 세션에만 만드는 임시
+  `BP_CombatHeliRpidWeaponComponent`의 `Const_ShootInterval`을
+  `0.1 -> 0.05초`로 줄여 미니건 연사력을 600 RPM에서 1200 RPM으로
+  정확히 두 배 올렸다. 발당 피해 설정, 4도 탄퍼짐, 탄속, 동체 하단
+  `Mzl_Bomb` 발사점과 탄창·재장전 상태가 없는 무제한 탄약 계약은
+  바꾸지 않았다. 적 헬기와 조이의 지상 무기는 영향을 받지 않는다.
+- 미니건 공속 상승으로 보너스 로켓까지 두 배 자주 나오지 않도록 로켓
+  판정 간격을 별도 `bonus_rocket_trial_interval=0.1초`로 분리했다. 기존
+  로켓 확률·피해량과 초당 판정 횟수, 실제 발사 성공 때마다
+  `Mzl1_L -> Mzl1_R`로 교대하는 좌우 무장 계약은 그대로다.
+- Lua 구문 검사, 헬기 단위 테스트, 전체 모의 테스트 39개와
+  소스·스테이지·활성 설치 릴리스 게이트가 모두 PASS했다. 소스와 활성
+  설치 두 곳의 `service.lua` SHA-256은
+  `EB9372D457A3C6547EB4A9BC7B29753204369AD1FB6A440579B76C93D3DDC522`,
+  Logic PAK은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `9FDFDE8D861F4C33DF3E8F2F776C66A13A87BDC310C1D5CFF7263776F0985916`다.
+  0.9.21 설치는
+  `Archive/runtime-backups/20260825-193858-1366e259-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 인게임 테스트는 하지 않았고 Palworld
+  프로세스 0개를 확인했다.
+
+## 이전 배포 기록 (0.9.21)
+
+- `Zoe Helicopter Minigun Damage` 설정은 조이 탑승 헬기에 세션 한정으로
+  추가하는 `BP_CombatHeliRpidWeaponComponent`의 피해만 바꾼다. 적 헬기,
+  조이 지상 소총, 플레이어 무기와 다른 팰에는 적용되지 않는다. 메뉴에서도
+  한국어 라벨을 `조이 전용 헬기 미니건 피해량`으로 명확히 바꾸고 설정
+  스키마 세대를 7로 올렸다.
+- 현재 게임 `SK_AttackHelicopter_Skeleton`의 cooked socket 계약을 직접
+  추출·확인했다. `Mzl_Bomb`은 root 상대 `(0, 0, 78.2629)`인 동체 하부
+  중앙이고, `Mzl1_L`/`Mzl1_R`은 각각 Y `-242.50671`/`+242.50671`, Z
+  `124.359607`인 좌우 무장 발사점이다. 미니건 조준용 컴포넌트는 이제
+  `Mzl_Bomb`에서 시작하고, 보너스 로켓은 실제 발사에 성공할 때마다
+  `Mzl1_L -> Mzl1_R` 순서로 번갈아 발사한다. 각 로켓은 선택된 발사점에서
+  카메라 조준점까지 방향을 다시 계산한다.
+- 설정·헬기 소켓 단위 테스트, 전체 모의 테스트 39개와 소스·스테이지·활성
+  설치 릴리스 게이트가 PASS했다. 활성 설치와 일치하는 `service.lua`
+  SHA-256은
+  `B296F40986FA21688F1D8EB320B9EDBEE12FB219BDDC668642DB72A90222E9A0`,
+  `user_config.lua`는
+  `C7C6A76591B68F24FCCF86C024D971ACD7F18AF8852DB0AADA2AF157ABC431D0`,
+  `mod_options_bridge.lua`는
+  `45D89B33FBA386F8D1E26AFA23F252D1802305033C1FC7C1C7B60C7CAD663F12`다.
+  Logic PAK SHA-256은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `22F8015574F82A3ABA09FEB1C03F68DB3DC9831E1DD62D4B0F40E989DE15F05C`다.
+  0.9.20 설치는
+  `Archive/runtime-backups/20260825-193039-add6dad6-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 인게임 테스트는 하지 않았고 Palworld
+  프로세스 0개를 확인했다.
+
+## 이전 배포 기록 (0.9.20)
+
+- Mod Options의 헬리콥터 섹션에 `Helicopter Minigun Damage` / `헬기
+  미니건 피해량` 프리셋을 추가했다. 기본값은 48이며 선택지는
+  `10, 20, 30, 40, 48, 60, 80, 100, 150, 200, 300, 500, 800`이다.
+  설정 스키마 세대를 6으로 올려 기존 설치에서도 새 항목이 다시 등록된다.
+- 선택값은 다음 탑승에만 저장되는 값이 아니다. 탑승 전에는 새
+  `BP_CombatHeliRpidWeaponComponent` 생성 시 적용되고, 탑승 중 변경하면
+  현재 컴포넌트의 `Const_WeaponDamage`도 즉시 갱신되어 다음 탄부터
+  반영된다. 발사 간격 0.1초와 무제한 탄약 계약은 변하지 않는다.
+- 설정·헬기 단위 테스트, 전체 모의 테스트 39개와 소스·스테이지·활성
+  설치 릴리스 게이트가 PASS했다. 활성 설치와 일치하는 `service.lua`
+  SHA-256은
+  `1F8185CC06176850050F901FD3BE7663E6CCFA9D30D82843B04D8F1332943F4D`,
+  `user_config.lua`는
+  `2CC9E025F028C018F6D4E8DEA3C5C0DE44EAF758DAA5CC36D121EF050196EB5D`,
+  `mod_options_bridge.lua`는
+  `D5AD8A3882EF685E5D2FF443DC29E6055895C9313233614D85690F5B3A40AD41`다.
+  Logic PAK SHA-256은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Native PAK은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP은
+  `7D745CF9FFBE45CA4AA1A1FE589C7D8301E164735608DA23C6CD9DDF3A6827D0`다.
+  0.9.19 설치는
+  `Archive/runtime-backups/20260825-080649-72c2f827-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임을 실행하지 않았고 Palworld 프로세스
+  0개를 확인한 뒤 컴퓨터 종료를 예약한다.
+
+## 이전 배포 기록 (0.9.19)
+
+- 2026-08-25 사용자 실게임 판정: 0.9.18도 기관총 총알이 전혀 발사되지
+  않아 FAIL이다. 진단 로그에서 Ride 직전 stock
+  `BP_GatlingGun_NPC_GrassBoss`가 정확히 생성·장착됐고
+  `IsInfinityMagazine=true`였지만, 탑승 중 `OnShootBullet`은 한 번도
+  관측되지 않았다. 따라서 0발 진단값이나 탄창이 원인이 아니라 Native
+  Ride가 교체된 `PalShooterComponent` 무기로 좌클릭을 전달하지 않는 것이
+  현재 실패 원인이다. 하차 때 `GenerateWeapn(3, false)` 뒤에도 Gatling이
+  남아 generator cache를 통한 복구 역시 신뢰할 수 없음을 확인했다.
+- 0.9.19는 PalShooter 무기 교환과 generator map 임대를 완전히
+  우회한다. 탑승 접근 때 조이 소유의 임시
+  `BP_CombatHeliRpidWeaponComponent`와 숨은 조준용
+  `SkeletalMeshComponent`를 만들고, 탑승 중 좌클릭 상승·하강 에지에서
+  컴포넌트의 네이티브 `PullTrigger`/`ReleaseTrigger`를 직접 호출한다.
+  조준용 컴포넌트는 매 tick 카메라 방향으로 갱신되며 헬기의 `Mzl1_R`
+  위치를 사용한다. 하차·취소·세션 종료 때 타이머를 멈추고 두 임시
+  컴포넌트를 제거한다. 조이의 지상 장착 무기, item map, 탄약 동적 데이터는
+  처음부터 끝까지 변경하지 않는다.
+- 기관총 계약은 발사 간격 `0.1초`(600 RPM), 발당 피해 `48`, 탄속
+  `30000`, 산탄각 `4도`다. 이 컴포넌트에는 탄창·재장전 상태 자체가 없어
+  탄약은 구조적으로 무제한이다. 보너스 로켓은 0.1초당 1회 판정하고 발당
+  확률 5%를 유지한다. 사운드는 현재 게임 stock minigun의
+  `AKE_GatlingGun_MiniGun_Shot`, `ShotLoop`, `ShotEnd`를 사용한다.
+- Lua 구문 검사, 직접 컴포넌트 생성·입력 에지·네이티브 타이머·조준·정리
+  단위 테스트, 전체 모의 테스트 39개와 소스·스테이지·활성 설치 릴리스
+  게이트가 PASS했다. 활성 두 Lua 설치본의 `service.lua` SHA-256은
+  `4BE5264B2B6E06FD1817E4C1CCA11B0943F3A95065E61E616A9AE2867C2D4BC9`,
+  Logic PAK SHA-256은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Native PAK SHA-256은
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`,
+  Workshop ZIP SHA-256은
+  `AE49AABB7662820E3D526D0F6E8F7DC27490A71BCE43D5CD62D91C78C6C4E13F`다.
+  0.9.18 설치는
+  `Archive/runtime-backups/20260825-075938-b9ec06fb-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임 실행과 인게임 테스트는 하지 않았고,
+  배포 전후 Palworld 프로세스 0개를 확인했다.
+
+## 이전 배포 기록 (0.9.18)
+
+- 2026-08-25 사용자 실게임 판정: 0.9.17 전용 type-3 기관총은 총알이
+  전혀 발사되지 않아 FAIL이다. 로그에서는 전용 클래스 생성·장착 뒤에도
+  발사 이벤트가 한 번도 나오지 않았고, NPC 무기의 null 동적 데이터에
+  `RemainingBullets`를 쓰려는 오류가 반복됐다. 그런데 기존 코드는 null
+  UObject 래퍼를 정상 데이터로 오인해 `internal_buffer_filled=true`와
+  combat context ready를 기록했다. 하차 때도 type-3에서 같은 type-3을
+  생성한 탓에 generator cache를 건너지 못해 전용 클래스가 남았다.
+- 0.9.18은 실패한 전용 Blueprint
+  `BP_ZSFHelicopterMachineGun`, 전용 PalSchema 아이템, 동적 탄약 주입을
+  패키지와 활성 설치에서 모두 제거했다. Native Ride를 호출하기 **전에**
+  조이의 기존 Shooter에 현재 게임의 stock
+  `BP_GatlingGun_NPC_GrassBoss`(weapon type 11)를 생성·장착한다. Ride 뒤에는
+  새 무기를 생성하지 않고 그 동일 actor만 검증·재결속한다. 하차·탑승 실패
+  때 type-11 map은 `GatlingGun_NPC`, type-3 map은
+  `ZoeAssaultRifle_NPC`로 되돌린 뒤 type 3을 생성하므로 실패했던 같은 타입
+  cache 경로를 건너지 않는다.
+- stock GrassBoss Gatling의 현재 cooked 계약은 발사 간격 `0.1초`(600 RPM),
+  NPC 기본 피해 `30`이다. stock Zoe 소총의 `0.2초`/`40`과 비교하면 발당
+  피해는 낮지만 기본 초당 피해는 `200 -> 300`으로 50% 증가한다. 탄약은
+  NPC에게 없는 player dynamic data를 만들지 않고 해당 Gatling actor의
+  native `IsInfinityMagazine=true`만 사용한다. 0발 진단값은 발사 준비의
+  성공 조건으로 쓰지 않는다. 보너스 로켓 확률은 발당 5%를 유지한다.
+- 적 무장헬기 `BP_CombatHeli_Field`의 `FrontMG`는
+  `BP_CombatHeliRpidWeaponComponent_FrontMG`이며 자산 안에 고유 기관총
+  Wwise event 참조는 없다. 확인되는 헬기 전용 이벤트는 프로펠러 loop와
+  폭탄 낙하음이다. 실제로 재사용 가능한 기본 연사 사운드 경로는 stock
+  Gatling이 참조하는 `/Game/Pal/Blueprint/Sound/BP_SoundSlot_Weapon_Minigun`
+  및 `Weapon_Fire`/`Weapon_Fire_End` 루프이며, 현재 게임에는
+  `AKE_GatlingGun_MiniGun_Shot`, `ShotLoop`, `ShotEnd` 계열이 있다. 따라서
+  0.9.18은 별도 헬기음을 추측해 이식하지 않고 stock Gatling의 네이티브
+  미니건 사운드 경로를 함께 사용한다.
+- pre-Ride type-11 lease, Ride 뒤 생성 0회, native 무제한 탄창, type-11→3
+  복구, null/무기 없는 하차 방어 단위 테스트와 소스·활성 설치 릴리스
+  게이트가 PASS했다. Logic PAK SHA-256은
+  `AC77CB4F4577EAC632F38BAAF8BA497F7C802AB8055B00ECA8905431C0F81EC6`,
+  Workshop ZIP SHA-256은
+  `2B56EC9F7E7D9654B2AA8037BD470D6A4202F5EE25797E1565A28E86EC7206C0`이다.
+  0.9.17 설치와 제거된 전용 아이템은
+  `Archive/runtime-backups/20260825-073245-888b7173-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 게임 실행과 인게임 테스트는 하지 않았다.
+
+## 이전 배포 기록 (0.9.17)
+
+- 2026-08-25 07:06 KST: 헬기 탑승 전용 기관총 후보를 로컬 설치했다.
+  첨부 `BetterZoeMarksmanship_P.pak`은 stock 조이 소총의 발사 간격만
+  `0.2 -> 0.1초`, 기본 조준 오차만 `4.0 -> 2.0`으로 바꾸며 피해와 소리는
+  바꾸지 않는다는 것을 현재 게임 원본과의 cooked 함수 비교로 확인했다.
+  이 후보는 stock 소총을 전역 덮어쓰지 않고 모드 전용
+  `/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFHelicopterMachineGun`을
+  추가한다. 탑승 확정 뒤 기존 Zoe `PalShooterComponent`와 Native Ride를
+  그대로 둔 채 type-3 generator의 두 item map만
+  `ZoeHelicopterMachineGun_NPC`로 빌려 장착하고, 하차 전후에는 두 map과
+  장착 무기를 `ZoeAssaultRifle_NPC`로 복구한다. 두 번째 Shooter,
+  전용 RideMarker, `PalUniqueRideWeaponBase`는 사용하지 않는다.
+- 전용 기관총 계약은 600 RPM(`0.1초`), NPC 기본 피해 `48`, stock 조준
+  오차 `4.0`, stock AR 사운드 상속이다. 전용 인스턴스에만 네이티브
+  `IsInfinityMagazine=true`를 적용해 재장전 없이 무제한 사격하며, 하차
+  복구 때 false로 되돌린다. `MagazineSize=200`은 동적 데이터 역참조용 안전
+  버퍼일 뿐 탄약 제한이 아니다. 발사 빈도 2배에 맞춰 보너스 로켓 발당 확률은
+  `10% -> 5%`로 내려 초당 기대 로켓 수를 유지했다.
+- 전용 Blueprint cooked 계약·Lua 기관총 교환/무제한 탄창/복구 단위 테스트,
+  전체 Lua 모의 테스트 39개, 소스·활성 설치 릴리스 게이트가 PASS했다.
+  완성 Logic PAK에는 전용 자산 2개만 있고 stock
+  `BP_AssaultRifle_NPC_GrassBoss` 정확 경로는 없다. Logic PAK SHA-256은
+  `3A950117F0544AECFC5A2A7AAAD331BBE353A528E5E73155E27BB10B4D150FDD`,
+  Workshop ZIP SHA-256은
+  `5143E2F70073D5125E3E77136741F9B998E6744B57C98F89EB25B985C1D75F21`이다.
+  배포 전 상태는
+  `Archive/runtime-backups/20260825-070400-427609d3-local-full-check-deploy`에
+  보존했다. 사용자 지시에 따라 인게임 테스트는 실행하지 않았고, 월드 진입
+  전에 게임을 종료한 뒤 Palworld 프로세스 0개를 확인했다. 실게임 판정은
+  사용자가 수행한다.
+
+- 2026-08-24 23:15 KST: 오토바이 글라이더를 형제 프로젝트
+  `../ZoeMotorcycleGlider` 0.1.0으로 임시 분리했다. 독립 Unreal 경로는
+  `/Game/Mods/ZoeMotorcycleGlider/Motorcycle`, Blueprint는
+  `BP_ZMGMotorcycleVisualProxy`다. Unreal MCP로 Blueprint·5개 메시·2개 재질·
+  10개 텍스처의 내부 참조를 모두 독립 경로로 재연결했고 컴파일·저장·재귀
+  검증을 통과했다. Editor 18파일과 cooked 51파일의 보존 사본은 원본과
+  SHA-256 불일치가 0건이다.
+- 기존 `ZoeSupportFire`에서는 소스와 p4 테스트를 삭제하지 않고
+  `motorcycle_enabled=false`, 조건부 서비스 로드, Mod Options v5 필터,
+  Lua release 제외, Logic PAK 폐쇄 제거로만 비활성화했다. 기본 빌드는 과거
+  base PAK에서 추출된 `Mods/ZoeSupportFire/Motorcycle/`도 임시 stage에서
+  지우며, 재통합 시에만 `Build-HelicopterLogicPak.ps1 -IncludeMotorcycle`을
+  사용한다. 소스·활성 설치 회귀 게이트가 모두 PASS했고 활성 ZSF 두 Lua
+  설치본에는 오토바이 서비스가 없으며 활성 ZSF PAK에도 오토바이 경로가 없다.
+- 독립 모드는 `zmg.*`, `ZoeMotorcycleGliderRuntimeV1`, `ZMGMOTO|` 네임스페이스를
+  사용한다. 일반 글라이더/윙팩 게이트, 조향·가속·제동, 앞뒤 바퀴, Space 및
+  저속 2초 하차, 낙하 피해 방지, 무기 관측의 정적 계약과 20개 release Lua
+  구문 검사를 통과했다. 두 모드는 활성 목록에 각각 정확히 1개만 등록했다.
+- ZSF Logic PAK SHA-256:
+  `35FD0DEFDE855390276B76B85BDD64D6809A0F6AA913D3BB92BC6E7C70E7D23C`.
+  ZSF Workshop ZIP SHA-256:
+  `CF962D4E48D5FB911A9E1A4AA447A244E18E17BF9D619627760196ADD296A0A0`.
+  독립 Logic PAK SHA-256:
+  `EF99ADE39A77862A8D1A2D864E4B3A19DB4956BD9B86E1FA657895B7532B6A9D`.
+  독립 Workshop ZIP SHA-256:
+  `F4C1C176C3226B532E75743C38A3B0AE347C6CA756F35EA4FBF018C89CC7F919`.
+  ZSF 배포 전 상태는
+  `Archive/runtime-backups/20260824-231329-95fada93-local-full-check-deploy`,
+  독립 모드 배포 전 상태는 형제 프로젝트의
+  `Archive/runtime-backups/20260824-231642-873daebb`에 보존했다. 게임과 PIE는
+  실행하지 않았고 UnrealEditor PID 7524는 종료하지 않았다.
+
+- 2026-08-24 21:40 KST: 헬리콥터 코드·자산은 직접 수정하지 않고 오토바이
+  시각 의존 폐쇄만 갱신했다. `BP_ZSFMotorcycleVisualProxy`의 최종
+  `VisualRoot` 스케일은 `0.75`이며, 차체는 약 `203 x 92 cm`, 바퀴 지름은
+  약 `65.6 cm`다. 저작 좌석 앵커의 최종 유효 위치는 운전자
+  `(0,-6,78) cm`, 조이 `(0,-39,84) cm`다.
+- 근검정 플럼·건메탈 바탕과 딥 퍼플→마젠타 포인트 재질을 적용했다. 두 바디
+  재질은 Base Color/Normal/Roughness/Metallic/AO 10개 맵을 참조하며 Cook
+  최대 해상도는 `1024`다. 정확 의존 폐쇄는 18 editor packages / 51 cooked
+  files다.
+- 런타임 바퀴 반경을 `32.80875 cm`로 맞추고 `visual_root_scale` 및
+  `wheel_radius_cm`을 ZSFMOTO 감시·판독 계약에 추가했다. p4 오토바이 테스트,
+  PowerShell 구문 검사, 소스 및 활성 설치 회귀 게이트가 통과했다. 게임과
+  PIE는 실행하지 않았다.
+- Logic PAK SHA-256:
+  `E2BA1430DE2BBEB4607E6EC5D5A1434D828EA82A78308FF56406244C24210257`.
+  Native PAK SHA-256:
+  `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`.
+  Workshop ZIP SHA-256:
+  `BDE5841C06E52C73BAA5CF8A9DE9FA2D9FBB1BFC6D58A3611C9BB39BFA010829`.
+  활성 설치 전 상태는
+  `Archive/runtime-backups/20260824-214828-181dd0ab-local-full-check-deploy`에
+  보존했다.
 
 ## 두 계획의 관계
 
@@ -553,6 +1802,10 @@ stock 지도 UI 패키지를 PAK으로 교체하지 않는다. 지도 방향은 
 
 | 시각 | 후보 | 결과 |
 |---|---|---|
+| 2026-08-26 23:38 | **0.9.41 탑승 핫패스 3차 최적화·최종 운영 배포**, 헬기 서비스 `FB60AC...026722`, Logic/Native PAK `E3735B...CF8E` / `1FAADA...1B443`, ZIP `5E46FC...093C55` | 같은 `shipping_parity`·진단 OFF 의미론의 안정 탑승 구간을 비교했다. 헬기 tick은 10.616→10.463ms/s(-1.4%), 전투 컨텍스트 갱신 1.278→0.890ms/s(-30.4%), 캐시 0.932→0.368ms/s(-60.5%), 유휴 조준 172→0회, 상호작용 입력 고유 비용 0.715→0.299ms/s(-58.2%), 기관총 폴링 고유 비용 0.151→0.093ms/s(-38.4%)였다. 전체 FPS 개선율은 주장하지 않는다. 정상 false-down held-time 생략, 기관총 컨트롤러 1회 검증·유휴 조기 반환, 안정 컨텍스트의 제한적 조준 재사용을 적용했고 최초·복구·주소/route 교체 검증은 보존했다. F9 1.2초 입력에서 직접탄·`ShootBullet` 각 21회, 루프 시작·정지·해제 각 1회, 오류 0이었으며 이후 두 구간 추가 발사 0회를 확인했다. 짧은 F·W·긴 F 하차·착지·재소환·재탑승도 정상이다. 미사일 SHA `BA5097...CD3A72`와 두 PAK는 불변이며 같은 날 4/4 살보 7회·완결 회피/수류탄 8회 근거를 유지한다. 최종 33개 Lua 트리 일치, 성능 프로필 0, `log_level=OFF`, 세 테스트 모드 0, 게임 프로세스 0이고 Steam은 미게시다. |
+| 2026-08-26 22:34 | **0.9.41 탑승 핫패스 2차 최적화·최종 로컬 배포**, 헬기 서비스 `02F7E6...F576B`, Logic/Native PAK `E3735B...CF8E` / `1FAADA...1B443`, ZIP `35AD02...96DBA` | 확장 계측으로 매 tick 키 매핑 반사 조회를 병목으로 확인하고 안전한 1초 키 이름 캐시, 입력 객체 세대 무효화, 부분 실패 보존 계약을 구현했다. 운영 OFF 제어권 진단 생략과 방향 동기화 조기 종료도 적용했다. 같은 전용 월드 연속 구간에서 헬기 tick은 36.072→14.400ms/s(-60.1%), 호출 평균은 3,921.8→1,537.4µs(-60.8%), 키 매핑은 22.426→2.217ms/s(-90.1%)였다. 중첩 계측의 Lua 비용이며 FPS 개선율로 해석하지 않는다. 최적화본에서 짧은 F 탭·W 이동·1.2초 기관총 실제 디스패치 22회(실패 0)·긴 F 하차·안전 착지·재소환·재탑승을 확인했다. 미사일·회피와 두 PAK는 변경하지 않았고 같은 날 앞선 전용 전투 회귀 4/4 살보 7회·완결 회피/수류탄 8회 근거를 유지한다. 서비스 모의, 성능 스냅샷 전체, 소스·활성 설치 릴리스 검사가 PASS했다. 최종 설치는 `log_level=OFF`, 세 테스트 모드 0, 성능 프로필 잔존 0, 게임 프로세스 0이며 Steam은 미게시다. |
+| 2026-08-26 21:16 | **0.9.41 탑승 진단 핫패스 최적화·전용 월드 최종 회귀**, 헬기 서비스 `A01AFC...7B962`, Logic/Native PAK `E3735B...CF8E` / `1FAADA...1B443`, ZIP `F97279...7775E` | 운영 OFF에서 1Hz `mounted_interact_census`만 생략하고 실제 입력 전달·0.5초 복구는 보존했다. 60.002초 계측 프로필에서 해당 진단의 포괄 비용은 57회·160ms·2.667ms/s였고, 일반 배포 3×30초 A/B는 CPU -0.106%p, 20Hz 화면 캡처 프로브 p95 +0.316ms, p99 -0.211ms로 혼재해 회귀와 체감 FPS 향상 어느 쪽도 식별하지 못했다. 전용 월드에서 4/4 완결 살보 7회, 전투 컨텍스트 상실 시 3발 정상 취소 1회, LEFT 6/RIGHT 2의 완결 회피·피해 차단·전용 수류탄 8회를 확인했다. 헬기는 소환·자동 탑승·하차·착지·재소환·재탑승과 실제 `ShootBullet` 성공 디스패치 56회(18.22~22.23/s, 실패 0)를 확인했다. Lua 문법 82개·모의 39개·릴리스/성능 프로필/PowerShell 7·5.1 입력 도구/모드 전환 검사가 PASS했다. 최종 설치는 `log_level=OFF`, 세 테스트 모드 0, 성능 프로필 잔존 0, 게임 프로세스 0이며 Steam은 미게시다. |
+| 2026-08-26 08:40 | **0.9.41 허공 사격 래치·정확한 4발 살보·Steam 무오토바이 후보**, 미사일 Lua `BA5097...CD3A72`, Logic PAK `E3735B...CF8E`, ZIP `DD6504...03B` | 미사일 종단에도 `ReleaseTrigger`와 `ChangeIsShooting(false, false)`를 쌍으로 적용하고 세대 이탈 정리를 추가했다. 단발 BP에 Lua가 확인된 4발을 순차 전달하며 부분 1~3발은 실패한다. 장전 모션 부재는 무한 탄창 전용 무기의 정상 동작이라 변경하지 않았다. 미사일 집중 3종·관련 13종·전체 모의 39개·Blueprint/PAK·소스/활성 설치 검사가 PASS했다. Workshop 53파일/33 Lua와 ZIP·두 PAK에서 오토바이 경로·문구·항목 0건을 확인했다. 게임 프로세스 0개에서 로컬 설치했고 백업은 `20260826-083927-602db2b0-local-full-check-deploy`다. Steam 미게시, 사용자 실게임 확인 대기. |
 | 2026-08-15 | `service.lua` `7F86...1431` | UI·Ride가 현재 실행에서 유지됨. 전투 직후 조작/SP는 일시 불안정 뒤 정상화. 하차 후 투사체 방향 오염은 여전히 재현됨. |
 | 2026-08-15 18:08 | `service.lua` `9B79...B962` | 실증상 주입 테스트, 전체 Lua 검사, 소스/설치 릴리스 검사 통과. 0.4.1 로컬 설치 완료. 하차 후 투사체 방향은 플레이어 확인 대기. |
 | 2026-08-15 18:35 | `service.lua` `43CB...C4A`, DLL `5AB8...9972` | 사용자가 이전 방향·탑승·SP 결함 해결을 확인. 탑승 피해를 회피 없는 고정 30%에서 50%로 변경. 전체 검사와 로컬 설치 통과, 실게임 피해 확인 대기. |
@@ -598,7 +1851,7 @@ stock 지도 UI 패키지를 PAK으로 교체하지 않는다. 지도 방향은 
 | 2026-08-17 20:37 | 착지 보조 v2(AI 틱 정지)·기관총 탄창 게이트 제거, service.lua EE3FF4... | 20:32 세션 실측: (1) 착지 보조가 41회 반복·33회 캐릭터 액션 선점에도 z=2989 를 유지 — AI 가 0.3초 안에 스텝을 재발급해 선점만으로는 지지 않는다. 보조를 강화해 공중(낙하/비행+발밑 없음)인 동안 AI 액션 컴포넌트 틱을 정지하고(스텝 재발급 차단) 착지·중단·한도·조이 소실 등 모든 출구에서 복원한다. 구르기 중에는 개입하지 않는다. (2) 기관총 단발·간헐 불발의 범인은 직전 빌드의 탄창 게이트: GetRemainBulletCount 가 충전 후에도 0 을 유지하는데(실발사는 됨 — 이 판독은 NPC 소총에서 신뢰 불가) 게이트가 이를 빈 탄창으로 읽어 machinegun_enabled=false → mounted 컨텍스트가 0.5초마다 재캐시(context_cached 95회)되며 그때마다 ReleaseTrigger 가 연발을 끊었다. 게이트를 제거하고 판독은 진단 전용으로 강등, 충전 시도(즉시 재장전+직접 충전)는 무기당 1회로 제한했다 — 어제 0발→오늘 단발 전환이 즉시 재장전 디스패치의 효과임을 뒷받침한다. (3) 근접 억제 설치 확인(patch_ok=true, ShooterHuman 식별)·주먹질 소멸 사용자 확인. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. 다음 로그 판정: landing_assist outcome=grounded(ai_tick_suspended=true), context_cached 탑승당 1회, RMB 연발. |
 | 2026-08-17 20:54 | 런처 휘두르기 억제를 실행 지점 선점으로 교체, weapon_director.lua 22656B... | 사용자 확인: 착지 정상(20:47 로그 3회 전부 outcome=grounded·ai_tick_suspended=true·2초 내), 기관총 연발 정상(context_cached 탑승당 1회). 남은 결함은 런처 근접 휘두르기. 20:47 로그에서 GetIsMeleeAttackWithGun 질의 훅이 등록됐지만 관찰 0회 — 조이의 네이티브 전투 액션(PalAIActionCombat_Standard)이 이 함수를 C++ 에서 직접 호출해 UFunction 훅을 거치지 않는다(어제 주먹질 소멸은 탄창 수정의 효과였음). 결정 대신 실행을 잡도록 교체: 휘두르기 액션 BP_Action_NPC_MeleeAttackWithGun 의 OnBeginAction(BP 구현이라 VM 경유·훅 확실 발화)을 post 훅으로 잡고, GetActionCharacter 가 조이이며 런처 단계면 0ms 예약으로 캐릭터 ActionComponent CancelAllAction 을 실행한다(훅 내 게임플레이 호출 금지 준수, 액터 스코프 토큰, BP 지연 로드 대비 load_asset 재시도, 소총 단계·타 NPC 무개입). 죽은 질의 훅은 무해하므로 유지(BP 경유 경로 대비). melee_swing_begins/preempts 카운터와 세대당 1회 melee_swing_preempted 로그 추가. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. 판정: 런처 단계 근접 시 휘두르기가 시작 직후 끊기는지, melee_swing_preempted 발화 여부. |
 | 2026-08-17 21:07 | BOARDING 인계 교착 수정·조준 잔존 계측/중화, service.lua 50AA10..., untime.lua F1550E... | 사용자 확인: 런처 휘두르기 억제 동작(21:00 로그에 melee_swing 훅 등록). 신규 보고 2건. (1) 헬기가 머리 위까지 왔는데 탑승하지 않고 전투 후 풀림 — 21:00 로그로 확정: 살보 중단 소환에서 접근이 짧으면 소총 복원이 끝나기 전에 BOARDING 으로 넘어가는데, is_helicopter_weapon_handoff_active 가 APPROACHING 한정이라 BOARDING 에서 무기 서비스가 유예되고 탑승 게이트의 wake 도 유예 응답만 받아 런처를 무기한 대기(clearance_selected 반복, weapon_state 무진행). 인계 창을 APPROACHING+BOARDING 으로 확장 — 소총이 돌아오면 launcher_equipped 가 꺼져 인계가 스스로 닫히므로 BOARDING 중 신규 미사일 예약은 여전히 불가. (2) 비전투→전투 전환 시 헬기 최종 조준점으로 사격, 조준 자세와 투사체 방향 불일치 — 하차 프로브의 is_override_target 은 16회 전부 false 라 플래그 잔존은 아님. 하차 정규화에 조준 잔존 계측을 추가(IsOverrideTarget, OverrideTargetLocation 좌표, RideCameraRotation pitch/yaw 기록)하고, 플래그가 남았으면 강제 해제 + OverrideTargetLocation 을 조이 현재 위치로 중화(플래그 꺼진 정상 소비자에게는 읽히지 않는 값). 다음 재현 로그의 dismount_normalized 필드가 잔존 저장소를 지목한다. 근접 억제의 품질 개선(선점 대신 근원 수정)은 후속 과제로: 1순위 — 모드 소유 커스텀 런처 BP(Salvo_NPC)의 전투 정보에서 MeleeAttackWithGun 플래그 자체를 데이터 수준에서 끄는 경로 조사(조이 전용 무기라 부작용 없음), 2순위 — 네이티브 브리지 DLL 에 GetIsMeleeAttackWithGun 디투어 추가(빌드·크래시 민감). 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. |
-| 2026-08-17 21:21 | 원거리 어그로 고착 대응: 미사일 거리 게이트·중화 철회, service.lua 7A0670..., weapon_director.lua  6344F... | 21:11 재보고(전투 후에도 같은 위치로 사격, 근처 공격자 조준 불가·몸 떨림, 질주-후퇴 반복) 분석: 하차 기록이 OverrideTargetLocation 에 헬기 최종 조준점 실좌표(6467,104850,2422)를 확인했으나 플래그는 false 였고, 하차 후 타깃 계열은 전부 VALID_ENEMY(살아있는 실제 적, 3개 액터)로 미사일이 8사이클 반복됐다. 종합하면 라이드 기관총이 어그로시킨 원거리 적 캠프가 하차 후에도 살아 있어 네이티브 AI 는 그쪽과 교전(질주)하고 오토모 리시가 되당기며(후퇴) 모드는 살보로 교전을 계속 갱신한 그림이다. 대응: (1) 자동 미사일에 300m 거리 게이트(target_context 의 기존 distance_m 활용, 표적당 1회 automatic_missile_target_too_far 로그, 예약 로그에 target_distance_m 추가) — 모드가 원거리 교전을 갱신하는 고리를 끊는다. 모의 편의값이던 테스트 distance 500m 는 250m 로 조정(범위 계약은 scope 문서에 없음). (2) 21:07 의 OverrideTargetLocation 중화(자기 위치 쓰기)는 철회 — 플래그를 무시하는 소비자가 있으면 '자기 자신 조준' 퇴화 해로 몸 떨림을 만들 수 있고 증상도 못 없앴다. 계측은 유지하고 프로브에 좌표 추적을 추가해 하차 후 재기록 주체 존재 여부를 판정한다. 남은 미해결: 네이티브 측 원거리 어그로 자체의 절단(하차 시 교전 해제)은 배틀 매니저 경로 조사 필요 — 거리 게이트로 모드발 갱신이 끊긴 뒤 자연 해제되는지 다음 실게임이 판정. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. |
+| 2026-08-17 21:21 | 원거리 어그로 고착 대응: 미사일 거리 게이트·중화 철회, service.lua 7A0670..., weapon_director.lua 6344F... | 21:11 재보고(전투 후에도 같은 위치로 사격, 근처 공격자 조준 불가·몸 떨림, 질주-후퇴 반복) 분석: 하차 기록이 OverrideTargetLocation 에 헬기 최종 조준점 실좌표(6467,104850,2422)를 확인했으나 플래그는 false 였고, 하차 후 타깃 계열은 전부 VALID_ENEMY(살아있는 실제 적, 3개 액터)로 미사일이 8사이클 반복됐다. 종합하면 라이드 기관총이 어그로시킨 원거리 적 캠프가 하차 후에도 살아 있어 네이티브 AI 는 그쪽과 교전(질주)하고 오토모 리시가 되당기며(후퇴) 모드는 살보로 교전을 계속 갱신한 그림이다. 대응: (1) 자동 미사일에 300m 거리 게이트(target_context 의 기존 distance_m 활용, 표적당 1회 automatic_missile_target_too_far 로그, 예약 로그에 target_distance_m 추가) — 모드가 원거리 교전을 갱신하는 고리를 끊는다. 모의 편의값이던 테스트 distance 500m 는 250m 로 조정(범위 계약은 scope 문서에 없음). (2) 21:07 의 OverrideTargetLocation 중화(자기 위치 쓰기)는 철회 — 플래그를 무시하는 소비자가 있으면 '자기 자신 조준' 퇴화 해로 몸 떨림을 만들 수 있고 증상도 못 없앴다. 계측은 유지하고 프로브에 좌표 추적을 추가해 하차 후 재기록 주체 존재 여부를 판정한다. 남은 미해결: 네이티브 측 원거리 어그로 자체의 절단(하차 시 교전 해제)은 배틀 매니저 경로 조사 필요 — 거리 게이트로 모드발 갱신이 끊긴 뒤 자연 해제되는지 다음 실게임이 판정. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. |
 | 2026-08-17 21:30 | BLOCKED 잔류 런처의 복원 불능 수정, weapon_director.lua 44D478... | 21:26 보고(헬기 머리 위 대기 + 조이가 런처 들고 조준만 하고 발사 없음 + 전투 후 맨손 주먹질) 로그 분석: 근거리(21m, 거리 게이트 정상 통과) 미사일 예약이 EQUIP_VERIFICATION_BOUNDARY 로 준비 실패 → 디렉터 BLOCKED(15초 백오프) + 런처 장착 잔류. 복원 경로의 BLOCKED→ACTION_ACTIVE 는 불법 전이라 소총 복원이 매번 조용히 실패하고, 세션 중 신규 예약 금지로 BLOCKED 를 풀 계기도 없어 탑승 게이트가 런처를 무한 대기했다. 발사 불능 런처를 든 AI 는 맨손 근접(MeleeAttack — 훅이 잡는 MeleeAttackWithGun 과 다른 액션)으로 폴백. 수정: (1) 복원 시작 시 BLOCKED/RECOVERING 이면 합법 경유지 EVALUATING 으로 먼저 내린 뒤 ACTION_ACTIVE 로 간다. (2) quiesce 도 BLOCKED/RECOVERING+런처 장착이면 상태를 내려 인계가 복원을 굴릴 수 있게 한다. 신규 회귀 단언(2b)이 수정 전 코드에서 실패함을 확인. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. EQUIP_VERIFICATION_BOUNDARY 준비 실패 자체의 원인은 별건으로 남김(15초 백오프로 자체 회복, 이제 복원도 즉시 가능). |
 | 2026-08-17 21:39 | 공중 하차의 근본 재정의: 트레이너 옆 워프 복귀, service.lua E77560... | 21:35 재보고(공중부양 재발+공격지점 고정) 로그: 착지 보조가 AI 틱 정지+선점 35회를 12초간 수행해도 낙하 속도가 -8~-89 로 캡(정상 종단 -2000+)되고 한 프로브는 +186 상승까지 기록 — 물리 밖 개입이 상존해 물리·AI 억제로는 종결 불가함을 실측으로 확정했다. 접근을 전환: 공중 하차는 원본에 존재하지 않는 상태이므로, 하차의 의미를 원본이 낙오 오토모에 하는 일과 같게 '트레이너 옆 지상 복귀'로 정의한다. 착지 보조의 1순위 경로를 워프로 교체 — 공중 확인 시(구르기 중 제외) 기존 teleport 헬퍼(K2_TeleportTo 스윕+검증 폴백)로 플레이어 옆(+200,0,0)에 1회 복귀시키고, 실패 시에만 기존 중력 보조(AI 틱 정지+선점)로 폴백한다. 회전은 조이 현재 값 유지(회전 변경 아님), 위치 쓰기는 공중 고착 확인 후 1회로 한정되어 기존 트랜스폼 금지 규칙(폴링 쓰기·하차 중 맹목 텔레포트)의 대상이 아니다. 요약 로그에 warped 필드 추가. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. 판정: 공중 하차 후 1초 내 트레이너 옆 착지(landing_assist outcome=grounded, warped=true), 공격지점 고정 동반 소멸. |
 | 2026-08-18 06:21 | 공중 하차 재설계: 비행 유지 후 플레이어 착지 시 워프(사용자 제안 채택), service.lua F4CBFE... | 21:39 빌드 실측: 워프 2회 모두 warped=true 였으나 두 번째는 활공 중인 플레이어 옆(=공중)으로 워프해 25회차까지 중력 보조가 갈렸다 — 사용자 지적대로 '플레이어 옆 워프'는 플레이어가 글라이더로 체공하는 동안은 공중 재배치일 뿐이다. 착지 보조를 사용자 제안 구조로 재설계: 공중 하차 확인 시 조이를 임시로 비행 팰(MovementType=Fly + MOVE_Flying, 원본이 이해하는 상태)로 되돌려 정상 비행 AI 가 소유하게 하고(호버·조준·추적 원본 동작 — 낙하 모드 고착·조준 고정·질주-후퇴 원천 소멸), 플레이어가 지상(걷기 모드)으로 돌아온 순간 옆(+200,0,0)으로 워프한 뒤 지상 팰로 복귀시킨다. 한도는 활공 대응으로 60초(200회x0.3초), 모든 출구(착지 확인·중단·한도·조이 소실·세션 개시)에서 release_flight 가 지상 복귀를 보장한다. 비행 유지 실패 시에만 기존 중력 보조(AI 틱 정지+선점)로 폴백. 요약 로그에 flight_held 필드 추가. 전체 독립 테스트 31개·모의 39개 PASS, 게임 프로세스 0개 배포, INFO 재활성. 판정: 공중 하차 후 조이가 비행 상태로 대기하다 플레이어 착지 시 옆에 나타나는지(landing_assist outcome=grounded, flight_held=true, warped=true). |
@@ -718,3 +1971,9 @@ stock 지도 UI 패키지를 PAK으로 교체하지 않는다. 지도 방향은 
 | 2026-08-23 13:02 | **0.9.5 수집 진공 비용 재설계(사용자 부하 지적 반영)**: 0.9.4 의 FindAllOf(전역 오브젝트 배열 전수 스캔) 0.5초 주기는 실부하 요인이 맞다 - 폐기. 대체: 이미 조이에게 붙어 있는 수집 구체의 **엔진 오버랩 목록 판독**(GetOverlappingActors, 0.7.4 census 의 관용 다중 반환 판독+TArray 길이·색인 프로토콜 실증 형태 그대로) - 브로드페이즈는 엔진이 상시 유지하므로 우리 비용은 반경 안 액터 수에만 비례. 3중 상한: 1초 주기(VACUUM_INTERVAL_SECONDS) / 순회 256 / 스윕당 수집 요청 16. 드롭 판별은 모델 클래스 정본(DropItemModel; 비 맵오브젝트는 GetModel pcall 로 자연 탈락). **반경 0 = 기능 완전 끄기**(라벨 5개 언어에 0=끄기 명기) - 실측에서 문제면 사용자가 즉시 무효화 가능(기능 제거 여부는 실측 후 결정, 사용자 합의). 수집 구체가 드디어 실소비자를 얻어 존재 이유 회복. 테스트: 오버랩 기반 유닛으로 교체(드롭 모델만·bAutoPickedUp 스킵·비드롭 모델 무접촉·RequestPickup(true)). 전체 스위트 PASS, 빌드·배포(INFO)·게이트 PASS(ZIP 2974149B). | 판정: 탑승 수집 체감+helicopter_vacuum_pickup, 드롭 밀집 지역 프레임 저하 무(핵심), 반경 0 설정 시 완전 침묵, 무크래시. |
 | 2026-08-23 13:41 | **0.9.6 수집 기능 은퇴·메뉴 한국어 폴백·ZOE Overhaul 개명(사용자 지정 3건)**: ① 수집 범위 기능 전면 삭제(사용자 판정 '안되네') - 진공·수집 구체(create/destroy_session_ride_pickup_sphere)·CONFIG.mounted_pickup_sphere_radius·옵션 항목·게이트 토큰 3종까지 원단위 제거(0.7.7부터 이어진 무기여 표면 계보 종결; 바닐라 밀착 수집은 네이티브 그대로). destroy 래퍼가 쥐고 있던 플레이어 상호작용 구체 해체는 호출부로 직접 이관. ② 메뉴가 한국어 설정을 안 따라가는 원인 = **프레임워크 v0.1.15 자체 버그**: localization.refresh 가 GetCurrentLanguage 의 FString 래퍼를 원시 tostring 으로 읽어(우리 0.8.14 함정과 동일) 이 UE4SS 빌드에선 항상 'en' - 우리 대응 = 기본 라벨을 한국어로 두고 labels 에서 ko/en 키를 의도적으로 비워 localized() 폴백이 한국어 기본 라벨로 떨어지게 함(ja/zh-Hans/ru 맵은 유지 - 프레임워크가 감지를 고치면 즉시 살아남). ③ 노출 이름 ZOE Overhaul: Info.json ModName(게임 모드 관리 UI 표시명)·Mod Options 페이지 제목·변경노트 헤더 - 내부 식별자(PackageName ZoeSupportFire·폴더·스키마 id)는 불변(설치 호환). 스키마 version 3(항목 삭제+라벨 재구성; 기존 메뉴 저장값은 기본값 폴백). 전체 스위트 PASS, 빌드·배포(INFO)·게이트 PASS(ZIP 41BEB9C9). 창작마당 아이템 제목은 스팀 페이지에서 사용자가 직접 수정. | 판정: 게임 모드 목록·Mod Options 페이지에 ZOE Overhaul 표시, 메뉴 항목 한국어 표시, 수집 항목 소멸, 무크래시. |
 | 2026-08-23 13:44 | **0.9.7 메뉴 라벨 영어 기본(사용자 지정)**: 0.9.6 한국어 폴백의 트레이드오프(영어권 사용자도 한국어 표시)를 사용자가 기각 - 기본 라벨을 영어로 통일. ko/ja/zh-Hans/ru 4개 로케일 맵은 전부 동봉 유지 - 프레임워크 v0.1.15 언어 감지 버그(FString 원시 tostring)가 고쳐지는 즉시 언어별 표시 자동 활성. 스키마 version 3 유지(라벨은 코스메틱). 전체 스위트 PASS, 빌드·배포(INFO)·게이트 PASS(ZIP A0311C5A). | 판정: 메뉴 전 항목 영어 표시, ZOE Overhaul 제목, 수집 항목 부재, 무크래시. |
+| 2026-08-23 15:45 | **0.9.8 조이 오토바이 글라이더 대체 후보**: 보유 파티에 생존 조이가 있고 싱글플레이어에서 플레이어가 낙하 중일 때 두 번째 Space/글라이더 시작을 가로채 BP_ZSFMotorcycleVisualProxy 를 플레이어에 부착한다. 원본 플레이어 폰·Shooter·무기 입력은 그대로 보존해 탑승 중 무기 사용 경로를 유지한다. 조이식 흑자색·마젠타 재질, 차체·전후륜·핸들 계층과 속도 기반 바퀴 회전/조향을 구성했다. 주행/질주 속도는 Mod Options(기본 1600/2500 cm/s), Space 재입력 하차, 수영·등반·조이 상실·월드 전환 안전 하차, **수평 속도 50 cm/s 미만이 연속 2초면 사유와 무관하게 강제 하차**, 장착 중 낙하 피해 기준점 갱신 및 공중 하차 후 착지까지 보호를 구현했다. ZSFMOTO 독립 기록과 Read-MotorcycleEvidence.ps1 판독기를 추가했고 완전 세션 판정은 훅·장착·무기 경로·낙하 보호·저속 강제 하차를 모두 요구한다. BP 컴파일/저장 PASS, 오토바이 의존 패키지 19개 cook 산출 확인(종료코드 1은 기존 미버전 헬기 원본 2개 스캔 오류뿐), UAsset 8개 검증 PASS, 전체 Lua 39개·p2 설정·p4 오토바이 모의 PASS, 소스/활성 설치 회귀 게이트 PASS. Logic PAK SHA256 45F82C5DB36AA22113F5976040B2E02F2676D64B58133F42543000F4B6E2B9E7, Workshop ZIP SHA256 032250AE3BD598817F5D6CB8650BFF27546B38F9A23044CF3F5B3C5E4C5C12BC. 최신 후보를 로컬 게임 폴더에 배포하고 이전 설치는 Archive/runtime-backups/20260823-154517-60956f3f-local-full-check-deploy 로 보존했다. 사용자 지시대로 게임과 PIE는 실행하지 않았고 모딩킷은 종료하지 않았다. | 사용자 인게임 판정 대기: 조이 보유/미보유 게이트, 공중 Space 장착, 지상 주행·바퀴 회전·조향, 탑승 사격, Space 하차, 50 cm/s 미만 연속 2초 강제 하차, 공중 하차 후 착지 피해 0, 기존 헬기·미사일·회피·보이스 회귀 없음. 테스트 후 Read-MotorcycleEvidence.ps1 -RequireCompleteSession 결과로 판정한다. |
+| 2026-08-23 15:50 | **0.9.8 감시 완결·최종 재배포**: 기존 읽기 전용 PalShooterComponent:OnShootBullet 공유 관측기에 오토바이 소비자를 추가해 원본 Shooter 소유권은 건드리지 않으면서 탑승 중 플레이어의 실제 발사를 ZSFMOTO weapon_shot 으로 증명한다. 감시 판독의 완전 세션 조건을 시각 컴포넌트 3종 정상·원본 글라이더 억제·50 cm/s 이상 이동 중 바퀴 각 변화·실사격·공중 Space 하차의 착지 보호 승계·저속 2초 하차의 같은 mount_serial 쌍까지 확대했다. p4 에 실제 Shooter 소유자 필터·발사 카운터 계약을 추가했고 전체 39개+p2+p4, 소스/활성 설치 게이트 모두 PASS. Logic PAK은 불변(SHA256 45F82C5DB36AA22113F5976040B2E02F2676D64B58133F42543000F4B6E2B9E7), 최종 Workshop ZIP SHA256 6F65D6DADA2ADA37A7D9300E60D307A372B067AAF2203084460BCBC923E80763. 최신 Lua를 다시 배포했고 직전 설치는 Archive/runtime-backups/20260823-155012-82b95491-local-full-check-deploy 로 보존했다. 게임/PIE 미실행, 모딩킷 유지. | 사용자 인게임 판정 대기. 한 로그에서 (1) 공중 Space 장착→이동·사격→공중 Space 하차·착지, (2) 재장착→50 cm/s 미만 2초 강제 하차를 수행하면 Read-MotorcycleEvidence.ps1 -RequireCompleteSession 이 전 계약을 판정한다. |
+| 2026-08-23 20:33 | **0.9.9 실제 글라이더 경계 수리·일반 글라이더 전용 게이트**: 사용자 실게임 판정은 조이 보유 상태에서도 일반 글라이더가 그대로 전개되어 FAIL. 같은 세션의 UE4SS 로그는 PalGliderComponent:CanGliding/StartGliding 및 PalPlayerController:OnJump 훅 등록(13~18)과 `eligible=true/ready`까지 증명했지만 `glider_boundary`·`mount_rejected`·`mounted`가 모두 0건이어서, 최신 플레이어가 실제로 실행하는 `/Game/Pal/Blueprint/Component/Glider/BP_GliderComponent_C:OnStartGliding` BP 오버라이드가 기존 네이티브 경계를 우회한 것이 직접 원인으로 확정됐다. 해당 BP를 읽어 들인 뒤 **script pre-hook**을 추가했고(현 UE4SS에서 BP post-hook은 발화하지 않는 기존 실측 반영), 다음 게임 스레드 경계에서 원본 글라이더를 취소·숨긴다. `CanGliding`을 강제로 true로 바꾸던 경로는 제거해 바닐라 판정을 보존했다. 장착 계약은 `PalGliderComponent:IsEquipGlider()==true`이면서 `player.PalJetpackGlider:IsEquipJetpackGlider()==false`일 때만 통과하며, 일반 글라이더 없음·윙팩 장착·장비 상태 판독 실패는 전부 fail-closed로 원본 동작을 건드리지 않는다. 감시에는 BP 경계·일반 글라이더·윙팩·현재 글라이더 이름을 추가했고 판독기의 실시간 공유 읽기, 숫자형 50/2000 비교, 무기 발사 집계 출력 오류도 수정했다. p4에서 실제 BP 훅 경로·일반 글라이더 장착 성공·미장착/윙팩 거부 및 원본 취소 0회·기존 바퀴/저속/Space/낙하 보호/사격 계약 PASS, 전체 소스 및 활성 설치 회귀 게이트 PASS. Logic PAK SHA256 `45F82C5DB36AA22113F5976040B2E02F2676D64B58133F42543000F4B6E2B9E7`, Native PAK SHA256 `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`, Workshop ZIP SHA256 `A100DD52C05DAEF2176D5ACBFF6BAE4808193636A0078C0EED78AAE6F603B7FB`. INFO 감시로 배포했고 직전 설치는 `Archive/runtime-backups/20260823-203303-86e73daf-local-full-check-deploy`에 보존했다. 게임/PIE는 실행하지 않았고 UnrealEditor는 계속 유지했다. | 사용자 재판정: (1) 일반 글라이더 장착+조이 보유에서 공중 Space가 오토바이로 교체, (2) 글라이더 미장착은 효과 없음, (3) 윙팩 장착은 윙팩 그대로, 이후 주행·사격·Space/저속 하차·낙하 피해 0. 새 로그에는 `bp_on_start_gliding=true`, `glider_boundary source=bp_on_start_gliding ordinary_glider=true wingpack=false`, `mounted`가 순서대로 있어야 한다. |
+| 2026-08-23 20:39 | **0.9.10 싱글플레이 판별 FString 수리(0.9.9 사용자 FAIL 직접 귀속)**: 새 사용자 세션에서 BP script 훅은 정상 등록·발화했고 `ordinary_glider=true`, `wingpack=false`, `equipment_reason=ordinary_glider_equipped`가 3회 확인됐다. 모든 시도가 정확히 `mount_rejected reason=singleplayer_only_unknown`에서 끝났으므로 시각 자산·장비 게이트 이전 문제가 아니라 마지막 네트워크 모드 안전 게이트가 직접 차단점이었다. 오브젝트 덤프의 `/Script/Pal.PalUtility:GetNetMode:ReturnValue`는 `StrProperty(FString)`이며, 이 UE4SS 빌드에서 원시 `tostring`은 내용이 아니라 `FString:<주소>`를 돌려준다. 판독을 `unwrap -> ToString -> tostring`으로 바꿔 실제 `Standalone`을 수용하고 `Client/Server`는 계속 거부한다. 장비 확인 뒤의 낙하·네트워크·시각 자산 거부도 동일 equipment probe를 유지하도록 보강해 다음 로그가 판정 근거를 잃지 않게 했다. p4는 실런타임과 같은 ToString 전용 FString 모의에서 Standalone 장착 PASS, Client 거부·원본 글라이더 취소 0회 PASS, 기존 일반 글라이더/윙팩·바퀴·저속·Space·낙하 보호·사격 계약 PASS. 소스/활성 설치 회귀 게이트 PASS. Workshop ZIP SHA256 `4659264F1D5D6D6B455DD9D10D19353F134695EE4B97622FE9DE1861CB57F73D`, 서비스 Lua SHA256 `F4EEF610B0243F0979762531ED9BDED72465DFDC6AFEAC72E170DA9622495585`; INFO 감시로 재배포했고 직전 설치는 `Archive/runtime-backups/20260823-203942-1b6c1bdd-local-full-check-deploy`에 보존했다. 게임/PIE 미실행, UnrealEditor 유지. | 사용자 재판정: 일반 글라이더+조이 상태에서 한 번만 공중 Space. 성공 시 같은 경계 뒤 `mounted net_mode=standalone`과 `stock_glider_suppressed`가 즉시 남아야 한다. 실패해도 새 `mount_rejected`의 정확한 다음 사유를 그대로 판독한다. |
+| 2026-08-23 20:53 | **0.9.11 BP 글라이더 훅 재진입 정지 수리·장착 파이프라인 감시**: 사용자 실게임 순서는 조이 미소환 상태에서 일반 글라이더 정상 → 조이 소환 → 점프 중 두 번째 Space였고, 그 순간 게임이 무응답이 됐다. 종료된 세션의 UE4SS 기록은 20:45:05.220 `glider_boundary source=bp_on_start_gliding ordinary_glider=true wingpack=false equipment_reason=ordinary_glider_equipped`에서 정확히 종단하며 그 뒤 `mount_rejected`·`mount_failed`·`visual_components`·`mounted`가 모두 0건이다. 따라서 정지 범위는 조이 소환이 아니라 **BP `OnStartGliding` script pre-hook 안에서 동기 실행하던 `mount()` 파이프라인**으로 귀속됐다(당시 단계 감시가 없어 `IsDead`/네트워크/자산 로드/actor spawn 중 개별 한 호출까지는 단정하지 않음). 수리는 훅에서 장착을 직접 실행하지 않고 `zsf_motorcycle_deferred_mount` 1ms one-shot만 남겨, 조이 생존·헬기 세션·낙하·네트워크·시각 클래스·actor spawn·이동/낙하보호 설정 전부를 훅 반환 뒤 게임 스레드 경계에서 수행한다. 중복 훅은 `schedule_unique`로 병합하고 파티 컨텍스트 변경·조이 상실·clear/dismount는 미실행 예약을 취소한다. 성공 뒤에만 원본 글라이더 취소를 별도 예약하므로 글라이더 미장착·윙팩·조이 미소환·멀티플레이 거부는 원본 동작을 건드리지 않는다. `mount_deferred`, `mount_deferred_dispatch`, `mount_deferred_probe`와 `eligibility_begin`부터 `mount_complete`까지 단계별 `mount_stage`를 추가했고, 실제 AsyncRegistry의 성공값이 boolean이 아니라 native handle인 계약도 모의·감시에 반영했다. 판독기는 최신 경계 뒤 상태를 `MOTORCYCLE_EVIDENCE PIPELINE` 한 줄로 분류하며 기존 실패 로그도 `stopped_inside_glider_hook_before_defer`로 재현했다. p4는 훅 직후 상태 ABSENT·visual 0·지연 콜백 뒤 장착·성공 뒤에만 글라이더 억제, 미장착/윙팩/Client 거부, lifecycle 예약 취소, 기존 바퀴·사격·저속 2초·Space·낙하 무피해 계약 PASS. 소스/활성 설치 회귀 게이트 PASS. 서비스 Lua SHA256 `A606615EF8D5923701A9FFD2D63177A2FA6D6F6468A9CDB6AA4379A81CB1697D`, Workshop ZIP SHA256 `2C9EBCAE4EC015D70DF2F6CE91E28D0FD5B99D11FA2D247F6C15EF1C1053A723`; Logic/Native PAK은 각각 `45F82C5DB36AA22113F5976040B2E02F2676D64B58133F42543000F4B6E2B9E7` / `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`로 불변. INFO 감시로 활성 설치했고 직전 설치는 `Archive/runtime-backups/20260823-205455-84a91da4-local-full-check-deploy`에 보존했다. 사용자 지시대로 게임/PIE는 실행하지 않았고 UnrealEditor PID 16320은 유지했다. | 사용자 재판정: 일반 글라이더 장착+조이 소환 후 점프 중 두 번째 Space 1회. 새 기록은 `glider_boundary → mount_deferred accepted=true → mount_deferred_dispatch → mount_stage ... → mounted` 순서여야 한다. 다시 정지하거나 거부돼도 `Read-MotorcycleEvidence.ps1`의 PIPELINE 및 마지막 stage/reason만으로 다음 차단점을 판정한다. 이후 주행·바퀴·사격·Space/저속 하차·착지 피해 0을 확인한다. |
+| 2026-08-23 21:10 | **0.9.12 재소환 재탑승 크래시·Space 하차 수리**: 사용자 실게임에서 첫 오토바이 장착은 성공했지만 Space 하차가 되지 않아 조이 소환해제로 강제 종료했고, 재소환 뒤 다시 장착할 때 게임이 크래시했다. 종료 세션은 mount serial 1·2의 정상 장착과 `party_context_cleared` 하차(`movement_restored=true`, `visual_destroyed=true`)를 기록한 뒤, 재소환 후 세 번째 시도에서 `visual_class_begin`을 마지막으로 끝났다. CrashContext는 GameThread의 UE4SS 프레임에서 `EXCEPTION_ACCESS_VIOLATION reading 0xffffffffffffffff`였으므로 이전 actor와 함께 수명이 끝난 `visual_class` UObject wrapper를 `ensure_visual_class()`의 캐시 fast-path에서 `IsValid`로 다시 역참조한 결함으로 귀속했다. 수리는 시각 클래스를 장착 세션 사이에 캐시하지 않고 매 장착마다 정본 object path로 새 wrapper를 획득하며, actor 파괴·파티/플레이어 컨텍스트 변경에서 참조를 먼저 폐기한다. `visual_class_lookup_begin/complete` 및 load 단계를 추가해 같은 계열 실패를 정확히 판독한다. Space는 최신 플레이어 경로에서 `PalPlayerController:OnJump`가 한 번도 발화하지 않은 로그를 반영해, 기존 헬기에서 검증된 `IsInputKeyDown(FKey SpaceBar)`를 50ms 장착 틱에서 상승 에지로 직접 읽는다. 장착을 만든 첫 Space는 반드시 한 번 놓아야 다시 눌렀을 때만 하차하며 `space_dismount_input source=controller_poll`로 증명한다; 기존 점프 훅은 보조 경로로 유지한다. 판독기에 `space_controller_poll_observed`를 완전 세션 필수 계약으로 추가했다. p4는 낡은 wrapper를 건드리면 즉시 실패하는 poison 모의, **장착→조이 소환해제→재소환→재장착**, Space 유지/해제/재입력, 일반 글라이더·윙팩 게이트, 저속 2초 하차, 바퀴, 무기, 낙하 무피해 전부 PASS. 소스·활성 설치 릴리스 게이트 PASS. 서비스 Lua는 source/stage/Win64Mods/NativeMods 모두 SHA256 `92DB037C89CA0F62B7C3AF63EBF16B55DA167A6C1E0F86876020147F79125648`, Workshop ZIP SHA256 `E4083D1B42A2B684ABA96C7885286E9C286F1B5B47C43ACA3BA280EAFE3FC282`; Logic/Native PAK은 각각 `45F82C5DB36AA22113F5976040B2E02F2676D64B58133F42543000F4B6E2B9E7` / `1FAADA4A76C32C90A8474790BC10BD76648EA628192DCAAB87A6DB6FC921B443`로 불변. INFO 감시 활성 설치, 직전 설치는 `Archive/runtime-backups/20260823-210933-015ed515-local-full-check-deploy`에 보존했다. 사용자 지시대로 게임/PIE는 실행하지 않았고 UnrealEditor PID 16320은 계속 유지했다. | 사용자 재판정: (1) 오토바이 장착 뒤 첫 Space를 놓고 다시 Space → 즉시 하차, (2) 재장착→조이 소환해제→재소환→다시 장착하여 무크래시, (3) 공중 하차·착지 피해 0. 새 로그에는 `space_dismount_input source=controller_poll` 뒤 `dismounted reason=spacebar`, 재장착마다 `visual_class_lookup_begin → visual_class_lookup_complete visual_class_valid=true → mounted`가 있어야 한다. |

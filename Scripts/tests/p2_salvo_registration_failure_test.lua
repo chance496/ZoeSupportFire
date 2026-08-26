@@ -11,6 +11,10 @@ local Bootstrap = require("zsf.bootstrap")
 local Mock = require("tests.mocks.native_target_runtime_mock")
 
 local EQUIP_STEP_KEY = "missile_salvo:equip_step"
+local NEXT_PULSE_KEY = "missile_salvo:next_pulse"
+local SHOT_TIMEOUT_KEY = "missile_salvo:shot_timeout"
+local BURST_TERMINAL_KEY = "missile_salvo:burst_terminal"
+local BURST_WATCHDOG_KEY = "missile_salvo:burst_watchdog"
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -23,6 +27,33 @@ local function assert_true(value, message)
     if value ~= true then
         error(message or "expected true")
     end
+end
+
+local function complete_confirmed_salvo(root_value, mock_value, invoke_value,
+        label)
+    for shot = 2, 4 do
+        assert_true(root_value.actions.entries[SHOT_TIMEOUT_KEY] == nil,
+            label .. ": confirmed shot " .. tostring(shot - 1)
+                .. " cancels its 450ms timeout")
+        local next_pulse = root_value.actions.entries[NEXT_PULSE_KEY]
+        assert_true(next_pulse ~= nil,
+            label .. ": pulse " .. tostring(shot) .. " is scheduled")
+        assert_equal(next_pulse.delay_ms, 500,
+            label .. ": confirmed shots use the 500ms interval")
+        invoke_value(NEXT_PULSE_KEY)
+    end
+    local terminal = root_value.actions.entries[BURST_TERMINAL_KEY]
+    assert_true(terminal ~= nil and terminal.delay_ms == 0,
+        label .. ": the fourth shot defers terminal weapon mutation")
+    assert_true(root_value.actions.entries["missile_salvo:restore_step"] == nil,
+        label .. ": restore is absent while still inside the shot boundary")
+    invoke_value(BURST_TERMINAL_KEY)
+    assert_equal(mock_value.missile_pull_requests, 4,
+        label .. ": four independent pulses are requested")
+    assert_equal(mock_value.missile_actual_shots, 4,
+        label .. ": all four pulses are actually confirmed")
+    assert_equal(mock_value.missile_cooldown_reset_requests, 4,
+        label .. ": every pulse resets inherited cooldown")
 end
 
 -- 1부: Add 가 던지는 세계(라이브 실패 모사).
@@ -180,16 +211,17 @@ assert_true(root2:observe_weapon_service(
 assert_true(root2.missile_salvo.action_id ~= nil, "salvo reservation 2")
 
 invoke2(EQUIP_STEP_KEY)
+complete_confirmed_salvo(root2, mock2, invoke2, "prepatched map")
 
 -- ③ verify-first: Add 없이 선판독으로 등록이 통과하고 살보가 완주한다.
 assert_equal(mock2.weapon_map_add_calls, 0,
     "a prepatched map must never be written")
 assert_true(contains_log("normal_route=preexisting"),
     "the preexisting route verdict is logged")
-assert_equal(mock2.missile_pull_requests, 1,
-    "the salvo fires through the preexisting registration")
+assert_equal(mock2.missile_pull_requests, 4,
+    "the salvo fires four confirmed pulses through preexisting registration")
 assert_equal(root2.missile_salvo.shots_fired_total, 4,
-    "the packaged burst completes")
+    "the four-confirmation salvo completes")
 invoke2("missile_salvo:restore_step")
 assert_equal(root2.missile_salvo.last_terminal, "COMPLETED",
     "the salvo completes end to end")
@@ -263,8 +295,9 @@ run_shape_leg("live_mirror", {
         "live mirror: the prepatched plain-string map is never written")
     assert_true(contains_log("normal_route=preexisting"),
         "live mirror: the plain-string readback resolves preexisting")
-    assert_equal(mock_n.missile_pull_requests, 1,
-        "live mirror: the salvo fires")
+    complete_confirmed_salvo(root_n, mock_n, invoke_n, "live mirror")
+    assert_equal(mock_n.missile_pull_requests, 4,
+        "live mirror: the salvo fires four confirmed pulses")
     assert_equal(root_n.missile_salvo.shots_fired_total, 4,
         "live mirror: the packaged burst completes")
     invoke_n("missile_salvo:restore_step")
@@ -282,8 +315,9 @@ run_shape_leg("opaque_value", {
 }, function(root_n, mock_n, invoke_n)
     assert_true(contains_log("normal_route=patched_unverified_text"),
         "opaque value: the tolerant route verdict is logged")
-    assert_equal(mock_n.missile_pull_requests, 1,
-        "opaque value: the salvo fires through the tolerant registration")
+    complete_confirmed_salvo(root_n, mock_n, invoke_n, "opaque value")
+    assert_equal(mock_n.missile_pull_requests, 4,
+        "opaque value: four pulses fire through tolerant registration")
     assert_equal(root_n.missile_salvo.shots_fired_total, 4,
         "opaque value: the packaged burst completes")
     invoke_n("missile_salvo:restore_step")
@@ -291,38 +325,106 @@ run_shape_leg("opaque_value", {
         "opaque value: end-to-end completion")
 end)
 
--- 5부: 버스트 정체(2026-08-22 라이브: 4발 중 3발 후 4번째 무산).
--- 마지막 탄 후 1.6초 정체 감시견이 부분 버스트를 성공으로 닫고, 복귀
--- 검증이 소총을 명시 재장착해 장전 모션 꼬리를 선점한다.
-run_shape_leg("burst_stall", {
+-- 5부: 4번째 실제 발사가 끝내 확인되지 않는 세계. 3발은 절대로
+-- 성공이 아니며, 4번째 펄스의 최초 시도 + 최대 3회 재시도를 모두
+-- 450ms 확인 타임아웃으로 소진한 뒤 실패 복귀해야 한다.
+run_shape_leg("fourth_shot_timeout", {
     generate_immediately = true,
     generation_native_equips = true,
-    missile_burst_shots = 3,
+    missile_pull_shot_sequence = {
+        true, true, true,
+        false, false, false, false,
+    },
 }, function(root_n, mock_n, invoke_n)
+    local launcher = mock_n.shooter_weapon
+    for shot = 2, 3 do
+        local next_pulse = root_n.actions.entries[NEXT_PULSE_KEY]
+        assert_true(next_pulse ~= nil,
+            "fourth timeout: confirmed shot schedules pulse "
+                .. tostring(shot))
+        assert_equal(next_pulse.delay_ms, 500,
+            "fourth timeout: confirmed shots use the 500ms interval")
+        invoke_n(NEXT_PULSE_KEY)
+    end
     assert_equal(root_n.missile_salvo.shots_fired_total, 3,
-        "burst stall: only three shots are observed")
+        "fourth timeout: only three actual shots are observed")
     assert_equal(root_n.missile_salvo.last_terminal, "NONE",
-        "burst stall: the salvo stays open awaiting the stall verdict")
-    local watchdog = root_n.actions.entries["missile_salvo:burst_watchdog"]
-    assert_true(watchdog ~= nil, "burst stall: the stall watchdog is armed")
-    assert_equal(watchdog.delay_ms, 1600,
-        "burst stall: the per-shot watchdog uses the stall timeout")
-    assert_true(mock_n:invoke(watchdog.handle).ok,
-        "burst stall: the stall watchdog fires")
-    assert_equal(root_n.missile_salvo.last_terminal, "COMPLETED",
-        "burst stall: a partial burst closes as a success")
+        "fourth timeout: three shots can never close as success")
+    local fourth_pulse = root_n.actions.entries[NEXT_PULSE_KEY]
+    assert_true(fourth_pulse ~= nil,
+        "fourth timeout: the fourth pulse is scheduled")
+    invoke_n(NEXT_PULSE_KEY)
+    assert_equal(mock_n.missile_pull_requests, 4,
+        "fourth timeout: the initial fourth-shot attempt is made")
+    assert_equal(root_n.missile_salvo.shots_fired_total, 3,
+        "fourth timeout: a no-shot pull adds no confirmation")
+    local active_record = root_n.missile_salvo_service.record
+    assert_equal(root_n.missile_salvo_service:on_burst_shot(
+        active_record,
+        {},
+        nil
+    ), false, "fourth timeout: addressless foreign shot fails closed")
+    assert_equal(root_n.missile_salvo.shots_fired_total, 3,
+        "fourth timeout: addressless foreign shot is never counted")
+    local whole_deadline = root_n.actions.entries[BURST_WATCHDOG_KEY]
+    assert_true(whole_deadline ~= nil,
+        "fourth timeout: the five-second whole-salvo deadline remains armed")
+    assert_equal(whole_deadline.delay_ms, 5000,
+        "fourth timeout: whole-salvo deadline is not a partial-success timer")
+
+    local timeout_callbacks = 0
+    local previous_timeout_action_id = nil
+    while root_n.missile_salvo.last_terminal == "NONE"
+        and timeout_callbacks < 5
+    do
+        local timeout = root_n.actions.entries[SHOT_TIMEOUT_KEY]
+        assert_true(timeout ~= nil,
+            "fourth timeout: a missing confirmation arms the 450ms timeout")
+        assert_equal(timeout.delay_ms, 450,
+            "fourth timeout: every confirmation timeout is 450ms")
+        assert_true(timeout.action_id ~= previous_timeout_action_id,
+            "fourth timeout: every replacement has a unique callback token")
+        previous_timeout_action_id = timeout.action_id
+        invoke_n(SHOT_TIMEOUT_KEY)
+        timeout_callbacks = timeout_callbacks + 1
+    end
+    assert_equal(timeout_callbacks, 4,
+        "fourth timeout: initial attempt plus three retries exhaust cleanly")
+    assert_equal(mock_n.missile_pull_requests, 7,
+        "fourth timeout: at most three retry pulls are issued")
+    assert_equal(mock_n.missile_actual_shots, 3,
+        "fourth timeout: retries do not fabricate actual shots")
+    assert_equal(root_n.missile_salvo.shots_fired_total, 3,
+        "fourth timeout: partial confirmations remain three")
+    assert_equal(root_n.missile_salvo.last_terminal, "CANCELLED",
+        "fourth timeout: a partial salvo terminates as failure")
+    assert_equal(root_n.missile_salvo.last_failure_reason,
+        "shot_4_confirmation_timeout",
+        "fourth timeout: the failed shot is named")
+    assert_equal(launcher.bSalvoFailed_Zoe, true,
+        "fourth timeout: launcher telemetry marks the salvo failed")
+    assert_equal(launcher.SalvoShotsFired_Zoe, 3,
+        "fourth timeout: telemetry never rounds three shots up to four")
+    assert_true(root_n.actions.entries[NEXT_PULSE_KEY] == nil,
+        "fourth timeout: no future pulse survives failure")
+    assert_true(root_n.actions.entries[SHOT_TIMEOUT_KEY] == nil,
+        "fourth timeout: no per-shot timeout survives failure")
+    assert_true(root_n.actions.entries[BURST_WATCHDOG_KEY] == nil,
+        "fourth timeout: whole deadline is cancelled at failure")
+    assert_true(not contains_log("status=COMPLETED"),
+        "fourth timeout: partial fire is never logged as completed")
     invoke_n("missile_salvo:restore_step")
-    assert_true(contains_log("reason=burst_stalled"),
-        "burst stall: the finish names the stall verdict")
+    assert_true(contains_log("reason=shot_4_confirmation_timeout"),
+        "fourth timeout: the finish names the failed confirmation")
     assert_true(contains_log("restore_route=regenerated"),
-        "burst stall: the restore regenerates the rifle")
+        "fourth timeout: the restore regenerates the rifle")
     assert_true(contains_log("ai_actions_restarted=true"),
-        "burst stall: the AI tree is rebuilt for the fresh rifle handle")
+        "fourth timeout: the AI tree is rebuilt for the fresh rifle handle")
     local restored = mock_n.shooter_weapon:GetClass():GetFullName()
     assert_true(tostring(restored):find("AssaultRifle", 1, true) ~= nil,
-        "burst stall: the rifle is back in the shooter slot")
+        "fourth timeout: the rifle is back in the shooter slot")
     assert_true(contains_log("restore_mode=verified"),
-        "burst stall: the restore verifies")
+        "fourth timeout: the restore verifies")
 end)
 
 print(
@@ -331,5 +433,5 @@ print(
         .. "registration_diagnostics=error_strings_preserved "
         .. "verify_first=preexisting_map_passes_without_add "
         .. "value_shapes=plain_string+opaque_tolerated "
-        .. "burst_stall=partial_success_fast_restore"
+        .. "partial_salvo=fails_after_three_retries"
 )

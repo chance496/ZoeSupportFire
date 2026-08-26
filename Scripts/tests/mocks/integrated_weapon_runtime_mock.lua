@@ -730,6 +730,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function parameter_component:GetHP()
         return { Value = self.hp_value }
     end
+    if settings.lifecycle_hook_loaded == true then
+        function parameter_component:GetIndividualParameter()
+            return state.objects.parameter
+        end
+    end
     state.objects.parameter_component = parameter_component
     local foreign_parameter_component = object({
         address = 9913,
@@ -1534,6 +1539,7 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.pull_while_reload_active = 0
     state.pull_infinite_values = {}
     state.release_requests = 0
+    state.change_is_shooting_requests = 0
     state.trigger_held = false
     state.native_attack_requests = 0
     function state.zoe_controller:AttackForEnemy(target)
@@ -1816,11 +1822,15 @@ function IntegratedWeaponRuntimeMock.new(overrides)
             self.bIsRequestPullTrigger = false
             self.bIsHoldTrigger = false
             self.bIsShootingHold = false
-            self.bIsShooting = false
+            if settings.release_trigger_leaves_shooting ~= true then
+                self.bIsShooting = false
+            end
         end
     end
     function shooter:ChangeIsShooting(is_shooting)
         state.release_requests = state.release_requests + 1
+        state.change_is_shooting_requests =
+            state.change_is_shooting_requests + 1
         state.trigger_held = false
         state.director_shooting = false
         if settings.release_flags_stay_true ~= true then

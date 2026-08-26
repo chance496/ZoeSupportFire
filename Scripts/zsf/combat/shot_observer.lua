@@ -3,7 +3,7 @@ local Result = require("zsf.result")
 -- OnShootBullet 경계의 단독 소유자. 과거 weapon_action.lua 의 살아 있던
 -- 유일한 부분(관측 브리지)을 그대로 옮긴 것으로, 훅 하나를 설치하고
 -- 등록된 관측자에게 사수(shooter)를 중계만 한다. 무기 상태를 읽거나
--- 바꾸지 않는다. 현재 소비자는 헬기 탑승 기관총의 보너스 로켓 판정뿐이다.
+-- 바꾸지 않는다. 소비자는 헬기 보너스 로켓과 살보 실제 발사 계측이다.
 local ShotObserver = {}
 ShotObserver.__index = ShotObserver
 

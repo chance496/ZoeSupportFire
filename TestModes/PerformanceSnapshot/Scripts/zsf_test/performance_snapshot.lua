@@ -3,10 +3,23 @@ PerformanceSnapshot.__index = PerformanceSnapshot
 
 PerformanceSnapshot.COMMAND = "zsf_perf_snapshot"
 PerformanceSnapshot.LINE_PREFIX = "ZSF_PERF_SNAPSHOT_V1 "
+PerformanceSnapshot.PROFILE_SEMANTICS = "shipping_parity"
+PerformanceSnapshot.DIAGNOSTIC_GATES_ENABLED = false
 
 local CONTROLLER_KEY = "__ZSFPerformanceSnapshotControllerV1"
 local NATIVE_ON_UPDATE_CALLBACK = "ZSF_NativePerformanceOnUpdateWorkV1"
+local MACHINEGUN_TEST_HOLD_SECONDS = 1.2
 local WARMUP_CLASS = "BP_ZSFAssetWarmup_C"
+local HELICOPTER_STATE_ORDER = {
+    "absent",
+    "approaching",
+    "boarding",
+    "mounted",
+    "dismounting",
+    "returning",
+    "destroyed",
+    "unknown",
+}
 local HELICOPTER_STATES = {
     ABSENT = true,
     APPROACHING = true,
@@ -15,6 +28,151 @@ local HELICOPTER_STATES = {
     DISMOUNTING = true,
     RETURNING = true,
     DESTROYED = true,
+}
+local TIMED_SERVICE_METHODS = {
+    {
+        key = "helicopter_tick",
+        method = "tick",
+    },
+    {
+        key = "native_ride_state",
+        method = "is_native_ride_active",
+    },
+    {
+        key = "native_ride_marker_state",
+        method = "rider_marker_state",
+    },
+    {
+        key = "mounted_context_availability",
+        method = "is_zoe_available_for_session",
+    },
+    {
+        key = "mounted_ai_tick_guard",
+        method = "enforce_mounted_ai_action_component_tick",
+    },
+    {
+        key = "mounted_heading_sync",
+        method = "sync_mounted_pawn_heading",
+    },
+    {
+        key = "mounted_heading_source",
+        method = "mounted_map_heading",
+    },
+    {
+        key = "mounted_control_watchdog",
+        method = "observe_mounted_control_ownership",
+    },
+    {
+        key = "mounted_combat_context_refresh",
+        method = "try_prepare_mounted_combat_context",
+    },
+    {
+        key = "mounted_combat_context_cache",
+        method = "cache_mounted_combat_context",
+    },
+    {
+        key = "mounted_player_shoot_guard",
+        method = "refresh_mounted_player_shoot_blocks",
+    },
+    {
+        key = "mounted_zoe_shoot_guard",
+        method = "refresh_mounted_zoe_shoot_block",
+    },
+    {
+        key = "mounted_machinegun_component_ensure",
+        method = "ensure_mounted_machinegun_component",
+    },
+    {
+        key = "mounted_interact_adapter",
+        method = "update_mounted_interact_adapter",
+    },
+    {
+        key = "mounted_interact_input_state",
+        method = "primary_interact_input_state",
+    },
+    {
+        key = "mounted_interact_mapping",
+        method = "primary_interact_keys",
+    },
+    {
+        key = "mounted_interact_enable_repair",
+        method = "clear_mounted_interact_disable_flags",
+    },
+    {
+        key = "mounted_ride_interact_enable",
+        method = "ensure_ride_interact_enabled",
+    },
+    {
+        key = "ride_target_watchdog",
+        method = "observe_native_ride_target_override",
+    },
+    {
+        key = "mounted_interact_census",
+        method = "emit_mounted_interact_census",
+    },
+    {
+        key = "machinegun_input_poll",
+        method = "update_mounted_machinegun_input",
+    },
+    {
+        key = "machinegun_mapping_refresh",
+        method = "refresh_mounted_machinegun_fire_mapping",
+    },
+    {
+        key = "machinegun_input_state",
+        method = "mounted_machinegun_fire_input_down",
+    },
+    {
+        key = "machinegun_fire_loop_20ms",
+        method = "run_mounted_machinegun_due_steps",
+    },
+    {
+        key = "machinegun_aim_update",
+        method = "update_mounted_machinegun_aim",
+    },
+    {
+        key = "machinegun_aim_trace",
+        method = "trace_machinegun_aim_point",
+    },
+    {
+        key = "bonus_rocket_processing",
+        method = "process_pending_machinegun_shots",
+    },
+    {
+        key = "bonus_rocket_spawn",
+        method = "spawn_bonus_rocket",
+    },
+}
+local TIMED_SCOPE_ORDER = {
+    "helicopter_tick",
+    "native_ride_state",
+    "native_ride_marker_state",
+    "mounted_context_availability",
+    "mounted_ai_tick_guard",
+    "mounted_heading_sync",
+    "mounted_heading_source",
+    "mounted_control_watchdog",
+    "mounted_combat_context_refresh",
+    "mounted_combat_context_cache",
+    "mounted_player_shoot_guard",
+    "mounted_zoe_shoot_guard",
+    "mounted_machinegun_component_ensure",
+    "mounted_interact_adapter",
+    "mounted_interact_input_state",
+    "mounted_interact_mapping",
+    "mounted_interact_enable_repair",
+    "mounted_ride_interact_enable",
+    "ride_target_watchdog",
+    "mounted_interact_census",
+    "machinegun_input_poll",
+    "machinegun_mapping_refresh",
+    "machinegun_input_state",
+    "machinegun_fire_loop_20ms",
+    "machinegun_aim_update",
+    "machinegun_aim_trace",
+    "shootbullet_dispatch",
+    "bonus_rocket_processing",
+    "bonus_rocket_spawn",
 }
 
 local function packed_call(callable, ...)
@@ -36,6 +194,49 @@ local function rounded_non_negative_number(value)
     end
     number = math.max(0, number)
     return math.floor(number * 1000 + 0.5) / 1000
+end
+
+local function read_clock(clock)
+    if type(clock) ~= "function" then
+        return nil
+    end
+    local ok, value = pcall(clock)
+    value = ok and tonumber(value) or nil
+    if value == nil or value ~= value
+        or value == math.huge or value == -math.huge
+    then
+        return nil
+    end
+    return value
+end
+
+local function new_timing_stat()
+    return {
+        calls = 0,
+        errors = 0,
+        max_seconds = 0.0,
+        total_seconds = 0.0,
+    }
+end
+
+local function new_timing_scope()
+    local states = {}
+    for _, state in ipairs(HELICOPTER_STATE_ORDER) do
+        states[state] = new_timing_stat()
+    end
+    return {
+        instrumented = false,
+        states = states,
+        total = new_timing_stat(),
+    }
+end
+
+local function new_timing_metrics()
+    local timing = {}
+    for _, key in ipairs(TIMED_SCOPE_ORDER) do
+        timing[key] = new_timing_scope()
+    end
+    return timing
 end
 
 local function ok_result(value, code, source)
@@ -174,6 +375,7 @@ local function new_metrics()
         },
         native_on_update_publish_count = 0,
         native_on_update_work_count = 0,
+        timing = new_timing_metrics(),
         voice_ambient_wake_count = 0,
         voice_deadline_wake_count = 0,
         voice_event_wake_count = 0,
@@ -187,23 +389,116 @@ function PerformanceSnapshot.prepare(environment)
         pcall(previous.cleanup, previous, "profile_reprepared")
     end
 
+    local clock = rawget(scope, "__ZSFPerformanceSnapshotClock")
+    if type(clock) ~= "function" then
+        clock = type(os) == "table" and os.clock or nil
+    end
+    local profile_started_at = read_clock(clock)
     local self = setmetatable({
+        clock = clock,
+        clock_supported = profile_started_at ~= nil,
         environment = scope,
         installed = false,
+        machinegun_test_fire_activation_count = 0,
+        machinegun_test_fire_until = nil,
+        machinegun_test_keybind_installed = false,
         metrics = new_metrics(),
         original_environment_register_hook = nil,
-        original_helicopter_tick = nil,
         original_native_on_update_callback = nil,
         original_voice_deadline = nil,
         original_voice_observation = nil,
+        profile_started_at = profile_started_at,
         root = nil,
+        root_diagnostic_override = nil,
+        service_method_originals = {},
+        service_method_wrappers = {},
         sink = nil,
+        snapshot_serial = 0,
+        ue_method_original = nil,
+        ue_method_wrapper = nil,
     }, PerformanceSnapshot)
 
     self:install_native_on_update_counter()
     self:wrap_global_hook_api()
     rawset(scope, CONTROLLER_KEY, self)
     return self
+end
+
+function PerformanceSnapshot:clock_now()
+    return read_clock(self.clock)
+end
+
+function PerformanceSnapshot:record_timing(key, state, started_at, failed)
+    local scope = self.metrics.timing[key]
+    if type(scope) ~= "table" then
+        return false
+    end
+    local finished_at = self:clock_now()
+    local elapsed = 0.0
+    if started_at ~= nil and finished_at ~= nil then
+        elapsed = math.max(0.0, finished_at - started_at)
+    end
+    local state_name = state_key(state)
+    local state_stat = scope.states[state_name] or scope.states.unknown
+    for _, stat in ipairs({ scope.total, state_stat }) do
+        stat.calls = stat.calls + 1
+        stat.total_seconds = stat.total_seconds + elapsed
+        stat.max_seconds = math.max(stat.max_seconds, elapsed)
+        if failed == true then
+            stat.errors = stat.errors + 1
+        end
+    end
+    return true
+end
+
+function PerformanceSnapshot:machinegun_test_input_active(now)
+    if self.installed ~= true
+        or type(self.root) ~= "table"
+        or self.root.active ~= true
+    then
+        return false
+    end
+    now = tonumber(now) or self:clock_now()
+    local deadline = tonumber(self.machinegun_test_fire_until)
+    if now == nil or deadline == nil then
+        return false
+    end
+    if now >= deadline then
+        self.machinegun_test_fire_until = nil
+        return false
+    end
+    return true
+end
+
+function PerformanceSnapshot:activate_machinegun_test_hold()
+    if self.installed ~= true
+        or rawget(self.environment, CONTROLLER_KEY) ~= self
+        or type(self.root) ~= "table"
+        or self.root.active ~= true
+    then
+        return false
+    end
+    local service = self.root.helicopter_service
+    if type(service) ~= "table" or state_key(service.state) ~= "mounted" then
+        return false
+    end
+    local now = self:clock_now()
+    if now == nil then
+        return false
+    end
+    local deadline = tonumber(self.machinegun_test_fire_until)
+    if deadline ~= nil and now < deadline then
+        return false
+    end
+    self.machinegun_test_fire_until = now + MACHINEGUN_TEST_HOLD_SECONDS
+    self.machinegun_test_fire_activation_count =
+        self.machinegun_test_fire_activation_count + 1
+    return true
+end
+
+local function returned_error(returned)
+    local first = type(returned) == "table" and returned[1] or nil
+    return type(first) == "table" and first.ok == false
 end
 
 function PerformanceSnapshot:set_deferred_profile(profile)
@@ -244,7 +539,10 @@ function PerformanceSnapshot:maybe_auto_emit()
     then
         return false
     end
-    local now = os.clock()
+    local now = self:clock_now()
+    if now == nil then
+        return false
+    end
     if self.next_auto_emit_at == nil then
         self.next_auto_emit_at = now + AUTO_EMIT_SECONDS
         return false
@@ -314,22 +612,89 @@ function PerformanceSnapshot:wrap_global_hook_api()
     rawset(scope, "RegisterHook", self.environment_register_hook_wrapper)
 end
 
-function PerformanceSnapshot:wrap_helicopter_tick(root)
+function PerformanceSnapshot:wrap_helicopter_service(root)
     local service = root.helicopter_service
-    if type(service) ~= "table" or type(service.tick) ~= "function" then
+    if type(service) ~= "table" then
         return
     end
-    self.original_helicopter_tick = service.tick
-    self.helicopter_tick_wrapper = function(instance, ...)
-        if instance.active == true then
-            local key = state_key(instance.state)
-            self.metrics.helicopter_ticks[key] =
-                self.metrics.helicopter_ticks[key] + 1
+
+    for _, definition in ipairs(TIMED_SERVICE_METHODS) do
+        local method_name = definition.method
+        local metric_key = definition.key
+        local original = service[method_name]
+        local metric = self.metrics.timing[metric_key]
+        if type(original) == "function" then
+            metric.instrumented = true
+            local raw_original = rawget(service, method_name)
+            self.service_method_originals[method_name] = {
+                had_raw_value = raw_original ~= nil,
+                raw_value = raw_original,
+                resolved_value = original,
+            }
+            local wrapper = function(instance, ...)
+                local sampled_state = state_key(instance.state)
+                if metric_key == "helicopter_tick"
+                    and instance.active == true
+                then
+                    self.metrics.helicopter_ticks[sampled_state] =
+                        self.metrics.helicopter_ticks[sampled_state] + 1
+                end
+                local started_at = self:clock_now()
+                local synthetic_input = metric_key == "machinegun_input_state"
+                    and self:machinegun_test_input_active(started_at)
+                local returned = synthetic_input
+                    and table.pack(true)
+                    or packed_call(original, instance, ...)
+                self:record_timing(
+                    metric_key,
+                    sampled_state,
+                    started_at,
+                    returned_error(returned)
+                )
+                return restore_packed(returned)
+            end
+            self.service_method_wrappers[method_name] = wrapper
+            rawset(service, method_name, wrapper)
         end
-        local returned = packed_call(self.original_helicopter_tick, instance, ...)
+    end
+
+    local ue = service.ue
+    local original_ue_method = type(ue) == "table" and ue.method or nil
+    if type(original_ue_method) ~= "function" then
+        return
+    end
+    local raw_original = rawget(ue, "method")
+    self.ue_method_original = {
+        had_raw_value = raw_original ~= nil,
+        owner = ue,
+        raw_value = raw_original,
+        resolved_value = original_ue_method,
+    }
+    self.ue_method_wrapper = function(instance, object, method_name, ...)
+        local is_mounted_shootbullet = method_name == "ShootBullet"
+            and object ~= nil
+            and object == service.mounted_machinegun_component
+        if not is_mounted_shootbullet then
+            return original_ue_method(instance, object, method_name, ...)
+        end
+        local started_at = self:clock_now()
+        local returned = packed_call(
+            original_ue_method,
+            instance,
+            object,
+            method_name,
+            ...
+        )
+        self:record_timing(
+            "shootbullet_dispatch",
+            service.state,
+            started_at,
+            returned_error(returned)
+        )
         return restore_packed(returned)
     end
-    service.tick = self.helicopter_tick_wrapper
+    rawset(ue, "method", self.ue_method_wrapper)
+    self.metrics.timing.shootbullet_dispatch.instrumented = true
 end
 
 function PerformanceSnapshot:wrap_voice_wakes(root)
@@ -412,10 +777,28 @@ function PerformanceSnapshot:collect()
     )
     local request_counters_available = core_requests ~= nil
         and voice_requests ~= nil
+    local profile_elapsed_ms = 0
+    local current_clock = self:clock_now()
+    if current_clock ~= nil and self.profile_started_at ~= nil then
+        profile_elapsed_ms = rounded_non_negative_number(
+            (current_clock - self.profile_started_at) * 1000
+        )
+    end
     local fields = {
         schema_version = 1,
         profile = "LOCAL_READ_ONLY_PERFORMANCE_SNAPSHOT",
+        profile_semantics = self.PROFILE_SEMANTICS,
+        diagnostic_gates_enabled = self.DIAGNOSTIC_GATES_ENABLED,
+        profile_elapsed_ms = profile_elapsed_ms,
         runtime_generation = non_negative_integer(root.runtime_generation),
+        snapshot_serial = non_negative_integer(self.snapshot_serial),
+        timing_clock = self.clock_supported and "os.clock" or "unavailable",
+        timing_clock_supported = self.clock_supported,
+        timing_schema_version = 1,
+        helicopter_state = state_key(
+            type(root.helicopter_service) == "table"
+                and root.helicopter_service.state or nil
+        ),
         module_require_ms = self.metrics.module_require_ms,
         runtime_start_ms = self.metrics.runtime_start_ms,
         total_deferred_ms = self.metrics.total_deferred_ms,
@@ -446,6 +829,25 @@ function PerformanceSnapshot:collect()
         helicopter_tick_returning_count = self.metrics.helicopter_ticks.returning,
         helicopter_tick_destroyed_count = self.metrics.helicopter_ticks.destroyed,
         helicopter_tick_unknown_count = self.metrics.helicopter_ticks.unknown,
+
+        machinegun_test_fire_activation_count = non_negative_integer(
+            self.machinegun_test_fire_activation_count
+        ),
+        machinegun_test_fire_active = self:machinegun_test_input_active(
+            current_clock
+        ),
+        mounted_machinegun_fire_loop_starts = non_negative_integer(
+            helicopter.mounted_machinegun_fire_loop_starts
+        ),
+        mounted_machinegun_fire_loop_stops = non_negative_integer(
+            helicopter.mounted_machinegun_fire_loop_stops
+        ),
+        mounted_machinegun_trigger_releases = non_negative_integer(
+            helicopter.mounted_machinegun_trigger_releases
+        ),
+        mounted_machinegun_direct_shots = non_negative_integer(
+            helicopter.mounted_machinegun_direct_shots
+        ),
 
         voice_event_wake_count = self.metrics.voice_event_wake_count,
         voice_ambient_wake_count = self.metrics.voice_ambient_wake_count,
@@ -532,10 +934,36 @@ function PerformanceSnapshot:collect()
         native_on_update_publish_count =
             self.metrics.native_on_update_publish_count,
     }
+    for _, scope_key in ipairs(TIMED_SCOPE_ORDER) do
+        local timing = self.metrics.timing[scope_key]
+        local prefix = "timing_" .. scope_key
+        fields[prefix .. "_instrumented"] = timing.instrumented == true
+        fields[prefix .. "_calls"] = timing.total.calls
+        fields[prefix .. "_errors"] = timing.total.errors
+        fields[prefix .. "_max_ms"] = rounded_non_negative_number(
+            timing.total.max_seconds * 1000
+        )
+        fields[prefix .. "_total_ms"] = rounded_non_negative_number(
+            timing.total.total_seconds * 1000
+        )
+        for _, state in ipairs(HELICOPTER_STATE_ORDER) do
+            local stat = timing.states[state]
+            if stat.calls > 0 then
+                local state_prefix = prefix .. "_" .. state
+                fields[state_prefix .. "_calls"] = stat.calls
+                fields[state_prefix .. "_errors"] = stat.errors
+                fields[state_prefix .. "_max_ms"] =
+                    rounded_non_negative_number(stat.max_seconds * 1000)
+                fields[state_prefix .. "_total_ms"] =
+                    rounded_non_negative_number(stat.total_seconds * 1000)
+            end
+        end
+    end
     return fields
 end
 
 function PerformanceSnapshot:emit_once()
+    self.snapshot_serial = self.snapshot_serial + 1
     local ok, fields = pcall(self.collect, self)
     local line
     if ok then
@@ -581,7 +1009,20 @@ function PerformanceSnapshot:install(root, api, sink)
     self.root = root
     self.api = api
     self.sink = sink
-    self:wrap_helicopter_tick(root)
+    self.root_diagnostic_override = {
+        had_raw_value = rawget(root, "performance_diagnostics_enabled") ~= nil,
+        raw_value = rawget(root, "performance_diagnostics_enabled"),
+    }
+    -- Keep runtime counters enabled while forcing expensive, log-only
+    -- helicopter diagnostics to the same state as the shipping OFF profile.
+    -- Timing wrappers remain active and therefore measure the production path
+    -- instead of a diagnostic path that users never run.
+    rawset(
+        root,
+        "performance_diagnostics_enabled",
+        self.DIAGNOSTIC_GATES_ENABLED
+    )
+    self:wrap_helicopter_service(root)
     self:wrap_voice_wakes(root)
 
     local handler = function()
@@ -632,6 +1073,24 @@ function PerformanceSnapshot:install(root, api, sink)
     then
         self.keybind_installed = pcall(register_key_bind, key_enum.F8, handler)
     end
+    -- Optional, test-profile-only held WeaponUse input. F9 is deliberately
+    -- separate from the shipping-parity sample window: one press keeps the
+    -- measured machine-gun input boundary true for 1.2 seconds, then the real
+    -- release path stops the loop without a second timer or service mutation.
+    local fire_handler = function()
+        self:activate_machinegun_test_hold()
+        return true
+    end
+    if type(register_key_bind) == "function"
+        and type(key_enum) == "table"
+        and key_enum.F9 ~= nil
+    then
+        self.machinegun_test_keybind_installed = pcall(
+            register_key_bind,
+            key_enum.F9,
+            fire_handler
+        )
+    end
     local cleanup = root.hooks:register_resource(
         "zz_local_performance_snapshot_cleanup",
         "test_profile",
@@ -662,8 +1121,18 @@ function PerformanceSnapshot:install(root, api, sink)
 end
 
 function PerformanceSnapshot:cleanup(_reason)
+    self.machinegun_test_fire_until = nil
     local root = self.root
     if type(root) == "table" then
+        local diagnostic = self.root_diagnostic_override
+        if type(diagnostic) == "table" then
+            rawset(
+                root,
+                "performance_diagnostics_enabled",
+                diagnostic.had_raw_value and diagnostic.raw_value or nil
+            )
+            self.root_diagnostic_override = nil
+        end
         if root.schedule_voice_observation == self.voice_observation_wrapper then
             root.schedule_voice_observation = self.original_voice_observation
         end
@@ -671,10 +1140,30 @@ function PerformanceSnapshot:cleanup(_reason)
             root.schedule_voice_deadline = self.original_voice_deadline
         end
         local service = root.helicopter_service
-        if type(service) == "table"
-            and service.tick == self.helicopter_tick_wrapper
+        if type(service) == "table" then
+            for method_name, wrapper in pairs(
+                self.service_method_wrappers or {}
+            ) do
+                if rawget(service, method_name) == wrapper then
+                    local original = self.service_method_originals[method_name]
+                    rawset(
+                        service,
+                        method_name,
+                        original.had_raw_value and original.raw_value or nil
+                    )
+                end
+            end
+        end
+        local ue_original = self.ue_method_original
+        if type(ue_original) == "table"
+            and type(ue_original.owner) == "table"
+            and rawget(ue_original.owner, "method") == self.ue_method_wrapper
         then
-            service.tick = self.original_helicopter_tick
+            rawset(
+                ue_original.owner,
+                "method",
+                ue_original.had_raw_value and ue_original.raw_value or nil
+            )
         end
     end
     local scope = self.environment

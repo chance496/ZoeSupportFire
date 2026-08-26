@@ -54,7 +54,7 @@ local function locale_labels(ko, ja, zh, ru)
 end
 
 ModOptionsBridge.SECTION_OF_KEY = {
-    helicopter_flight_speed = "helicopter",
+    helicopter_enabled = "helicopter",
     rocket_chance = "combat",
     voice_enabled = "voice",
 }
@@ -100,49 +100,54 @@ end
 function ModOptionsBridge:build_schema()
     local options = {}
     for _, entry in ipairs(UserConfig.SCHEMA) do
-        local section = ModOptionsBridge.SECTION_OF_KEY[entry.key]
-        if section ~= nil then
-            local labels = ModOptionsBridge.SECTION_LABELS[section]
-            options[#options + 1] = {
-                key = section .. "_section",
-                type = "section",
-                label = labels.en,
-                labels = locale_labels(
-                    labels.ko, labels.ja, labels.zh, labels.ru),
-            }
-        end
-        local i18n = entry.i18n or {}
-        local option = {
-            key = entry.key,
-            label = entry.label,
-            labels = locale_labels(
-                entry.desc, i18n.ja, i18n.zh, i18n.ru),
-        }
-        if entry.kind == "boolean" then
-            option.type = "boolean"
-            option.default = entry.default
-        elseif entry.choices ~= nil then
-            -- 숫자 입력 상자는 타이핑이 필요하고 백스페이스가 메뉴를
-            -- 닫는 문제가 있다(사용자 실측) - 프리셋 드롭다운(enum,
-            -- 클릭 선택)으로 대체한다. enum 값은 안정 문자열 계약이라
-            -- 십진 표기를 그대로 쓴다. '*' = 기본값.
-            option.type = "enum"
-            option.default = choice_number_text(entry.default)
-            local choices = {}
-            for _, value in ipairs(entry.choices) do
-                choices[#choices + 1] = {
-                    value = choice_number_text(value),
-                    label = choice_label(entry, value),
+        local feature_enabled = entry.feature == nil
+            or (self.root.features ~= nil
+                and self.root.features[entry.feature] == true)
+        if feature_enabled then
+            local section = ModOptionsBridge.SECTION_OF_KEY[entry.key]
+            if section ~= nil then
+                local labels = ModOptionsBridge.SECTION_LABELS[section]
+                options[#options + 1] = {
+                    key = section .. "_section",
+                    type = "section",
+                    label = labels.en,
+                    labels = locale_labels(
+                        labels.ko, labels.ja, labels.zh, labels.ru),
                 }
             end
-            option.choices = choices
-        else
-            option.type = entry.kind == "integer" and "integer" or "number"
-            option.default = entry.default
-            option.minimum = entry.min
-            option.maximum = entry.max
+            local i18n = entry.i18n or {}
+            local option = {
+                key = entry.key,
+                label = entry.label,
+                labels = locale_labels(
+                    entry.desc, i18n.ja, i18n.zh, i18n.ru),
+            }
+            if entry.kind == "boolean" then
+                option.type = "boolean"
+                option.default = entry.default
+            elseif entry.choices ~= nil then
+                -- 숫자 입력 상자는 타이핑이 필요하고 백스페이스가 메뉴를
+                -- 닫는 문제가 있다(사용자 실측) - 프리셋 드롭다운(enum,
+                -- 클릭 선택)으로 대체한다. enum 값은 안정 문자열 계약이라
+                -- 십진 표기를 그대로 쓴다. '*' = 기본값.
+                option.type = "enum"
+                option.default = choice_number_text(entry.default)
+                local choices = {}
+                for _, value in ipairs(entry.choices) do
+                    choices[#choices + 1] = {
+                        value = choice_number_text(value),
+                        label = choice_label(entry, value),
+                    }
+                end
+                option.choices = choices
+            else
+                option.type = entry.kind == "integer" and "integer" or "number"
+                option.default = entry.default
+                option.minimum = entry.min
+                option.maximum = entry.max
+            end
+            options[#options + 1] = option
         end
-        options[#options + 1] = option
     end
     return {
         api = 1,
@@ -155,11 +160,13 @@ function ModOptionsBridge:build_schema()
             ko = "조이 강화 설정: 헬기·살보·회피·수류탄·보이스.",
             ja = "ゾーイ強化MODの設定：ヘリ・サルボ・回避・グレネード・ボイス。",
             ["zh-Hans"] = "佐伊强化模组设置：直升机·齐射·闪避·手雷·语音。",
-            ru = "Настройки мода Зои: вертолёт, залп, уклонение,"
-                .. " граната, голос.",
+            ru = "Настройки мода Зои: вертолёт, залп,"
+                .. " уклонение, граната, голос.",
         },
-        -- v3(0.9.6 항목 삭제) -> 0.9.7 라벨 영어 기본(코스메틱 - 버전 유지).
-        version = 3,
+        -- v9: 헬리콥터 전체 기능 on/off 항목을 추가했다. 프레임워크가
+        -- 기존 등록 표면을 폐기하고 새 기본값(true)을 채택하도록 세대를
+        -- 올린다.
+        version = 9,
         apply_mode = "event",
         options = options,
     }

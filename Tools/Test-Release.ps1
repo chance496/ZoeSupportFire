@@ -28,7 +28,6 @@ $expectedRuntimeFiles = @(
     'zsf/combat/shot_evidence.lua',
     'zsf/combat/state.lua',
     'zsf/combat/trigger_audit.lua',
-    'zsf/combat/weapon_identity.lua',
     'zsf/combat/weapon_preparation.lua',
     'zsf/combat/weapon_state.lua',
     'zsf/diagnostics.lua',

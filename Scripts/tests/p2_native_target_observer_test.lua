@@ -169,8 +169,9 @@ assert_equal(
 )
 
 -- 장착 사슬. 소총이 사격 중이므로 첫 표본은 조용 게이트가 트리거를
--- 내리고 재관측만 한다. 두 번째 표본이 생성 -> 장착 -> 검증 -> 트리거
--- 1회로 이어지고, 쿡드 BP 모사가 4발을 발사한다.
+-- 내리고 재관측만 한다. 두 번째 표본이 생성 -> 장착 -> 검증 -> 첫
+-- 펄스로 이어진다. 쿡드 BP는 호출당 부모 발사 1회만, Lua는 확인된
+-- 실제 발사마다 500ms 뒤 다음 펄스를 소유한다.
 local release_before = mock.release_requests
 local equip_entry = root.actions.entries["missile_salvo:equip_step"]
 assert_true(equip_entry ~= nil, "the equip chain is scheduled")
@@ -183,7 +184,31 @@ equip_entry = root.actions.entries["missile_salvo:equip_step"]
 assert_true(equip_entry ~= nil, "the quiet gate rescheduled itself")
 assert_true(mock:invoke(equip_entry.handle).ok, "the equip chain runs")
 assert_equal(mock.missile_pull_requests, 1,
-    "exactly one trigger pull per salvo")
+    "the first pulse requests exactly one cooked parent shot")
+for shot = 2, 4 do
+    assert_true(root.actions.entries["missile_salvo:shot_timeout"] == nil,
+        "confirmed shot " .. tostring(shot - 1)
+            .. " cancels its 450ms timeout")
+    local next_pulse = root.actions.entries["missile_salvo:next_pulse"]
+    assert_true(next_pulse ~= nil,
+        "confirmed shot schedules pulse " .. tostring(shot))
+    assert_equal(next_pulse.delay_ms, 500,
+        "confirmed shots are separated by 500ms")
+    assert_true(mock:invoke(next_pulse.handle).ok,
+        "pulse " .. tostring(shot) .. " runs")
+end
+local deferred_terminal =
+    root.actions.entries["missile_salvo:burst_terminal"]
+assert_true(deferred_terminal ~= nil and deferred_terminal.delay_ms == 0,
+    "the fourth shot defers weapon restoration out of OnShootBullet")
+assert_true(root.actions.entries["missile_salvo:restore_step"] == nil,
+    "no restore mutation runs in the shot hook")
+assert_true(mock:invoke(deferred_terminal.handle).ok,
+    "the deferred salvo terminal runs")
+assert_equal(mock.missile_pull_requests, 4,
+    "four actual-confirmed pulses complete one salvo")
+assert_equal(mock.missile_cooldown_reset_requests, 4,
+    "every pulse resets inherited launcher cooldown")
 local restore_entry = root.actions.entries["missile_salvo:restore_step"]
 assert_true(restore_entry ~= nil, "the restore verification is scheduled")
 assert_true(mock:invoke(restore_entry.handle).ok, "the restore verifies")

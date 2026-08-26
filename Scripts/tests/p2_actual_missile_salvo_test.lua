@@ -1,7 +1,8 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
 -- E2 검증(0.7): 살보 창 동안 패키지 런처가 게임 장착 파이프라인으로
--- 실장착되고, 트리거 1회로 4연발이 관측되며, 복귀 꼬리(소총 재생성 ->
+-- 실장착되고, Lua가 확인된 실제 발사마다 다음 1발을 예약해 정확히
+-- 4발을 완성하며, 복귀 꼬리(소총 재생성 ->
 -- 재바인드 검증 -> 재점화)가 모든 종단에서 실행됨을 전체 스택으로
 -- 증명한다. 무기 변이는 살보 창 안에서만, 짝을 맞춰 일어난다.
 local Bootstrap = require("zsf.bootstrap")
@@ -9,6 +10,10 @@ local Mock = require("tests.mocks.native_target_runtime_mock")
 
 local EQUIP_STEP_KEY = "missile_salvo:equip_step"
 local RESTORE_STEP_KEY = "missile_salvo:restore_step"
+local NEXT_PULSE_KEY = "missile_salvo:next_pulse"
+local SHOT_TIMEOUT_KEY = "missile_salvo:shot_timeout"
+local BURST_TERMINAL_KEY = "missile_salvo:burst_terminal"
+local BURST_WATCHDOG_KEY = "missile_salvo:burst_watchdog"
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -31,6 +36,9 @@ local api, mock = Mock.new({
         target_present = false,
     },
     distance_m = 250,
+    -- Shipping PalShooter can acknowledge ReleaseTrigger while leaving its
+    -- independent bIsShooting latch set. ChangeIsShooting must clear it.
+    release_trigger_leaves_shooting = true,
     weapon = {
         generate_immediately = true,
         generation_native_equips = true,
@@ -68,6 +76,31 @@ local function invoke(key)
     local entry = root.actions.entries[key]
     assert_true(entry ~= nil, "missing action: " .. tostring(key))
     assert_true(mock:invoke(entry.handle).ok, "action failed: " .. tostring(key))
+end
+
+local function invoke_next_pulse()
+    local entry = root.actions.entries[NEXT_PULSE_KEY]
+    assert_true(entry ~= nil, "missing action: " .. NEXT_PULSE_KEY)
+    assert_equal(entry.delay_ms, 500,
+        "the next pulse waits 500ms after an actual confirmation")
+    assert_true(mock:invoke(entry.handle).ok,
+        "action failed: " .. NEXT_PULSE_KEY)
+end
+
+local function complete_confirmed_salvo()
+    for _ = 1, 3 do
+        assert_true(root.actions.entries[SHOT_TIMEOUT_KEY] == nil,
+            "a synchronous confirmation cancels its 450ms timeout")
+        invoke_next_pulse()
+    end
+    local terminal = root.actions.entries[BURST_TERMINAL_KEY]
+    assert_true(terminal ~= nil,
+        "the fourth actual shot defers terminal mutation out of the hook")
+    assert_equal(terminal.delay_ms, 0,
+        "the deferred terminal runs at the next game-thread boundary")
+    assert_true(root.actions.entries[RESTORE_STEP_KEY] == nil,
+        "rifle restoration is not dispatched inside OnShootBullet")
+    invoke(BURST_TERMINAL_KEY)
 end
 
 local function weapon_class_of(weapon)
@@ -120,8 +153,16 @@ assert_equal(mock.weapon_generation_requests, 0,
     "arming must not mutate weapons synchronously")
 local start_rifle_class = weapon_class_of(mock.shooter_weapon)
 
--- 장착 사슬 실행: 조용 게이트 -> 생성 -> 장착 -> 검증 -> 트리거.
--- 모의 무기 BP 는 트리거 1회에 4발을 즉시 발사한다(쿡드 BP 모사).
+-- 장착 사슬 실행: 조용 게이트 -> 생성 -> 장착 -> 검증 -> 첫 펄스.
+-- 모의 쿡드 BP는 OnPullTrigger 1회에 부모 발사 1회만 수행하고, 이후
+-- 펄스는 실제 OnShootBullet 확인 뒤 500ms 간격으로 Lua가 소유한다.
+mock.objects.shooter.bIsShooting = true
+local quiet_change_before = mock.change_is_shooting_requests
+invoke(EQUIP_STEP_KEY)
+assert_equal(mock.objects.shooter.bIsShooting, false,
+    "the quiet gate clears bIsShooting even when ReleaseTrigger succeeds")
+assert_true(mock.change_is_shooting_requests > quiet_change_before,
+    "the quiet gate pairs ReleaseTrigger with ChangeIsShooting")
 invoke(EQUIP_STEP_KEY)
 assert_true(contains_log("event=missile_salvo_registration"),
     "the generator map registration must be logged")
@@ -134,15 +175,38 @@ assert_true(map_entry ~= nil
 assert_true(contains_log("event=missile_salvo_equipped"),
     "equip verification must be logged")
 assert_true(contains_log("event=missile_salvo_triggered"),
-    "the single trigger must be logged")
+    "the first trigger pulse must be logged")
 assert_equal(mock.missile_pull_requests, 1,
-    "exactly one trigger pull per salvo")
+    "the cooked child performs one actual shot per trigger pulse")
+assert_equal(root.missile_salvo.shots_fired_total, 1,
+    "the first pulse confirms exactly one actual shot")
+local first_launcher = mock.shooter_weapon
+local whole_deadline = root.actions.entries[BURST_WATCHDOG_KEY]
+assert_true(whole_deadline ~= nil,
+    "the whole-salvo deadline remains armed between shots")
+assert_equal(whole_deadline.delay_ms, 5000,
+    "the whole-salvo deadline is five seconds")
+assert_equal(first_launcher.SalvoShotsFired_Zoe, 1,
+    "launcher telemetry follows the first actual confirmation")
+assert_equal(first_launcher.SalvoRemaining_Zoe, 3,
+    "launcher telemetry reports three confirmed shots remaining")
+complete_confirmed_salvo()
+assert_equal(mock.missile_pull_requests, 4,
+    "four independently scheduled trigger pulses complete the salvo")
 assert_equal(root.missile_salvo.shots_fired_total, 4,
-    "the packaged burst must be observed as four shots")
+    "four actual confirmations are required for completion")
 assert_equal(count_log("event=missile_salvo_shot"), 4,
     "every observed shot must be logged")
 assert_equal(root.missile_salvo.last_terminal, "COMPLETED",
     "salvo completion terminal")
+assert_equal(mock.missile_cooldown_reset_requests, 4,
+    "every pulse resets the inherited launcher cooldown first")
+assert_equal(first_launcher.SalvoShotsFired_Zoe, 4,
+    "terminal telemetry records exactly four confirmed shots")
+assert_equal(first_launcher.SalvoRemaining_Zoe, 0,
+    "terminal telemetry has no unconfirmed shots remaining")
+assert_equal(first_launcher.bSalvoFailed_Zoe, false,
+    "a four-confirmation salvo is not marked failed")
 assert_true(mock.missile_release_requests >= 1,
     "the trigger must be released at the terminal")
 assert_equal(mock.weapon_generation_requests, 2,
@@ -196,6 +260,8 @@ assert_true(contains_log("missile_salvo_trigger_released"),
     "every terminal must run the pull/release pair")
 assert_true(contains_log("shooter_released=true"),
     "the shooter-level trigger release must succeed, not just the weapon")
+assert_true(contains_log("shooter_state_reset=true"),
+    "the terminal must independently reset the PalShooter latch")
 assert_equal(mock.objects.shooter.bIsShooting, false,
     "the shooter must not be left firing after the salvo retires")
 assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
@@ -213,6 +279,30 @@ root:observe_weapon_service(root.observation_context, "test_cooldown_active")
 assert_equal(root.missile_salvo.action_id, nil,
     "cooldown must reject a new reservation")
 
+-- Every delayed repair boundary uses the same paired release contract. Model
+-- an unarmed stale shooter for the scheduled probe, then the combat-end sweep.
+local restored_rifle = mock.shooter_weapon
+mock.shooter_weapon = nil
+mock.objects.shooter.bIsShooting = true
+local probe_change_before = mock.change_is_shooting_requests
+invoke("missile_salvo:post_release_probe")
+assert_equal(mock.objects.shooter.bIsShooting, false,
+    "the unarmed post-release probe clears the independent latch")
+assert_true(mock.change_is_shooting_requests > probe_change_before,
+    "the post-release probe pairs ReleaseTrigger with ChangeIsShooting")
+mock.objects.shooter.bIsShooting = true
+local sweep_change_before = mock.change_is_shooting_requests
+local swept = root.missile_salvo_service:sweep_orphan_trigger(
+    "test_ghost_target_cleared",
+    0
+)
+assert_true(swept.ok, "the orphan-trigger sweep completes")
+assert_equal(mock.objects.shooter.bIsShooting, false,
+    "the orphan-trigger sweep clears the independent latch")
+assert_true(mock.change_is_shooting_requests > sweep_change_before,
+    "the orphan sweep pairs ReleaseTrigger with ChangeIsShooting")
+mock.shooter_weapon = restored_rifle
+
 -- 두 번째 살보: 구르기 중 트리거 유예 -> 종료 후 완주.
 now = now + 16
 root:observe_weapon_service(root.observation_context, "test_second_salvo")
@@ -221,17 +311,20 @@ local dodge_service = root.dodge_counter_service
 local original_is_rolling = dodge_service.is_rolling
 dodge_service.is_rolling = function() return true end
 invoke(EQUIP_STEP_KEY)
-assert_equal(mock.missile_pull_requests, 1,
+assert_equal(mock.missile_pull_requests, 4,
     "no trigger may fire while a dodge roll is active")
 local deferred = root.actions.entries[EQUIP_STEP_KEY]
 assert_true(deferred ~= nil and deferred.delay_ms == 150,
     "the trigger is deferred on the 150ms dodge slice")
 dodge_service.is_rolling = original_is_rolling
 invoke(EQUIP_STEP_KEY)
-assert_equal(mock.missile_pull_requests, 2,
-    "the deferred trigger fires after the roll ends")
+assert_equal(mock.missile_pull_requests, 5,
+    "the deferred first pulse fires after the roll ends")
+complete_confirmed_salvo()
+assert_equal(mock.missile_pull_requests, 8,
+    "the second salvo also owns four independent pulses")
 assert_equal(root.missile_salvo.shots_fired_total, 8,
-    "the second burst completes")
+    "the second salvo completes only after four more confirmations")
 invoke(RESTORE_STEP_KEY)
 assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
     "the rifle returns after the second salvo")
@@ -254,14 +347,52 @@ assert_equal(mock.native_attack_requests, attacks_before_quiesce,
     "quiesce must not fire the re-engagement nudge")
 assert_equal(weapon_class_of(mock.shooter_weapon), start_rifle_class,
     "quiesce restores the rifle synchronously")
-assert_equal(mock.missile_pull_requests, 2,
+assert_equal(mock.missile_pull_requests, 8,
     "an unequipped salvo must not pull the trigger")
+
+-- 네 번째: 첫 발 직후 액터 세대가 교체되는 비정상 종단. 일반 복귀를
+-- 실행할 수 없어도 늦은 펄스/확인 타이머/전체 제한/관측자와 Shooter의
+-- 독립 bIsShooting 래치는 모두 즉시 반납해야 한다.
+now = now + 16
+root:observe_weapon_service(root.observation_context, "test_stale_generation")
+assert_true(root.missile_salvo.action_id ~= nil,
+    "stale-generation salvo armed")
+invoke(EQUIP_STEP_KEY)
+assert_equal(mock.missile_pull_requests, 9,
+    "stale-generation leg reaches one confirmed pulse")
+assert_true(root.actions.entries[NEXT_PULSE_KEY] ~= nil,
+    "stale-generation leg has a pending next pulse")
+assert_true(root.actions.entries[BURST_WATCHDOG_KEY] ~= nil,
+    "stale-generation leg has a whole-salvo deadline")
+mock.objects.shooter.bIsShooting = true
+local stale_change_before = mock.change_is_shooting_requests
+local stale_attacks_before = mock.native_attack_requests
+root:advance_actor_generation()
+local stale = root.missile_salvo_service:observe(root.observation_context)
+assert_true(stale.ok ~= nil, "stale-generation cleanup returns")
+assert_equal(root.missile_salvo.record, nil,
+    "stale-generation cleanup retires the record")
+assert_equal(root.missile_salvo.last_terminal, "CANCELLED",
+    "stale-generation cleanup is a cancellation")
+assert_true(root.actions.entries[NEXT_PULSE_KEY] == nil,
+    "stale-generation cleanup cancels the next pulse")
+assert_true(root.actions.entries[SHOT_TIMEOUT_KEY] == nil,
+    "stale-generation cleanup cancels shot confirmation")
+assert_true(root.actions.entries[BURST_WATCHDOG_KEY] == nil,
+    "stale-generation cleanup cancels the whole deadline")
+assert_equal(mock.objects.shooter.bIsShooting, false,
+    "stale-generation cleanup clears the independent shooter latch")
+assert_true(mock.change_is_shooting_requests > stale_change_before,
+    "stale-generation cleanup calls ChangeIsShooting")
+assert_equal(mock.native_attack_requests, stale_attacks_before,
+    "stale-generation cleanup never re-engages the retired actor")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")
 
 print(
     "P2_ACTUAL_MISSILE_SALVO_TEST PASS "
-        .. "bursts=2 shots=8 weapon_mutations=paired "
+        .. "salvos=2 completed_pulses=8 stale_cleanup_pulses=1 "
+        .. "weapon_mutations=paired "
         .. "firing_route=equipped_salvo_window"
 )

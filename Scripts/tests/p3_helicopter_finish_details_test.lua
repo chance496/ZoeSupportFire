@@ -25,7 +25,6 @@ end
 
 local service_source = read("zsf/helicopter/service.lua")
 local missile_source = read("zsf/combat/missile_salvo.lua")
-local lease_source = read("zsf/combat/shooter_state_lease.lua")
 local runtime_source = read("zsf/runtime.lua")
 local hook_source = read("zsf/hook_registry.lua")
 
@@ -68,7 +67,6 @@ for _, required in ipairs({
     "entry:SetSkillText(text_value)",
     "function HelicopterService:begin_mounted_sp_session(session)",
     "parameter.bIsInfinitySP = true",
-    "session.shooter_state_lease = captured.value",
     "session.combat_context_exhausted = false",
     "retrying = true",
 }) do
@@ -130,7 +128,6 @@ for _, retired in ipairs({
     "function HelicopterService:update_non_aim_machinegun_input()",
     "function HelicopterService:release_non_aim_machinegun(",
     "self.non_aim_machinegun_",
-    '"PullTrigger"',
     "function HelicopterService:on_active_skill_can_use(",
     "function HelicopterService:install_active_skill_boundary()",
     "PalActiveSkillSlot:CanUse",
@@ -300,27 +297,107 @@ assert_true(get_off < clear_context,
 assert_true(clear_context < marker_released,
     "combat references clear before the cached marker wrapper is released")
 
--- E1' 이후 미사일 모듈은 Shooter 상태를 빌리지 않으므로 lease 를 아예
--- 참조하지 않아야 한다. lease 는 탑승 기관총 전용으로 남는다.
+local trigger_pair_start = assert(service_source:find(
+    "function HelicopterService:quiesce_zoe_shooter_trigger(shooter, reason)",
+    1,
+    true
+))
+local trigger_pair_finish = assert(service_source:find(
+    "function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)",
+    trigger_pair_start,
+    true
+))
+local trigger_pair_source = service_source:sub(
+    trigger_pair_start,
+    trigger_pair_finish - 1
+)
+local trigger_release = assert(trigger_pair_source:find(
+    "ReleaseTrigger",
+    1,
+    true
+))
+local trigger_state_reset = assert(trigger_pair_source:find(
+    "ChangeIsShooting",
+    1,
+    true
+))
+assert_true(trigger_release < trigger_state_reset,
+    "stock weapon release precedes the independent PalShooter state reset")
+local trigger_failure_check = assert(trigger_pair_source:find(
+    "if not released",
+    trigger_state_reset,
+    true
+))
+assert_true(trigger_state_reset < trigger_failure_check,
+    "ChangeIsShooting runs before either trigger-reset result is evaluated")
+
+local landing_start = assert(service_source:find(
+    "function HelicopterService:begin_post_dismount_landing_assist(reason)",
+    1,
+    true
+))
+local landing_finish = assert(service_source:find(
+    "function HelicopterService:restore_native_zoe_dismount_collision()",
+    landing_start,
+    true
+))
+local landing_source = service_source:sub(landing_start, landing_finish - 1)
+local landing_restore_start = assert(landing_source:find(
+    "local function restore_ai()",
+    1,
+    true
+))
+local landing_restore_finish = assert(landing_source:find(
+    "assist.restore_ai = restore_ai",
+    landing_restore_start,
+    true
+))
+local landing_restore_source = landing_source:sub(
+    landing_restore_start,
+    landing_restore_finish - 1
+)
+local landing_trigger_reset = assert(landing_restore_source:find(
+    "service:quiesce_all_zoe_shooter_triggers(",
+    1,
+    true
+))
+assert_true(landing_restore_source:find(
+    '"landing_assist_ai_restore"',
+    landing_trigger_reset,
+    true
+) ~= nil, "landing Shooter reset carries an exact diagnostic reason")
+assert_true(landing_restore_source:find(
+    "assist.zoe",
+    landing_trigger_reset,
+    true
+) ~= nil, "landing cleanup targets its captured Zoe generation")
+local landing_ai_enable = assert(landing_restore_source:find(
+    "SetComponentTickEnabled(true)",
+    1,
+    true
+))
+assert_true(landing_trigger_reset < landing_ai_enable,
+    "the stock Shooter latch is cleared immediately before landing AI resumes")
+
+-- The direct mounted component and missile salvo do not borrow a PalShooter
+-- weapon-state lease. The retired GrassBoss Gatling swap route stays absent.
+assert_equal(service_source:find("ShooterStateLease", 1, true), nil,
+    "the helicopter no longer carries the retired shooter-state lease")
 assert_equal(missile_source:find("ShooterStateLease", 1, true), nil,
     "the missile salvo never borrows shooter state")
-for _, state_call in ipairs({
-    '"GetTargetDirection"',
-    '"IsRequestAiming"',
-    '"GetRequestAimingPriority"',
-    '"IsAiming"',
-    '"GetAimingPriority"',
-    '"ResetOverrideRotationFlags"',
+for _, retired in ipairs({
+    "observe_assault_rifle_weapon",
+    "ensure_mounted_machinegun_equipped",
+    "recover_mounted_machinegun_weapon",
+    "on_mounted_machinegun_shot",
 }) do
-    assert_true(lease_source:find(state_call, 1, true) ~= nil,
-        "state lease is incomplete: " .. state_call)
+    assert_equal(service_source:find(retired, 1, true), nil,
+        "retired PalShooter machine-gun route remains absent: " .. retired)
 end
 for _, rotation_call in ipairs({
     '"SetControlRotation"',
     '"K2_SetActorRotation"',
 }) do
-    assert_equal(lease_source:find(rotation_call, 1, true), nil,
-        "state lease cannot write actor/controller rotation: " .. rotation_call)
     assert_equal(missile_source:find(rotation_call, 1, true), nil,
         "missile salvo cannot write actor/controller rotation: " .. rotation_call)
 end
@@ -351,35 +428,42 @@ local root = {
     actor_generation = 7,
     runtime_generation = 3,
 }
+local finish_actions = {
+    cancel = function()
+        return Result.ok(false, "action_not_registered", "test")
+    end,
+}
 local service = HelicopterService.new(
     root,
     { is_valid = function() return { ok = true } end },
     { emit = function() end, result = function() end },
     {},
-    {},
+    finish_actions,
     { random = function() error("entropy unavailable") end }
 )
 service.state = HelicopterService.STATES.MOUNTED
-service.mounted_machinegun_shooter_address = "shooter-1"
-service.mounted_machinegun_weapon_address = "weapon-1"
+service.mounted_machinegun_component = {}
+service.mounted_machinegun_component_address = "rapid-component-1"
 service.mounted_session = {
     phase = HelicopterService.STATES.MOUNTED,
     token = "session-1",
-    machinegun_shooter_address = "shooter-1",
+    combat_context_ready = true,
+    machinegun_component_address = "unrelated-component",
 }
 assert_equal(service:random_sample(), nil,
     "entropy failure cannot become a guaranteed bonus rocket")
-local rejected = service:on_mounted_machinegun_shot({}, "unrelated")
-assert_true(rejected.ok, "unrelated shot is a successful no-op")
+local rejected = service:queue_mounted_machinegun_shot()
+assert_equal(rejected, false, "an unrelated component is rejected")
 assert_equal(#service.pending_machinegun_shots, 0,
-    "unrelated global shots are rejected before queueing")
-local accepted_shot = service:on_mounted_machinegun_shot({}, "shooter-1")
-assert_true(accepted_shot.ok and accepted_shot.value == true,
-    "the exact mounted shooter is queued")
+    "unrelated component cadence is rejected before queueing")
+service.mounted_session.machinegun_component_address = "rapid-component-1"
+local accepted_shot = service:queue_mounted_machinegun_shot()
+assert_true(accepted_shot, "the exact mounted component cadence is queued")
 assert_equal(#service.pending_machinegun_shots, 1,
     "one exact shot creates one queue record")
-assert_equal(service.pending_machinegun_shots[1].weapon_address, "weapon-1",
-    "the queue record carries the exact mounted weapon identity")
+assert_equal(service.pending_machinegun_shots[1].component_address,
+    "rapid-component-1",
+    "the queue record carries the exact mounted component identity")
 
 local getoff_attempts = 0
 service.native_get_off = function()
@@ -445,10 +529,13 @@ assert_true(startup.ok,
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
 assert_equal(mandatory_hook_calls, 7,
-    "four helicopter hooks plus the two map arrow-writer Is-Local pre-hooks"
+    "four always-on helicopter hooks"
+        .. " plus the two map arrow-writer Is-Local pre-hooks"
         .. " (UpdateMapInfo and the ~2 Hz SetPlayerStateMapInfo discovered"
         .. " 2026-08-20) and the map-info source override were registered"
-        .. " (the per-hit mounted reaction hook is session-scoped now -"
+        .. " (the child-controller partner request hook is installed lazily"
+        .. " after that Blueprint controller is discovered; the per-hit"
+        .. " mounted reaction hook is session-scoped now -"
         .. " UE4SS-RE#1372 - and the dead map-body frame post-hook is"
         .. " retired)")
 

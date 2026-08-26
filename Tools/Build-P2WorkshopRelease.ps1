@@ -2,11 +2,47 @@
 param(
     [string]$OutputRoot,
     [string]$LuaCompiler,
-    [string]$LuaInterpreter
+    [string]$LuaInterpreter,
+    [string]$UnrealPak =
+        'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$forbiddenReleaseMarkerPattern = [regex]::new(
+    'motorcycle|motorbike|bike|moto|오토바이|バイク|摩托车|Мотоцикл',
+    [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+        [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+)
+
+function Get-PakEntryPaths {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $UnrealPak -PathType Leaf)) {
+        throw "UnrealPak is missing: $UnrealPak"
+    }
+    $listOutput = @(& $UnrealPak $Path -List 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "PAK list failed: path=$Path exit=$LASTEXITCODE"
+    }
+    $listText = $listOutput -join "`n"
+    return @(
+        [regex]::Matches(
+            $listText,
+            '(?m)^LogPakFile: Display: "(?<path>[^"]+)" offset:'
+        ) | ForEach-Object { $_.Groups['path'].Value }
+    )
+}
+
+function Assert-NoForbiddenPakEntries {
+    param([string]$Path)
+    foreach ($entry in @(Get-PakEntryPaths -Path $Path)) {
+        $match = $forbiddenReleaseMarkerPattern.Match($entry)
+        if ($match.Success) {
+            throw "Release PAK contains excluded entry: pak=$Path entry=$entry"
+        }
+    }
+}
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
@@ -22,8 +58,8 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne 'ZOE Overhaul') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.9.7') {
-    throw "This Workshop release builder only accepts version 0.9.7; found $($info.Version)"
+if ($info.Version -ne '0.9.41') {
+    throw "This Workshop release builder only accepts version 0.9.41; found $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
@@ -180,11 +216,15 @@ $seen = [System.Collections.Generic.HashSet[string]]::new(
 $releaseExcludedModules = [System.Collections.Generic.HashSet[string]]::new(
     [System.StringComparer]::OrdinalIgnoreCase
 )
-@('zsf\commands.lua', 'zsf\diagnostics.lua') | ForEach-Object {
+@(
+    'zsf\commands.lua',
+    'zsf\diagnostics.lua',
+    'zsf\motorcycle\service.lua'
+) | ForEach-Object {
     [void]$releaseExcludedModules.Add($_)
 }
 $pending.Enqueue('main.lua')
-# Mod Options Framework 소비자 SDK(0.9.7, MIT/배포 지시에 따른 동봉).
+# Mod Options Framework 소비자 SDK(0.9.8, MIT/배포 지시에 따른 동봉).
 # require 걷기는 zsf.* 패턴만 따라가므로 루트 파일 2종은 명시 등재한다.
 $pending.Enqueue('PalModOptionsClient.lua')
 $pending.Enqueue('pmo_json.lua')
@@ -251,6 +291,11 @@ Copy-Item `
     -LiteralPath $sourceNativePak `
     -Destination (Join-Path $stagePaks $nativePakName)
 
+# Entry names are a release surface even when their package bytes are opaque.
+# Reject every excluded standalone-feature marker in both staged PAK indexes.
+Assert-NoForbiddenPakEntries -Path (Join-Path $stageLogicMods $pakName)
+Assert-NoForbiddenPakEntries -Path (Join-Path $stagePaks $nativePakName)
+
 $sourcePalSchema = Join-Path $repoRoot 'PalSchema'
 $stagePalSchema = Join-Path $stageRoot 'PalSchema'
 $palSchemaFiles = @(Get-ChildItem -LiteralPath $sourcePalSchema -Recurse -File)
@@ -311,6 +356,26 @@ if ($stageDifference.Count -ne 0) {
     throw "Release payload differs from exact allowlist: $($details -join ', ')"
 }
 
+# Every non-binary staged file is part of the public release surface. Scan the
+# completed allowlist case-insensitively so wiring, options, metrics, comments,
+# translations, and metadata cannot retain an excluded feature marker.
+$binaryStageExtensions = @('.dll', '.pak', '.png')
+foreach ($file in @(
+        Get-ChildItem -LiteralPath $stageRoot -Recurse -File |
+            Where-Object {
+                $binaryStageExtensions -notcontains $_.Extension.ToLowerInvariant()
+            }
+    )) {
+    $text = [System.IO.File]::ReadAllText($file.FullName)
+    $match = $forbiddenReleaseMarkerPattern.Match($text)
+    if ($match.Success) {
+        $relativePath = $file.FullName.Substring(
+            $stageRoot.Length + 1
+        ).Replace('\', '/')
+        throw "Release text contains excluded marker: file=$relativePath value=$($match.Value)"
+    }
+}
+
 $requiredFiles = @(
     '.workshop.json',
     'enabled.txt',
@@ -357,6 +422,7 @@ foreach ($forbiddenPath in @(
         'Scripts\zsf\diagnostics.lua',
         'Scripts\zsf\combat\missile_action.lua',
         'Scripts\zsf\combat\missile_action_proof.lua',
+        'Scripts\zsf\motorcycle',
         'Tools',
         'NativeBridge',
         'Build',

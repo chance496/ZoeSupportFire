@@ -170,8 +170,11 @@ foreach ($requiredRuntime in @(
     'Scripts\zsf\runtime.lua'
 )) {
     if ($runtimeRelatives -notcontains $requiredRuntime) {
-        throw "Required helicopter runtime module is absent from release: $requiredRuntime"
+        throw "Required runtime module is absent from release: $requiredRuntime"
     }
+}
+if ($runtimeRelatives -contains 'Scripts\zsf\motorcycle\service.lua') {
+    throw 'Standalone split release still contains the motorcycle service'
 }
 foreach ($requiredRootFile in @(
     'Info.json',
@@ -193,6 +196,8 @@ $palSchemaRelatives = @(
         ForEach-Object { $_.FullName.Substring($StageRoot.Length + 1) }
 )
 foreach ($requiredSchema in @(
+    'PalSchema\items\zoe_assault_rifle.json',
+    'PalSchema\items\zoe_multi_guided_missile_launcher.json',
     'PalSchema\raw\human_parameter.json',
     'PalSchema\raw\partner_skill_parameter.json',
     'PalSchema\raw\partner_skill_text.json',

@@ -3,10 +3,14 @@ param(
     [string]$UnrealPak = 'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe',
     [string]$BaseLogicPak,
     [string]$CookedProxyDirectory,
+    [string]$CookedMountedMinigunDirectory,
+    [string]$CookedMissileLauncherDirectory,
     [string]$CookedVoiceDirectory,
     [string]$CookedSystemDirectory,
     [string]$CookedModActorDirectory,
+    [string]$CookedMotorcycleDirectory,
     [string]$OutputPak,
+    [switch]$IncludeMotorcycle,
     [switch]$Force
 )
 
@@ -22,6 +26,14 @@ if ([string]::IsNullOrWhiteSpace($CookedProxyDirectory)) {
     $CookedProxyDirectory = Join-Path $projectRoot `
         'NativeAssets\ZoeHelicopterVisualProxy\Pal\Content\Mods\ZoeSupportFire\Helicopter'
 }
+if ([string]::IsNullOrWhiteSpace($CookedMountedMinigunDirectory)) {
+    $CookedMountedMinigunDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoeMountedMinigunComponent\PakRoot\Pal\Content\Mods\ZoeSupportFire\Helicopter\Weapons'
+}
+if ([string]::IsNullOrWhiteSpace($CookedMissileLauncherDirectory)) {
+    $CookedMissileLauncherDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoeMultiGuidedMissileLauncher\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoeMultiGuidedMissileLauncher\Blueprints'
+}
 if ([string]::IsNullOrWhiteSpace($CookedVoiceDirectory)) {
     $CookedVoiceDirectory =
         'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\Voice'
@@ -34,6 +46,10 @@ if ([string]::IsNullOrWhiteSpace($CookedModActorDirectory)) {
     $CookedModActorDirectory = Join-Path $projectRoot `
         'NativeAssets\WarmupOwnershipAB\LuaOwned\Pal\Content\Mods\ZoeSupportFire'
 }
+if ([string]::IsNullOrWhiteSpace($CookedMotorcycleDirectory)) {
+    $CookedMotorcycleDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoeMotorcycleVisualProxy\Pal\Content\Mods\ZoeSupportFire\Motorcycle'
+}
 
 $logicAssetFiles = @(
     (Join-Path $CookedProxyDirectory 'BP_ZSFHelicopterVisualProxy.uasset')
@@ -44,6 +60,82 @@ $logicAssetFiles = @(
     (Join-Path $CookedProxyDirectory 'Textures\T_ZoeAttackHelicopter_B_pink.ubulk')
     (Join-Path $CookedProxyDirectory 'Textures\T_ZoeAttackHelicopter_B_pink.uexp')
 )
+$mountedMinigunAssetNames = @('BP_ZSFMountedMinigunComponent')
+$mountedMinigunAssetFiles = @($mountedMinigunAssetNames | ForEach-Object {
+    $assetName = $_
+    foreach ($extension in @('uasset', 'uexp')) {
+        Join-Path $CookedMountedMinigunDirectory "$assetName.$extension"
+    }
+})
+$mountedMinigunPakEntries = @($mountedMinigunAssetNames | ForEach-Object {
+    $assetName = $_
+    foreach ($extension in @('uasset', 'uexp')) {
+        "Mods/ZoeSupportFire/Helicopter/Weapons/$assetName.$extension"
+    }
+})
+$missileSalvoAssetNames = @(
+    'BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC'
+)
+$missileSalvoAssetFiles = @($missileSalvoAssetNames | ForEach-Object {
+    $assetName = $_
+    foreach ($extension in @('uasset', 'uexp')) {
+        Join-Path $CookedMissileLauncherDirectory "$assetName.$extension"
+    }
+})
+$missileSalvoPakEntries = @($missileSalvoAssetNames | ForEach-Object {
+    $assetName = $_
+    foreach ($extension in @('uasset', 'uexp')) {
+        "Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/$assetName.$extension"
+    }
+})
+$motorcycleTexturePackages = @(
+    'Textures\T_ZSFMoto_Body01_AO\SK_RSG_Bike_Body_01_Clean_AO',
+    'Textures\T_ZSFMoto_Body01_BC\SK_RSG_Bike_Body_01_Clean_BC',
+    'Textures\T_ZSFMoto_Body01_M\SK_RSG_Bike_Body_01_Clean_M',
+    'Textures\T_ZSFMoto_Body01_N\SK_RSG_Bike_Body_01_Clean_N',
+    'Textures\T_ZSFMoto_Body01_R\SK_RSG_Bike_Body_01_Clean_R',
+    'Textures\T_ZSFMoto_Body02_AO\SK_RSG_Bike_Body_02_Clean_AO',
+    'Textures\T_ZSFMoto_Body02_BC\SK_RSG_Bike_Body_02_Clean_BC',
+    'Textures\T_ZSFMoto_Body02_M\SK_RSG_Bike_Body_02_Clean_M',
+    'Textures\T_ZSFMoto_Body02_N\SK_RSG_Bike_Body_02_Clean_N',
+    'Textures\T_ZSFMoto_Body02_R\SK_RSG_Bike_Body_02_Clean_R'
+)
+$motorcycleRelativeFiles = @(
+    'BP_ZSFMotorcycleVisualProxy.uasset',
+    'BP_ZSFMotorcycleVisualProxy.uexp',
+    'Meshes\body_1_pack.uasset',
+    'Meshes\body_1_pack.uexp',
+    'Meshes\body_2.uasset',
+    'Meshes\body_2.uexp',
+    'Meshes\SK_RSG_Bike.uasset',
+    'Meshes\SK_RSG_Bike.uexp',
+    'Meshes\SK_RSG_Bike.ubulk',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uasset',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uexp',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.ubulk',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uasset',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uexp',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.ubulk',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uasset',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uexp',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.ubulk',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uasset',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uexp',
+    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.ubulk'
+)
+foreach ($texturePackage in $motorcycleTexturePackages) {
+    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
+        $motorcycleRelativeFiles += "$texturePackage.$extension"
+    }
+}
+$motorcycleAssetFiles = @()
+if ($IncludeMotorcycle) {
+    $motorcycleAssetFiles = @(
+        $motorcycleRelativeFiles | ForEach-Object {
+            Join-Path $CookedMotorcycleDirectory $_
+        }
+    )
+}
 $voiceLineIds = @(
     'summon_01', 'summon_02', 'summon_03', 'summon_04',
     'combat_start_01', 'combat_start_02', 'combat_start_03',
@@ -116,8 +208,10 @@ $animationAssetFiles = @(
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFireFull.uexp')
 )
 foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
+    $mountedMinigunAssetFiles +
+    $missileSalvoAssetFiles +
     @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles +
-    $animationAssetFiles) {
+    $animationAssetFiles + $motorcycleAssetFiles) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required LogicMods build input is missing: $required"
     }
@@ -225,6 +319,15 @@ $deprecated = @(
             $_.Name -match '^BP_ZSFZoeRideShooter\.(uasset|uexp)$' -or
             $_.Name -match '^BP_ZSFZoeRideShooterAnime\.(uasset|uexp)$' -or
             $_.Name -match '^BP_ZSFZoeUniqueRideWeapon\.(uasset|uexp)$' -or
+            # 0.9.17 custom type-3 clone never fired in the user test. The
+            # replacement borrows the game's stock type-11 Gatling, so no
+            # helicopter weapon asset may remain in the package.
+            $_.Name -match '^BP_ZSFHelicopterMachineGun\.(uasset|uexp)$' -or
+            # 0.9.30 removes the ineffective damage option and every class
+            # swap it used. Keep only the fixed base minigun component.
+            $_.Name -match '^BP_ZSFMountedMinigunComponent_D\d{3}\.(uasset|uexp)$' -or
+            $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/') `
+                -match '^Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss\.(uasset|uexp)$' -or
             $_.Name -match '^IA_ZSF' -or
             $_.Name -match '^IMC_ZSF' -or
             $_.Name -match 'Helicopter.*(Input|Controller)' -or
@@ -239,6 +342,23 @@ foreach ($file in $deprecated) {
     Remove-Item -LiteralPath $file.FullName -Force
 }
 
+# 독립 ZoeMotorcycleGlider 안정화 기간에는 기존 base PAK에 남아 있을 수
+# 있는 오토바이 폐쇄(closure)도 임시 stage에서 명시적으로 제거한다.
+$existingMotorcycleStage = Join-Path $stageRoot `
+    'Mods\ZoeSupportFire\Motorcycle'
+if (-not $IncludeMotorcycle -and
+    (Test-Path -LiteralPath $existingMotorcycleStage -PathType Container)) {
+    $stagePrefix = [IO.Path]::GetFullPath($stageRoot).TrimEnd('\') + '\'
+    $motorcycleFull = [IO.Path]::GetFullPath($existingMotorcycleStage)
+    if (-not $motorcycleFull.StartsWith(
+            $stagePrefix,
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "Motorcycle stage escaped work root: $motorcycleFull"
+    }
+    Remove-Item -LiteralPath $motorcycleFull -Recurse -Force
+}
+
 $proxyStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Helicopter'
 New-Item -ItemType Directory -Path $proxyStage -Force | Out-Null
 foreach ($logicAssetFile in $logicAssetFiles) {
@@ -249,6 +369,44 @@ foreach ($logicAssetFile in $logicAssetFiles) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $stageAssetPath) `
         -Force | Out-Null
     Copy-Item -LiteralPath $logicAssetFile -Destination $stageAssetPath -Force
+}
+
+# The mounted-only clone preserves the current game's rapid-weapon Blueprint
+# bytecode but removes Net/NetReliable/NetMulticast from PullTrigger and
+# ReleaseTrigger. It lives under the mod package, so enemy helicopter classes
+# are never overlaid.
+$mountedMinigunStage = Join-Path $proxyStage 'Weapons'
+New-Item -ItemType Directory -Path $mountedMinigunStage -Force | Out-Null
+foreach ($mountedMinigunAssetFile in $mountedMinigunAssetFiles) {
+    Copy-Item -LiteralPath $mountedMinigunAssetFile `
+        -Destination (Join-Path $mountedMinigunStage `
+            (Split-Path -Leaf $mountedMinigunAssetFile)) -Force
+}
+
+# The salvo child is intentionally a one-pulse adapter. Lua owns the four-shot
+# confirmation/retry sequence; retaining an older base PAK's four-call latent
+# Blueprint would stack another burst on every confirmed Lua pulse.
+$missileSalvoStage = Join-Path $stageRoot `
+    'Mods\ZoeSupportFire\Weapons\ZoeMultiGuidedMissileLauncher\Blueprints'
+New-Item -ItemType Directory -Path $missileSalvoStage -Force | Out-Null
+foreach ($missileSalvoAssetFile in $missileSalvoAssetFiles) {
+    Copy-Item -LiteralPath $missileSalvoAssetFile `
+        -Destination (Join-Path $missileSalvoStage `
+            (Split-Path -Leaf $missileSalvoAssetFile)) -Force
+}
+
+# Re-merge switch: the source closure remains available, but production builds
+# omit it by default while the standalone mod owns the feature.
+if ($IncludeMotorcycle) {
+    $motorcycleStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Motorcycle'
+    New-Item -ItemType Directory -Path $motorcycleStage -Force | Out-Null
+    foreach ($relativePath in $motorcycleRelativeFiles) {
+        $sourcePath = Join-Path $CookedMotorcycleDirectory $relativePath
+        $stageAssetPath = Join-Path $motorcycleStage $relativePath
+        New-Item -ItemType Directory -Path (Split-Path -Parent $stageAssetPath) `
+            -Force | Out-Null
+        Copy-Item -LiteralPath $sourcePath -Destination $stageAssetPath -Force
+    }
 }
 
 # Voice is an explicit allowlist. Overlay every catalog SoundWave so rebuilding
@@ -339,10 +497,21 @@ foreach ($requiredEntry in @(
     'Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.uexp',
     'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uasset',
     'Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup.uexp'
-)) {
+) + $mountedMinigunPakEntries + $missileSalvoPakEntries) {
     if ($listText -notmatch [regex]::Escape($requiredEntry)) {
         throw "Built LogicMods PAK is missing required entry: $requiredEntry"
     }
+}
+if ($IncludeMotorcycle) {
+    foreach ($relativePath in $motorcycleRelativeFiles) {
+        $requiredEntry = 'Mods/ZoeSupportFire/Motorcycle/' +
+            $relativePath.Replace('\', '/')
+        if ($listText -notmatch [regex]::Escape($requiredEntry)) {
+            throw "Built LogicMods PAK is missing motorcycle entry: $requiredEntry"
+        }
+    }
+} elseif ($listText -match 'Mods/ZoeSupportFire/Motorcycle/') {
+    throw 'Standalone split build leaked ZoeSupportFire motorcycle assets'
 }
 foreach ($lineId in $voiceLineIds) {
     foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
@@ -368,6 +537,8 @@ foreach ($forbidden in @(
     'BP_ZSFZoeRideShooter',
     'BP_ZSFZoeRideShooterAnime',
     'BP_ZSFZoeUniqueRideWeapon',
+    'BP_ZSFHelicopterMachineGun',
+    'BP_ZSFMountedMinigunComponent_D',
     'IA_ZSF',
     'IMC_ZSF',
     'RuntimeHelicopter',
@@ -375,6 +546,14 @@ foreach ($forbidden in @(
 )) {
     if ($listText -match [regex]::Escape($forbidden)) {
         throw "Retired helicopter asset leaked into LogicMods PAK: $forbidden"
+    }
+}
+foreach ($stockRifleOverlay in @(
+    'Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.uasset',
+    'Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.uexp'
+)) {
+    if ($listText -match [regex]::Escape($stockRifleOverlay)) {
+        throw "Global Zoe rifle overlay leaked into LogicMods PAK: $stockRifleOverlay"
     }
 }
 
@@ -391,10 +570,24 @@ $outputFile = Get-Item -LiteralPath $OutputPak
     LogicAssetSourceSHA256 = @($logicAssetFiles | ForEach-Object {
         (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
     })
+    MountedMinigunAssetSourceSHA256 = @(
+        $mountedMinigunAssetFiles | ForEach-Object {
+            (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+        }
+    )
+    MissileSalvoAssetSourceSHA256 = @(
+        $missileSalvoAssetFiles | ForEach-Object {
+            (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+        }
+    )
     VoiceAssetSourceSHA256 = @($voiceAssetFiles | ForEach-Object {
         (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
     })
     SystemAssetSourceSHA256 = @($systemAssetFiles | ForEach-Object {
+        (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
+    })
+    MotorcycleIncluded = [bool]$IncludeMotorcycle
+    MotorcycleAssetSourceSHA256 = @($motorcycleAssetFiles | ForEach-Object {
         (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
     })
     WorkRoot = $workRoot

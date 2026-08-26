@@ -58,10 +58,7 @@
     "Default__SCS_Node",
     "Default__SimpleConstructionScript",
     "DefaultSceneRoot_GEN_VARIABLE",
-    "Delay",
     "Function",
-    "KismetSystemLibrary",
-    "LatentActionInfo",
     "Object",
     "Package",
     "PalAIActionBase",
@@ -210,7 +207,7 @@
       "LoadedProperties": [
         {
           "$type": "UAssetAPI.FieldTypes.FStructProperty, UAssetAPI",
-          "Struct": -33,
+          "Struct": -30,
           "ArrayDim": "TArray",
           "ElementSize": 16,
           "PropertyFlags": "CPF_Transient, CPF_DuplicateTransient",
@@ -259,7 +256,7 @@
         },
         {
           "$type": "UAssetAPI.FieldTypes.FObjectProperty, UAssetAPI",
-          "PropertyClass": -15,
+          "PropertyClass": -14,
           "ArrayDim": "TArray",
           "ElementSize": 8,
           "PropertyFlags": "CPF_Edit, CPF_BlueprintVisible",
@@ -380,7 +377,7 @@
       "TemplateIndex": -4,
       "ObjectFlags": "RF_Public, RF_Transactional",
       "SerialSize": 600,
-      "SerialOffset": 4709,
+      "SerialOffset": 4534,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -394,7 +391,7 @@
       "GeneratePublicHash": false,
       "SerializationBeforeSerializationDependencies": [
         -1,
-        -33,
+        -30,
         -6,
         3,
         6,
@@ -403,7 +400,7 @@
       "CreateBeforeSerializationDependencies": [
         4,
         5,
-        -15
+        -14
       ],
       "SerializationBeforeCreateDependencies": [
         -9,
@@ -445,7 +442,7 @@
       "TemplateIndex": -6,
       "ObjectFlags": "RF_Public, RF_ClassDefaultObject, RF_ArchetypeObject",
       "SerialSize": 69,
-      "SerialOffset": 5309,
+      "SerialOffset": 5134,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -458,7 +455,7 @@
       "bIsAsset": false,
       "GeneratePublicHash": false,
       "SerializationBeforeSerializationDependencies": [
-        -30
+        -28
       ],
       "CreateBeforeSerializationDependencies": [
         -1
@@ -507,10 +504,6 @@
       ],
       "ScriptBytecode": [
         {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PushExecutionFlow, UAssetAPI",
-          "PushingAddress": 227
-        },
-        {
           "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_ComputedJump, UAssetAPI",
           "CodeOffsetExpression": {
             "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_LocalVariable, UAssetAPI",
@@ -527,148 +520,13 @@
           }
         },
         {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_CallMath, UAssetAPI",
-          "StackNode": -19,
-          "Parameters": [
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_FloatConst, UAssetAPI",
-              "Value": 0.5
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_StructConst, UAssetAPI",
-              "Struct": -32,
-              "StructSize": 32,
-              "Value": [
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_SkipOffsetConst, UAssetAPI",
-                  "Value": 70
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_IntConst, UAssetAPI",
-                  "Value": 1937367690
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_NameConst, UAssetAPI",
-                  "Value": "ExecuteUbergraph_BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PopExecutionFlow, UAssetAPI"
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_LocalFinalFunction, UAssetAPI",
-          "StackNode": -17,
-          "Parameters": []
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PopExecutionFlow, UAssetAPI"
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_LocalFinalFunction, UAssetAPI",
-          "StackNode": -17,
-          "Parameters": []
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_CallMath, UAssetAPI",
-          "StackNode": -19,
-          "Parameters": [
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_FloatConst, UAssetAPI",
-              "Value": 0.5
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_StructConst, UAssetAPI",
-              "Struct": -32,
-              "StructSize": 32,
-              "Value": [
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_SkipOffsetConst, UAssetAPI",
-                  "Value": 146
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_IntConst, UAssetAPI",
-                  "Value": 564750849
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_NameConst, UAssetAPI",
-                  "Value": "ExecuteUbergraph_BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PopExecutionFlow, UAssetAPI"
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_LocalFinalFunction, UAssetAPI",
-          "StackNode": -17,
-          "Parameters": []
-        },
-        {
           "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Jump, UAssetAPI",
-          "CodeOffset": 15
+          "CodeOffset": 25
         },
         {
           "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_LocalFinalFunction, UAssetAPI",
-          "StackNode": -17,
+          "StackNode": -16,
           "Parameters": []
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_CallMath, UAssetAPI",
-          "StackNode": -19,
-          "Parameters": [
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_FloatConst, UAssetAPI",
-              "Value": 0.5
-            },
-            {
-              "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_StructConst, UAssetAPI",
-              "Struct": -32,
-              "StructSize": 32,
-              "Value": [
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_SkipOffsetConst, UAssetAPI",
-                  "Value": 81
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_IntConst, UAssetAPI",
-                  "Value": -1221821079
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_NameConst, UAssetAPI",
-                  "Value": "ExecuteUbergraph_BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC"
-                },
-                {
-                  "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Self, UAssetAPI"
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PopExecutionFlow, UAssetAPI"
-        },
-        {
-          "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_PopExecutionFlow, UAssetAPI"
         },
         {
           "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_Return, UAssetAPI",
@@ -680,7 +538,7 @@
           "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_EndOfScript, UAssetAPI"
         }
       ],
-      "ScriptBytecodeSize": 230,
+      "ScriptBytecodeSize": 28,
       "ScriptBytecodeRaw": null,
       "Field": {
         "$type": "UAssetAPI.FieldTypes.UField, UAssetAPI",
@@ -695,10 +553,10 @@
       "OuterIndex": 1,
       "ClassIndex": -7,
       "SuperIndex": 0,
-      "TemplateIndex": -18,
+      "TemplateIndex": -17,
       "ObjectFlags": "RF_Public",
-      "SerialSize": 324,
-      "SerialOffset": 5378,
+      "SerialSize": 170,
+      "SerialOffset": 5203,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -714,10 +572,7 @@
       "CreateBeforeSerializationDependencies": [
         3,
         -2,
-        -17,
-        -11,
-        -19,
-        -32
+        -16
       ],
       "SerializationBeforeCreateDependencies": [],
       "CreateBeforeCreateDependencies": [
@@ -728,7 +583,7 @@
     {
       "$type": "UAssetAPI.ExportTypes.FunctionExport, UAssetAPI",
       "FunctionFlags": "FUNC_Event, FUNC_Public, FUNC_BlueprintCallable, FUNC_BlueprintEvent",
-      "SuperStruct": -17,
+      "SuperStruct": -16,
       "Children": [],
       "LoadedProperties": [],
       "ScriptBytecode": [
@@ -738,7 +593,7 @@
           "Parameters": [
             {
               "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_IntConst, UAssetAPI",
-              "Value": 161
+              "Value": 15
             }
           ]
         },
@@ -766,11 +621,11 @@
       "ObjectName": "OnPullTrigger",
       "OuterIndex": 1,
       "ClassIndex": -7,
-      "SuperIndex": -17,
-      "TemplateIndex": -18,
+      "SuperIndex": -16,
+      "TemplateIndex": -17,
       "ObjectFlags": "RF_Public",
       "SerialSize": 58,
-      "SerialOffset": 5702,
+      "SerialOffset": 5373,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -783,7 +638,7 @@
       "bIsAsset": false,
       "GeneratePublicHash": false,
       "SerializationBeforeSerializationDependencies": [
-        -17
+        -16
       ],
       "CreateBeforeSerializationDependencies": [
         -2,
@@ -792,14 +647,14 @@
       "SerializationBeforeCreateDependencies": [],
       "CreateBeforeCreateDependencies": [
         1,
-        -17
+        -16
       ],
       "Extras": "AAAAAAAAAAA="
     },
     {
       "$type": "UAssetAPI.ExportTypes.FunctionExport, UAssetAPI",
       "FunctionFlags": "FUNC_Event, FUNC_Public, FUNC_BlueprintCallable, FUNC_BlueprintEvent",
-      "SuperStruct": -20,
+      "SuperStruct": -18,
       "Children": [],
       "LoadedProperties": [
         {
@@ -850,7 +705,7 @@
           "Parameters": [
             {
               "$type": "UAssetAPI.Kismet.Bytecode.Expressions.EX_IntConst, UAssetAPI",
-              "Value": 226
+              "Value": 10
             }
           ]
         },
@@ -878,11 +733,11 @@
       "ObjectName": "OnReloadStart",
       "OuterIndex": 1,
       "ClassIndex": -7,
-      "SuperIndex": -20,
-      "TemplateIndex": -18,
+      "SuperIndex": -18,
+      "TemplateIndex": -17,
       "ObjectFlags": "RF_Public",
       "SerialSize": 139,
-      "SerialOffset": 5760,
+      "SerialOffset": 5431,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -895,17 +750,17 @@
       "bIsAsset": false,
       "GeneratePublicHash": false,
       "SerializationBeforeSerializationDependencies": [
-        -20
+        -18
       ],
       "CreateBeforeSerializationDependencies": [
         3,
         5,
-        -16
+        -15
       ],
       "SerializationBeforeCreateDependencies": [],
       "CreateBeforeCreateDependencies": [
         1,
-        -20
+        -18
       ],
       "Extras": "AAAAAAAAAAA="
     },
@@ -920,10 +775,10 @@
       "OuterIndex": 1,
       "ClassIndex": -10,
       "SuperIndex": 0,
-      "TemplateIndex": -21,
+      "TemplateIndex": -19,
       "ObjectFlags": "RF_NoFlags",
       "SerialSize": 12,
-      "SerialOffset": 5899,
+      "SerialOffset": 5570,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -939,7 +794,7 @@
       "CreateBeforeSerializationDependencies": [],
       "SerializationBeforeCreateDependencies": [
         -10,
-        -21
+        -19
       ],
       "CreateBeforeCreateDependencies": [
         1
@@ -955,12 +810,12 @@
       "HasLeadingFourNullBytes": false,
       "ObjectName": "DefaultSceneRoot_GEN_VARIABLE",
       "OuterIndex": 1,
-      "ClassIndex": -12,
+      "ClassIndex": -11,
       "SuperIndex": 0,
-      "TemplateIndex": -31,
+      "TemplateIndex": -29,
       "ObjectFlags": "RF_Public, RF_Transactional, RF_ArchetypeObject",
       "SerialSize": 16,
-      "SerialOffset": 5911,
+      "SerialOffset": 5582,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -977,8 +832,8 @@
       ],
       "CreateBeforeSerializationDependencies": [],
       "SerializationBeforeCreateDependencies": [
-        -12,
-        -31
+        -11,
+        -29
       ],
       "CreateBeforeCreateDependencies": [
         1
@@ -997,7 +852,7 @@
           "PropertyTagFlags": "None",
           "PropertyTypeName": null,
           "PropertyTagExtensions": "NoExtension",
-          "Value": -12
+          "Value": -11
         },
         {
           "$type": "UAssetAPI.PropertyTypes.Objects.ObjectPropertyData, UAssetAPI",
@@ -1056,12 +911,12 @@
       "HasLeadingFourNullBytes": false,
       "ObjectName": "SCS_Node_0",
       "OuterIndex": 9,
-      "ClassIndex": -13,
+      "ClassIndex": -12,
       "SuperIndex": 0,
-      "TemplateIndex": -34,
+      "TemplateIndex": -31,
       "ObjectFlags": "RF_Transactional",
       "SerialSize": 168,
-      "SerialOffset": 5927,
+      "SerialOffset": 5598,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -1076,11 +931,11 @@
       "SerializationBeforeSerializationDependencies": [],
       "CreateBeforeSerializationDependencies": [
         7,
-        -12
+        -11
       ],
       "SerializationBeforeCreateDependencies": [
-        -13,
-        -34
+        -12,
+        -31
       ],
       "CreateBeforeCreateDependencies": [
         9
@@ -1108,12 +963,12 @@
       "HasLeadingFourNullBytes": false,
       "ObjectName": "SimpleConstructionScript_0",
       "OuterIndex": 1,
-      "ClassIndex": -14,
+      "ClassIndex": -13,
       "SuperIndex": 0,
-      "TemplateIndex": -35,
+      "TemplateIndex": -32,
       "ObjectFlags": "RF_Transactional",
       "SerialSize": 41,
-      "SerialOffset": 6095,
+      "SerialOffset": 5766,
       "ScriptSerializationStartOffset": 0,
       "ScriptSerializationEndOffset": 0,
       "bForcedExport": false,
@@ -1130,8 +985,8 @@
         8
       ],
       "SerializationBeforeCreateDependencies": [
-        -14,
-        -35
+        -13,
+        -32
       ],
       "CreateBeforeCreateDependencies": [
         1
@@ -1155,7 +1010,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "BP_ZoeMultiGuidedMissileLauncher_NPC_C",
-      "OuterIndex": -22,
+      "OuterIndex": -20,
       "ClassPackage": "/Script/Engine",
       "ClassName": "BlueprintGeneratedClass",
       "PackageName": null,
@@ -1164,7 +1019,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "BP_MultiGuidedMissileLauncher_C",
-      "OuterIndex": -23,
+      "OuterIndex": -21,
       "ClassPackage": "/Script/Engine",
       "ClassName": "BlueprintGeneratedClass",
       "PackageName": null,
@@ -1173,7 +1028,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "BP_RocketLauncher_C",
-      "OuterIndex": -24,
+      "OuterIndex": -22,
       "ClassPackage": "/Script/Engine",
       "ClassName": "BlueprintGeneratedClass",
       "PackageName": null,
@@ -1182,7 +1037,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__BlueprintGeneratedClass",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/Engine",
       "ClassName": "BlueprintGeneratedClass",
       "PackageName": null,
@@ -1191,7 +1046,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__BP_MultiGuidedMissileLauncher_C",
-      "OuterIndex": -23,
+      "OuterIndex": -21,
       "ClassPackage": "/Game/Pal/Blueprint/Weapon/BP_MultiGuidedMissileLauncher",
       "ClassName": "BP_MultiGuidedMissileLauncher_C",
       "PackageName": null,
@@ -1200,7 +1055,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__BP_ZoeMultiGuidedMissileLauncher_NPC_C",
-      "OuterIndex": -22,
+      "OuterIndex": -20,
       "ClassPackage": "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_NPC",
       "ClassName": "BP_ZoeMultiGuidedMissileLauncher_NPC_C",
       "PackageName": null,
@@ -1209,7 +1064,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Function",
-      "OuterIndex": -25,
+      "OuterIndex": -23,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1218,7 +1073,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Object",
-      "OuterIndex": -25,
+      "OuterIndex": -23,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1227,7 +1082,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "BlueprintGeneratedClass",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1236,16 +1091,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "InheritableComponentHandler",
-      "OuterIndex": -26,
-      "ClassPackage": "/Script/CoreUObject",
-      "ClassName": "Class",
-      "PackageName": null,
-      "bImportOptional": false
-    },
-    {
-      "$type": "UAssetAPI.Import, UAssetAPI",
-      "ObjectName": "KismetSystemLibrary",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1254,7 +1100,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "SceneComponent",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1263,7 +1109,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "SCS_Node",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1272,7 +1118,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "SimpleConstructionScript",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1281,7 +1127,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "PalAIActionBase",
-      "OuterIndex": -27,
+      "OuterIndex": -25,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1290,7 +1136,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "PalWeaponBase",
-      "OuterIndex": -27,
+      "OuterIndex": -25,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Class",
       "PackageName": null,
@@ -1308,16 +1154,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__Function",
-      "OuterIndex": -25,
-      "ClassPackage": "/Script/CoreUObject",
-      "ClassName": "Function",
-      "PackageName": null,
-      "bImportOptional": false
-    },
-    {
-      "$type": "UAssetAPI.Import, UAssetAPI",
-      "ObjectName": "Delay",
-      "OuterIndex": -11,
+      "OuterIndex": -23,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Function",
       "PackageName": null,
@@ -1326,7 +1163,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "OnReloadStart",
-      "OuterIndex": -16,
+      "OuterIndex": -15,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "Function",
       "PackageName": null,
@@ -1335,7 +1172,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__InheritableComponentHandler",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/Engine",
       "ClassName": "InheritableComponentHandler",
       "PackageName": null,
@@ -1425,7 +1262,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__SceneComponent",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/Engine",
       "ClassName": "SceneComponent",
       "PackageName": null,
@@ -1433,17 +1270,8 @@
     },
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
-      "ObjectName": "LatentActionInfo",
-      "OuterIndex": -26,
-      "ClassPackage": "/Script/CoreUObject",
-      "ClassName": "ScriptStruct",
-      "PackageName": null,
-      "bImportOptional": false
-    },
-    {
-      "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "PointerToUberGraphFrame",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/CoreUObject",
       "ClassName": "ScriptStruct",
       "PackageName": null,
@@ -1452,7 +1280,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__SCS_Node",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/Engine",
       "ClassName": "SCS_Node",
       "PackageName": null,
@@ -1461,7 +1289,7 @@
     {
       "$type": "UAssetAPI.Import, UAssetAPI",
       "ObjectName": "Default__SimpleConstructionScript",
-      "OuterIndex": -26,
+      "OuterIndex": -24,
       "ClassPackage": "/Script/Engine",
       "ClassName": "SimpleConstructionScript",
       "PackageName": null,
@@ -1494,10 +1322,10 @@
     {
       "$type": "UAssetAPI.FGenerationInfo, UAssetAPI",
       "ExportCount": 9,
-      "NameCount": 67
+      "NameCount": 64
     }
   ],
-  "PackageGuid": "{2BA613CC-40AA-BBBF-56E3-068833E3FD75}",
+  "PackageGuid": "{56B8BCA6-436E-EC32-1FDC-17B678D2A075}",
   "PersistentGuid": "{00000000-0000-0000-0000-000000000000}",
   "RecordedEngineVersion": {
     "$type": "UAssetAPI.FEngineVersion, UAssetAPI",
@@ -1520,7 +1348,7 @@
   "FolderName": "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC",
   "LocalizationId": null,
   "SoftObjectPathsCount": 0,
-  "SoftObjectPathsOffset": 2485,
+  "SoftObjectPathsOffset": 2418,
   "SearchableNamesOffset": 0,
   "ThumbnailTableOffset": 0,
   "ImportTypeHierarchiesCount": 0,

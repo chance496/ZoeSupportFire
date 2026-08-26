@@ -30,11 +30,12 @@ local function object(address)
     }
 end
 
-local function weapon_object(address, weapon_type)
+local function weapon_object(address, weapon_type, generated_class_name)
     local value = object(address)
     local class = object(address .. "_class")
     class.GetFullName = function()
-        return "BlueprintGeneratedClass /Game/Test." .. address .. "_C"
+        return "BlueprintGeneratedClass /Game/Test."
+            .. (generated_class_name or (address .. "_C"))
     end
     value.WeaponType = weapon_type
     value.GetClass = function()
@@ -282,8 +283,14 @@ local function new_fixture()
         return Result.ok(present, present and "removed" or "not_registered",
             "test_hook")
     end
-    return HelicopterService.new(root, ue, logger, hooks, actions), root,
-        actions, ue, hooks
+    local service = HelicopterService.new(root, ue, logger, hooks, actions)
+    -- Most service tests exercise Ride ownership independently of runtime
+    -- stock-class loading. Dedicated tests below call the class method
+    -- directly and prove the transient rapid-fire component end to end.
+    service.ensure_mounted_machinegun_component = function()
+        return true, "machinegun_component_test_ready"
+    end
+    return service, root, actions, ue, hooks
 end
 
 -- A missing optional livery can never reject an otherwise valid summon.
@@ -1394,134 +1401,153 @@ do
         "state advances only after the clear candidate is reached")
 end
 
--- Human partners do not receive Palworld's stock partner long-press object.
--- The stable game-thread adapter therefore requires a real held F, consumes
--- it once, and gives ordinary player interaction the entire key cycle.
+-- Keyboard, gamepad and remapped partner input reaches the child player
+-- controller's OnStartCoopRequest event before any timed partner lifecycle.
+-- The hook records only the exact local controller plus current Zoe component,
+-- coalesces a same-frame burst, and dispatches through the existing toggle
+-- queue on the next stable service tick. There is no physical-key fallback.
 do
-    local service, root, actions = new_fixture()
-    local controller = object("player_controller")
-    local player = object("player")
-    local interact_component = object("player_interact_component")
-    local foreign_interact_component = object("foreign_interact_component")
-    local component = object("partner_component")
-    local key_down = false
-    local held_seconds = 0.0
-    local exec_count = 0
-    local native_start_count = 0
-    local summon_count = 0
-    local return_reason = nil
-    controller.IsInputKeyDown = function()
-        return key_down
-    end
-    controller.GetInputKeyTimeDown = function()
-        return held_seconds
-    end
+    local service, root = new_fixture()
+    local controller = object("native_request_controller")
+    local foreign_controller = object("foreign_request_controller")
+    local player = object("native_request_player")
+    local zoe = object("native_request_zoe")
+    local component = object("native_request_partner_component")
+    local skill_starts = 0
+    local skill_stops = 0
+    local native_exec_calls = 0
+    local native_start_calls = 0
     component.OnExec = function()
-        exec_count = exec_count + 1
+        native_exec_calls = native_exec_calls + 1
     end
     component.Start = function()
-        native_start_count = native_start_count + 1
+        native_start_calls = native_start_calls + 1
     end
     service.active = true
     service.player = player
     service.player_controller = controller
-    service.player_interact_component = interact_component
+    service.zoe = zoe
     service.partner_component = component
     service.partner_component_verified = true
-    service.state = HelicopterService.STATES.ABSENT
-    root.zoe.deployment_active = true
+    service.partner_component_deployment_active = true
+    service.partner_ready_for_contextual_input = function()
+        return true
+    end
+    service.partner_ready = function()
+        return true
+    end
     service.on_skill_start = function()
-        summon_count = summon_count + 1
-        return Result.ok(true, "summoned", "test")
+        skill_starts = skill_starts + 1
+        return Result.ok(true, "native_request_started", "test")
+    end
+    service.on_skill_stop = function()
+        skill_stops = skill_stops + 1
+        return Result.ok(true, "native_request_stopped", "test")
     end
 
-    service:update_partner_hold_adapter()
-    assert_equal(service.partner_hold_armed, true,
-        "a released F arms one guarded hold cycle")
+    service.tick_serial = 4
+    service:on_native_partner_coop_requested(foreign_controller)
+    assert_equal(root.helicopter.native_partner_requests, 0,
+        "another controller's partner request is ignored")
+    assert_equal(service.pending_native_partner_request, nil,
+        "foreign controllers cannot enter Zoe's helicopter queue")
 
-    key_down = true
-    held_seconds = 0.3
-    service:update_partner_hold_adapter()
-    assert_equal(root.helicopter.partner_toggle_dispatches, 0,
-        "a short F press cannot toggle the helicopter")
-
-    service:on_player_interaction_started(interact_component)
-    held_seconds = 0.8
-    service:update_partner_hold_adapter()
-    assert_equal(root.helicopter.partner_toggle_dispatches, 0,
-        "a real player interaction owns the entire held-F cycle")
-    assert_equal(root.helicopter.partner_hold_interaction_blocks, 1,
-        "the blocked interaction cycle is counted exactly once")
-    service:update_partner_hold_adapter()
-    assert_equal(root.helicopter.partner_hold_interaction_blocks, 1,
-        "a consumed interaction cycle cannot be counted twice")
-
-    key_down = false
-    held_seconds = 0.0
-    service:update_partner_hold_adapter()
-    key_down = true
-    held_seconds = 0.8
-    service:on_player_interaction_started(foreign_interact_component)
-    service:update_partner_hold_adapter()
+    service:on_native_partner_coop_requested(controller)
+    assert_equal(root.helicopter.native_partner_requests, 1,
+        "the exact local controller queues one native request")
+    assert_true(type(service.pending_native_partner_request) == "table",
+        "the native hook stores a scalar request for the stable tick")
+    assert_equal(service.pending_native_partner_request.controller_address,
+        controller.address,
+        "the queued request retains exact controller identity")
+    assert_equal(service.pending_native_partner_request.component_address,
+        component.address,
+        "the queued request retains exact Zoe component identity")
+    assert_equal(skill_starts, 0,
+        "the native ProcessEvent hook never spawns synchronously")
+    service:on_native_partner_coop_requested(controller)
+    assert_equal(root.helicopter.native_partner_request_coalesces, 1,
+        "a same-frame native request burst is coalesced")
+    assert_equal(root.helicopter.native_partner_requests, 1,
+        "coalescing does not create a second request")
+    assert_equal(service:dispatch_pending_native_partner_request(), false,
+        "the request cannot run in the hook's current tick")
+    service.tick_serial = 5
+    local started = service:dispatch_pending_native_partner_request()
+    assert_true(started.ok and started.value == true,
+        "the next stable tick enters the existing start queue")
+    assert_equal(skill_starts, 1,
+        "one native partner request starts exactly one helicopter")
+    assert_equal(root.helicopter.native_partner_request_dispatches, 1,
+        "the stable native dispatch is counted once")
     assert_equal(root.helicopter.partner_toggle_dispatches, 1,
-        "one guarded human-partner hold dispatches once")
-    assert_equal(root.helicopter.partner_hold_dispatches, 1,
-        "foreign interaction components cannot cancel local player input")
-    service:update_partner_hold_adapter()
-    assert_equal(root.helicopter.partner_toggle_dispatches, 1,
-        "one physical F hold cannot dispatch twice")
-    assert_equal(summon_count, 1,
-        "the stable held-F tick starts exactly one summon")
-    assert_equal(exec_count, 0,
-        "the permanent ride never enters native partner OnExec")
-    assert_equal(native_start_count, 0,
-        "the permanent ride never enters native timed Start")
-    assert_equal(actions.entries.zsf_helicopter_skill_adapter, nil,
-        "obsolete deferred partner adapter is absent")
-    assert_equal(actions.entries.zsf_helicopter_skill_fallback, nil,
-        "obsolete native Start fallback is absent")
+        "native input shares the established toggle dispatcher")
+    assert_equal(root.helicopter.native_partner_request_pending, false,
+        "the scalar request is cleared before dispatch")
+    assert_equal(skill_starts, 1,
+        "no physical-key fallback can duplicate the native request")
+    assert_equal(native_exec_calls, 0,
+        "Lua never invokes the downstream native timed lifecycle")
+    assert_equal(native_start_calls, 0,
+        "the gamepad bridge never calls native Start")
 
     service.state = HelicopterService.STATES.MOUNTED
-    service.begin_return = function(_, reason)
-        return_reason = reason
-        return Result.ok(true, "return_started", "test")
-    end
-    key_down = false
-    held_seconds = 0.0
-    service:update_partner_hold_adapter()
-    key_down = true
-    held_seconds = 0.8
-    service:on_player_interaction_started(interact_component)
-    service:update_partner_hold_adapter()
-    assert_equal(return_reason, "partner_skill_stop",
-        "mounted held F begins dismount even beside an interactable")
+    service.tick_serial = 8
+    service:on_native_partner_coop_requested(controller)
+    service.tick_serial = 9
+    local stopped = service:dispatch_pending_native_partner_request(true)
+    assert_true(stopped.ok and stopped.value == true,
+        "mounted native input enters the existing stop queue")
+    assert_equal(skill_stops, 1,
+        "one mounted request starts exactly one return")
     assert_equal(root.helicopter.partner_toggle_dispatches, 2,
-        "mounted guarded toggle is counted once")
-    assert_equal(root.helicopter.partner_hold_dispatches, 2,
-        "summon and dismount are the only two accepted holds")
+        "start and stop remain the only two accepted toggles")
+
+    service.state = HelicopterService.STATES.ABSENT
+    service.tick_serial = 12
+    service:on_native_partner_coop_requested(controller)
+    root.actor_generation = root.actor_generation + 1
+    service.tick_serial = 13
+    assert_equal(service:dispatch_pending_native_partner_request(), false,
+        "a request from an old actor generation is rejected")
+    assert_equal(root.helicopter.native_partner_request_rejections, 1,
+        "stale native requests are observable without dispatch")
+    assert_equal(skill_starts, 1,
+        "a stale request cannot spawn a second helicopter")
 end
 
--- Shipping input does not deliver a short mounted F to StartTriggerInteract
--- on a human-partner ride (2026-08-20 hook-scope evidence: on-foot cycles
--- fire the hook, mounted cycles never do). The mounted interact adapter
--- replays exactly the tap cycles the native route missed and must stay
--- hands-off for native-delivered cycles, dismount holds and open menus.
+-- Shipping input does not deliver a short mounted primary interaction to
+-- StartTriggerInteract on a human-partner ride. The adapter reads the current
+-- Coop and ReloadAndCoop mappings, so keyboard, gamepad and remapped inputs use
+-- the same replay and remain hands-off for native cycles and open menus.
 do
     local service, root = new_fixture()
     local controller = object("player_controller")
     local player = object("player")
     local zoe = object("zoe")
     local interact_component = object("player_interact_component")
+    local player_input = object("player_input")
+    local keyboard_key = { KeyName = "F" }
+    local gamepad_key = { KeyName = "Gamepad_FaceButton_Left" }
+    local active_key_name = "F"
     local key_down = false
     local held_seconds = 0.0
+    local mapping_query_calls = 0
     local busy_interacting = false
     local start_calls = {}
     local end_calls = {}
-    controller.IsInputKeyDown = function()
-        return key_down
+    controller.PlayerInput = player_input
+    player_input.GetActionMappingByName = function(_, action_name, mappings)
+        mapping_query_calls = mapping_query_calls + 1
+        local key = tostring(action_name) == "Coop"
+            and keyboard_key or gamepad_key
+        mappings[#mappings + 1] = { Key = key }
     end
-    controller.GetInputKeyTimeDown = function()
-        return held_seconds
+    controller.IsInputKeyDown = function(_, key)
+        return key_down and key.KeyName == active_key_name
+    end
+    controller.GetInputKeyTimeDown = function(_, key)
+        return key.KeyName == active_key_name and held_seconds or 0.0
     end
     interact_component.InteractiveObjects = { object("statue_trigger") }
     interact_component.IsEnableInteract = function()
@@ -1571,11 +1597,15 @@ do
         "the replayed trigger closes its own key cycle")
     assert_equal(root.helicopter.mounted_interact_dispatches, 1,
         "the replayed dispatch is counted once")
+    assert_equal(root.helicopter.mounted_interact_mapping_keys,
+        "F,Gamepad_FaceButton_Left",
+        "the adapter resolves both current primary-interact mappings")
     service:update_mounted_interact_adapter(0.3)
     assert_equal(#start_calls, 1,
         "a released key without a cycle cannot dispatch again")
 
     -- A cycle the native input route already delivered stays untouched.
+    active_key_name = "Gamepad_FaceButton_Left"
     key_down = true
     held_seconds = 0.2
     service:update_mounted_interact_adapter(0.4)
@@ -1602,11 +1632,13 @@ do
         "a dismount-length hold never replays an interact")
 
     -- An interaction that is already in progress (open statue menu) blocks
-    -- a stacked replay even when the raw key still samples as pressed.
+    -- a stacked replay even when the mapped input still samples as pressed.
     busy_interacting = true
     key_down = true
     held_seconds = 0.2
     service:update_mounted_interact_adapter(0.9)
+    assert_equal(mapping_query_calls, 2,
+        "both interact actions are resolved only once in the first second")
     key_down = false
     held_seconds = 0.0
     service:update_mounted_interact_adapter(1.0)
@@ -1634,6 +1666,333 @@ do
     service:update_mounted_interact_adapter(1.2)
     assert_equal(#start_calls, 1,
         "a cleared cycle cannot replay on a later release edge")
+    assert_equal(mapping_query_calls, 4,
+        "the interact mapping refreshes once, not every mounted tick")
+end
+
+-- The mounted interaction mapping is a one-second lease. A partial reflected
+-- query failure must retain the complete last verified mapping, while a new
+-- PlayerInput identity fails closed and cancels any in-progress press cycle.
+do
+    local service, root = new_fixture()
+    local controller = object("mapping_controller")
+    local first_input = object("mapping_input_first")
+    local current_key_name = "F"
+    local fail_action = nil
+    local empty_mapping = false
+    local mapping_query_calls = 0
+    local function install_mapping(input)
+        input.GetActionMappingByName = function(_, action_name, mappings)
+            mapping_query_calls = mapping_query_calls + 1
+            if tostring(action_name) == fail_action then
+                error("transient mapping query failure")
+            end
+            if empty_mapping then
+                return
+            end
+            if tostring(action_name) == "Coop" then
+                mappings[#mappings + 1] = {
+                    Key = { KeyName = current_key_name },
+                }
+            else
+                mappings[#mappings + 1] = {
+                    Key = { KeyName = "Gamepad_FaceButton_Left" },
+                }
+            end
+        end
+    end
+    install_mapping(first_input)
+    controller.PlayerInput = first_input
+    service.player_controller = controller
+
+    local initial = service:primary_interact_keys(0.0, false)
+    assert_equal(initial[1].KeyName, "F",
+        "the first refresh resolves the keyboard interaction key")
+    assert_equal(mapping_query_calls, 2,
+        "the first refresh queries each semantic action exactly once")
+    current_key_name = "G"
+    local before_refresh = service:primary_interact_keys(0.9, false)
+    assert_equal(before_refresh[1].KeyName, "F",
+        "a remap waits for the bounded one-second refresh")
+    assert_equal(mapping_query_calls, 2,
+        "cached interaction keys perform no reflected mapping query")
+
+    local remapped = service:primary_interact_keys(1.0, false)
+    assert_equal(remapped[1].KeyName, "G",
+        "a successful refresh adopts the remapped keyboard key")
+    assert_equal(mapping_query_calls, 4,
+        "the one-second refresh queries both semantic actions once")
+
+    service.mounted_interact_cycle = {
+        pressed_at = 1.1,
+        native_seen = false,
+        held_seconds = 0.8,
+    }
+    fail_action = "ReloadAndCoop"
+    local retained = service:primary_interact_keys(2.0, false)
+    assert_equal(retained[1].KeyName, "G",
+        "a partial query failure retains the complete verified mapping")
+    assert_equal(root.helicopter.mounted_interact_mapping_keys,
+        "G,Gamepad_FaceButton_Left",
+        "a transient failure does not publish a partial mapping")
+    assert_true(service.mounted_interact_cycle ~= nil,
+        "a same-PlayerInput transient failure preserves the hold cycle")
+
+    local replacement_input = object("mapping_input_replacement")
+    install_mapping(replacement_input)
+    controller.PlayerInput = replacement_input
+    fail_action = "Coop"
+    local failed_replacement = service:primary_interact_keys(3.0, false)
+    assert_equal(#failed_replacement, 0,
+        "a replacement PlayerInput cannot inherit stale interaction keys")
+    assert_equal(service.mounted_interact_cycle, nil,
+        "a replacement PlayerInput cancels the old in-progress cycle")
+
+    fail_action = nil
+    current_key_name = "H"
+    local recovered = service:primary_interact_keys(4.0, false)
+    assert_equal(recovered[1].KeyName, "H",
+        "the replacement PlayerInput recovers on its next full refresh")
+    assert_equal(root.helicopter.mounted_interact_mapping_keys,
+        "H,Gamepad_FaceButton_Left",
+        "the recovered mapping is published from the new input object")
+
+    empty_mapping = true
+    local intentionally_empty = service:primary_interact_keys(5.0, false)
+    assert_equal(#intentionally_empty, 0,
+        "a successful empty mapping replaces the prior verified keys")
+    assert_equal(root.helicopter.mounted_interact_mapping_keys,
+        "unavailable",
+        "a real empty mapping is distinct from a transient query failure")
+end
+
+-- The high-frequency mounted interaction sampler avoids the reflected hold
+-- duration call on a successfully observed idle key. A pressed key still
+-- reads its duration, and a failed down-state read retains the duration probe
+-- as the conservative fallback.
+do
+    local service = new_fixture()
+    local controller = object("interact_input_fast_path_controller")
+    local interact_key = { KeyName = "F" }
+    local input_mode = "up"
+    local held_calls = 0
+    controller.IsInputKeyDown = function()
+        if input_mode == "failed" then
+            error("simulated IsInputKeyDown failure")
+        end
+        return input_mode == "down"
+    end
+    controller.GetInputKeyTimeDown = function()
+        held_calls = held_calls + 1
+        return input_mode == "down" and 0.25 or 0.75
+    end
+    service.player_controller = controller
+    service.primary_interact_keys = function()
+        return { interact_key }
+    end
+
+    local idle_down, idle_held = service:primary_interact_input_state(0.0)
+    assert_equal(idle_down, false,
+        "a successfully observed idle interact key remains released")
+    assert_equal(idle_held, 0.0,
+        "the idle fast path reports no synthetic hold duration")
+    assert_equal(held_calls, 0,
+        "a successful false down-state skips GetInputKeyTimeDown")
+
+    input_mode = "down"
+    local pressed, pressed_held = service:primary_interact_input_state(0.1)
+    assert_equal(pressed, true,
+        "a pressed interact key remains observable")
+    assert_equal(pressed_held, 0.25,
+        "a pressed key reads its engine-reported hold duration")
+    assert_equal(held_calls, 1,
+        "a pressed key performs exactly one hold-duration read")
+
+    input_mode = "failed"
+    local failed_down, fallback_held =
+        service:primary_interact_input_state(0.2)
+    assert_equal(failed_down, false,
+        "a failed down-state read does not invent a press")
+    assert_equal(fallback_held, 0.75,
+        "a failed down-state read retains the hold-duration fallback")
+    assert_equal(held_calls, 2,
+        "the fallback performs exactly one additional hold-duration read")
+end
+
+-- A mounted combat context aims on first acquisition and whenever the rapid
+-- component identity changes. Stable low-frequency lease renewal reuses the
+-- already verified aim transform instead of repeating the reflected trace.
+do
+    local service = new_fixture()
+    local first_component = object("aim_lease_component_first")
+    local second_component = object("aim_lease_component_second")
+    local marker = object("aim_lease_marker")
+    local active_slot = object("aim_lease_active_slot")
+    local aim_calls = 0
+    local active_slot_calls = 0
+    marker.GetActiveSkillSlot = function()
+        active_slot_calls = active_slot_calls + 1
+        return active_slot
+    end
+    service.mounted_session = {
+        combat_context_ready = false,
+        machinegun_component_address = nil,
+    }
+    service.mounted_machinegun_component = first_component
+    service.mounted_machinegun_component_address = first_component.address
+    service.mounted_machinegun_aim_mesh = object("aim_lease_mesh")
+    service.ensure_mounted_machinegun_component = function()
+        return true, "machinegun_component_reused"
+    end
+    service.refresh_mounted_zoe_shoot_block = function()
+        return true
+    end
+    service.update_mounted_machinegun_aim = function()
+        aim_calls = aim_calls + 1
+        return true
+    end
+
+    assert_true(service:cache_mounted_combat_context(marker, 0.0, true),
+        "the initially unready context acquires a fresh aim transform")
+    assert_equal(aim_calls, 1,
+        "first combat-context acquisition aims exactly once")
+    assert_equal(active_slot_calls, 1,
+        "the initial context log samples ActiveSkillSlot exactly once")
+    assert_equal(service.mounted_active_skill_slot_address,
+        active_slot.address,
+        "the initial context log records the sampled ActiveSkillSlot")
+
+    service.mounted_session.combat_context_ready = true
+    assert_true(service:cache_mounted_combat_context(marker, 0.5, true),
+        "a stable mounted combat context remains ready")
+    assert_equal(aim_calls, 1,
+        "stable combat-context renewal does not repeat aim work")
+    assert_equal(active_slot_calls, 1,
+        "stable context renewal does not repeat ActiveSkillSlot telemetry")
+
+    service.mounted_machinegun_component = second_component
+    service.mounted_machinegun_component_address = second_component.address
+    assert_true(service:cache_mounted_combat_context(marker, 1.0, true),
+        "a replacement rapid component reacquires its aim transform")
+    assert_equal(aim_calls, 2,
+        "component-address replacement performs exactly one fresh aim update")
+    assert_equal(active_slot_calls, 1,
+        "component renewal keeps the one-shot ActiveSkillSlot telemetry lease")
+end
+
+-- Idle machine-gun input has no need to validate weapon objects when no fire
+-- loop is active. The key sampler validates its controller once per poll,
+-- regardless of how many resolved action keys it checks.
+do
+    local service = new_fixture()
+    local component = object("idle_input_component")
+    local aim_mesh = object("idle_input_aim")
+    service.mounted_session = { combat_context_ready = true }
+    service.mounted_machinegun_component = component
+    service.mounted_machinegun_aim_mesh = aim_mesh
+    service.mounted_machinegun_trigger_down = false
+    service.refresh_mounted_machinegun_fire_mapping = function()
+        return true
+    end
+    service.mounted_machinegun_fire_input_down = function()
+        return false
+    end
+    local object_validity_calls = 0
+    local inherited_is_valid = service.is_valid
+    service.is_valid = function(self, value)
+        if value == component or value == aim_mesh then
+            object_validity_calls = object_validity_calls + 1
+        end
+        return inherited_is_valid(self, value)
+    end
+
+    assert_equal(service:update_mounted_machinegun_input(0.0), false,
+        "idle machine-gun input exits without starting a trigger")
+    assert_equal(object_validity_calls, 0,
+        "idle input skips component and aim-mesh validity reads")
+
+    local controller = object("machinegun_input_controller")
+    local input_calls = 0
+    local controller_validity_calls = 0
+    controller.IsInputKeyDown = function(_, key)
+        input_calls = input_calls + 1
+        return key.KeyName == "Gamepad_RightTrigger"
+    end
+    service.player_controller = controller
+    service.mounted_machinegun_fire_key_names = {
+        "LeftMouseButton",
+        "Gamepad_RightTrigger",
+    }
+    service.mounted_machinegun_fire_input_down =
+        HelicopterService.mounted_machinegun_fire_input_down
+    service.is_valid = function(self, value)
+        if value == controller then
+            controller_validity_calls = controller_validity_calls + 1
+        end
+        return inherited_is_valid(self, value)
+    end
+
+    assert_true(service:mounted_machinegun_fire_input_down(),
+        "the sampler still accepts a later resolved action key")
+    assert_equal(input_calls, 2,
+        "the sampler checks resolved keys until the first pressed key")
+    assert_equal(controller_validity_calls, 1,
+        "one input poll validates the controller exactly once")
+end
+
+-- The 0.5-second control-ownership snapshot is diagnostic evidence only.
+-- Production OFF skips its nine reflected relationship reads, while warning
+-- logging and the performance snapshot retain the established observation.
+do
+    local service, root = new_fixture()
+    local snapshot_calls = 0
+    service.mounted_control_snapshot = function()
+        snapshot_calls = snapshot_calls + 1
+        return { signature = "control_snapshot_" .. snapshot_calls }
+    end
+    root.performance_metrics_enabled = false
+    service.logger.is_enabled = function()
+        return false
+    end
+    assert_equal(
+        service:observe_mounted_control_ownership("off", false),
+        nil,
+        "production OFF skips the diagnostic control snapshot"
+    )
+    assert_equal(snapshot_calls, 0,
+        "OFF performs no control-ownership relationship reads")
+    assert_equal(root.helicopter.mounted_control_observations, 0,
+        "OFF does not publish a synthetic control observation")
+
+    service.logger.is_enabled = function(_, level)
+        return level == "WARN"
+    end
+    assert_true(
+        service:observe_mounted_control_ownership("warn", false) ~= nil,
+        "warning diagnostics retain the ownership snapshot"
+    )
+    assert_equal(snapshot_calls, 1,
+        "warning diagnostics take exactly one snapshot")
+
+    service.logger.is_enabled = function()
+        return false
+    end
+    root.performance_metrics_enabled = true
+    assert_true(
+        service:observe_mounted_control_ownership("metrics", false) ~= nil,
+        "performance metrics retain the ownership snapshot under OFF logging"
+    )
+    assert_equal(snapshot_calls, 2,
+        "metrics take the same diagnostic snapshot for profiling")
+
+    root.performance_diagnostics_enabled = false
+    assert_equal(
+        service:observe_mounted_control_ownership("shipping_profile", false),
+        nil,
+        "an explicit shipping-parity profile suppresses diagnostics"
+    )
+    assert_equal(snapshot_calls, 2,
+        "shipping-parity timing performs no control relationship reads")
 end
 
 -- Real-game baselines (2026-08-20, four mounts) showed IsEnableInteract false
@@ -1810,6 +2169,97 @@ do
         "the proxy actor yaw is the last fallback even without a probe")
 end
 
+-- The ordinary 10 Hz heading sync needs only the first authoritative source.
+-- Diagnostic probes still collect every candidate for regression evidence.
+do
+    local service = (new_fixture())
+    local player = object("heading_shortcut_player")
+    local controller = object("heading_shortcut_controller")
+    local visual = object("heading_shortcut_visual")
+    local control_reads = 0
+    local visual_reads = 0
+    player.velocity = { X = 0.0, Y = 100.0, Z = 0.0 }
+    player.GetVelocity = function(self)
+        return self.velocity
+    end
+    controller.GetControlRotation = function()
+        control_reads = control_reads + 1
+        return { Yaw = 45.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    visual.K2_GetComponentRotation = function()
+        visual_reads = visual_reads + 1
+        return { Yaw = 20.0, Pitch = 0.0, Roll = 0.0 }
+    end
+    service.player = player
+    service.player_controller = controller
+    service.helicopter_visual = visual
+
+    assert_equal(service:mounted_map_heading(nil), 90.0,
+        "moving ordinary sync returns the velocity heading")
+    assert_equal(control_reads, 0,
+        "moving ordinary sync skips the unused control rotation")
+    assert_equal(visual_reads, 0,
+        "moving ordinary sync skips the unused visual rotation")
+
+    local probe = {}
+    assert_equal(service:mounted_map_heading(probe), 90.0,
+        "a diagnostic probe keeps velocity as the authoritative heading")
+    assert_equal(control_reads, 1,
+        "a diagnostic probe still reads the control candidate")
+    assert_equal(visual_reads, 1,
+        "a diagnostic probe still reads the visual candidate")
+    assert_equal(probe.control_yaw, 45,
+        "the diagnostic probe publishes the control candidate")
+    assert_equal(probe.visual_component_yaw, 20,
+        "the diagnostic probe publishes the visual candidate")
+
+    player.velocity = { X = 0.0, Y = 0.0, Z = 0.0 }
+    assert_equal(service:mounted_map_heading(nil), 45.0,
+        "stationary ordinary sync falls through to control rotation")
+    assert_equal(control_reads, 2,
+        "stationary ordinary sync reads control rotation once")
+    assert_equal(visual_reads, 1,
+        "stationary ordinary sync skips the lower-priority visual fallback")
+end
+
+-- tick() already sampled the service clock. Heading synchronization reuses
+-- that exact value rather than making a second reflected GetTimeSeconds call.
+do
+    local service = (new_fixture())
+    local player = object("heading_now_player")
+    local clock_reads = 0
+    player.K2_GetActorRotation = function()
+        return { Yaw = 15.0, Pitch = 1.0, Roll = 2.0 }
+    end
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player = player
+    service.mounted_map_heading = function()
+        return 15.0
+    end
+    service.clock_now = function()
+        clock_reads = clock_reads + 1
+        return 99.0
+    end
+    service:sync_mounted_pawn_heading(7.0)
+    assert_equal(clock_reads, 0,
+        "heading sync reuses the tick timestamp")
+    assert_equal(service.pawn_heading_sync.next_probe_at, 8.0,
+        "the probe lease is derived from the supplied tick timestamp")
+    service.logger.is_enabled = function()
+        return false
+    end
+    service:sync_mounted_pawn_heading(nil)
+    assert_equal(clock_reads, 0,
+        "OFF logging skips the heading-probe clock entirely")
+    service.logger.is_enabled = function(_, level)
+        return level == "INFO"
+    end
+    service:sync_mounted_pawn_heading(nil)
+    assert_equal(clock_reads, 1,
+        "an INFO probe without a supplied tick timestamp reads the clock once")
+end
+
 -- Icon identity is the MapInfo PlayerName, not the Is Local flag: the local
 -- icon receives updates while Is Local is still false (creation order), and
 -- the old flag-based skip let exactly those calls draw the uncorrected stock
@@ -1955,8 +2405,114 @@ do
         "a stock reverse lookup that finds another character reports other")
 end
 
--- A second held-F request can arrive while the first proxy is returning and
--- while post-GetOff proxy/visibility cleanup is still pending. Preserve that
+-- The 1 Hz mounted census and tap-time diagnostic snapshot are absent from the
+-- shipping OFF profile. INFO logging or explicit runtime metrics can opt back
+-- into the same evidence without changing interaction dispatch behavior.
+do
+    local service, root = new_fixture()
+    local census_calls = 0
+    local info_enabled = false
+    service.logger = {
+        is_enabled = function(_, level)
+            return info_enabled and level == "INFO"
+        end,
+        emit = function() end,
+        result = function() end,
+    }
+    service.emit_mounted_interact_census = function()
+        census_calls = census_calls + 1
+    end
+    root.performance_metrics_enabled = false
+    service.next_mounted_interact_census_at = 0.0
+
+    assert_equal(service:maybe_emit_mounted_interact_census(10.0), false,
+        "OFF production skips the due mounted interaction census")
+    assert_equal(census_calls, 0,
+        "OFF production never enters the expensive census function")
+    assert_equal(service.next_mounted_interact_census_at, 11.0,
+        "OFF production checks the diagnostic gate only once per second")
+
+    info_enabled = true
+    assert_equal(service:maybe_emit_mounted_interact_census(11.0), true,
+        "INFO diagnostics retain the mounted interaction census")
+    assert_equal(census_calls, 1,
+        "INFO diagnostics execute one due census")
+    assert_equal(service.next_mounted_interact_census_at, 12.0,
+        "an enabled census retains its one-second cadence")
+    assert_equal(service:maybe_emit_mounted_interact_census(11.5), false,
+        "the enabled census remains rate limited")
+
+    info_enabled = false
+    root.performance_metrics_enabled = true
+    assert_equal(service:maybe_emit_mounted_interact_census(12.0), true,
+        "explicit runtime metrics retain census instrumentation with logs off")
+    assert_equal(census_calls, 2,
+        "runtime metrics execute the next due census exactly once")
+
+    root.performance_diagnostics_enabled = false
+    assert_equal(service:maybe_emit_mounted_interact_census(13.0), false,
+        "shipping-parity timing suppresses the diagnostic census")
+    assert_equal(census_calls, 2,
+        "shipping-parity timing never enters the expensive census body")
+end
+
+do
+    local service, root = new_fixture()
+    local component = object("production_interact_component")
+    local starts = 0
+    local ends = 0
+    local diagnostic_probes = 0
+    local overlap_censuses = 0
+    local rider_probes = 0
+    local info_events = 0
+    component.StartTriggerInteract = function()
+        starts = starts + 1
+    end
+    component.EndTriggerInteract = function()
+        ends = ends + 1
+    end
+    service.player_interact_component = component
+    service.mounted_interact_probe = function()
+        diagnostic_probes = diagnostic_probes + 1
+        return {
+            candidates = 1,
+            disable_flags = "none",
+            interact_enabled = true,
+        }
+    end
+    service.capsule_overlap_census = function()
+        overlap_censuses = overlap_censuses + 1
+        return { total = 0, interactive = 0, first_interactive = "none" }
+    end
+    service.rider_resolution_probe = function()
+        rider_probes = rider_probes + 1
+        return "player"
+    end
+    service.logger = {
+        is_enabled = function() return false end,
+        emit = function() info_events = info_events + 1 end,
+        result = function() end,
+    }
+    root.performance_metrics_enabled = false
+
+    assert_true(service:dispatch_mounted_interact({ held_seconds = 0.2 }),
+        "OFF production still dispatches the mounted interaction")
+    assert_equal(starts, 1,
+        "the functional interaction start is preserved")
+    assert_equal(ends, 1,
+        "the functional interaction end is preserved")
+    assert_equal(diagnostic_probes, 0,
+        "OFF production skips the post-dispatch component probe")
+    assert_equal(overlap_censuses, 0,
+        "OFF production skips both post-dispatch overlap enumerations")
+    assert_equal(rider_probes, 0,
+        "OFF production skips the post-dispatch rider lookup")
+    assert_equal(info_events, 0,
+        "OFF production assembles no dispatched INFO event")
+end
+
+-- A second native partner-skill request can arrive while the first proxy is
+-- returning and post-GetOff proxy/visibility cleanup is still pending. Preserve
 -- one intent; a pending-kill proxy left in UE's object array cannot delay the
 -- pure destroy fence or be touched by the replacement spawn.
 do
@@ -1965,8 +2521,6 @@ do
     local controller = object("resummon_controller")
     local component = object("resummon_partner_component")
     local old_proxy = object("resummon_retired_proxy")
-    local key_down = false
-    local held_seconds = 0.0
     local summon_count = 0
     local active_flag_calls = 0
     local now = 40.0
@@ -1975,8 +2529,6 @@ do
         active_flag_calls = active_flag_calls + 1
         error("cached Zoe activity must not be queried")
     end
-    controller.IsInputKeyDown = function() return key_down end
-    controller.GetInputKeyTimeDown = function() return held_seconds end
     old_proxy.SetActorHiddenInGame = function() end
     old_proxy.SetActorEnableCollision = function() end
     old_proxy.SetActorTickEnabled = function() end
@@ -2023,14 +2575,12 @@ do
         return Result.ok(true, "resummoned", "test")
     end
 
-    service:update_partner_hold_adapter()
-    assert_equal(service.partner_hold_armed, true,
-        "a released F arms a second summon while the old proxy returns")
-    key_down = true
-    held_seconds = 0.8
-    service:update_partner_hold_adapter()
+    service.tick_serial = 4
+    service:on_native_partner_coop_requested(controller)
+    service.tick_serial = 5
+    service:dispatch_pending_native_partner_request()
     assert_true(type(service.resummon_request) == "table",
-        "the second summon intent is retained during RETURNING")
+        "the second native request is retained during RETURNING")
     assert_equal(summon_count, 0,
         "a retained request never overlaps the returning session")
 
@@ -2250,6 +2800,22 @@ do
     local service, root, _, _, hooks = new_fixture()
     assert_true(service:install_hooks().ok,
         "ordinary helicopter hooks install without the reaction boundary")
+    assert_equal(hooks.entries.zsf_helicopter_partner_coop_request, nil,
+        "the child controller hook waits until its Blueprint is loaded")
+    service.active = true
+    service.player_controller = object("partner_hook_controller")
+    assert_true(service:ensure_partner_coop_request_hook().ok,
+        "the exact child controller request hook installs after discovery")
+    local partner_request =
+        hooks.entries.zsf_helicopter_partner_coop_request
+    assert_true(type(partner_request) == "table",
+        "the stock partner controller request boundary is hooked")
+    assert_equal(partner_request.path,
+        "/Game/Pal/Blueprint/Controller/BP_PalPlayerController."
+            .. "BP_PalPlayerController_C:OnStartCoopRequest",
+        "the request hook targets the child Blueprint event")
+    assert_true(type(partner_request.before) == "function",
+        "the Blueprint request is captured in the reliable pre-hook")
     -- 피격마다 발화하는 탑승 전용 훅은 상류 UE4SS 훅 디스패처 경합
     -- (UE4SS-RE#1372)을 피해 헬기 세션 동안에만 산다. 부트스트랩
     -- 시점에는 설치되지 않아야 한다.
@@ -2395,20 +2961,56 @@ do
         camera_reset_count = camera_reset_count + 1
     end
     local shooter = object("zoe_shooter")
-    local helicopter_weapon = weapon_object("zoe_mounted_assault_rifle", 3)
+    local helicopter_weapon = weapon_object(
+        "zoe_mounted_assault_rifle",
+        11,
+        "BP_GatlingGun_NPC_GrassBoss_C"
+    )
     helicopter_weapon.IsInfinityMagazine = false
     helicopter_weapon.GetRemainBulletCount = function() return 30 end
     -- 실물 PalWeaponBase 는 항상 이 멤버를 가진다(값 nil = 미초기화가
     -- 0.8.20 크래시 게이트의 봉쇄 신호). 정착 완료 무기를 모형화한다.
     helicopter_weapon.ownWeaponDynamicData = { RemainingBullets = 30 }
+    local ground_rifle = weapon_object(
+        "zoe_ground_assault_rifle",
+        3,
+        "BP_AssaultRifle_NPC_GrassBoss_C"
+    )
+    local generator = object("zoe_weapon_generator")
+    local function ride_weapon_map()
+        local values = {
+            [3] = "ZoeAssaultRifle_NPC",
+            [11] = "GatlingGun_NPC_GrassBoss",
+        }
+        return {
+            Add = function(_, key, value) values[key] = value end,
+            Find = function(_, key) return values[key] end,
+            values = values,
+        }
+    end
+    generator.WeaponIDMap = ride_weapon_map()
+    generator.WeaponIDMap_Otomo = ride_weapon_map()
+    generator.WeaponActorBP = ground_rifle
+    generator.GenerateWeapn = function(self, weapon_type)
+        if weapon_type == 3 then
+            self.WeaponActorBP = ground_rifle
+        end
+    end
     local mounted_weapon_ready = false
     local shooter_release_count = 0
     local shooter_state_reset_count = 0
     shooter.bIsDisableShootingTemporarily = false
     shooter.bIsShooting = false
     shooter.WalkSpeedMultiplierInAim = 0.35
-    shooter.GetHasWeapon = function()
-        return mounted_weapon_ready and helicopter_weapon or nil
+    shooter.weapon = ground_rifle
+    shooter.GetHasWeapon = function(self)
+        return mounted_weapon_ready and self.weapon or nil
+    end
+    shooter.ChangeWeapon = function(self, selected)
+        self.weapon = selected
+    end
+    generator.EquipWeapon = function(self)
+        shooter.weapon = self.WeaponActorBP
     end
     shooter.target_direction = { X = 1, Y = 0, Z = 0 }
     shooter.request_aiming = false
@@ -2437,7 +3039,17 @@ do
     shooter.ReleaseTrigger = function()
         shooter_release_count = shooter_release_count + 1
     end
-    shooter.ChangeIsShooting = function(_, shooting)
+    shooter.base_weapon_disabled = false
+    shooter.SetDisableShootFlag = function(self, flag, disabled)
+        assert_equal(flag, "ZSFHelicopterMountedBaseWeapon",
+            "mounted Zoe rifle uses one isolated disable flag")
+        self.base_weapon_disabled = disabled
+    end
+    shooter.ChangeIsShooting = function(_, shooting, immediate)
+        assert_equal(shooting, false,
+            "Zoe stock Shooter is only forced out of shooting")
+        assert_equal(immediate, false,
+            "Zoe stock Shooter reset uses the reflected false/false ABI")
         shooter.bIsShooting = shooting
         shooter_state_reset_count = shooter_state_reset_count + 1
     end
@@ -2630,6 +3242,16 @@ do
     service.active = true
     service.player_controller = player_controller
     service.zoe = zoe
+    zoe.WeaponGenerator = generator
+    local rapid_component = object("zoe_helicopter_rapid_component")
+    local rapid_aim_mesh = object("zoe_helicopter_rapid_aim_mesh")
+    service.mounted_machinegun_component = rapid_component
+    service.mounted_machinegun_component_address = rapid_component.address
+    service.mounted_machinegun_aim_mesh = rapid_aim_mesh
+    service.mounted_machinegun_aim_mesh_address = rapid_aim_mesh.address
+    service.update_mounted_machinegun_aim = function()
+        return mounted_weapon_ready
+    end
     service.controller_actor = controller
     service.helicopter_visual = helicopter_visual
     service.partner_component = partner_component
@@ -2745,22 +3367,22 @@ do
         "late Zoe weapon readiness never releases player input isolation")
     mounted_weapon_ready = true
     assert_true(service:try_prepare_mounted_combat_context(10.2),
-        "the next exact Zoe shooter/weapon sample enables mounted combat")
+        "the next valid rapid-component aim sample enables mounted combat")
     assert_equal(service.root.helicopter.boarding_confirmation_retries, 0,
         "combat readiness never consumes native boarding retries")
-    assert_equal(service.mounted_machinegun_weapon_address,
-        helicopter_weapon.address,
-        "the exact equipped Zoe weapon is the mounted firing authority")
+    assert_equal(service.mounted_machinegun_component_address,
+        rapid_component.address,
+        "the transient rapid component is the mounted firing authority")
+    assert_equal(shooter.weapon, ground_rifle,
+        "mounting never replaces Zoe's ordinary ground rifle")
+    assert_equal(helicopter_weapon.IsInfinityMagazine, false,
+        "the retired Gatling actor is never granted an ammo override")
     assert_equal(service.mounted_active_skill_slot_address, nil,
         "native skill-slot absence never rejects a combat-time mount")
     rawset(_G, "ZSF_NativeBridgeReadyLatched", previous_bridge_latch)
     shooter.target_direction = { X = 0, Y = 1, Z = 0 }
-    local mounted_shot = service:on_mounted_machinegun_shot(
-        shooter,
-        shooter.address
-    )
-    assert_true(mounted_shot.ok and mounted_shot.value == true,
-        "the exact native mounted shot queues only the bonus-rocket trial")
+    assert_true(service:queue_mounted_machinegun_shot(),
+        "the direct component cadence queues one bonus-rocket trial")
     assert_equal(ride_calls, 1, "Ride is dispatched exactly once")
     assert_equal(static_parameter.MovementType, 1,
         "Zoe is configured as a flying Pal")
@@ -2818,8 +3440,10 @@ do
         "mounted player actor remains functional but is not rendered")
     assert_equal(player.character_mesh_visible, false,
         "mounted player body mesh is hidden")
-    assert_equal(shooter.bIsDisableShootingTemporarily, false,
-        "mounting never writes Zoe's persistent native shoot-disable flag")
+    assert_equal(shooter.bIsDisableShootingTemporarily, true,
+        "mounting keeps Zoe's unrelated ground rifle trigger quiesced")
+    assert_equal(shooter.base_weapon_disabled, true,
+        "Native Ride cannot fire Zoe's ground rifle beside the rapid component")
     assert_equal(player_shooter.disabled, true,
         "the player's equipped weapon shooter is blocked while mounted")
     assert_true(shooter_release_count >= 1,
@@ -2853,6 +3477,12 @@ do
     assert_equal(movement.OverrideFlySprintSpeed, 500,
         "landing sprint state is not rewritten by a watchdog")
 
+    -- Model the shipping failure: native Ride can leave the stock PalShooter
+    -- request latched even though ReleaseTrigger itself succeeds. Teardown must
+    -- always clear both independent engine states before reopening ground AI.
+    shooter.bIsShooting = true
+    local dismount_release_count = shooter_release_count
+    local dismount_state_reset_count = shooter_state_reset_count
     service:restore_passengers("test_dismount")
     assert_equal(controller.tick_enabled, true,
         "dismount restores the visual proxy tick for its return phase")
@@ -3008,6 +3638,14 @@ do
         "Zoe incoming damage rate restores after dismount")
     assert_equal(shooter.bIsDisableShootingTemporarily, false,
         "Zoe's ordinary combat fire state restores after dismount")
+    assert_equal(shooter.base_weapon_disabled, false,
+        "dismount removes only the helicopter's Zoe rifle flag")
+    assert_equal(shooter.bIsShooting, false,
+        "dismount cannot carry the mounted stock-Shooter latch onto the ground")
+    assert_true(shooter_release_count > dismount_release_count,
+        "dismount releases the stock weapon trigger even when that call succeeds")
+    assert_true(shooter_state_reset_count > dismount_state_reset_count,
+        "dismount also clears PalShooter bIsShooting unconditionally")
     assert_equal(shooter.target_direction.X, 0,
         "helicopter teardown does not restore an unowned direction on X")
     assert_equal(shooter.target_direction.Y, 1,
@@ -3141,7 +3779,6 @@ do
     service.next_health_check_at = 20.0
     service.clock_now = function() return 10.0 end
     service.is_native_ride_active = function() return true end
-    service.update_partner_hold_adapter = function() end
     local refreshes = 0
     service.try_prepare_mounted_combat_context = function()
         refreshes = refreshes + 1
@@ -3250,6 +3887,199 @@ do
         "all three exact Shooter leases are restored")
 end
 
+-- PalShooter has two independent fire states in the shipping game. A
+-- successful weapon-level ReleaseTrigger does not prove bIsShooting is clear,
+-- so every exact stock PalShooter component receives both calls. The transient
+-- mounted minigun is a different component class and must never enter this set.
+do
+    local service = select(1, new_fixture())
+    local zoe = object("stock_shooter_pair_zoe")
+    local function stock_shooter(address, with_state_method)
+        local shooter = object(address)
+        shooter.bIsShooting = true
+        shooter.release_calls = 0
+        shooter.state_calls = 0
+        shooter.ReleaseTrigger = function(self)
+            self.release_calls = self.release_calls + 1
+            -- Deliberately leave bIsShooting set. This is the engine behavior
+            -- that made the post-dismount phantom burst possible.
+        end
+        if with_state_method ~= false then
+            shooter.ChangeIsShooting = function(self, shooting, immediate)
+                assert_equal(shooting, false,
+                    "stock Shooter state reset writes false")
+                assert_equal(immediate, false,
+                    "stock Shooter state reset uses false/false")
+                self.state_calls = self.state_calls + 1
+                self.bIsShooting = shooting
+            end
+        end
+        return shooter
+    end
+    local primary = stock_shooter("stock_shooter_pair_primary")
+    local additional = stock_shooter("stock_shooter_pair_additional")
+    local legacy_mock = stock_shooter("stock_shooter_pair_legacy_mock", false)
+    local mounted_minigun = object("mounted_minigun_not_pal_shooter")
+    mounted_minigun.release_calls = 0
+    mounted_minigun.state_calls = 0
+    mounted_minigun.ReleaseTrigger = function(self)
+        self.release_calls = self.release_calls + 1
+    end
+    mounted_minigun.ChangeIsShooting = function(self)
+        self.state_calls = self.state_calls + 1
+    end
+    service.zoe = zoe
+    service.get_component = function(_, actor, class_path)
+        assert_equal(actor, zoe,
+            "stock trigger cleanup stays scoped to Zoe")
+        assert_equal(class_path, "/Script/Pal.PalShooterComponent",
+            "stock cleanup resolves only PalShooterComponent")
+        return primary
+    end
+    service.get_components = function(_, actor, class_path)
+        assert_equal(actor, zoe,
+            "stock trigger enumeration stays scoped to Zoe")
+        assert_equal(class_path, "/Script/Pal.PalShooterComponent",
+            "stock trigger enumeration uses the exact stock class")
+        return { primary, additional, legacy_mock }
+    end
+
+    service:quiesce_all_zoe_shooter_triggers("unit_pair")
+    assert_equal(primary.release_calls, 1,
+        "the primary stock Shooter is deduplicated across both lookups")
+    assert_equal(primary.state_calls, 1,
+        "the primary stock Shooter receives the independent state reset")
+    assert_equal(primary.bIsShooting, false,
+        "a successful ReleaseTrigger cannot leave the primary latch set")
+    assert_equal(additional.release_calls, 1,
+        "every additional stock Shooter generation is released")
+    assert_equal(additional.state_calls, 1,
+        "every additional stock Shooter generation clears bIsShooting")
+    assert_equal(additional.bIsShooting, false,
+        "the additional stock Shooter latch is cleared")
+    assert_equal(legacy_mock.release_calls, 1,
+        "an older ReleaseTrigger-only mock remains compatible")
+    assert_equal(mounted_minigun.release_calls, 0,
+        "stock PalShooter cleanup never releases the mounted minigun")
+    assert_equal(mounted_minigun.state_calls, 0,
+        "stock PalShooter cleanup never mutates the mounted minigun state")
+end
+
+-- Native Ride may reset or replace Zoe's PalShooter after the pre-Ride raw
+-- quiesce. Every exact generation gets the helicopter's compositional base-gun
+-- flag, and teardown releases all generations without touching other flags.
+do
+    local service, root = new_fixture()
+    local zoe = object("zoe_base_guard_actor")
+    local function zoe_shooter(address)
+        local shooter = object(address)
+        shooter.disabled = false
+        shooter.bIsShooting = true
+        shooter.release_calls = 0
+        shooter.state_calls = 0
+        shooter.SetDisableShootFlag = function(self, flag, disabled)
+            assert_equal(flag, "ZSFHelicopterMountedBaseWeapon",
+                "the Zoe guard owns one isolated layered flag")
+            self.disabled = disabled
+        end
+        shooter.ReleaseTrigger = function(self)
+            self.release_calls = self.release_calls + 1
+        end
+        shooter.ChangeIsShooting = function(self, shooting, immediate)
+            assert_equal(shooting, false,
+                "mounted stock-Shooter guard clears the request state")
+            assert_equal(immediate, false,
+                "mounted stock-Shooter guard uses false/false")
+            self.state_calls = self.state_calls + 1
+            self.bIsShooting = shooting
+        end
+        return shooter
+    end
+    local first = zoe_shooter("zoe_base_guard_first")
+    local replacement = zoe_shooter("zoe_base_guard_replacement")
+    local active = first
+    service.zoe = zoe
+    service.get_component = function(_, actor, class_path)
+        if actor == zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return active
+        end
+        return nil
+    end
+    service.get_components = function(_, actor, class_path)
+        if actor == zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return { active }
+        end
+        return {}
+    end
+
+    assert_true(service:refresh_mounted_zoe_shoot_block("initial"),
+        "the initial Zoe Shooter acquires the base-gun flag")
+    assert_equal(first.disabled, true,
+        "the initial native rifle is blocked")
+    assert_equal(first.release_calls, 1,
+        "the initial native burst is released exactly once")
+    assert_equal(first.state_calls, 1,
+        "the initial native request latch is cleared beside the trigger")
+    assert_equal(first.bIsShooting, false,
+        "the initial stock Shooter is fully quiesced")
+
+    first.disabled = false
+    first.bIsShooting = true
+    assert_true(service:refresh_mounted_zoe_shoot_block("engine_reset"),
+        "the mounted guard repairs an engine-side flag reset")
+    assert_equal(first.disabled, true,
+        "the reset Zoe flag is reapplied")
+    assert_equal(first.release_calls, 2,
+        "every low-frequency reapply releases a reopened stock trigger")
+    assert_equal(first.state_calls, 2,
+        "every low-frequency reapply also clears a reopened request latch")
+    assert_equal(first.bIsShooting, false,
+        "the mounted refresh cannot leave a stock firing request alive")
+
+    active = replacement
+    assert_true(service:refresh_mounted_zoe_shoot_block("replacement"),
+        "a replacement Zoe Shooter acquires the same named flag")
+    assert_equal(replacement.disabled, true,
+        "the replacement native rifle is blocked")
+    assert_equal(replacement.release_calls, 1,
+        "a replacement stock Shooter trigger is released")
+    assert_equal(replacement.state_calls, 1,
+        "a replacement stock Shooter request latch is cleared")
+    assert_equal(replacement.bIsShooting, false,
+        "the replacement stock Shooter is fully quiesced")
+    assert_equal(root.helicopter.mounted_zoe_shooter_replacements, 1,
+        "the replacement is observable")
+
+    first.bIsShooting = true
+    replacement.bIsShooting = true
+    local first_release_before = first.release_calls
+    local first_state_before = first.state_calls
+    local replacement_release_before = replacement.release_calls
+    local replacement_state_before = replacement.state_calls
+    assert_true(service:release_mounted_zoe_shoot_blocks("dismount"),
+        "dismount releases every Zoe Shooter generation")
+    assert_equal(first.disabled, false,
+        "the original Zoe Shooter flag is removed")
+    assert_equal(replacement.disabled, false,
+        "the replacement Zoe Shooter flag is removed")
+    assert_true(first.release_calls > first_release_before
+        and first.state_calls > first_state_before,
+        "teardown pairs both stock-Shooter reset calls on the original lease")
+    assert_true(replacement.release_calls > replacement_release_before
+        and replacement.state_calls > replacement_state_before,
+        "teardown pairs both stock-Shooter reset calls on the replacement lease")
+    assert_equal(first.bIsShooting, false,
+        "teardown closes the original stock-Shooter latch")
+    assert_equal(replacement.bIsShooting, false,
+        "teardown closes the replacement stock-Shooter latch")
+    assert_equal(root.helicopter.mounted_zoe_shoot_restores, 2,
+        "both exact Zoe Shooter leases are restored")
+end
+
 -- Shooter and equipped-weapon identities are renewable mounted leases. A
 -- same-session replacement restores the old aim state, acquires the new
 -- objects and updates both service and hook-session identities atomically.
@@ -3267,15 +4097,27 @@ do
             "context refresh uses the isolated player flag")
         self.disabled = disabled
     end
-    local first_weapon = weapon_object("context_refresh_weapon_1", 3)
-    local second_weapon = weapon_object("context_refresh_weapon_2", 3)
-    local third_weapon = weapon_object("context_refresh_weapon_3", 3)
+    local first_weapon = weapon_object(
+        "context_refresh_weapon_1", 11,
+        "BP_GatlingGun_NPC_GrassBoss_C")
+    local second_weapon = weapon_object(
+        "context_refresh_weapon_2", 11,
+        "BP_GatlingGun_NPC_GrassBoss_C")
+    local third_weapon = weapon_object(
+        "context_refresh_weapon_3", 11,
+        "BP_GatlingGun_NPC_GrassBoss_C")
     local function zoe_shooter(address, weapon)
         local shooter = object(address)
         shooter.weapon = weapon
         shooter.WalkSpeedMultiplierInAim = 0.35
         shooter.bIsDisableShootingTemporarily = false
+        shooter.base_weapon_disabled = false
         shooter.ReleaseTrigger = function() end
+        shooter.SetDisableShootFlag = function(self, flag, disabled)
+            assert_equal(flag, "ZSFHelicopterMountedBaseWeapon",
+                "context refresh uses the isolated Zoe base-weapon flag")
+            self.base_weapon_disabled = disabled
+        end
         shooter.GetHasWeapon = function(self) return self.weapon end
         return shooter
     end
@@ -3320,41 +4162,44 @@ do
         return {}
     end
 
+    local first_component = object("context_refresh_rapid_1")
+    local second_component = object("context_refresh_rapid_2")
+    service.mounted_machinegun_component = first_component
+    service.mounted_machinegun_component_address = first_component.address
+    service.mounted_machinegun_aim_mesh = object("context_refresh_aim")
+    service.update_mounted_machinegun_aim = function() return true end
+
     assert_true(service:try_prepare_mounted_combat_context(1.0),
         "the first exact mounted combat context is acquired")
-    assert_equal(service.mounted_session.machinegun_weapon_address,
-        first_weapon.address, "the first weapon owns the hook session")
-    assert_equal(first_shooter.WalkSpeedMultiplierInAim, 1.0,
-        "the first Zoe Shooter receives the mounted aim multiplier")
-
-    first_shooter.weapon = second_weapon
-    assert_true(service:try_prepare_mounted_combat_context(1.5),
-        "a weapon replacement on the same Shooter is reacquired")
-    assert_equal(service.mounted_session.machinegun_weapon_address,
-        second_weapon.address, "the hook session follows the new weapon")
-    assert_equal(first_shooter.WalkSpeedMultiplierInAim, 1.0,
-        "the same Shooter's aim lease is reacquired")
-
-    active_shooter = second_shooter
-    assert_true(service:try_prepare_mounted_combat_context(2.0),
-        "a Zoe Shooter replacement is reacquired in the same Ride")
-    assert_equal(service.mounted_session.machinegun_shooter_address,
-        second_shooter.address, "the hook session follows the new Shooter")
-    assert_equal(service.mounted_session.machinegun_weapon_address,
-        third_weapon.address, "the new Shooter weapon becomes authoritative")
+    assert_equal(service.mounted_session.machinegun_component_address,
+        first_component.address,
+        "the first rapid component owns the mounted session")
     assert_equal(first_shooter.WalkSpeedMultiplierInAim, 0.35,
-        "the retired Zoe Shooter aim multiplier is restored")
-    assert_equal(second_shooter.WalkSpeedMultiplierInAim, 1.0,
-        "the replacement Zoe Shooter receives the mounted multiplier")
-    assert_equal(player_shooter.disabled, true,
-        "player input remains blocked across both replacements")
+        "the independent gun never changes Zoe's ground Shooter")
+    assert_equal(first_shooter.base_weapon_disabled, true,
+        "the ground rifle cannot overlap the first rapid component")
 
-    service:restore_mounted_shooter_aim_speed_override("test_complete")
+    service.mounted_machinegun_component = second_component
+    service.mounted_machinegun_component_address = second_component.address
+    assert_true(service:try_prepare_mounted_combat_context(1.5),
+        "a transient rapid-component replacement is reacquired")
+    assert_equal(service.mounted_session.machinegun_component_address,
+        second_component.address,
+        "the mounted session follows the new component")
+    assert_equal(first_shooter.WalkSpeedMultiplierInAim, 0.35,
+        "the ground Shooter remains unchanged across component replacement")
+    assert_equal(first_shooter.base_weapon_disabled, true,
+        "the ground rifle stays blocked across component replacement")
+    assert_equal(player_shooter.disabled, true,
+        "player input remains blocked across component replacement")
+
     service:clear_mounted_combat_context()
     assert_equal(player_shooter.disabled, false,
         "context teardown restores the player weapon")
+    assert_equal(first_shooter.base_weapon_disabled, false,
+        "context teardown releases the Zoe base-weapon flag")
     assert_equal(second_shooter.WalkSpeedMultiplierInAim, 0.35,
-        "context teardown restores the final Zoe Shooter")
+        "context teardown never mutates Zoe Shooter aim tuning")
 end
 
 -- Combat readiness is recoverable capability state, never boarding authority.
@@ -3387,18 +4232,14 @@ do
     end
     local context_available = false
     local cache_calls = 0
-    local recovered_shooter = object("combat_wait_shooter")
-    local recovered_weapon = object("combat_wait_weapon")
+    local recovered_component = object("combat_wait_rapid_component")
     service.cache_mounted_combat_context = function(self)
         cache_calls = cache_calls + 1
         if not context_available then
             return false
         end
-        self.mounted_machinegun_shooter = recovered_shooter
-        self.mounted_machinegun_shooter_address = recovered_shooter.address
-        self.mounted_machinegun_weapon = recovered_weapon
-        self.mounted_machinegun_weapon_address = recovered_weapon.address
-        self.mounted_shooters[recovered_shooter.address] = recovered_shooter
+        self.mounted_machinegun_component = recovered_component
+        self.mounted_machinegun_component_address = recovered_component.address
         return true
     end
     local dismount_calls = 0
@@ -3567,6 +4408,348 @@ do
     assert_equal(ok, false, "double dispatch failure is reported honestly")
     assert_equal(route, "dispatch_failed",
         "the failure point is distinguishable from a missing component")
+end
+
+-- One native dismount reaches both normalize_zoe_dismount_physics and the
+-- finish_session airborne failsafe. Those two callers must share one landing
+-- assist lease. Otherwise the retired callback can re-enable ActionsComp under
+-- the newer lease and combat root motion will keep Zoe floating while her aim
+-- and body heading remain stale.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local movement = object("landing_assist_movement")
+    movement.MovementMode = 3
+    local zoe = object("landing_assist_zoe")
+    zoe.location_z = 1000
+    zoe.K2_GetActorLocation = function(self)
+        return { X = 0, Y = 0, Z = self.location_z }
+    end
+    zoe.GetMovementBaseActor = function()
+        return nil
+    end
+    local controller = object("landing_assist_controller")
+    zoe.GetController = function()
+        return controller
+    end
+    local ai_component = object("landing_assist_actions")
+    local shooter = object("landing_assist_stock_shooter")
+    local restore_order = {}
+    shooter.bIsShooting = true
+    shooter.release_calls = 0
+    shooter.state_calls = 0
+    shooter.ReleaseTrigger = function(self)
+        self.release_calls = self.release_calls + 1
+        restore_order[#restore_order + 1] = "release_trigger"
+    end
+    shooter.ChangeIsShooting = function(self, shooting, immediate)
+        assert_equal(shooting, false,
+            "landing cleanup clears the stock Shooter request")
+        assert_equal(immediate, false,
+            "landing cleanup uses ChangeIsShooting(false, false)")
+        self.state_calls = self.state_calls + 1
+        self.bIsShooting = shooting
+        restore_order[#restore_order + 1] = "change_is_shooting"
+    end
+    local replacement_zoe = object("landing_assist_replacement_zoe")
+    replacement_zoe.location_z = 950
+    replacement_zoe.K2_GetActorLocation = zoe.K2_GetActorLocation
+    replacement_zoe.GetMovementBaseActor = zoe.GetMovementBaseActor
+    replacement_zoe.GetController = zoe.GetController
+    local replacement_shooter = object("landing_assist_replacement_shooter")
+    replacement_shooter.bIsShooting = true
+    replacement_shooter.release_calls = 0
+    replacement_shooter.state_calls = 0
+    replacement_shooter.ReleaseTrigger = function(self)
+        self.release_calls = self.release_calls + 1
+    end
+    replacement_shooter.ChangeIsShooting = function(self, shooting, immediate)
+        assert_equal(shooting, false,
+            "replacement Shooter reset would only write false")
+        assert_equal(immediate, false,
+            "replacement Shooter reset would use false/false")
+        self.state_calls = self.state_calls + 1
+        self.bIsShooting = shooting
+    end
+    ai_component.tick_enabled = true
+    ai_component.disable_calls = 0
+    ai_component.enable_calls = 0
+    ai_component.IsComponentTickEnabled = function(self)
+        return self.tick_enabled
+    end
+    ai_component.SetComponentTickEnabled = function(self, enabled)
+        self.tick_enabled = enabled
+        if enabled then
+            self.enable_calls = self.enable_calls + 1
+            restore_order[#restore_order + 1] = "enable_ai"
+        else
+            self.disable_calls = self.disable_calls + 1
+        end
+    end
+    service.zoe = zoe
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function(_, actor)
+        return (actor == zoe or actor == replacement_zoe) and movement or nil
+    end
+    service.zoe_ai_action_component = function()
+        return ai_component
+    end
+    service.get_component = function(_, actor, class_path)
+        if actor == zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return shooter
+        end
+        if actor == replacement_zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return replacement_shooter
+        end
+        return nil
+    end
+    service.get_components = function(_, actor, class_path)
+        if actor == zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return { shooter }
+        end
+        if actor == replacement_zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return { replacement_shooter }
+        end
+        return {}
+    end
+    service.preempt_zoe_character_action = function()
+        return true
+    end
+    service.dispatch_zoe_ai_all_cancel = function()
+        return true, "test_cancel"
+    end
+
+    local function scheduled_count()
+        local count = 0
+        for _ in pairs(actions.entries) do
+            count = count + 1
+        end
+        return count
+    end
+    local function latest_callback()
+        local latest = nil
+        local latest_id = -1
+        for _, entry in pairs(actions.entries) do
+            local action_id = entry.token and entry.token.action_id or -1
+            if action_id > latest_id then
+                latest_id = action_id
+                latest = entry.callback
+            end
+        end
+        return latest
+    end
+
+    assert_true(service:begin_post_dismount_landing_assist(
+        "native_ride_lost"), "the first airborne path starts one assist")
+    local first_assist = service.landing_assist_active
+    assert_true(type(first_assist) == "table",
+        "the active landing lease is published")
+    assert_equal(first_assist.zoe, zoe,
+        "the landing lease captures the exact dismounted Zoe generation")
+    assert_equal(service.landing_assist_serial, 1,
+        "the first assist owns one serial")
+    assert_equal(ai_component.tick_enabled, false,
+        "combat ActionsComp is suppressed before freefall")
+    assert_equal(scheduled_count(), 1,
+        "the first assist schedules one continuation")
+
+    assert_true(service:begin_post_dismount_landing_assist(
+        "session_finish_airborne"),
+        "the finish-session airborne path joins the active assist")
+    assert_equal(service.landing_assist_active, first_assist,
+        "both callers share the exact same landing lease")
+    assert_equal(service.landing_assist_serial, 1,
+        "coalescing never retires the live assist")
+    assert_equal(first_assist.coalesced, 1,
+        "the duplicate caller is observable")
+    assert_equal(scheduled_count(), 1,
+        "coalescing creates no competing callback")
+
+    -- Simulate native combat code turning ActionsComp back on between samples.
+    ai_component.tick_enabled = true
+    zoe.location_z = 950
+    local callback = latest_callback()
+    assert_true(type(callback) == "function",
+        "the landing continuation is available")
+    callback()
+    assert_equal(ai_component.tick_enabled, false,
+        "the airborne watchdog renews AI suppression")
+    assert_equal(first_assist.ai_reassertions, 1,
+        "a native re-enable is counted and repaired")
+
+    movement.MovementMode = 1
+    shooter.bIsShooting = true
+    -- A deploy/recall flap can replace service.zoe while the old actor's
+    -- landing callback is still alive. That callback may clean only its own
+    -- captured generation; touching the new partner would cancel valid fire.
+    service.zoe = replacement_zoe
+    replacement_shooter.bIsShooting = true
+    restore_order = {}
+    latest_callback()()
+    latest_callback()()
+    assert_equal(service.landing_assist_active, nil,
+        "the landing lease retires after grounded confirmation")
+    assert_equal(ai_component.tick_enabled, true,
+        "ordinary AI Tick returns only after Zoe is grounded")
+    assert_equal(shooter.bIsShooting, false,
+        "the landing boundary cannot reopen AI with a stale firing latch")
+    assert_equal(replacement_shooter.bIsShooting, true,
+        "an old landing assist never clears the replacement Zoe Shooter")
+    assert_equal(replacement_shooter.release_calls, 0,
+        "an old landing assist never releases the replacement Zoe trigger")
+    assert_equal(replacement_shooter.state_calls, 0,
+        "an old landing assist never mutates replacement bIsShooting")
+    assert_true(shooter.release_calls >= 1 and shooter.state_calls >= 1,
+        "landing restore pairs the weapon trigger and PalShooter state resets")
+    assert_equal(restore_order[1], "release_trigger",
+        "landing restore releases the stock trigger before AI resumes")
+    assert_equal(restore_order[2], "change_is_shooting",
+        "landing restore clears bIsShooting after the weapon release")
+    assert_equal(restore_order[3], "enable_ai",
+        "AI resumes only after both stock-Shooter states are quiesced")
+
+    assert_true(service:begin_post_dismount_landing_assist(
+        "already_grounded"), "a grounded dismount is accepted")
+    assert_equal(service.landing_assist_active, nil,
+        "a ground-only probe never leaves a stale active lease")
+end
+
+-- The bounded post-dismount idle guard is deliberately retryable. A live
+-- character action blocks it, and a failed paired reset must not consume the
+-- one successful-reset lease before a later Follow/Standby probe can retry.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local zoe = object("idle_shooter_retry_zoe")
+    zoe.CustomTimeDilation = 1.0
+    zoe.K2_GetActorLocation = function()
+        return { X = 0, Y = 0, Z = 100 }
+    end
+    zoe.GetMovementBaseActor = function()
+        return nil
+    end
+    local shooter = object("idle_shooter_retry_stock_shooter")
+    shooter.bIsDisableShootingTemporarily = false
+    shooter.IsShooting = function()
+        return true
+    end
+    local follow_class = object("idle_shooter_retry_follow_class")
+    follow_class.GetFullName = function()
+        return "/Script/Pal.PalAIActionOtomoFollow"
+    end
+    local follow_action = object("idle_shooter_retry_follow_action")
+    follow_action.GetClass = function()
+        return follow_class
+    end
+    local ai_component = object("idle_shooter_retry_ai_component")
+    ai_component.GetCurrentAction_BP = function()
+        return follow_action
+    end
+    local controller = object("idle_shooter_retry_controller")
+    controller.GetAIActionComponent = function()
+        return ai_component
+    end
+    zoe.GetController = function()
+        return controller
+    end
+    local character_component = object("idle_shooter_retry_character_component")
+    local busy_action = object("idle_shooter_retry_busy_action")
+    busy_action.class = "BP_NPCAction_WeaponUse_C"
+    character_component.current = busy_action
+    character_component.GetCurrentAction = function(self)
+        return self.current
+    end
+    service.zoe = zoe
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function()
+        return nil
+    end
+    service.zoe_action_component = function()
+        return character_component
+    end
+    service.get_component = function(_, actor, class_path)
+        if actor == zoe
+            and class_path == "/Script/Pal.PalShooterComponent"
+        then
+            return shooter
+        end
+        return nil
+    end
+    service.cached_parameter = function()
+        return nil
+    end
+    local reset_attempts = 0
+    service.quiesce_all_zoe_shooter_triggers = function(_, reason, target)
+        assert_equal(reason, "post_dismount_idle_action",
+            "idle reset uses its narrow diagnostic reason")
+        assert_equal(target, nil,
+            "the live post-dismount probe uses current Zoe by default")
+        reset_attempts = reset_attempts + 1
+        return reset_attempts >= 2, 1
+    end
+    local idle_events = {}
+    service.logger.emit = function(_, level, event, fields)
+        if event == "helicopter_post_dismount_idle_shooter_reset" then
+            idle_events[#idle_events + 1] = {
+                level = level,
+                reset = fields.reset,
+            }
+        end
+    end
+    local function latest_callback()
+        local latest = nil
+        local latest_id = -1
+        for _, entry in pairs(actions.entries) do
+            local action_id = entry.token and entry.token.action_id or -1
+            if action_id > latest_id then
+                latest_id = action_id
+                latest = entry.callback
+            end
+        end
+        assert_true(type(latest) == "function",
+            "the next post-dismount probe remains scheduled")
+        return latest
+    end
+
+    service:schedule_post_dismount_probe_chain("idle_retry_unit")
+    latest_callback()()
+    assert_equal(reset_attempts, 0,
+        "an active character action blocks idle Shooter cleanup")
+    assert_equal(root.helicopter.post_dismount_idle_shooter_resets, 0,
+        "a blocked probe cannot consume the successful-reset lease")
+
+    character_component.current = nil
+    latest_callback()()
+    assert_equal(reset_attempts, 1,
+        "the first truly idle probe attempts one paired reset")
+    assert_equal(root.helicopter.post_dismount_idle_shooter_resets, 0,
+        "a failed reset is not recorded as done")
+    assert_equal(idle_events[1].level, "ERROR",
+        "a failed idle reset remains observable")
+    assert_equal(idle_events[1].reset, false,
+        "the failed probe reports its false reset result")
+
+    latest_callback()()
+    assert_equal(reset_attempts, 2,
+        "the next idle probe retries after the failed reset")
+    assert_equal(root.helicopter.post_dismount_idle_shooter_resets, 1,
+        "only the successful retry consumes the bounded reset lease")
+    assert_equal(idle_events[2].level, "WARN",
+        "the successful corrective reset is observable")
+    assert_equal(idle_events[2].reset, true,
+        "the retry reports its successful reset result")
+
+    latest_callback()()
+    assert_equal(reset_attempts, 2,
+        "a successful idle reset prevents later duplicate cleanup")
 end
 
 -- While mounted, the AI damage-reaction dice switch is leased on so stock
@@ -3853,179 +5036,550 @@ do
         "the frozen combat action is never cancelled by a hit")
 end
 
--- A generator-owned rifle can repair the transient empty GetHasWeapon slot
--- seen on combat reboarding without creating a new weapon or revoking Ride.
+-- Third-person control rotation is not necessarily the rendered camera ray.
+-- The minigun therefore traces from PlayerCameraManager and immediately aims
+-- its hidden muzzle transform at the visibility hit used by the reticle.
 do
     local service, root = new_fixture()
-    local player = object("weapon_recovery_player")
-    local zoe = object("weapon_recovery_zoe")
-    local rider = object("weapon_recovery_rider")
-    local marker = object("weapon_recovery_marker")
-    local player_shooter = object("weapon_recovery_player_shooter")
-    local zoe_shooter = object("weapon_recovery_zoe_shooter")
-    local rifle = weapon_object("weapon_recovery_rifle", 3)
-    local generator = object("weapon_recovery_generator")
-    player_shooter.WalkSpeedMultiplierInAim = 0.25
-    player_shooter.SetDisableShootFlag = function(self, _, disabled)
-        self.disabled = disabled
+    local player = object("camera_aim_player")
+    local zoe = object("camera_aim_zoe")
+    local controller_actor = object("camera_aim_controller_actor")
+    local camera_manager = object("camera_aim_manager")
+    camera_manager.GetCameraLocation = function()
+        return { X = 10.0, Y = 20.0, Z = 30.0 }
     end
-    zoe_shooter.WalkSpeedMultiplierInAim = 0.35
-    zoe_shooter.bIsDisableShootingTemporarily = true
-    zoe_shooter.weapon = nil
-    zoe_shooter.ReleaseTrigger = function() end
-    zoe_shooter.GetHasWeapon = function(self)
-        return self.weapon
+    camera_manager.GetCameraRotation = function()
+        return { Pitch = 0.0, Yaw = 90.0, Roll = 0.0 }
     end
-    local change_requests = 0
-    local equip_requests = 0
-    zoe_shooter.ChangeWeapon = function(self, weapon, skip_check)
-        assert_equal(skip_check, true,
-            "mounted recovery uses the verified generator weapon")
-        change_requests = change_requests + 1
-        self.pending_weapon = weapon
+    local player_controller = object("camera_aim_player_controller")
+    player_controller.PlayerCameraManager = camera_manager
+    player_controller.GetControlRotation = function()
+        return { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
     end
-    generator.WeaponActorBP = rifle
-    generator.EquipWeapon = function()
-        equip_requests = equip_requests + 1
-        zoe_shooter.weapon = zoe_shooter.pending_weapon
-    end
-    zoe.WeaponGenerator = generator
-    service.player = player
-    service.zoe = zoe
-    service.rider_component = rider
-    service.ride_marker = marker
-    service.state = HelicopterService.STATES.MOUNTED
-    service.mounted_session = {
-        phase = HelicopterService.STATES.MOUNTED,
-        runtime_generation = root.runtime_generation,
-        actor_generation = root.actor_generation,
-        player_address = service:address(player),
-        zoe_address = service:address(zoe),
-        rider_address = service:address(rider),
-        marker_address = service:address(marker),
-    }
-    service.try_begin_mounted_sp_session = function() return false end
-    service.get_component = function(_, actor, class_path)
-        if class_path ~= "/Script/Pal.PalShooterComponent" then
-            return nil
-        end
-        if actor == player then return player_shooter end
-        if actor == zoe then return zoe_shooter end
-        return nil
-    end
-    service.get_components = function(_, actor, class_path)
-        if actor == player
-            and class_path == "/Script/Pal.PalShooterComponent"
-        then
-            return { player_shooter }
-        end
-        return {}
-    end
-
-    assert_true(service:try_prepare_mounted_combat_context(20.0),
-        "the empty mounted weapon slot is repaired in the same Ride")
-    assert_equal(change_requests, 1,
-        "the existing generator rifle is requested once")
-    assert_equal(equip_requests, 1,
-        "the generator equips its existing rifle once")
-    assert_equal(service.mounted_machinegun_weapon, rifle,
-        "the recovered rifle becomes the mounted machine gun")
-    assert_equal(zoe_shooter.bIsDisableShootingTemporarily, false,
-        "the quiesced Zoe Shooter is released for mounted fire")
-    assert_equal(root.helicopter.mounted_weapon_recovery_successes, 1,
-        "the mounted weapon recovery is observable")
-end
-
--- A missile launcher in WeaponGenerator is never promoted to the Ride fire
--- context. Boarding waits for the ordinary combat director to restore an
--- exact assault rifle instead of binding player input to rockets.
-do
-    local service = new_fixture()
-    local zoe = object("boarding_weapon_gate_zoe")
-    local shooter = object("boarding_weapon_gate_shooter")
-    local generator = object("boarding_weapon_gate_generator")
-    local missile = weapon_object("boarding_weapon_gate_missile", 14)
-    local rifle = weapon_object("boarding_weapon_gate_rifle", 3)
-    local change_requests = 0
-    local equip_requests = 0
-    shooter.weapon = nil
-    shooter.GetHasWeapon = function(self)
-        return self.weapon
-    end
-    shooter.ChangeWeapon = function()
-        change_requests = change_requests + 1
-    end
-    generator.WeaponActorBP = missile
-    generator.EquipWeapon = function()
-        equip_requests = equip_requests + 1
-    end
-    zoe.WeaponGenerator = generator
-    service.zoe = zoe
-    service.get_component = function(_, actor, class_path)
-        if actor == zoe
-            and class_path == "/Script/Pal.PalShooterComponent"
-        then
-            return shooter
-        end
-        return nil
-    end
-
-    local ready, reason = service:boarding_machinegun_ready(30.0)
-    assert_equal(ready, false,
-        "a generator missile cannot satisfy the boarding weapon gate")
-    assert_equal(reason, "weapon_not_assault_rifle",
-        "the wrong exact weapon type is explicit")
-    assert_equal(change_requests, 0,
-        "the missile is never passed to ChangeWeapon")
-    assert_equal(equip_requests, 0,
-        "the missile generator is never asked to equip")
-
-    shooter.weapon = missile
-    ready = service:boarding_machinegun_ready(30.1)
-    assert_equal(ready, false,
-        "an already-equipped missile still blocks Ride")
-    shooter.weapon = rifle
-    ready = service:boarding_machinegun_ready(30.2)
-    assert_equal(ready, true,
-        "the exact assault rifle releases the boarding gate")
-end
-
--- Even if an external weapon swap occurs after Ride, validation precedes the
--- write that re-enables Zoe's Shooter. The wrong weapon stays quiesced.
-do
-    local service, root = new_fixture()
-    local zoe = object("mounted_wrong_weapon_zoe")
-    local shooter = object("mounted_wrong_weapon_shooter")
-    local missile = weapon_object("mounted_wrong_weapon_missile", 14)
-    shooter.weapon = missile
-    shooter.bIsDisableShootingTemporarily = true
-    shooter.GetHasWeapon = function(self)
-        return self.weapon
-    end
-    shooter.ReleaseTrigger = function() end
-    service.zoe = zoe
-    service.state = HelicopterService.STATES.MOUNTED
-    service.mounted_session = {
-        phase = HelicopterService.STATES.MOUNTED,
-    }
-    service.get_component = function(_, actor, class_path)
-        if actor == zoe
-            and class_path == "/Script/Pal.PalShooterComponent"
-        then
-            return shooter
-        end
-        return nil
-    end
-    service.apply_mounted_shooter_aim_speed_override = function()
+    local trace = { calls = 0 }
+    local system = object("camera_aim_kismet_system")
+    system.LineTraceSingle = function(
+        _, world_context, start_location, end_location, trace_channel,
+        trace_complex, ignored, draw_debug, out_hit
+    )
+        trace.calls = trace.calls + 1
+        trace.world_context = world_context
+        trace.start_location = start_location
+        trace.end_location = end_location
+        trace.trace_channel = trace_channel
+        trace.trace_complex = trace_complex
+        trace.ignored = ignored
+        trace.draw_debug = draw_debug
+        out_hit.ImpactPoint = { X = 10.0, Y = 2020.0, Z = 30.0 }
         return true
     end
+    service.player = player
+    service.zoe = zoe
+    service.controller_actor = controller_actor
+    service.player_controller = player_controller
+    service.kismet_system_default = function() return system end
 
-    assert_equal(service:cache_mounted_combat_context(nil, 40.0, true), false,
-        "a mounted missile is rejected as the machine gun")
-    assert_equal(shooter.bIsDisableShootingTemporarily, true,
-        "wrong mounted weapon remains unable to receive fire input")
-    assert_equal(root.helicopter.mounted_weapon_wrong_type_rejections, 1,
-        "the mounted wrong-type rejection is observable")
+    local snapshot = service:capture_view_snapshot()
+    assert_equal(snapshot.rotation_source, "player_camera_manager",
+        "the rendered camera rotation owns the machinegun ray")
+    assert_true(math.abs(snapshot.direction.X) < 0.000001,
+        "control yaw zero cannot pull the ray away from camera yaw 90")
+    assert_true(math.abs(snapshot.direction.Y - 1.0) < 0.000001,
+        "camera yaw 90 points the ray along positive Y")
+    local aim_point, aim_source = service:trace_machinegun_aim_point(snapshot)
+    assert_equal(aim_source, "camera_visibility_trace_hit",
+        "the visibility hit, not an arbitrary far point, owns aim")
+    assert_equal(aim_point.Y, 2020.0,
+        "the exact center-ray impact point is retained")
+    assert_equal(trace.world_context, player,
+        "the player supplies the trace world context")
+    assert_equal(#trace.ignored, 3,
+        "player, Zoe and the ride controller are ignored by the ray")
+    assert_equal(trace.trace_channel, 0,
+        "the camera correction uses the visibility channel")
+
+    local aim_mesh = object("camera_aim_mesh")
+    aim_mesh.K2_SetWorldTransform = function(self, transform)
+        self.transform = transform
+        return true
+    end
+    service.mounted_machinegun_aim_mesh = aim_mesh
+    service.machinegun_guide_location = function()
+        return { X = 100.0, Y = 20.0, Z = 30.0 }
+    end
+    local aimed = service:update_mounted_machinegun_aim()
+    assert_true(aimed,
+        "the hidden muzzle transform follows the current trace hit")
+    assert_equal(trace.calls, 2,
+        "aim refresh performs a fresh trace instead of reusing a stale ray")
+    assert_equal(aim_mesh.transform.Translation.X, 100.0,
+        "the transform starts at the physical machinegun muzzle")
+    assert_equal(root.helicopter.mounted_machinegun_aim_point_source,
+        "camera_visibility_trace_hit",
+        "the selected aim source remains observable")
+    assert_equal(root.helicopter.mounted_machinegun_aim_rotation_source,
+        "player_camera_manager",
+        "the selected camera rotation remains observable")
+end
+
+-- The current mounted gun is a Zoe-only enemy-helicopter component whose sole
+-- CDO bakes a fixed 50 ms interval and fixed damage before AddComponentByClass.
+-- A 20 ms poll with an absolute 50 ms deadline invokes ShootBullet;
+-- no generator, equipped weapon or ammunition structure is read or written.
+-- CurrentShootCount is deliberately non-authoritative: the user saw projectiles
+-- while that exposed value stayed at zero in the real game.
+do
+    local service, root, actions, ue = new_fixture()
+    local zoe = object("direct_machinegun_zoe")
+    local visual = object("direct_machinegun_visual")
+    local socket_locations = {
+        Mzl1_L = { X = 100, Y = -243, Z = 124 },
+        Mzl1_R = { X = 100, Y = 243, Z = 124 },
+    }
+    visual.K2_GetComponentLocation = function()
+        return { X = 100, Y = 0, Z = 0 }
+    end
+    visual.GetForwardVector = function()
+        return { X = 1, Y = 0, Z = 0 }
+    end
+    visual.GetRightVector = function()
+        return { X = 0, Y = 1, Z = 0 }
+    end
+    visual.GetUpVector = function()
+        return { X = 0, Y = 0, Z = 1 }
+    end
+    visual.GetSocketTransform = function(_, socket_name)
+        local location = socket_locations[tostring(socket_name)]
+        if location == nil then return nil end
+        return { Translation = location }
+    end
+    local ground_rifle = weapon_object(
+        "direct_machinegun_ground_rifle",
+        3,
+        "BP_AssaultRifle_NPC_GrassBoss_C"
+    )
+    local generator = object("direct_machinegun_generator")
+    generator.WeaponActorBP = ground_rifle
+    generator.GenerateWeapn = function()
+        error("direct mounted fire never generates a weapon")
+    end
+    zoe.WeaponGenerator = generator
+    local stock_gun_mesh = object("stock_combat_heli_machinegun_mesh")
+    local machinegun_setup_events = {}
+    local aim_mesh = object("direct_machinegun_aim_mesh")
+    aim_mesh.SetStaticMesh = function(self, mesh)
+        self.StaticMesh = mesh
+        machinegun_setup_events[#machinegun_setup_events + 1] = "mesh"
+        return true
+    end
+    aim_mesh.DoesSocketExist = function(self, socket_name)
+        self.checked_socket = tostring(socket_name)
+        machinegun_setup_events[#machinegun_setup_events + 1] = "socket"
+        return self.StaticMesh == stock_gun_mesh
+            and self.checked_socket == "Socket_Muzzle"
+    end
+    aim_mesh.GetSocketTransform = function(self, socket_name, space)
+        self.socket_transform_space = space
+        assert_equal(tostring(socket_name), "Socket_Muzzle",
+            "the stock front-gun muzzle socket is read")
+        return {
+            Translation = {
+                X = 346.2220925094973,
+                Y = 0.0,
+                Z = 0.000002342849256819825,
+            },
+        }
+    end
+    aim_mesh.SetVisibility = function() end
+    aim_mesh.SetHiddenInGame = function() end
+    aim_mesh.SetCollisionEnabled = function() end
+    aim_mesh.SetGenerateOverlapEvents = function() end
+    aim_mesh.SetComponentTickEnabled = function() end
+    aim_mesh.K2_SetWorldTransform = function(self, transform)
+        self.transform = transform
+        return true
+    end
+    aim_mesh.K2_DestroyComponent = function(self) self.valid = false end
+    local rapid = object("direct_machinegun_component")
+    rapid.pull_calls = 0
+    rapid.release_calls = 0
+    rapid.shoot_calls = 0
+    rapid.CurrentShootCount = 0
+    rapid.Const_ShootInterval = 0.05
+    rapid.Const_WeaponDamage = 48
+    rapid.Const_BulletSpeed = 30000.0
+    rapid.Const_BulletAngle = 5.0
+    rapid.SetGunMesh = function(self, mesh)
+        self.GunMesh = mesh
+        machinegun_setup_events[#machinegun_setup_events + 1] = "gun"
+    end
+    rapid.PullTrigger = function(self)
+        self.pull_calls = self.pull_calls + 1
+        self.IsShooting = true
+    end
+    rapid.ReleaseTrigger = function(self)
+        self.release_calls = self.release_calls + 1
+        self.IsShooting = false
+        self.CurrentShootCount = 0
+    end
+    rapid.ShootBullet = function(self)
+        self.shoot_calls = self.shoot_calls + 1
+    end
+    rapid.K2_DestroyComponent = function(self) self.valid = false end
+    local rapid_class = object("direct_machinegun_class")
+    local aim_class = object("direct_machinegun_aim_class")
+    local add_count = 0
+    zoe.AddComponentByClass = function(_, class)
+        add_count = add_count + 1
+        if class == aim_class then return aim_mesh end
+        if class == rapid_class then return rapid end
+        return nil
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.StaticMeshComponent" then
+            return Result.ok(aim_class, "found", "test")
+        end
+        if path == "/Game/Pal/Blueprint/Character/Machine/CombatHeli/"
+            .. "TestMesh/CombatHeli_HeliMG.CombatHeli_HeliMG"
+        then
+            return Result.ok(stock_gun_mesh, "found", "test")
+        end
+        if path:find("BP_ZSFMountedMinigunComponent_C", 1, true) then
+            return Result.ok(rapid_class, "found", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    service.ensure_mounted_machinegun_component =
+        HelicopterService.ensure_mounted_machinegun_component
+    service.zoe = zoe
+    service.helicopter_visual = visual
+    local ready = service:ensure_mounted_machinegun_component()
+    assert_true(ready, "the mod-local rapid-fire component is created")
+    assert_equal(add_count, 2,
+        "one hidden aim mesh and one rapid component are added")
+    assert_equal(rapid.GunMesh, aim_mesh,
+        "the rapid component reads the camera-oriented aim mesh")
+    assert_equal(aim_mesh.StaticMesh, stock_gun_mesh,
+        "the camera-oriented guide owns the stock hidden front-gun mesh")
+    assert_equal(aim_mesh.checked_socket, "Socket_Muzzle",
+        "the actual machine-gun muzzle socket is required")
+    assert_equal(aim_mesh.socket_transform_space, 2,
+        "muzzle verification reads the component-local socket offset")
+    assert_equal(table.concat(machinegun_setup_events, ","),
+        "mesh,socket,gun",
+        "the stock mesh and muzzle are verified before SetGunMesh")
+    assert_equal(rapid.Const_ShootInterval, 0.05,
+        "the component contract runs at 1200 RPM")
+    assert_equal(rapid.Const_WeaponDamage, 48,
+        "per-shot damage is stronger than Zoe's stock 40")
+    assert_equal(rapid.Const_BulletSpeed, 30000.0,
+        "the current enemy-helicopter bullet speed is retained")
+    assert_equal(rapid.Const_BulletAngle, 5.0,
+        "the corrected reticle keeps five degrees of intentional spread")
+    assert_equal(generator.WeaponActorBP, ground_rifle,
+        "Zoe's generator-owned rifle is untouched")
+    assert_equal(root.helicopter.mounted_machinegun_ammo_model,
+        "component_unlimited",
+        "the firing path has no magazine or reload state")
+    local minigun_guide = service:machinegun_guide_location()
+    assert_equal(minigun_guide.Y, 0,
+        "the stock front-gun guide remains centered laterally")
+    assert_true(math.abs(minigun_guide.X - 340.5333727394957) < 0.0001,
+        "the guide uses BP_CombatHeli's exact forward pivot offset")
+    assert_true(math.abs(minigun_guide.Z - 59.38558602521957) < 0.0001,
+        "the guide uses BP_CombatHeli's exact pivot height")
+    local left_muzzle, left_name, left_index =
+        service:current_rocket_muzzle()
+    assert_equal(left_name, "Mzl1_L",
+        "the first bonus rocket uses the left weapon station")
+    assert_equal(left_muzzle.Y, -243,
+        "the left rocket origin is physically left of the fuselage")
+    service:advance_rocket_muzzle(left_index)
+    local right_muzzle, right_name = service:current_rocket_muzzle()
+    assert_equal(right_name, "Mzl1_R",
+        "the next bonus rocket uses the right weapon station")
+    assert_equal(right_muzzle.Y, 243,
+        "the right rocket origin is physically right of the fuselage")
+    service:advance_rocket_muzzle(2)
+    assert_equal(select(2, service:current_rocket_muzzle()), "Mzl1_L",
+        "actual rocket launches alternate back to the left station")
+    service.state = HelicopterService.STATES.MOUNTED
+    service.mounted_session = {
+        phase = HelicopterService.STATES.MOUNTED,
+        token = "direct-machinegun-session",
+        combat_context_ready = true,
+        machinegun_component_address = rapid.address,
+    }
+    local machinegun_controller = object("direct_machinegun_controller")
+    local machinegun_player_input = object("direct_machinegun_player_input")
+    local mapped_fire_key_names = {
+        "LeftMouseButton",
+        "Gamepad_RightTrigger",
+        "Gamepad_RightTrigger",
+    }
+    local active_fire_key_name = "Gamepad_RightTrigger"
+    local held = true
+    machinegun_controller.PlayerInput = machinegun_player_input
+    machinegun_player_input.GetActionMappingByName = function(
+        _,
+        action_name,
+        mappings
+    )
+        assert_equal(tostring(action_name), "WeaponUse",
+            "mounted fire resolves the semantic WeaponUse action")
+        for _, key_name in ipairs(mapped_fire_key_names) do
+            mappings[#mappings + 1] = { Key = { KeyName = key_name } }
+        end
+    end
+    machinegun_controller.IsInputKeyDown = function(_, key)
+        return held and tostring(key.KeyName) == active_fire_key_name
+    end
+    service.player_controller = machinegun_controller
+    service.update_mounted_machinegun_aim = function() return true end
+    service.start_machinegun_sound = function()
+        return Result.ok(1, "sound_started", "test")
+    end
+    service.stop_machinegun_sound = function()
+        return Result.ok(true, "sound_stopped", "test")
+    end
+    local fire_clock = 10.0
+    service.clock_now = function() return fire_clock end
+    assert_true(service:update_mounted_machinegun_input(10.0),
+        "gamepad right trigger starts the direct Blueprint fire loop")
+    assert_equal(root.helicopter.mounted_machinegun_fire_mapping_keys,
+        "LeftMouseButton,Gamepad_RightTrigger",
+        "duplicate mappings are removed without losing mouse or gamepad")
+    assert_equal(rapid.pull_calls, 0,
+        "the ineffective PullTrigger timer wrapper is never dispatched")
+    local fire_key = "zsf_helicopter_machinegun_fire"
+    local fire_entry = actions.entries[fire_key]
+    assert_true(type(fire_entry) == "table" and fire_entry.looping == true,
+        "one native game-thread loop owns the held trigger")
+    assert_equal(fire_entry.delay_ms, 20,
+        "the direct fire loop polls across each 50 ms shot deadline")
+    for _ = 1, 150 do
+        fire_clock = fire_clock + 0.02
+        fire_entry.callback()
+    end
+    assert_equal(rapid.shoot_calls, 60,
+        "three seconds invoke sixty real ShootBullet bodies")
+    assert_equal(root.helicopter.mounted_machinegun_direct_shots, 60,
+        "each successful ShootBullet dispatch is retained")
+    assert_equal(rapid.CurrentShootCount, 0,
+        "the non-authoritative Blueprint counter may remain zero while firing")
+    service:update_mounted_machinegun_input(10.05)
+    assert_equal(#service.pending_machinegun_shots, 0,
+        "doubling minigun RPM does not double bonus-rocket trials")
+    service:update_mounted_machinegun_input(10.1)
+    assert_equal(#service.pending_machinegun_shots, 1,
+        "the original 10 Hz bonus-rocket cadence is preserved")
+    service:update_mounted_machinegun_input(13.0)
+    assert_equal(root.helicopter.mounted_machinegun_cadence_samples, 1,
+        "one slow sample observes the owned dispatch loop")
+    assert_equal(root.helicopter.mounted_machinegun_cadence_observed_shots, 60,
+        "the diagnostic records sixty ShootBullet dispatches")
+    assert_equal(root.helicopter.mounted_machinegun_cadence_last_rps, 20,
+        "the measured callback cadence is exactly 1200 RPM")
+    held = false
+    assert_equal(service:update_mounted_machinegun_input(13.2), false,
+        "mapped trigger release stops mounted fire")
+    assert_equal(actions.entries[fire_key], nil,
+        "input release cancels the 50 ms loop before teardown")
+    fire_entry.callback()
+    assert_equal(rapid.shoot_calls, 60,
+        "a retired callback cannot fire after its scalar ownership is cleared")
+    assert_true(rapid.release_calls >= 2,
+        "initialization and input release both clear latent Blueprint state")
+
+    active_fire_key_name = "LeftMouseButton"
+    held = true
+    fire_clock = 14.0
+    assert_true(service:update_mounted_machinegun_input(14.0),
+        "the mapped mouse button still starts a fresh loop")
+    local counterless_entry = actions.entries[fire_key]
+    for _ = 1, 6 do
+        fire_clock = fire_clock + 0.02
+        counterless_entry.callback()
+    end
+    assert_equal(root.helicopter.mounted_machinegun_direct_shots, 62,
+        "zero CurrentShootCount never suppresses visible firing")
+    assert_equal(service.mounted_machinegun_trigger_down, true,
+        "counterless dispatch remains held instead of stopping after three rounds")
+    assert_equal(root.helicopter.mounted_machinegun_direct_shot_failures, 0,
+        "a successful nil-returning Blueprint dispatch is not a failure")
+
+    held = false
+    service:update_mounted_machinegun_input(14.3)
+
+    held = true
+    fire_clock = 14.5
+    assert_true(service:update_mounted_machinegun_input(14.5),
+        "a delayed-frame test starts a fresh direct-fire loop")
+    local delayed_entry = actions.entries[fire_key]
+    fire_clock = 14.63
+    delayed_entry.callback()
+    assert_equal(root.helicopter.mounted_machinegun_direct_shots, 64,
+        "one delayed poll catches up both elapsed 50 ms shot deadlines")
+    assert_equal(rapid.shoot_calls, 64,
+        "frame-delay compensation invokes two real ShootBullet bodies")
+    held = false
+    service:update_mounted_machinegun_input(14.64)
+
+    mapped_fire_key_names = { "Gamepad_RightShoulder" }
+    active_fire_key_name = "Gamepad_RightTrigger"
+    held = true
+    fire_clock = 15.0
+    rapid.ShootBullet = function(self)
+        self.shoot_calls = self.shoot_calls + 1
+        error("simulated ShootBullet dispatch failure")
+    end
+    assert_equal(service:update_mounted_machinegun_input(15.0), false,
+        "a remap refresh immediately retires the old gamepad trigger")
+    active_fire_key_name = "Gamepad_RightShoulder"
+    assert_true(service:update_mounted_machinegun_input(15.01),
+        "the remapped WeaponUse key starts the dispatch-failure guard test")
+    local failed_entry = actions.entries[fire_key]
+    for _ = 1, 9 do
+        fire_clock = fire_clock + 0.02
+        failed_entry.callback()
+    end
+    assert_equal(root.helicopter.mounted_machinegun_direct_shot_failures, 3,
+        "three real dispatch exceptions are rejected")
+    assert_equal(service.mounted_machinegun_trigger_down, false,
+        "three dispatch exceptions fail closed")
+    assert_equal(actions.entries[fire_key], nil,
+        "the failed direct-fire loop removes its native action")
+    assert_equal(service.mounted_machinegun_fire_fault_latched, true,
+        "the same held input is fault-latched after repeated failure")
+    assert_equal(root.helicopter.mounted_machinegun_fire_fault_latches, 1,
+        "one failed hold cycle creates exactly one fault latch")
+    assert_equal(service:update_mounted_machinegun_input(15.2), false,
+        "holding the mapped input cannot restart a failed loop")
+    assert_equal(actions.entries[fire_key], nil,
+        "the fault latch prevents 100 ms restart churn")
+    held = false
+    service:update_mounted_machinegun_input(15.3)
+    assert_equal(service.mounted_machinegun_fire_fault_latched, false,
+        "releasing the mapped input rearms the next input cycle")
+    mapped_fire_key_names = {}
+    active_fire_key_name = "LeftMouseButton"
+    held = true
+    assert_equal(service:update_mounted_machinegun_input(16.1), false,
+        "an empty action mapping fails closed without a physical-key fallback")
+    held = false
+    service:release_mounted_machinegun_context("unit_test", false)
+    assert_equal(rapid.valid, false,
+        "the transient rapid component is destroyed with the session")
+    assert_equal(aim_mesh.valid, false,
+        "the hidden aim mesh is destroyed with the session")
+    assert_equal(generator.WeaponActorBP, ground_rifle,
+        "teardown still leaves the ground rifle untouched")
+end
+
+-- Damage is no longer a Mod Options setting. Even if an obsolete persisted
+-- value reaches the service, the sole fixed CDO remains attached and cannot
+-- reset cadence by swapping damage-specific components.
+do
+    local service, root, _, ue = new_fixture()
+    local zoe = object("fixed_machinegun_zoe")
+    local visual = object("fixed_machinegun_visual")
+    local aim_class = object("fixed_machinegun_aim_class")
+    local rapid_class = object("fixed_machinegun_class")
+    local stock_gun_mesh = object("fixed_stock_combat_heli_machinegun_mesh")
+    local aim_mesh = object("fixed_machinegun_aim")
+    local component = object("fixed_machinegun_component")
+    local selected_class_paths = {}
+    aim_mesh.SetStaticMesh = function(self, mesh)
+        self.StaticMesh = mesh
+        return true
+    end
+    aim_mesh.DoesSocketExist = function(self, socket_name)
+        return self.StaticMesh == stock_gun_mesh
+            and tostring(socket_name) == "Socket_Muzzle"
+    end
+    aim_mesh.GetSocketTransform = function(_, _, space)
+        assert_equal(space, 2,
+            "the fixed component verifies the local stock muzzle offset")
+        return {
+            Translation = {
+                X = 346.2220925094973,
+                Y = 0.0,
+                Z = 0.000002342849256819825,
+            },
+        }
+    end
+    aim_mesh.SetVisibility = function() end
+    aim_mesh.SetHiddenInGame = function() end
+    aim_mesh.SetCollisionEnabled = function() end
+    aim_mesh.SetGenerateOverlapEvents = function() end
+    aim_mesh.SetComponentTickEnabled = function() end
+    aim_mesh.K2_DestroyComponent = function(self) self.valid = false end
+    component.Const_ShootInterval = 0.05
+    component.Const_WeaponDamage = 48
+    component.Const_BulletSpeed = 30000.0
+    component.Const_BulletAngle = 5.0
+    component.CurrentShootCount = 0
+    component.SetGunMesh = function(self, mesh) self.GunMesh = mesh end
+    component.ReleaseTrigger = function() end
+    component.K2_DestroyComponent = function(self) self.valid = false end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.StaticMeshComponent" then
+            return Result.ok(aim_class, "found", "test")
+        end
+        if path == "/Game/Pal/Blueprint/Character/Machine/CombatHeli/"
+            .. "TestMesh/CombatHeli_HeliMG.CombatHeli_HeliMG"
+        then
+            return Result.ok(stock_gun_mesh, "found", "test")
+        end
+        if path:match("BP_ZSFMountedMinigunComponent_C$") then
+            selected_class_paths[#selected_class_paths + 1] = path
+            return Result.ok(rapid_class, "found", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    local add_count = 0
+    zoe.AddComponentByClass = function(_, class)
+        add_count = add_count + 1
+        if class == aim_class then
+            return aim_mesh
+        elseif class == rapid_class then
+            return component
+        end
+        return nil
+    end
+    service.ensure_mounted_machinegun_component =
+        HelicopterService.ensure_mounted_machinegun_component
+    service.zoe = zoe
+    service.helicopter_visual = visual
+
+    assert_true(service:ensure_mounted_machinegun_component(),
+        "the sole fixed-damage Blueprint is created")
+    assert_equal(add_count, 2,
+        "the initial context creates exactly one aim mesh and one gun")
+    assert_equal(service.mounted_machinegun_fixed_damage, 48,
+        "the sole component records fixed damage 48")
+    assert_equal(root.helicopter.mounted_machinegun_damage_readback, 48,
+        "fixed Blueprint damage reads back as 48")
+    assert_equal(aim_mesh.StaticMesh, stock_gun_mesh,
+        "the reusable component retains the stock muzzle-bearing mesh")
+    assert_equal(root.helicopter.machinegun_muzzle_socket_verified, true,
+        "the reusable component records an exact stock muzzle verification")
+    assert_equal(#selected_class_paths, 1,
+        "only the unsuffixed generated class is resolved")
+    assert_equal(selected_class_paths[1]:find("_D", 1, true), nil,
+        "no damage-specific class suffix remains")
+
+    assert_true(service:apply_user_tuning({ machinegun_damage = 800 }),
+        "an obsolete persisted damage key is harmlessly ignored")
+    assert_true(service:ensure_mounted_machinegun_component(),
+        "the fixed component remains reusable after settings change")
+    assert_equal(add_count, 2,
+        "settings changes never recreate the gun or reset its cadence")
+    assert_equal(service.mounted_machinegun_component, component,
+        "the exact same component remains attached")
+    assert_equal(root.helicopter.mounted_machinegun_damage, 48,
+        "obsolete input cannot alter the fixed damage")
+    service:release_mounted_machinegun_context("fixed_unit_test", false)
 end
 
 -- Helicopter cancellation closes one active dodge but leaves the dodge
@@ -4302,7 +5856,6 @@ do
         "native_character_fallback",
         "CameraActor",
         "CombatHeli_HeliBody.CombatHeli_HeliBody",
-        "CombatHeli_HeliMG.CombatHeli_HeliMG",
         "AutopilotTarget",
         "AutopilotActive",
         "RuntimeHelicopter",
@@ -4323,6 +5876,21 @@ do
         ~= nil, "production helicopter skeletal mesh is reused")
     assert_true(source:find("AS_AttackHelicopter.AS_AttackHelicopter", 1, true)
         ~= nil, "production helicopter animation is reused")
+    assert_true(source:find(
+        "CombatHeli_HeliMG.CombatHeli_HeliMG",
+        1,
+        true
+    ) ~= nil, "the stock hidden front-gun mesh supplies its real muzzle")
+    for _, muzzle_contract in ipairs({
+        "/Script/Engine.StaticMeshComponent",
+        "Socket_Muzzle",
+        '"SetStaticMesh"',
+        '"DoesSocketExist"',
+        "346.2220925094973",
+    }) do
+        assert_true(source:find(muzzle_contract, 1, true) ~= nil,
+            "stock machine-gun muzzle contract: " .. muzzle_contract)
+    end
     assert_true(source:find(
         "T_ZoeAttackHelicopter_B_pink.T_ZoeAttackHelicopter_B_pink",
         1,
@@ -4549,9 +6117,9 @@ do
     end
 end
 
--- Human Zoe has no stock PalLongPressObject, so one stable game-thread loop
--- confirms a held F. The local player's interaction component cancels any
--- pickup/work cycle before the hold can become a helicopter toggle.
+-- Partner-skill toggles come only from the stock controller request. The
+-- separate mounted short-interact repair resolves PalPlayerInput mappings and
+-- never assumes a physical keyboard key.
 do
     local source = assert(io.open("zsf/helicopter/service.lua", "rb")):read("*a")
     local runtime_source = assert(io.open("zsf/runtime.lua", "rb")):read("*a")
@@ -4566,13 +6134,25 @@ do
         true
     ) ~= nil, "the adapter verifies engine-reported hold duration")
     assert_true(source:find("partner_hold_seconds = 0.65", 1, true) ~= nil,
-        "human partner hold threshold is explicit")
-    assert_true(source:find("update_partner_hold_adapter", 1, true) ~= nil,
-        "the stable service tick owns guarded partner input")
-    assert_true(source:find('"human_partner_guarded_hold"', 1, true) ~= nil,
-        "accepted input has one narrow dispatch source")
+        "short-interact versus partner-hold threshold is explicit")
+    assert_true(source:find("OnStartCoopRequest", 1, true) ~= nil,
+        "the stock partner request is the sole helicopter toggle input")
+    assert_equal(source:find("update_partner_hold_adapter", 1, true), nil,
+        "the physical-key helicopter toggle fallback is absent")
+    assert_equal(source:find('self:key_down("F")', 1, true), nil,
+        "mounted interaction never assumes the keyboard F key")
+    assert_true(source:find("GetActionMappingByName", 1, true) ~= nil
+        and source:find('"Coop", "ReloadAndCoop"', 1, true) ~= nil,
+        "short interaction resolves keyboard, gamepad and remapped keys")
+    assert_true(source:find("PRIMARY_INTERACT_ACTION_TYPE = 1", 1, true)
+        ~= nil, "Interact1 is named as the reflected enum ABI")
+    assert_equal(source:find('component:PullTrigger()', 1, true), nil,
+        "the direct ShootBullet loop never starts the Blueprint timer")
+    assert_equal(source:find(
+        'self.ue:method(component, "PullTrigger"', 1, true
+    ), nil, "the Blueprint timer has no reflected-call entry point")
     assert_true(source:find("partner_interaction_latched", 1, true) ~= nil,
-        "interaction consumes the entire physical F cycle")
+        "native delivery suppresses only its matching mapped-input cycle")
     assert_true(source:find("OnChangeOtomoActive", 1, true) ~= nil,
         "native deploy/recall boundary prepares the partner component")
     assert_true(source:find(
@@ -4606,8 +6186,13 @@ do
     ) ~= nil, "the riding toggle never enters zero-second execution")
     assert_equal(source:find("MOUNTED_MACHINE_GUN_SKILL_SLOT_ID", 1, true), nil,
         "Weapon_Use slot is never relabeled as the machine gun")
-    assert_equal(source:find("update_non_aim_machinegun_input", 1, true), nil,
-        "mounted left-click remains owned by Zoe's first native skill")
+    assert_true(source:find("update_mounted_machinegun_input", 1, true)
+        ~= nil and source:find('"WeaponUse"', 1, true) ~= nil,
+        "the mapped WeaponUse action drives the independent rapid component")
+    assert_equal(source:find('self:key_down("LeftMouseButton")', 1, true), nil,
+        "mounted fire never hard-codes the physical mouse button")
+    assert_true(source:find("mounted_machinegun_fire_input_down", 1, true)
+        ~= nil, "the 20 ms loop samples only the resolved action-key cache")
     assert_equal(source:find("maintain_passengers", 1, true), nil,
         "passenger visibility is not rewritten by the stable service tick")
     assert_true(runtime_source:find(
@@ -4616,8 +6201,60 @@ do
         true
     )
         ~= nil, "ordinary weapon observation pauses during helicopter sessions")
-    assert_equal(source:find('"PullTrigger"', 1, true), nil,
-        "Lua never injects a second machine-gun trigger")
+    assert_equal(source:find("MACHINEGUN_DAMAGE_VARIANTS", 1, true), nil,
+        "damage-specific Blueprint classes are fully retired")
+    assert_equal(source:find("%s_D%03d", 1, true), nil,
+        "no runtime damage-class suffix can recreate the component")
+    assert_true(source:find(
+        "local MACHINEGUN_FIXED_DAMAGE = 48", 1, true
+    ) ~= nil, "the sole Zoe-only Blueprint has fixed damage 48")
+    assert_true(source:find(
+        'stats_source = "blueprint_cdo_fixed"', 1, true
+    ) ~= nil, "mounted stats come from the sole fixed Blueprint CDO")
+    assert_true(source:find(
+        "MACHINEGUN_FIRE_POLL_MS = 20", 1, true
+    ) ~= nil, "the 1200 RPM loop polls every 20 ms")
+    assert_true(source:find(
+        "machinegun_shoot_interval = 0.05", 1, true
+    ) ~= nil, "the fixed Blueprint cadence is 1200 RPM")
+    assert_true(source:find(
+        "machinegun_bullet_angle = 5.0", 1, true
+    ) ~= nil, "Blueprint retains five degrees of controlled spread")
+    assert_true(source:find('manager:GetCameraRotation()', 1, true) ~= nil,
+        "the rendered camera owns the center ray")
+    assert_true(source:find('system:LineTraceSingle(', 1, true) ~= nil,
+        "the reticle ray resolves an actual visibility hit")
+    assert_true(source:find(
+        "local aim_ready = self:update_mounted_machinegun_aim()",
+        1,
+        true
+    ) ~= nil, "each due shot batch refreshes the hidden muzzle transform")
+    assert_equal(source:find("Const_WeaponDamage =", 1, true), nil,
+        "Lua never post-writes the baked Blueprint damage")
+    assert_equal(source:find("Const_ShootInterval =", 1, true), nil,
+        "Lua never post-writes the baked Blueprint interval")
+    assert_true(source:find(
+        'firing_route = "mod_local_blueprint_shootbullet_loop"', 1, true
+    ) ~= nil, "mounted fire uses the verified direct Blueprint loop")
+    assert_true(source:find(
+        'self.ue:method(component, "ShootBullet", nil)', 1, true
+    ) ~= nil, "the loop invokes the component's public ShootBullet function")
+    assert_true(source:find("MACHINEGUN_FIRE_KEY", 1, true) ~= nil,
+        "mounted fire has an independently cancellable loop key")
+    assert_equal(source:find(
+        'firing_route = "mod_local_blueprint_stock_timer"', 1, true
+    ), nil, "the proven-nonfiring PullTrigger timer route stays retired")
+    assert_equal(source:find(
+        'ExecuteUbergraph_BP_CombatHeliRpidWeaponComponent', 1, true
+    ), nil, "Lua never dispatches a numeric Blueprint entry point")
+    assert_true(source:find("component_unlimited_no_magazine", 1, true)
+        ~= nil, "mounted fire has no magazine or reload dependency")
+    assert_true(source:find("ZSFHelicopterMountedBaseWeapon", 1, true)
+        ~= nil, "Zoe's native rifle has one isolated mounted shoot flag")
+    assert_true(source:find("refresh_mounted_zoe_shoot_block", 1, true)
+        ~= nil, "the exact Zoe Shooter flag is renewed while mounted")
+    assert_true(source:find("release_mounted_zoe_shoot_blocks", 1, true)
+        ~= nil, "every Zoe Shooter generation is restored on teardown")
     assert_true(source:find("shooter:ReleaseTrigger()", 1, true) ~= nil,
         "shooter setup and owned-state restoration can release stale fire")
     assert_equal(source:find(
@@ -4678,8 +6315,8 @@ do
         "target ownership is captured before native Ride mutates it")
     assert_equal(source:find('zsf_helicopter_zoe_shooter_restore', 1, true),
         nil, "GetOff has no delayed rifle-state reset")
-    assert_true(source:find('ShooterStateLease.capture', 1, true) ~= nil,
-        "the mounted session retains the shared mod-write state lease")
+    assert_equal(source:find('ShooterStateLease.capture', 1, true), nil,
+        "the retired PalShooter weapon-state lease is absent")
     assert_equal(source:find('target_direction_restore_armed', 1, true), nil,
         "helicopter teardown never restores an unowned ballistic direction")
     assert_true(source:find(
@@ -4707,11 +6344,11 @@ do
         "contextual input never replaces the stable EngineTick action")
     assert_true(source:find("self.actions:schedule_loop(", 1, true) ~= nil,
         "helicopter owns one native looping action")
-    assert_true(source:find(
+    assert_equal(source:find(
         "shooter.WalkSpeedMultiplierInAim = 1.0",
         1,
         true
-    ) ~= nil, "mounted shooters cannot apply a second aim slowdown")
+    ), nil, "the direct component never mutates retired Shooter aim tuning")
     assert_true(source:find("refresh_mounted_machinegun_text", 1, true)
         ~= nil, "the mounted RMB guide is relabeled as machine-gun fire")
     assert_true(source:find("WBP_PalSkillEntry_Aim", 1, true) ~= nil,
@@ -4756,6 +6393,23 @@ do
         assert_equal(source:find(forbidden_input_token, 1, true), nil,
             "obsolete global F path is removed: " .. forbidden_input_token)
     end
+    assert_true(source:find(
+        '".BP_PalPlayerController_C:OnStartCoopRequest"',
+        1,
+        true
+    ) ~= nil, "gamepad uses the stock child-controller request boundary")
+    assert_equal(source:find(
+        'path = "/Script/Pal.PalPartnerSkillParameterComponent:OnExec"',
+        1,
+        true
+    ), nil, "the downstream timed execution boundary stays unhooked")
+    assert_true(source:find(
+        "dispatch_pending_native_partner_request",
+        1,
+        true
+    ) ~= nil, "native requests enter the stable helicopter tick")
+    assert_true(source:find('"native_partner_skill_request"', 1, true)
+        ~= nil, "native and keyboard input share the toggle dispatcher")
     assert_true(source:find(
         'path = "/Script/Pal.PalUIUtility:GetPartnerSkillName"',
         1,

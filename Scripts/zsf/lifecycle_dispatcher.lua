@@ -467,6 +467,18 @@ function LifecycleDispatcher:start()
         return Result.ok(false, "already_started", "lifecycle_dispatcher_start")
     end
     self.active = true
+    -- UE4SS defers UFunction-hook removal until that function next executes.
+    -- A map-pre unregister followed by an immediate map-post register can
+    -- therefore let the old removal erase the new OnChangeOtomoActive hook.
+    -- World transitions suspend this dispatcher instead; start simply resumes
+    -- the one process-lifetime registration.
+    if self.registered == true then
+        return Result.ok(
+            true,
+            "lifecycle_hook_resumed",
+            "lifecycle_dispatcher_start"
+        )
+    end
     local found = self.ue:static_find(HOOK_PATH)
     if not found.ok then
         return Result.ok(
@@ -496,6 +508,22 @@ function LifecycleDispatcher:start()
     self.registered = true
     return Result.ok(true, "lifecycle_hook_registered",
         "lifecycle_dispatcher_start")
+end
+
+function LifecycleDispatcher:suspend(reason)
+    self.active = false
+    self.pending = {}
+    -- Cancelled async callbacks can remain strongly referenced for a short
+    -- grace period. Advancing the serial keeps every old-world stage inert
+    -- even after map-post resumes this same dispatcher.
+    self.after_serial = (self.after_serial or 0) + 1
+    return Result.ok(
+        self.registered == true,
+        self.registered == true
+            and "lifecycle_hook_suspended" or "lifecycle_hook_not_registered",
+        "lifecycle_dispatcher_suspend",
+        { reason = reason or "world_transition" }
+    )
 end
 
 function LifecycleDispatcher:clear(reason)

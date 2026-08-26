@@ -3,6 +3,8 @@ local PerformanceSnapshot = require("zsf_test.performance_snapshot")
 
 -- This entry point is copied only into the local performance-test profile.
 -- Production keeps Scripts/main.lua, diagnostics_enabled=false and log_level=OFF.
+-- F8 emits a snapshot. F9 is an explicit test-only 1.2-second mounted
+-- WeaponUse hold and must stay outside shipping-parity timing windows.
 local probe = PerformanceSnapshot.prepare(_G)
 
 local function install_after_deferred_start(profile)
@@ -34,10 +36,11 @@ DeferredBootstrap.start({
     -- 호출 횟수와 시간만으로 판단이 안 될 때만 켠다.
     performance_profiler_gc_probe = false,
     performance_profiler_report_seconds = 15,
+    -- Counters stay active. PerformanceSnapshot independently forces only the
+    -- expensive helicopter diagnostic gates off for shipping-parity timing.
     performance_metrics_enabled = true,
     voice_enabled = true,
-    weapon_director_enabled = true,
-    weapon_preparation_enabled = true,
+    missile_salvo_enabled = true,
 }, {
     -- Installation is intentionally silent. If the console API is unavailable,
     -- the profile simply exposes no command and does not add a fallback logger.
