@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "note": "All eleven stock asset overrides retired on 2026-09-09. Production PAKs must contain only Mods/ZoeSupportFire assets. PalSchema owns Zoe row additions and a scoped UI hook owns the partner icon.",
+  "exceptions": []
+}

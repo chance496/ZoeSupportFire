@@ -17,7 +17,9 @@ if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
     throw "UE4SS log was not found: $LogPath"
 }
 $resolvedLog = (Resolve-Path -LiteralPath $LogPath).Path
-$content = [IO.File]::ReadAllText($resolvedLog)
+# UE4SS keeps the live log open for writing. Read with the sharing semantics
+# used by Get-Content so snapshots can be inspected before the game exits.
+$content = [string](Get-Content -LiteralPath $resolvedLog -Raw -Encoding UTF8)
 $matches = [regex]::Matches(
     $content,
     'ZSF_PERF_SNAPSHOT_V1\s+(\{[^{}\r\n]*\})'
@@ -204,6 +206,11 @@ Write-Output (
     (Get-Delta 'mounted_machinegun_fire_loop_stops'),
     (Get-Delta 'mounted_machinegun_trigger_releases'),
     (Get-Delta 'mounted_machinegun_direct_shots')
+)
+Write-Output (
+    'PERF_SNAPSHOT_KEYBINDS snapshot_F8={0} fire_F7={1}' -f
+    (Get-Text $last 'snapshot_keybind_installed').ToLowerInvariant(),
+    (Get-Text $last 'machinegun_test_keybind_installed').ToLowerInvariant()
 )
 
 foreach ($scope in $scopes) {

@@ -18,7 +18,6 @@
     "SneakAttackRate": 1.0,
     "bNotConsumed": false,
     "bNotAvailableInPVP": false,
-    "bLegalInGame": false,
     "actorClass": "/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.BP_AssaultRifle_NPC_GrassBoss"
   }
 }

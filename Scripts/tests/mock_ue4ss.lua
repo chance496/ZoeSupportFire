@@ -81,6 +81,8 @@ function MockUE4SS.new(options)
         next_handle = 100,
         active_flag = settings.active_flag,
         active_flag_calls = 0,
+        actor_lookup_failure = false,
+        actor_unwrap_failure = false,
         active_skill_cooldown_restarts = 0,
         active_skill_native_cancel_requests = 0,
         active_skill_native_interrupt_requests = 0,
@@ -98,6 +100,17 @@ function MockUE4SS.new(options)
         skill_swap_boundary_loaded =
             active_skill_settings.skill_swap_boundary_loaded ~= false,
         actor_available = settings.actor_available ~= false,
+        party_zoe_available = settings.party_zoe ~= false,
+        party_zoe_slot = tonumber(settings.party_zoe_slot) or 0,
+        active_party_pal_slot =
+            tonumber(combat.active_party_pal_slot) or 1,
+        empty_party_slots_native_null =
+            settings.empty_party_slots_native_null == true,
+        party_slot_null_wrapper_count = 0,
+        party_slot_null_wrappers = setmetatable({}, { __mode = "v" }),
+        party_slot_unwrap_failure = false,
+        handle_identity_failure = false,
+        slot_probe_failure = false,
         world_ready = settings.world_ready ~= false,
         target_active = combat.target_active ~= false,
         target_dead = combat.target_dead == true,
@@ -869,9 +882,23 @@ function MockUE4SS.new(options)
         end
     end
     function handle:TryGetIndividualParameter()
+        if state.handle_identity_failure == true then
+            error("mock transient handle identity failure")
+        end
         return parameter
     end
     function handle:TryGetIndividualActor()
+        if state.actor_lookup_failure == true then
+            error("mock transient actor lookup failure")
+        end
+        if state.actor_unwrap_failure == true then
+            local wrapper = object()
+            wrapper.valid = false
+            function wrapper:get()
+                error("mock transient actor unwrap failure")
+            end
+            return wrapper
+        end
         if state.actor_available == false then
             return nil
         end
@@ -941,14 +968,38 @@ function MockUE4SS.new(options)
 
     local holder = object()
     function holder:GetOtomoIndividualHandle(slot_index)
-        if slot_index == 0 and settings.party_zoe ~= false then
+        if state.slot_probe_failure == true then
+            error("mock transient party slot failure")
+        end
+        if slot_index == state.party_zoe_slot
+            and state.party_zoe_available == true
+        then
             return handle
         end
-        if slot_index == 1 then
+        if slot_index == state.active_party_pal_slot
+            and state.active_party_handle ~= nil
+        then
             return state.active_party_handle
         end
         if slot_index == 2 and active_skill_settings.additional_party_zoe == true then
             return secondary_handle
+        end
+        if state.party_slot_unwrap_failure == true and slot_index == 1 then
+            local wrapper = object()
+            wrapper.valid = false
+            function wrapper:get()
+                error("mock transient party handle unwrap failure")
+            end
+            return wrapper
+        end
+        if state.empty_party_slots_native_null == true then
+            local wrapper = null_uobject()
+            state.party_slot_null_wrapper_count =
+                state.party_slot_null_wrapper_count + 1
+            state.party_slot_null_wrappers[
+                state.party_slot_null_wrapper_count
+            ] = wrapper
+            return wrapper
         end
         return nil
     end
@@ -1032,6 +1083,12 @@ function MockUE4SS.new(options)
         { address = 6002 }
     )
     invalid_controller.valid = false
+
+    local game_state = typed_object(
+        "PalGameStateInGame /Mock/GameStateInGame",
+        "Class /Script/Pal.PalGameStateInGame",
+        { address = 7001 }
+    )
 
     local trainer = typed_object(
         "PalPlayerCharacter /Mock/PlayerCharacter",
@@ -1359,6 +1416,7 @@ function MockUE4SS.new(options)
         actor = actor,
         secondary_actor = secondary_actor,
         controller = controller,
+        game_state = game_state,
         generator = generator,
         handle = handle,
         holder = holder,
@@ -1474,6 +1532,40 @@ function MockUE4SS.new(options)
         self.actor_available = value == true
     end
 
+    function state:set_actor_lookup_failure(value)
+        self.actor_lookup_failure = value == true
+    end
+
+    function state:set_actor_unwrap_failure(value)
+        self.actor_unwrap_failure = value == true
+    end
+
+    function state:set_party_zoe_available(value)
+        self.party_zoe_available = value == true
+    end
+
+    function state:set_party_zoe_slot(value)
+        value = tonumber(value)
+        if value == nil or value < 0 or value > 4
+            or value ~= math.floor(value)
+        then
+            error("mock party Zoe slot must be an integer from 0 through 4")
+        end
+        self.party_zoe_slot = value
+    end
+
+    function state:set_party_slot_unwrap_failure(value)
+        self.party_slot_unwrap_failure = value == true
+    end
+
+    function state:set_handle_identity_failure(value)
+        self.handle_identity_failure = value == true
+    end
+
+    function state:set_slot_probe_failure(value)
+        self.slot_probe_failure = value == true
+    end
+
     function state:set_controller_valid(value)
         if value == true then
             self.controller_return = self.objects.controller
@@ -1584,7 +1676,125 @@ function MockUE4SS.new(options)
         self.target_address_changed = changed_address or self.target_address_changed
     end
 
+    -- Production PartnerData runs against reflected table/enum fixtures. Rows
+    -- begin absent and must be added and read back through the real module.
+    local function partner_fname(text)
+        assert(type(text) == "string", "FName input must be a string")
+        return { ToString = function() return text end }
+    end
+    local partner_objects = {}
+    state.partner_data_tables = {}
+    state.partner_data_add_row_calls = 0
+    state.partner_data_find_row_calls = 0
+    local function partner_metadata(path, fields)
+        local metadata = typed_object("ScriptStruct " .. path,
+            "Class /Script/CoreUObject.ScriptStruct")
+        metadata.fields = fields
+        function metadata:ForEachProperty(callback)
+            for name, descriptor in pairs(self.fields) do
+                local property = object()
+                function property:GetFName() return partner_fname(name) end
+                function property:GetClass()
+                    return { GetFName = function() return partner_fname(descriptor.kind) end }
+                end
+                function property:GetStruct() return descriptor.struct end
+                function property:GetEnum() return partner_objects[descriptor.enum] end
+                callback(property)
+            end
+        end
+        partner_objects[path] = metadata
+        return metadata
+    end
+    local active_metadata = partner_metadata(
+        "/Script/Pal.PalPassivePartnerSkillActiveSkillParameters", {
+            SkillName = { kind = "NameProperty" },
+            WazaID = { kind = "EnumProperty", enum = "/Script/Pal.EPalWazaID" },
+            bIdlelCostDecreaseEveryFrame = { kind = "BoolProperty" },
+            bIsExecSkillContinuation = { kind = "BoolProperty" },
+            bIsOneShotRideAction = { kind = "BoolProperty" },
+            ActiveSkill_MainValue_Overview_EditorOnly = { kind = "NameProperty" },
+            IsRidingActiveSkillNotWeapon = { kind = "BoolProperty" },
+            RidingActiveSkillNotWeaponCondition = { kind = "EnumProperty",
+                enum = "/Script/Pal.EPalRidingActiveSkillNotWeaponCondition" },
+            bIsToggleRidingActiveSkillNotWeapon = { kind = "BoolProperty" },
+        })
+    local database_metadata = partner_metadata("/Script/Pal.PalPartnerSkillDatabaseRow", {
+        DevName = { kind = "NameProperty" },
+        EffectTime = { kind = "FloatProperty" },
+        CoolDownTime = { kind = "FloatProperty" },
+        ExecCost = { kind = "FloatProperty" },
+        IdleCost = { kind = "FloatProperty" },
+        CanThrowPal = { kind = "BoolProperty" },
+        CanChangeWeapon = { kind = "BoolProperty" },
+        IsToggleKey = { kind = "BoolProperty" },
+        TriggerType = { kind = "EnumProperty", enum = "/Script/Pal.EPalPartnerSkillTriggerType" },
+    })
+    local parameter_metadata = partner_metadata("/Script/Pal.PalPartnerSkillParameterDataRow", {
+        RestrictionItems = { kind = "ArrayProperty" },
+        PassiveSkills = { kind = "ArrayProperty" },
+        ActiveSkill = { kind = "StructProperty", struct = active_metadata },
+    })
+    for enum_name, members in pairs({
+        EPalPartnerSkillTriggerType = { None = 0, PlayerTrigger = 7 },
+        EPalWazaID = { None = 0 },
+        EPalRidingActiveSkillNotWeaponCondition = { None = 0 },
+    }) do
+        local path = "/Script/Pal." .. enum_name
+        local enum = typed_object("Enum " .. path, "Class /Script/CoreUObject.Enum")
+        function enum:ForEachName(callback)
+            for name, number in pairs(members) do
+                callback(partner_fname(enum_name .. "::" .. name), number)
+            end
+        end
+        partner_objects[path] = enum
+    end
+    local function copy_partner_row(payload, metadata)
+        local row = {}
+        for name, value in pairs(payload) do
+            local descriptor = assert(metadata.fields[name], "unknown table property: " .. name)
+            if descriptor.kind == "NameProperty" then
+                assert(type(value) == "table" and type(value.ToString) == "function",
+                    "NameProperty requires an FName wrapper")
+                row[name] = partner_fname(value:ToString())
+            elseif descriptor.kind == "StructProperty" then
+                row[name] = copy_partner_row(value, descriptor.struct)
+            elseif descriptor.kind == "ArrayProperty" then
+                assert(type(value) == "table", "ArrayProperty requires a table")
+                local count = #value
+                row[name] = { GetArrayNum = function() return count end }
+            else
+                local required_type = descriptor.kind == "BoolProperty" and "boolean" or "number"
+                assert(type(value) == required_type, "incorrect scalar type: " .. name)
+                row[name] = value
+            end
+        end
+        return row
+    end
+    local function partner_table(path, metadata)
+        local data = typed_object("DataTable " .. path, "Class /Script/Engine.DataTable", { rows = {} })
+        function data:GetRowStruct() return metadata end
+        function data:FindRow(name)
+            assert(type(name) == "string", "FindRow requires a row-name string")
+            state.partner_data_find_row_calls = state.partner_data_find_row_calls + 1
+            return self.rows[name]
+        end
+        function data:AddRow(name, payload)
+            assert(type(name) == "string" and type(payload) == "table", "AddRow requires a name and table")
+            assert(self.rows[name] == nil, "fixture rows must not be overwritten")
+            self.rows[name] = copy_partner_row(payload, metadata)
+            state.partner_data_add_row_calls = state.partner_data_add_row_calls + 1
+            -- Like the actual binding, return values do not certify success.
+        end
+        partner_objects[path] = data
+        state.partner_data_tables[path] = data
+    end
+    partner_table("/Game/Pal/DataTable/PartnerSkill/DT_PartnerSkill.DT_PartnerSkill", database_metadata)
+    partner_table("/Game/Pal/DataTable/PassiveSkill/DT_PartnerSkillParameter.DT_PartnerSkillParameter",
+        parameter_metadata)
+    state.partner_data_objects = partner_objects
+
     local api = {}
+    function api.FindOrAddFName(value) return partner_fname(value) end
     function api.ExecuteInGameThreadWithDelay(delay_ms, callback)
         state.next_handle = state.next_handle + 1
         local action_handle = state.next_handle
@@ -1612,6 +1822,9 @@ function MockUE4SS.new(options)
         return true
     end
     function api.FindFirstOf(class_name)
+        if state.world_ready and class_name == "PalGameStateInGame" then
+            return game_state
+        end
         if state.world_ready and class_name == "PalPlayerCharacter" then
             return trainer
         end
@@ -1621,6 +1834,7 @@ function MockUE4SS.new(options)
         return nil
     end
     function api.StaticFindObject(path)
+        if partner_objects[path] ~= nil then return partner_objects[path] end
         if path == "/Script/Pal.PalShooterComponent:PullTrigger"
             or path == "/Script/Pal.PalShooterComponent:ReleaseTrigger"
             or path == "/Script/Pal.PalShooterComponent:SetShootingHold"
@@ -1640,6 +1854,12 @@ function MockUE4SS.new(options)
         if path ==
             "/Script/Pal.PalOtomoHolderComponentBase:OnChangeOtomoActive"
             and settings.lifecycle_hook_loaded == true
+        then
+            return object({ path = path })
+        end
+        if path == "/Script/Pal.PalOtomoHolderComponentBase:OnUpdateSlot"
+            and settings.lifecycle_hook_loaded == true
+            and settings.roster_hook_loaded ~= false
         then
             return object({ path = path })
         end

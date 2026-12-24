@@ -4,6 +4,7 @@ DeferredBootstrap.BRIDGE_NAME = "ZoeSupportFireDeferredBootstrapV1"
 DeferredBootstrap.PLAYER_CLASS = "PalPlayerCharacter"
 
 local DEFAULT_DELAY_MS = 100
+local RETRY_DELAYS_MS = { 250, 1000, 5000 }
 
 local function callable(value)
     if type(value) == "function" then
@@ -54,8 +55,9 @@ local function stop_previous_runtime(environment)
     then
         return true
     end
-    local ok = pcall(previous.teardown, previous, "deferred_hot_reload")
-    return ok
+    local ok, result = pcall(previous.teardown, previous, "deferred_hot_reload")
+    return ok and previous.active ~= true and result ~= false
+        and not (type(result) == "table" and result.ok == false)
 end
 
 local function default_loader()
@@ -97,6 +99,9 @@ function DeferredBootstrap.start(options, controls)
         generation = bridge.generation,
         scheduled = false,
         started = false,
+        starting = false,
+        attempts = 0,
+        world_wait_attempts = 0,
         start_result = nil,
         trigger = nil,
     }
@@ -113,16 +118,54 @@ function DeferredBootstrap.start(options, controls)
         math.floor(tonumber(settings.delay_ms) or DEFAULT_DELAY_MS)
     )
 
+    function controller:failed_start(result)
+        self.starting = false
+        self.started = false
+        self.start_result = result
+        local sink = bootstrap_options.sink or environment.print or print
+        if callable(sink) then
+            pcall(sink, "ZSF|level=WARN|event=deferred_bootstrap_failed|attempt="
+                .. tostring(self.attempts) .. "|code="
+                .. tostring(result.code or "invalid_result")
+                    :gsub("[\r\n|]", " ") .. "\n")
+        end
+        -- Only real delayed dispatch may retry automatically. An inline
+        -- compatibility fallback must never recurse after an error.
+        local retry_delay = RETRY_DELAYS_MS[self.attempts]
+        if retry_delay and callable(environment.ExecuteInGameThreadWithDelay) then
+            self:schedule("bootstrap_retry", retry_delay)
+        end
+        return false
+    end
+
     function controller:start_now(trigger)
         if bridge.controller ~= self
             or bridge.generation ~= self.generation
             or self.started == true
+            or self.starting == true
         then
             return false
         end
         self.scheduled = false
-        self.started = true
+        -- LoadMapPost can also describe the title map. Do not load gameplay
+        -- services or register data until a real player world is ready.
+        if not world_is_ready(environment) then
+            self.world_wait_attempts = self.world_wait_attempts + 1
+            local retry_delay = RETRY_DELAYS_MS[self.world_wait_attempts]
+            if retry_delay and callable(environment.ExecuteInGameThreadWithDelay) then
+                self:schedule("world_ready_retry", retry_delay)
+            end
+            return false
+        end
+        self.world_wait_attempts = 0
+        self.starting = true
+        self.attempts = self.attempts + 1
         self.trigger = trigger or "unspecified"
+        if not stop_previous_runtime(environment) then
+            return self:failed_start({
+                ok = false, code = "previous_runtime_teardown_failed",
+            })
+        end
 
         local require_started = type(profile_callback) == "function"
             and sample_clock(profile_clock) or nil
@@ -132,12 +175,11 @@ function DeferredBootstrap.start(options, controls)
         if not loaded or type(bootstrap) ~= "table"
             or not callable(bootstrap.start)
         then
-            self.start_result = {
+            return self:failed_start({
                 ok = false,
                 code = "bootstrap_load_failed",
                 message = tostring(bootstrap),
-            }
-            return false
+            })
         end
 
         local start_finished = nil
@@ -175,15 +217,22 @@ function DeferredBootstrap.start(options, controls)
                 ),
             })
         end
-        return dispatched
+        self.starting = false
+        self.started = dispatched
             and type(self.start_result) == "table"
             and self.start_result.ok == true
+        if not self.started then
+            return self:failed_start(type(self.start_result) == "table"
+                and self.start_result or { ok = false, code = "bootstrap_invalid_result" })
+        end
+        return true
     end
 
-    function controller:schedule(trigger)
+    function controller:schedule(trigger, requested_delay)
         if bridge.controller ~= self
             or bridge.generation ~= self.generation
             or self.started == true
+            or self.starting == true
             or self.scheduled == true
         then
             return false
@@ -196,11 +245,15 @@ function DeferredBootstrap.start(options, controls)
         end
         local delayed = environment.ExecuteInGameThreadWithDelay
         if callable(delayed) then
-            local ok, handle = pcall(delayed, delay_ms, callback)
+            local ok, handle = pcall(delayed, requested_delay or delay_ms, callback)
             if ok and handle ~= nil then
                 self.handle = handle
                 return true
             end
+        end
+        if trigger == "bootstrap_retry" then
+            self.scheduled = false
+            return false
         end
         local game_thread = environment.ExecuteInGameThread
         if callable(game_thread) then
@@ -209,8 +262,16 @@ function DeferredBootstrap.start(options, controls)
                 return true
             end
         end
-        callback()
-        return true
+        -- Data registration must never fall back to the Lua loader thread.
+        self.scheduled = false
+        self.start_result = {
+            ok = false, code = "game_thread_dispatch_unavailable",
+        }
+        local sink = bootstrap_options.sink or environment.print or print
+        if callable(sink) then
+            pcall(sink, "ZSF|level=WARN|event=game_thread_dispatch_unavailable\n")
+        end
+        return false
     end
 
     if bridge.post_hook_installed ~= true then

@@ -164,6 +164,7 @@ end
 local root = {
     active = true,
     actor_generation = 1,
+    deployment_serial = 0,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
     missile_salvo = { salvo_serial = 0 },
@@ -352,19 +353,69 @@ assert_equal(root.voice.zone_entries, 2,
 now = 61.0
 root.zoe.deployment_active = false
 local before_recall = #spawn_calls
-assert_true(director:observe(context).ok, "recall observation")
+local last_audio = audio_components[#audio_components]
+local poison_calls = 0
+local audio_is_valid = last_audio.IsValid
+local audio_stop = last_audio.Stop
+local facial_is_valid = facial.IsValid
+local facial_stop = facial.StopNPCTalkMouth
+last_audio.IsValid = function()
+    poison_calls = poison_calls + 1
+    error("recalled audio wrapper was probed")
+end
+last_audio.Stop = function()
+    poison_calls = poison_calls + 1
+    error("recalled audio wrapper was stopped")
+end
+facial.IsValid = function()
+    poison_calls = poison_calls + 1
+    error("recalled facial wrapper was probed")
+end
+facial.StopNPCTalkMouth = function()
+    poison_calls = poison_calls + 1
+    error("recalled facial wrapper was stopped")
+end
+local facial_stops_before_recall = facial.stop_calls
+local recall_cancel_calls = 0
+root.halt_voice_periodic = function()
+    recall_cancel_calls = recall_cancel_calls + 1
+    error("recall pre-hook entered native delayed-action cancellation")
+end
+root.deployment_serial = root.deployment_serial + 1
+local recall_event = {
+    active = false,
+    deployment_serial = root.deployment_serial,
+    is_zoe = true,
+    route = "poison_recall_test",
+}
+assert_true(director:on_zoe_lifecycle_changing(recall_event).ok,
+    "recall lifecycle pre-event")
+assert_equal(director.current_audio, nil,
+    "recall pre-event immediately drops audio wrapper")
+assert_equal(director.current_facial, nil,
+    "recall pre-event immediately drops facial wrapper")
+assert_true(director:on_zoe_lifecycle_event(recall_event).ok,
+    "recall lifecycle after-event")
+last_audio.IsValid = audio_is_valid
+last_audio.Stop = audio_stop
+facial.IsValid = facial_is_valid
+facial.StopNPCTalkMouth = facial_stop
 assert_equal(#spawn_calls, before_recall, "unrecorded recall stays silent")
 assert_equal(root.voice.last_event, "region_oil",
     "silent recall does not replace the last played event")
-local last_audio = audio_components[#audio_components]
-assert_equal(last_audio.stop_calls, 1, "recall stops attached audio")
+assert_equal(poison_calls, 0,
+    "recall drops attached wrappers without any UObject method call")
+assert_equal(recall_cancel_calls, 0,
+    "recall listener leaves native action cancellation to the central after phase")
+assert_equal(last_audio.stop_calls, 0,
+    "recall never probes or stops the destroyed audio wrapper")
 assert_equal(facial.start_calls, #spawn_calls,
     "every successful line starts the talk mouth")
-assert_equal(facial.stop_calls, facial.start_calls,
-    "recall closes the final talk mouth")
+assert_equal(facial.stop_calls, facial_stops_before_recall,
+    "recall closes mouth state without probing the destroyed facial wrapper")
 assert_equal(root.voice.mouth_state, "CLOSED", "recall leaves mouth closed")
 assert_true(director:clear("test_complete").ok, "voice director clears")
-assert_equal(last_audio.stop_calls, 1, "clear does not stop completed audio twice")
+assert_equal(last_audio.stop_calls, 0, "clear does not revisit recalled audio")
 assert_equal(root.voice.state, "STOPPED", "voice state stops")
 
 -- Mouth animation is presentation-only. An actor without PalFacialComponent
@@ -505,6 +556,7 @@ local function fresh_timing_director(timestamp)
     now = timestamp
     local timing_root = {
         actor_generation = 7,
+        deployment_serial = 1,
         combat = { selected_target_address = nil },
         dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
         missile_salvo = { salvo_serial = 0 },
@@ -532,6 +584,7 @@ now = 3000.0
 local event_root = {
     active = true,
     actor_generation = 12,
+    deployment_serial = 1,
     combat = { selected_target_address = nil },
     dodge_counter = { damage_callbacks = 0, rolls_started = 0 },
     missile_salvo = { salvo_serial = 0 },
@@ -587,6 +640,17 @@ assert_equal(spawn_calls[#spawn_calls][1].path,
     Catalog.sound_object("capture_fail_01"), "capture-failure line")
 assert_equal(event_root.voice.gameplay_hook_events, 3,
     "duplicate failure routes collapse to one voice event")
+event_director:stop_current("capture_failure_test_complete")
+now = 3045.0
+registered_hooks.zsf_voice_capture_success.after({}, zoe, {})
+local stale_hook_drops = event_root.voice.dropped_stale
+event_root.deployment_serial = event_root.deployment_serial + 1
+event_director:clear_candidates()
+event_director:observe_hook_events(now)
+assert_equal(#event_director.candidates, 0,
+    "hook event from an old deployment never becomes a candidate")
+assert_equal(event_root.voice.dropped_stale, stale_hook_drops + 1,
+    "old-deployment hook event is counted as stale")
 assert_true(event_director:clear("gameplay_event_complete").ok,
     "gameplay event director clears")
 
@@ -761,6 +825,19 @@ local boarding_path = Catalog.sound_object("helicopter_boarding_01")
 unavailable_sound_paths[boarding_path] = true
 assert_true(boarding_director:request_helicopter_boarding(zoe, 501).ok,
     "boarding request is retained independently of ambient polling")
+boarding_root.helicopter_service = { state = "BOARDING", zoe = zoe }
+boarding_root.zoe.deployment_active = false
+assert_true(boarding_director:on_zoe_lifecycle_changing({
+    active = false,
+    deployment_serial = boarding_root.deployment_serial,
+    is_zoe = true,
+    ownership_transition = true,
+}).ok, "Ride ownership edge preserves the boarding voice lifetime")
+assert_true(boarding_director.priority_request ~= nil,
+    "Ride ownership edge keeps the queued boarding request")
+assert_equal(boarding_director.priority_request.deployment_serial,
+    boarding_root.deployment_serial,
+    "Ride ownership edge keeps boarding metadata on the same lifetime")
 assert_true(boarding_director:observe(context).ok,
     "missing boarding asset defers without blocking Ride")
 assert_true(boarding_director:has_pending_asset_work(),
@@ -776,6 +853,37 @@ assert_equal(boarding_root.voice.asset_pending_expired, 1,
     "boarding asset timeout is counted")
 assert_equal(boarding_director:has_pending_asset_work(), false,
     "expired boarding request stops exact-event polling")
+
+-- A genuine recall while the service still says BOARDING is destructive.
+-- The stale helicopter state must never exempt owner-attached voice wrappers
+-- or queued work from the deployment fence.
+local recalled_boarding_director, recalled_boarding_root =
+    fresh_timing_director(2590.0)
+recalled_boarding_root.helicopter_service = {
+    state = "BOARDING",
+    zoe = zoe,
+}
+assert_true(recalled_boarding_director:request_helicopter_boarding(
+    zoe, 502
+).ok, "second boarding request is queued")
+recalled_boarding_root.zoe.deployment_active = false
+recalled_boarding_root.deployment_serial =
+    recalled_boarding_root.deployment_serial + 1
+local true_recall = {
+    active = false,
+    deployment_serial = recalled_boarding_root.deployment_serial,
+    is_zoe = true,
+}
+assert_true(recalled_boarding_director:on_zoe_lifecycle_changing(
+    true_recall
+).ok, "real boarding recall retires in the pre-listener")
+assert_equal(recalled_boarding_director.priority_request, nil,
+    "real boarding recall drops queued boarding work")
+assert_equal(recalled_boarding_director:is_voice_available(), false,
+    "stale BOARDING state cannot revive voice after real recall")
+assert_true(recalled_boarding_director:on_zoe_lifecycle_event(
+    true_recall
+).ok, "real boarding recall stays retired in the after-listener")
 
 -- Production event-only mode keeps only region discovery and helicopter
 -- boarding. It installs no fishing/capture hooks and never synthesizes

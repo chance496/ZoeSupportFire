@@ -1,139 +1,51 @@
 [CmdletBinding()]
 param(
     [string]$UnrealPak = 'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe',
+    [string]$Repak = 'E:\SteamLibrary\steamapps\common\Palworld\Mods\Tools\repak\repak.exe',
     [string]$PartnerIconDirectory,
-    [string]$LocalizationDirectory,
-    [string]$HumanParameterDirectory,
     [string]$OutputPak,
-    [switch]$RefreshLocalization,
-    [switch]$RefreshHumanParameter,
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 
+# Character and localized text rows are supplied by PalSchema. The retired
+# shooter animation patch is removed with the complete stock DataTables.
+# Native contains only the Zoe-scoped icon. A per-call UI hook resolves it
+# for GrassBoss without changing the shared Human row or a stock texture.
+$PartnerIconAssetPath = 'Mods/ZoeSupportFire/UI/T_ZSFPartnerIcon'
 if ([string]::IsNullOrWhiteSpace($PartnerIconDirectory)) {
-    $PartnerIconDirectory = Join-Path $projectRoot `
-        'NativeAssets\ZoePartnerIcon\Pal\Content\Pal\Texture\UI\InGame\SkillIcon'
+    $PartnerIconDirectory = Join-Path $projectRoot (
+        'NativeAssets\ZoeScopedPartnerIcon\Pal\Content\' +
+        $PartnerIconAssetPath.Substring(0, $PartnerIconAssetPath.LastIndexOf('/'))
+    )
 }
 if ([string]::IsNullOrWhiteSpace($OutputPak)) {
     $OutputPak = Join-Path $projectRoot 'Paks\ZoeSupportFire_Native_P.pak'
 }
-if ([string]::IsNullOrWhiteSpace($LocalizationDirectory)) {
-    $LocalizationDirectory = Join-Path $projectRoot `
-        'NativeAssets\ZoeHelicopterLocalization'
-}
-if ([string]::IsNullOrWhiteSpace($HumanParameterDirectory)) {
-    $HumanParameterDirectory = Join-Path $projectRoot `
-        'NativeAssets\ZoeHelicopterHumanParameter'
-}
-# 주먹질 소스킬(0.8.9): 조이 전용 맨손 슈터 애니 세트의 PullTrigger
-# 몽타주 참조 2건을 None으로 비운 8바이트 패치본. 근거와 재생성 절차는
-# NativeAssets\ZoeShooterAnimeNoPunch\README.md.
-$shooterAnimeDirectory = Join-Path $projectRoot `
-    'NativeAssets\ZoeShooterAnimeNoPunch'
 
 if (-not (Test-Path -LiteralPath $UnrealPak -PathType Leaf)) {
     throw "UnrealPak is missing: $UnrealPak"
+}
+if (-not (Test-Path -LiteralPath $Repak -PathType Leaf)) {
+    throw "repak is missing: $Repak"
 }
 if ((Test-Path -LiteralPath $OutputPak -PathType Leaf) -and -not $Force) {
     throw "Output already exists; pass -Force to replace the exact target: $OutputPak"
 }
 
-$localizationBuilder = Join-Path $PSScriptRoot `
-    'Build-HelicopterLocalizationAssets.ps1'
-$expectedLocalizationAsset = Join-Path $LocalizationDirectory `
-    'Pal\Content\Pal\DataTable\Text\DT_SkillNameText_Common.uasset'
-if ($RefreshLocalization -or
-    -not (Test-Path -LiteralPath $expectedLocalizationAsset -PathType Leaf)) {
-    & $localizationBuilder -OutputDirectory $LocalizationDirectory -Force
-    if ($LASTEXITCODE -ne 0) {
-        throw "Helicopter localization build failed with exit code $LASTEXITCODE"
+$iconName = ($PartnerIconAssetPath -split '/')[-1]
+$inputs = @(foreach ($extension in @('uasset', 'uexp')) {
+    [pscustomobject]@{
+        Source = Join-Path $PartnerIconDirectory "$iconName.$extension"
+        Relative = "Pal/Content/$PartnerIconAssetPath.$extension"
+        PakEntry = "$PartnerIconAssetPath.$extension"
     }
-}
-
-$humanParameterBuilder = Join-Path $PSScriptRoot `
-    'Build-HelicopterHumanParameterAssets.ps1'
-$expectedHumanParameterAsset = Join-Path $HumanParameterDirectory `
-    'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter_Common.uasset'
-if ($RefreshHumanParameter -or
-    -not (Test-Path -LiteralPath $expectedHumanParameterAsset -PathType Leaf)) {
-    & $humanParameterBuilder -OutputDirectory $HumanParameterDirectory -Force
-    if ($LASTEXITCODE -ne 0) {
-        throw "Helicopter human-parameter build failed with exit code $LASTEXITCODE"
-    }
-}
-
-$inputs = @(
-    [pscustomobject]@{
-        Source = Join-Path $PartnerIconDirectory 'T_icon_skill_pal_SphereSaving.uasset'
-        Relative = 'Pal\Content\Pal\Texture\UI\InGame\SkillIcon\T_icon_skill_pal_SphereSaving.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $PartnerIconDirectory 'T_icon_skill_pal_SphereSaving.uexp'
-        Relative = 'Pal\Content\Pal\Texture\UI\InGame\SkillIcon\T_icon_skill_pal_SphereSaving.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $HumanParameterDirectory 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter_Common.uasset'
-        Relative = 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter_Common.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $HumanParameterDirectory 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter_Common.uexp'
-        Relative = 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter_Common.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $HumanParameterDirectory 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter.uasset'
-        Relative = 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $HumanParameterDirectory 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter.uexp'
-        Relative = 'Pal\Content\Pal\DataTable\Character\DT_PalHumanParameter.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\Pal\DataTable\Text\DT_SkillNameText_Common.uasset'
-        Relative = 'Pal\Content\Pal\DataTable\Text\DT_SkillNameText_Common.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\Pal\DataTable\Text\DT_SkillNameText_Common.uexp'
-        Relative = 'Pal\Content\Pal\DataTable\Text\DT_SkillNameText_Common.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uasset'
-        Relative = 'Pal\Content\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
-        Relative = 'Pal\Content\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_SkillNameText_Common.uasset'
-        Relative = 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_SkillNameText_Common.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_SkillNameText_Common.uexp'
-        Relative = 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_SkillNameText_Common.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uasset'
-        Relative = 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $LocalizationDirectory 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
-        Relative = 'Pal\Content\L10N\ko\Pal\DataTable\Text\DT_PalFirstActivatedInfoText.uexp'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $shooterAnimeDirectory 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uasset'
-        Relative = 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uasset'
-    },
-    [pscustomobject]@{
-        Source = Join-Path $shooterAnimeDirectory 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uexp'
-        Relative = 'Pal\Content\Pal\Blueprint\Character\NPC\ShooterAnimeBP\BP_NPC_GrassBoss_ShooterAnime_None.uexp'
-    }
-)
-foreach ($input in $inputs) {
-    if (-not (Test-Path -LiteralPath $input.Source -PathType Leaf)) {
-        throw "Required explicit native input is missing: $($input.Source)"
+})
+foreach ($assetInput in $inputs) {
+    if (-not (Test-Path -LiteralPath $assetInput.Source -PathType Leaf)) {
+        throw "Required explicit native input is missing: $($assetInput.Source)"
     }
 }
 
@@ -147,17 +59,17 @@ $responseFile = Join-Path $workRoot 'PakResponse.txt'
 $temporaryPak = Join-Path $workRoot 'ZoeSupportFire_Native_P.pak'
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
-foreach ($input in $inputs) {
-    $destination = Join-Path $stageRoot $input.Relative
+foreach ($assetInput in $inputs) {
+    $destination = Join-Path $stageRoot $assetInput.Relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force |
         Out-Null
-    Copy-Item -LiteralPath $input.Source -Destination $destination
+    Copy-Item -LiteralPath $assetInput.Source -Destination $destination
 }
 
 $stageRoot = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\', '/')
 $files = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File | Sort-Object FullName)
-if ($files.Count -ne 16) {
-    throw "Native PAK stage must contain exactly sixteen explicit files; got $($files.Count)."
+if ($files.Count -ne $inputs.Count) {
+    throw "Native PAK stage must contain only the explicit icon files; got $($files.Count)."
 }
 $responseLines = foreach ($file in $files) {
     $relative = $file.FullName.Substring($stageRoot.Length).TrimStart('\', '/')
@@ -171,7 +83,10 @@ $responseLines = foreach ($file in $files) {
     [Text.UTF8Encoding]::new($false)
 )
 
-& $UnrealPak $temporaryPak "-Create=$responseFile"
+# Pin the Content mount instead of UnrealPak's icon-directory common root.
+& $Repak pack --quiet --version V11 `
+    --mount-point '../../../Pal/Content/' `
+    (Join-Path $stageRoot 'Pal\Content') $temporaryPak
 if ($LASTEXITCODE -ne 0) {
     throw "UnrealPak creation failed with exit code $LASTEXITCODE"
 }
@@ -180,64 +95,61 @@ if ($LASTEXITCODE -ne 0) {
     throw "UnrealPak list verification failed with exit code $LASTEXITCODE"
 }
 $listText = $listOutput -join "`n"
-if ($listText -notmatch 'Display: 16 files') {
-    throw 'Built Native PAK does not contain exactly sixteen files.'
-}
-if ($listText -notmatch 'Mount point \.\./\.\./\.\./Pal/Content/') {
+if ($listText -notmatch '(?m)^LogPakFile: Display: Mount point \.\./\.\./\.\./Pal/Content/\r?$') {
     throw 'Built Native PAK has an unexpected mount point.'
 }
-foreach ($requiredEntry in @(
-    'T_icon_skill_pal_SphereSaving.uasset',
-    'T_icon_skill_pal_SphereSaving.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uexp',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp'
-)) {
-    if ($listText -notmatch [regex]::Escape($requiredEntry)) {
-        throw "Built Native PAK is missing required entry: $requiredEntry"
-    }
+$entries = @([regex]::Matches($listText,
+    '(?m)^LogPakFile: Display: "(?<path>[^"]+)" offset:') |
+    ForEach-Object { $_.Groups['path'].Value })
+$listedCount = [regex]::Match($listText,
+    '(?m)^LogPakFile: Display: (?<count>\d+) files \(')
+if (-not $listedCount.Success -or
+    [int]$listedCount.Groups['count'].Value -ne $inputs.Count -or
+    $entries.Count -ne $inputs.Count) {
+    throw 'Built Native PAK does not contain exactly the explicit icon files.'
 }
-# 'BP_NPC_GrassBoss'는 은퇴한 라이드 실험의 캐릭터 BP 유출을 막던
-# 광역 토큰이었으나 0.8.9의 ShooterAnime_None 오버라이드 파일명과
-# 충돌해 확장자 경계('.')로 좁혔다.
-foreach ($forbidden in @(
-    'BP_NPC_GrassBoss.',
-    'RideMarker',
-    'BP_ZSFHelicopterFlightController',
-    'BP_ZSFHelicopterVisualProxy',
-    'IA_ZSF',
-    'IMC_ZSF',
-    'CharacterMovement',
-    'RuntimeHelicopter'
-)) {
-    if ($listText -match [regex]::Escape($forbidden)) {
-        throw "Forbidden helicopter implementation leaked into Native PAK: $forbidden"
+$expectedEntries = @($inputs | ForEach-Object { $_.PakEntry })
+if (@(Compare-Object -ReferenceObject $expectedEntries -DifferenceObject $entries).Count -ne 0) {
+    throw 'Built Native PAK contains a missing or unexpected asset.'
+}
+
+# Verify the container with the game engine reader as well as the index. The
+# bundled repak compressed writer has incompatible entry headers, so this
+# builder deliberately uses uncompressed V11 and compares the extracted icon.
+$verifyRoot = Join-Path $workRoot 'EngineVerified'
+$verifyOutput = @(& $UnrealPak $temporaryPak -Extract $verifyRoot 2>&1)
+if ($LASTEXITCODE -ne 0 -or ($verifyOutput -join "`n") -match 'LogPakFile: Error:') {
+    throw 'Built Native PAK failed engine extraction verification.'
+}
+$verifiedFiles = @(Get-ChildItem -LiteralPath $verifyRoot -Recurse -File)
+if ($verifiedFiles.Count -ne $inputs.Count) {
+    throw 'Engine-extracted Native PAK file count does not match stage.'
+}
+foreach ($assetInput in $inputs) {
+    $verified = Join-Path $verifyRoot $assetInput.PakEntry
+    if (-not (Test-Path -LiteralPath $verified -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $assetInput.Source).Hash -ne
+        (Get-FileHash -LiteralPath $verified).Hash) {
+        throw "Engine-extracted Native payload differs: $($assetInput.PakEntry)"
     }
 }
 
 New-Item -ItemType Directory -Path (Split-Path -Parent $OutputPak) -Force |
     Out-Null
 Move-Item -LiteralPath $temporaryPak -Destination $OutputPak -Force
+# The requested output is in place, so the work folder is no longer needed. A
+# failed build throws earlier and keeps it for diagnosis.
+try { Remove-Item -LiteralPath $workRoot -Recurse -Force }
+catch { Write-Warning "Work folder was not removed: $workRoot ($_)" }
 $outputFile = Get-Item -LiteralPath $OutputPak
 [pscustomobject]@{
     Output = $outputFile.FullName
     Bytes = $outputFile.Length
     SHA256 = (Get-FileHash -LiteralPath $outputFile.FullName -Algorithm SHA256).Hash
-    Files = 16
+    Files = $inputs.Count
     Inputs = @($inputs | ForEach-Object {
         '{0}:{1}' -f $_.Relative,
             (Get-FileHash -LiteralPath $_.Source -Algorithm SHA256).Hash
     })
-    WorkRoot = $workRoot
+    WorkRoot = if (Test-Path -LiteralPath $workRoot) { $workRoot } else { $null }
 }

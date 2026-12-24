@@ -1,3 +1,7 @@
+# Legacy P0/P1 archive comparison for Archive/0.2.6-prototype. Its stock-asset
+# allowlist is historical evidence, not the production packaging contract.
+# Current releases use Test-HelicopterRelease.ps1 and Test-PakCompatibility.ps1
+# through Build-P2WorkshopRelease.ps1. Do not modernize this archive baseline.
 [CmdletBinding()]
 param(
     [string]$LuaCompiler,

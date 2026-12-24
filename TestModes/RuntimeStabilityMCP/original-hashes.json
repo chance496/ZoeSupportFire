@@ -1,0 +1,72 @@
+[
+  {
+    "Path": "scripts/palworld-window-control.ps1",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\scripts\\palworld-window-control.ps1",
+    "SHA256": "9030E63CD58A43C21575588EEA31AEA8A599046A1784616A6156D1D733F18EA6"
+  },
+  {
+    "Path": "src/runtime-mcp/palworld-window-controller.ts",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\src\\runtime-mcp\\palworld-window-controller.ts",
+    "SHA256": "4A179C5FF173241D7DC7EBD7DF62647FDD26F2154616FEFED6389E325BA92C16"
+  },
+  {
+    "Path": "src/runtime-mcp/runtime-service.ts",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\src\\runtime-mcp\\runtime-service.ts",
+    "SHA256": "911F9A562D1DAAC2AAEF1B0FE3EF26C4F5A94121F077B177A61CA35633980B7B"
+  },
+  {
+    "Path": "src/runtime-mcp/server.ts",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\src\\runtime-mcp\\server.ts",
+    "SHA256": "58FF965A4EE5C0B17C732099CC3F991B48247A21C86088565D3B8F41839E09C1"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/locator.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\locator.lua",
+    "SHA256": "0A99B99D8F71E24ABC4D810F391C86EB0FD4B07B6F7020E889F7FF46F90B4143"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/inspector.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\inspector.lua",
+    "SHA256": "E0F97913BB0321FD383764CE2774C8BC5ACE97C7D1EAEE374B94F6D33985E594"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/runtime.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\runtime.lua",
+    "SHA256": "96B4D3807A9E7036EA19017C9D857C33B3C38427AFEA090A665076375045C188"
+  },
+  {
+    "Path": "tests/runtime-adapter-smoke.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\tests\\runtime-adapter-smoke.lua",
+    "SHA256": "42871A67185651E14CE9A91425E2FCD992ECC376D8251B6B887F4776FD7FB024"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/ue.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\ue.lua",
+    "SHA256": "FB2154FF4D1EBAE7BDCAA4B1A8BB45B86F739CFE1B810A3BE1EDDD85CB82263D"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/protocol.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\protocol.lua",
+    "SHA256": "3997553779C77107464A3D495DB78937C0479E0FB8397347F26017B11DBC4073"
+  },
+  {
+    "Path": "ue4ss/PalworldRuntimeInspector/Scripts/pri/config.lua",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\ue4ss\\PalworldRuntimeInspector\\Scripts\\pri\\config.lua",
+    "SHA256": "EC8413FC8E050EA4B56BD375F8C146CF0347DE075AAE1430CBD948BADE899696"
+  },
+  {
+    "Path": "dist/runtime-mcp/line-protocol.js",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\dist\\runtime-mcp\\line-protocol.js",
+    "SHA256": "6A3683C303F87E5560B5A1893F8DAE591C0FC7CC9DA83BAD1A585639F74D9B5A"
+  },
+  {
+    "Path": "dist/runtime-mcp/file-runtime-client.js",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\dist\\runtime-mcp\\file-runtime-client.js",
+    "SHA256": "C491C1482E5FB112175E12DDA99879A861F3C4EC5D7BAC82474FD56A53DAE315"
+  },
+  {
+    "Path": "dist/runtime-mcp/event-store.js",
+    "OriginalPath": "C:\\Users\\wjdck\\Documents\\UnrealPalworldMCP\\Unreal_mcp\\dist\\runtime-mcp\\event-store.js",
+    "SHA256": "AE5BFFC7737F2AB08DB00A4517B939D36F7C927BF2968649DF99E4248BDC2EBC"
+  }
+]

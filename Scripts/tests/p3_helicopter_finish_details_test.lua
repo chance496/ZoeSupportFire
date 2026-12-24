@@ -46,12 +46,21 @@ for _, required in ipairs({
     "function HelicopterService:update_dismount(now)",
     "dismount_retry_timeout_seconds = 2.0",
     "function HelicopterService:rider_marker_state()",
+    "function HelicopterService:dismount_rider_observation()",
     "function HelicopterService:dismount_rider_state()",
-    "returned == true or riding_after == false",
+    "native_getoff_transaction = nil",
+    "confirmation_eligible_tick = tick + 1",
+    'transaction.stock_state == "UNAVAILABLE"',
+    "map_session_retirement_epoch",
     "function HelicopterService:contain_unconfirmed_dismount(reason)",
     "visual_restore_retry_limit = 20",
     "function HelicopterService:character_visual_matches(snapshot)",
-    "function HelicopterService:update_proxy_cleanup(now)",
+    "function HelicopterService:proxy_cleanup_identity(actor, session_token)",
+    "proxy_cleanup_transaction = nil",
+    "function HelicopterService:complete_proxy_cleanup(expected_id)",
+    "function HelicopterService:update_proxy_cleanup(now, expected_id)",
+    "DESTROY_DISPATCH_AMBIGUOUS",
+    "function HelicopterService:retire_proxy_cleanup_for_clear(reason)",
     "self:quiesce_proxy_actor(actor)",
     "function HelicopterService:capture_view_snapshot()",
     "RIDE_MARKER_COMPONENT_CLASS",
@@ -73,6 +82,36 @@ for _, required in ipairs({
     assert_true(service_source:find(required, 1, true) ~= nil,
         "missing mounted-session contract: " .. required)
 end
+
+assert_equal(
+    service_source:find("returned == true or riding_after == false", 1, true),
+    nil,
+    "a native return value or same-call observation cannot prove GetOff"
+)
+
+local probe_start = assert(service_source:find(
+    "function HelicopterService:schedule_post_dismount_probe_chain(reason)",
+    1,
+    true
+))
+local probe_finish = assert(service_source:find(
+    "function HelicopterService:force_teardown(reason)",
+    probe_start,
+    true
+))
+local probe_source = service_source:sub(probe_start, probe_finish - 1)
+assert_equal(probe_source:find("K2_DestroyActor", 1, true), nil,
+    "post-dismount diagnostics cannot destroy a movement-base actor")
+assert_true(probe_source:find(
+    "probe_superseded_identity",
+    1,
+    true
+) ~= nil, "post-dismount probes are bound to exact Zoe identity")
+assert_true(probe_source:find(
+    "movement_base_actor_observed",
+    1,
+    true
+) ~= nil, "movement base remains diagnostic-only telemetry")
 
 local confirm_start = assert(service_source:find(
     "function HelicopterService:confirm_boarding(now)",
@@ -395,12 +434,45 @@ for _, retired in ipairs({
         "retired PalShooter machine-gun route remains absent: " .. retired)
 end
 for _, rotation_call in ipairs({
-    '"SetControlRotation"',
-    '"K2_SetActorRotation"',
+    "SetControlRotation",
+    "K2_SetActorLocation",
+    "K2_SetActorTransform",
+    "SetWorldLocation",
+    "SetWorldRotation",
+    "SetWorldTransform",
 }) do
     assert_equal(missile_source:find(rotation_call, 1, true), nil,
-        "missile salvo cannot write actor/controller rotation: " .. rotation_call)
+        "missile salvo cannot write controller/launcher world state: " .. rotation_call)
 end
+
+-- p2_salvo_pulse_facing_test covers moving targets, retry overwrites and
+-- recall/heli races. Permit only that scheduled Zoe turn, with no physics teleport.
+local facing_start = assert(missile_source:find(
+    "function MissileSalvo:align_pulse_facing(record)", 1, true
+))
+local facing_finish = assert(missile_source:find(
+    "function MissileSalvo:request_burst_pulse(record, reason)", facing_start, true
+))
+local facing_source = missile_source:sub(facing_start, facing_finish - 1)
+local outside_facing = missile_source:sub(1, facing_start - 1)
+    .. missile_source:sub(facing_finish)
+assert_equal(outside_facing:find("K2_SetActorRotation", 1, true), nil,
+    "actor rotation writes stay inside the reviewed pulse-facing helper")
+local _, actor_rotation_calls = facing_source:gsub("K2_SetActorRotation", "")
+assert_equal(actor_rotation_calls, 1,
+    "the pulse-facing helper has exactly one actor rotation setter")
+assert_true(facing_source:find(
+    'self%.ue:method%(%s*zoe,%s*"K2_SetActorRotation",%s*nil,%s*rotation,%s*false%s*%)'
+) ~= nil, "only the validated Zoe is rotated, preserving physics velocity")
+local pulse_finish = assert(missile_source:find(
+    "function MissileSalvo:on_burst_shot_timeout(record, expected_shots)",
+    facing_finish, true
+))
+local pulse_source = missile_source:sub(facing_finish, pulse_finish - 1)
+local _, facing_calls = missile_source:gsub("self:align_pulse_facing%(record%)", "")
+assert_equal(facing_calls, 1, "only one scheduled pulse site calls the facing helper")
+assert_true(pulse_source:find("self:align_pulse_facing(record)", 1, true) ~= nil,
+    "facing is requested by the scheduled pulse rather than a native shot callback")
 
 assert_true(runtime_source:find(
     "runtime_start_services_rollback",
@@ -528,8 +600,8 @@ assert_true(startup.ok,
     "summon UI service starts without touching a map widget package")
 assert_equal(startup_service.hooks_installed, true,
     "all mandatory summon hooks remain installed")
-assert_equal(mandatory_hook_calls, 7,
-    "four always-on helicopter hooks"
+assert_equal(mandatory_hook_calls, 9,
+    "six always-on helicopter hooks including both formatted text routes"
         .. " plus the two map arrow-writer Is-Local pre-hooks"
         .. " (UpdateMapInfo and the ~2 Hz SetPlayerStateMapInfo discovered"
         .. " 2026-08-20) and the map-info source override were registered"

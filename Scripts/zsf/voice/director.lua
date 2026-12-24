@@ -1,5 +1,6 @@
 local Catalog = require("zsf.voice.catalog")
 local Result = require("zsf.result")
+local UnrealParam = require("zsf.unreal_param")
 
 local VoiceDirector = {}
 VoiceDirector.__index = VoiceDirector
@@ -73,15 +74,7 @@ local function angle_delta(left, right)
     return math.min(delta, 360.0 - delta)
 end
 
-local function unwrap(value)
-    if value == nil then
-        return nil
-    end
-    local ok, current = pcall(function()
-        return value:get()
-    end)
-    return ok and current or value
-end
+local unwrap = UnrealParam.unwrap
 
 local function reflected_value_text(value)
     local current = unwrap(value)
@@ -176,10 +169,15 @@ function VoiceDirector.new(root, ue, logger, options)
         active = false,
         attenuation = nil,
         catalog = catalog,
-        clock = settings.clock or os.time,
+        -- The supported Windows CRT clock measures elapsed process time with
+        -- subsecond precision; os.time quantizes the 50/500 ms dedup windows.
+        clock = settings.clock or os.clock,
         combat_end_due_at = nil,
         current_audio = nil,
         current_facial = nil,
+        deployment_serial = tonumber(root.deployment_serial),
+        last_recall_serial = nil,
+        recall_retired = false,
         event_sequence = 0,
         event_only = settings.event_only == true,
         facial_component_class = nil,
@@ -218,6 +216,31 @@ function VoiceDirector.new(root, ue, logger, options)
         ue = ue,
         busy_until = NEGATIVE_TIME,
     }, VoiceDirector)
+end
+
+-- Zoe-owned audio/facial components are destroyed with their actor.  Recall
+-- cleanup must therefore be a pure Lua reference drop: even IsValid on a freed
+-- UE4SS wrapper can raise a native access violation that pcall cannot contain.
+function VoiceDirector:drop_owner_attached_references(reason, serial)
+    self.current_audio = nil
+    self.current_facial = nil
+    self.last_actor = nil
+    self.priority_request = nil
+    self.busy_until = NEGATIVE_TIME
+    self.deployment_serial = tonumber(serial)
+        or tonumber(self.root.deployment_serial)
+    self.root.voice.mouth_state = "CLOSED"
+    if self.root.voice.state == "PLAYING" then
+        self.root.voice.state = self.active == true and "READY" or "DORMANT"
+    end
+    if type(self.logger.is_enabled) == "function"
+        and self.logger:is_enabled("DEBUG")
+    then
+        self.logger:emit("DEBUG", "voice_owner_references_dropped", {
+            reason = reason or "unspecified",
+            deployment_serial = self.deployment_serial or "none",
+        })
+    end
 end
 
 function VoiceDirector:now()
@@ -288,9 +311,127 @@ function VoiceDirector:is_helicopter_voice_active()
 end
 
 function VoiceDirector:is_voice_available()
+    -- A real recall must win over a helicopter state that has not completed
+    -- its asynchronous teardown yet.  Exact native Ride/GetOff bookkeeping is
+    -- filtered by the lifecycle dispatcher and never sets this latch.
+    if self.recall_retired == true then
+        return false
+    end
     return (type(self.root.zoe) == "table"
             and self.root.zoe.deployment_active == true)
         or self:is_helicopter_voice_active()
+end
+
+-- Recall-pre cleanup owns no UObject operations.  Only the helicopter Ride
+-- transition is exempt: in that route the same live Zoe stays attached to the
+-- helicopter even though the stock holder deployment flag briefly clears.
+function VoiceDirector:retire_recalled_deployment(event)
+    local event_serial = type(event) == "table"
+        and (tonumber(event.deployment_serial)
+            or tonumber(event.lifecycle_serial))
+        or nil
+    event_serial = event_serial or tonumber(self.root.deployment_serial)
+    self.deployment_serial = event_serial
+    if type(event) == "table"
+        and event.active == false
+        and event.ownership_transition == true
+    then
+        -- Ride is a continuous Zoe lifetime from the voice user's point of
+        -- view. Rebase queued scalar metadata so the newly advanced fence
+        -- invalidates old callbacks without discarding valid boarding work.
+        local function rebase(item)
+            if type(item) ~= "table" then
+                return
+            end
+            item.deployment_serial = event_serial
+            if type(item.metadata) == "table" then
+                item.metadata.deployment_serial = event_serial
+            end
+        end
+        rebase(self.priority_request)
+        rebase(self.region_request)
+        for _, pending in pairs(self.pending_hook_events) do
+            rebase(pending)
+        end
+        for _, pending in pairs(self.pending_runtime_events) do
+            rebase(pending)
+        end
+        for _, pending in pairs(self.pending_asset_events) do
+            rebase(pending)
+        end
+        for _, candidate in ipairs(self.candidates) do
+            rebase(candidate)
+        end
+        self.recall_retired = false
+        return Result.ok(
+            false,
+            "voice_helicopter_deployment_continues",
+            "voice_lifecycle_change"
+        )
+    end
+    if self.recall_retired == true
+        and (event_serial == nil
+            or event_serial == self.last_recall_serial)
+    then
+        return Result.ok(
+            false,
+            "voice_recall_already_retired",
+            "voice_lifecycle_change"
+        )
+    end
+    self.recall_retired = true
+    self.last_recall_serial = event_serial
+
+    self:drop_owner_attached_references("zoe_recalled", event_serial)
+    self.pending_hook_events = {}
+    self.pending_runtime_events = {}
+    self.pending_asset_events = {}
+    self.priority_request = nil
+    self.region_request = nil
+    self.candidates = {}
+    self.fishing_active_by_component = {}
+    self.combat_end_due_at = nil
+    self.next_combat_taunt_at = nil
+    self.low_hp_latched = nil
+    self.idle_due_at = nil
+    self.idle_snapshot = nil
+    self.last_actor_generation = nil
+    self.last_deployed = false
+    self:update_queue_size()
+    -- root:advance_deployment_serial has already severed every stale
+    -- actor/deployment callback's user closure in pure Lua.  Do not call
+    -- CancelDelayedAction through halt_voice_periodic from this native
+    -- lifecycle pre-listener; LifecycleDispatcher performs the native guard
+    -- cancellation only after vanilla's active-change function returns.
+    return Result.ok(
+        true,
+        "voice_recall_retired",
+        "voice_lifecycle_change"
+    )
+end
+
+function VoiceDirector:on_zoe_lifecycle_changing(event)
+    if type(event) ~= "table" or event.is_zoe ~= true
+        or type(event.active) ~= "boolean"
+    then
+        return Result.ok(
+            false,
+            "voice_lifecycle_change_ignored",
+            "voice_lifecycle_change"
+        )
+    end
+    self.deployment_serial = tonumber(event.deployment_serial)
+        or tonumber(event.lifecycle_serial)
+        or tonumber(self.root.deployment_serial)
+    if event.active == true then
+        self.recall_retired = false
+        return Result.ok(
+            false,
+            "voice_deployment_advanced",
+            "voice_lifecycle_change"
+        )
+    end
+    return self:retire_recalled_deployment(event)
 end
 
 function VoiceDirector:resolve_voice_actor(context)
@@ -378,6 +519,7 @@ function VoiceDirector:queue_region_event(row_key, now)
     end
     self.region_request = {
         actor_generation = tonumber(self.root.actor_generation),
+        deployment_serial = tonumber(self.root.deployment_serial),
         event = definition.event,
         once_key = once_key,
         requested_at = now,
@@ -467,6 +609,7 @@ function VoiceDirector:queue_runtime_event(event_name, metadata, source)
     self.last_runtime_event_at[event_name] = now
     local fields = metadata or {}
     fields.actor_generation = tonumber(self.root.actor_generation)
+    fields.deployment_serial = tonumber(self.root.deployment_serial)
     fields.requested_at = fields.requested_at or now
     fields.source = fields.source or source or "runtime_event"
     self.pending_runtime_events[event_name] = fields
@@ -485,6 +628,9 @@ function VoiceDirector:observe_runtime_events(now)
         self.pending_runtime_events[event_name] = nil
         if type(pending) == "table"
             and pending.actor_generation == tonumber(self.root.actor_generation)
+            and (pending.deployment_serial == nil
+                or pending.deployment_serial
+                    == tonumber(self.root.deployment_serial))
         then
             self:offer_event(event_name, now, pending)
         else
@@ -560,8 +706,46 @@ function VoiceDirector:on_zoe_lifecycle_event(event)
             "voice_lifecycle_event")
     end
     self.root.voice.lifecycle_events = self.root.voice.lifecycle_events + 1
+    local event_serial = tonumber(event.deployment_serial)
+        or tonumber(event.lifecycle_serial)
+        or tonumber(self.root.deployment_serial)
+    if event.active == true then
+        self.recall_retired = false
+    end
+    -- The dispatcher consumes exact Ride/GetOff ownership bookkeeping before
+    -- listeners.  Consequently every other inactive event is destructive,
+    -- even if the helicopter state machine has not yet left BOARDING/MOUNTED.
+    -- Retire before consulting is_voice_available so stale service state can
+    -- never retain an audio, facial or actor wrapper past vanilla recall.
+    if event.active == false and event.ownership_transition ~= true then
+        self:retire_recalled_deployment(event)
+        self.last_deployed = false
+        self:snapshot_counters()
+        return Result.ok(true, "voice_lifecycle_recalled",
+            "voice_lifecycle_event")
+    end
     local now = self:now()
     local available = self:is_voice_available()
+    if event_serial ~= nil and event_serial ~= self.deployment_serial then
+        -- Stock Ride temporarily clears the holder deployment while the same
+        -- live Zoe remains owned by the helicopter session.  Adopt the new
+        -- scalar fence without discarding its just-queued boarding request.
+        if event.active == false
+            and event.ownership_transition == true
+            and available
+        then
+            self.deployment_serial = event_serial
+        elseif event.active == false then
+            self:retire_recalled_deployment(event)
+        else
+            self:drop_owner_attached_references(
+                "zoe_redeployed",
+                event_serial
+            )
+        end
+    else
+        self.deployment_serial = event_serial
+    end
     local previous = self.last_deployed
     self.last_deployed = available
     self:snapshot_counters()
@@ -581,6 +765,7 @@ function VoiceDirector:on_zoe_lifecycle_event(event)
         then
             self:queue_runtime_event("summon", {
                 actor_generation = tonumber(self.root.actor_generation),
+                deployment_serial = event_serial,
             }, event.route or "zoe_lifecycle")
         end
         if self.event_only ~= true
@@ -597,21 +782,9 @@ function VoiceDirector:on_zoe_lifecycle_event(event)
             "voice_lifecycle_event")
     end
 
-    self:stop_current("zoe_recalled")
-    self.pending_hook_events = {}
-    self.pending_runtime_events = {}
-    self.pending_asset_events = {}
-    self.priority_request = nil
-    self.region_request = nil
-    self.combat_end_due_at = nil
-    self.next_combat_taunt_at = nil
-    self.low_hp_latched = nil
-    self.idle_due_at = nil
-    self.idle_snapshot = nil
-    self:update_queue_size()
-    if type(self.root.halt_voice_periodic) == "function" then
-        self.root:halt_voice_periodic("zoe_recalled")
-    end
+    -- Backup for integrations that have not wired the native pre-listener;
+    -- a pre-retired event is a scalar-token no-op here.
+    self:retire_recalled_deployment(event)
     return Result.ok(true, "voice_lifecycle_recalled",
         "voice_lifecycle_event")
 end
@@ -620,6 +793,7 @@ function VoiceDirector:initialize_context(context)
     local now = self:now()
     self.last_deployed = self:is_voice_available()
     self.last_actor_generation = tonumber(self.root.actor_generation)
+    self.deployment_serial = tonumber(self.root.deployment_serial)
     self:snapshot_counters()
     local actor = self:resolve_voice_actor(context)
     if actor ~= nil then
@@ -666,6 +840,7 @@ function VoiceDirector:queue_hook_event(event_name, source)
     self.last_hook_event_at[event_name] = now
     self.pending_hook_events[event_name] = {
         actor_generation = tonumber(self.root.actor_generation),
+        deployment_serial = tonumber(self.root.deployment_serial),
         requested_at = now,
         source = source,
     }
@@ -814,6 +989,16 @@ function VoiceDirector:request_helicopter_boarding(actor, mount_serial)
             "voice_boarding_request"
         )
     end
+    if type(self.root.is_external_voice_active) == "function"
+        and self.root:is_external_voice_active()
+        and type(self.root.emit_external_voice_event) == "function"
+    then
+        return self.root:emit_external_voice_event(
+            HELICOPTER_BOARDING_EVENT,
+            { mount_serial = serial },
+            "helicopter_boarding"
+        )
+    end
     if self.root.voice.boarding_last_serial == serial
         or (self.priority_request ~= nil
             and self.priority_request.serial == serial)
@@ -847,6 +1032,7 @@ function VoiceDirector:request_helicopter_boarding(actor, mount_serial)
     self.priority_request = {
         actor = actor,
         actor_generation = tonumber(self.root.actor_generation),
+        deployment_serial = tonumber(self.root.deployment_serial),
         event = HELICOPTER_BOARDING_EVENT,
         expires_at = requested_at + ASSET_EVENT_RETENTION_SECONDS,
         requested_at = requested_at,
@@ -883,9 +1069,21 @@ function VoiceDirector:play_priority_request(now)
             "voice_priority_play"
         )
     end
-    if request.actor_generation ~= tonumber(self.root.actor_generation)
-        or not self.ue:is_valid(request.actor).ok
+    if (request.deployment_serial ~= nil
+            and request.deployment_serial
+                ~= tonumber(self.root.deployment_serial))
+        or request.actor_generation ~= tonumber(self.root.actor_generation)
     then
+        self.priority_request = nil
+        self:update_queue_size()
+        self:record_dropped("stale", 1)
+        return Result.ok(
+            false,
+            "voice_priority_stale",
+            "voice_priority_play"
+        )
+    end
+    if not self.ue:is_valid(request.actor).ok then
         self.priority_request = nil
         self:update_queue_size()
         self:record_dropped("stale", 1)
@@ -941,7 +1139,10 @@ function VoiceDirector:play_region_request(context, now)
         self:record_dropped("stale", 1)
         return Result.ok(false, "voice_region_expired", "voice_region_play")
     end
-    if request.actor_generation ~= tonumber(self.root.actor_generation)
+    if (request.deployment_serial ~= nil
+            and request.deployment_serial
+                ~= tonumber(self.root.deployment_serial))
+        or request.actor_generation ~= tonumber(self.root.actor_generation)
         or not self:is_voice_available()
     then
         self.region_request = nil
@@ -1095,6 +1296,14 @@ function VoiceDirector:stop_talking_mouth(reason)
     local facial = self.current_facial
     self.current_facial = nil
     self.root.voice.mouth_state = "CLOSED"
+    -- The external pack shares Zoe's facial component and may already be
+    -- speaking when we observe its activation. Drop our reference without
+    -- stopping the component that the pack now controls.
+    if type(self.root.is_external_voice_active) == "function"
+        and self.root:is_external_voice_active()
+    then
+        return
+    end
     if facial == nil or not self.ue:is_valid(facial).ok then
         return
     end
@@ -1632,6 +1841,12 @@ function VoiceDirector:event_still_relevant(candidate, context)
         return false
     end
     local metadata = candidate.metadata or {}
+    if metadata.deployment_serial ~= nil
+        and tonumber(metadata.deployment_serial)
+            ~= tonumber(self.root.deployment_serial)
+    then
+        return false
+    end
     if metadata.actor_generation ~= nil
         and tonumber(metadata.actor_generation)
             ~= tonumber(self.root.actor_generation)
@@ -1761,7 +1976,14 @@ function VoiceDirector:observe_lifecycle(now)
     end
 
     self.last_deployed = deployed
-    self:stop_current("deployment_changed")
+    if deployed then
+        self:stop_current("deployment_changed")
+    else
+        self:drop_owner_attached_references(
+            "deployment_changed",
+            tonumber(self.root.deployment_serial)
+        )
+    end
     self:clear_candidates()
     self.last_spoke_at = NEGATIVE_TIME
     self.combat_end_due_at = nil
@@ -1935,9 +2157,13 @@ function VoiceDirector:observe_hook_events(now)
         self.pending_hook_events[event_name] = nil
         if type(pending) == "table"
             and pending.actor_generation == tonumber(self.root.actor_generation)
+            and (pending.deployment_serial == nil
+                or pending.deployment_serial
+                    == tonumber(self.root.deployment_serial))
         then
             self:offer_event(event_name, now, {
                 actor_generation = pending.actor_generation,
+                deployment_serial = pending.deployment_serial,
                 event_age_ms = math.max(
                     0,
                     math.floor((now - pending.requested_at) * 1000)
@@ -2031,6 +2257,45 @@ function VoiceDirector:begin_observation(context, operation)
     if self.active ~= true then
         return nil, Result.ok(false, "voice_inactive", operation)
     end
+    local deployment_serial = tonumber(self.root.deployment_serial)
+    if deployment_serial ~= nil
+        and deployment_serial ~= self.deployment_serial
+    then
+        self:drop_owner_attached_references(
+            "deployment_serial_changed",
+            deployment_serial
+        )
+        self:clear_candidates()
+        self.pending_asset_events = {}
+        self.pending_hook_events = {}
+        self.pending_runtime_events = {}
+        self.region_request = nil
+        self:update_queue_size()
+        if not self:is_voice_available() then
+            return nil, Result.ok(
+                false,
+                "voice_deployment_stale_noop",
+                operation
+            )
+        end
+    end
+    if type(self.root.is_external_voice_active) == "function"
+        and self.root:is_external_voice_active()
+    then
+        self:stop_current("external_voice_pack_active")
+        self:clear_candidates()
+        self.pending_asset_events = {}
+        self.pending_hook_events = {}
+        self.pending_runtime_events = {}
+        self.priority_request = nil
+        self.region_request = nil
+        self:update_queue_size()
+        return nil, Result.ok(
+            false,
+            "voice_external_pack_active",
+            operation
+        )
+    end
     local now = self:now()
     self:clear_candidates()
     local actor_generation = tonumber(self.root.actor_generation)
@@ -2038,7 +2303,10 @@ function VoiceDirector:begin_observation(context, operation)
         if self.last_actor_generation ~= nil
             and actor_generation ~= self.last_actor_generation
         then
-            self:stop_current("actor_generation_changed")
+            self:drop_owner_attached_references(
+                "actor_generation_changed",
+                deployment_serial
+            )
             self:clear_candidates()
             self.pending_asset_events = {}
             self.pending_hook_events = {}

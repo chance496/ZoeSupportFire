@@ -1,5 +1,6 @@
 local Profiler = require("zsf.profiler")
 local Result = require("zsf.result")
+local UnrealParam = require("zsf.unreal_param")
 local ue_helpers_loaded, UEHelpers = pcall(require, "UEHelpers")
 
 local UE = {}
@@ -13,6 +14,14 @@ function UE.new(api)
     return setmetatable({ api = api }, UE)
 end
 
+local function read_validity(object)
+    return object:IsValid()
+end
+
+local function verified_live(value)
+    return type(value) == "boolean" and value == true, "object is invalid"
+end
+
 function UE:is_valid(object)
     if Profiler.enabled then
         Profiler.tally("ue_is_valid")
@@ -22,13 +31,9 @@ function UE:is_valid(object)
     end
     return Result.call(
         "object_is_valid",
-        function()
-            return object:IsValid()
-        end,
-        function(value)
-            return type(value) == "boolean" and value == true,
-                "object is invalid"
-        end
+        read_validity,
+        verified_live,
+        object
     )
 end
 
@@ -211,6 +216,34 @@ function UE:load_packaged_object(package_name, asset_name)
     })
 end
 
+local reflection_owner_error
+-- These are UE4SS wrapper operations, not reflected game functions. FName,
+-- FText and RemoteUnrealParam do not share UObject's IsValid contract.
+local WRAPPER_METHODS = {
+    get = true, type = true, ToString = true, GetAddress = true, IsValid = true,
+}
+
+-- Keep lookup inside the protected call: UFunctions may be callable proxies,
+-- and even a missing member lookup can throw. Lua's own argument stack is
+-- reentrant; no shared scratch buffer or cached UFunction is introduced.
+local function invoke_method(object, method_name, ...)
+    local method = object[method_name]
+    if method == nil then
+        error("method is unavailable: " .. method_name)
+    end
+    return method(object, ...)
+end
+
+local function read_member(object, member_name)
+    return object[member_name]
+end
+
+local function read_parameter(value)
+    local ok, inner = UnrealParam.unwrap_once(value)
+    if not ok then error(inner, 0) end
+    return inner
+end
+
 function UE:method(object, method_name, validator, ...)
     if Profiler.enabled then
         Profiler.tally("ue_method")
@@ -218,17 +251,55 @@ function UE:method(object, method_name, validator, ...)
     if object == nil then
         return Result.err("object_missing", method_name, "ue_method")
     end
-    local arguments = table.pack(...)
+    if method_name == "get" then
+        return Result.call("ue_method:get", read_parameter, validator, object)
+    end
+    if not WRAPPER_METHODS[method_name] then
+        local rejected = reflection_owner_error(object, method_name, "ue_method")
+        if rejected ~= nil then return rejected end
+    end
     return Result.call(
         "ue_method:" .. method_name,
-        function()
-            local method = object[method_name]
-            if method == nil then
-                error("method is unavailable: " .. method_name)
-            end
-            return method(object, table.unpack(arguments, 1, arguments.n))
-        end,
-        validator
+        invoke_method,
+        validator,
+        object,
+        method_name,
+        ...
+    )
+end
+
+-- A Lua pcall cannot contain a native access violation in UE4SS __index.
+-- Check the current owner before entering reflection, not only the returned
+-- value afterward. Do not cache a previous callback's validity verdict.
+-- Plain Lua value tables (e.g. GetHP().Value in adapters) remain supported;
+-- native userdata must implement the UE4SS IsValid contract.
+reflection_owner_error = function(object, member_name, operation)
+    if type(object) ~= "userdata"
+        and (type(object) ~= "table" or rawget(object, "IsValid") == nil)
+    then
+        return nil
+    end
+    if Profiler.enabled then
+        Profiler.tally("ue_is_valid")
+    end
+    -- Successful owner checks are internal gates, not public Result values.
+    -- Keep the same fresh strict-true check without allocating a success
+    -- Result, values array, metadata or per-call validation closure. Failure
+    -- still carries the public IsValid diagnosis, without probing twice.
+    local checked, live = pcall(read_validity, object)
+    if checked and live == true then
+        return nil
+    end
+    local valid = Result.err(
+        checked and "verification_failed" or "dispatch_failed",
+        checked and "object is invalid" or live,
+        "object_is_valid"
+    )
+    return Result.err(
+        "object_invalid",
+        "reflection owner is not verified live: " .. member_name,
+        operation,
+        { validation = valid }
     )
 end
 
@@ -239,12 +310,14 @@ function UE:member(object, member_name, validator)
     if object == nil then
         return Result.err("object_missing", member_name, "ue_member")
     end
+    local rejected = reflection_owner_error(object, member_name, "ue_member")
+    if rejected ~= nil then return rejected end
     return Result.call(
         "ue_member:" .. member_name,
-        function()
-            return object[member_name]
-        end,
-        validator
+        read_member,
+        validator,
+        object,
+        member_name
     )
 end
 
@@ -255,10 +328,16 @@ function UE:set_member(object, member_name, value, validator)
     if object == nil then
         return Result.err("object_missing", member_name, "ue_set_member")
     end
+    local rejected = reflection_owner_error(object, member_name, "ue_set_member")
+    if rejected ~= nil then return rejected end
     return Result.call(
         "ue_set_member:" .. member_name,
         function()
             object[member_name] = value
+            -- A reflected setter may invoke engine callbacks synchronously.
+            -- Do not read back through an owner invalidated by that setter.
+            local lost = reflection_owner_error(object, member_name, "ue_set_member")
+            if lost ~= nil then error(lost.message) end
             return object[member_name]
         end,
         validator or function(observed)
@@ -346,6 +425,9 @@ function UE:describe_object(object)
     elseif valid.code == "verification_failed" then
         description.valid = false
     end
+    if not valid.ok then
+        return description
+    end
 
     local full_name = self:method(object, "GetFullName", non_nil)
     if full_name.ok then
@@ -353,12 +435,10 @@ function UE:describe_object(object)
     end
 
     local class = self:method(object, "GetClass", non_nil)
-    if class.ok then
+    if class.ok and self:is_valid(class.value).ok then
         local class_name = self:method(class.value, "GetFullName", non_nil)
         if class_name.ok then
             description.class = tostring(class_name.value)
-        else
-            description.class = tostring(class.value)
         end
     end
 
@@ -378,6 +458,11 @@ function UE:describe_member(object, member_name)
         valid = "UNKNOWN",
     }
     if object == nil then
+        return description
+    end
+    -- A diagnostic lookup is still native reflection. Never use it to
+    -- investigate an object after its own validity check has failed.
+    if not self:is_valid(object).ok then
         return description
     end
 

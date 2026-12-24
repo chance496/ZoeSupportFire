@@ -199,12 +199,15 @@ function New-PerformanceNativeSource {
 #if ZSF_NATIVE_DIAGNOSTICS || ZSF_PERF_SNAPSHOT_PROFILE
 '@ 'popup_counter_bridge'
     $text = Replace-ExactlyOnce $text @'
-    bool try_attach_lua_state()
+    void service_lua_requests_on_game_thread()
 '@ @'
 #if ZSF_PERF_SNAPSHOT_PROFILE
     void notify_performance_on_update_work()
     {
-        if (g_inside_lua_callback)
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return; }
+        if (!g_bridge_operational.load(std::memory_order_acquire)
+            || g_inside_lua_callback)
         {
             return;
         }
@@ -235,7 +238,7 @@ function New-PerformanceNativeSource {
     }
 #endif
 
-    bool try_attach_lua_state()
+    void service_lua_requests_on_game_thread()
 '@ 'on_update_publisher'
     $text = Replace-ExactlyOnce $text @'
             if (!g_bridge_operational.load(std::memory_order_acquire))
@@ -254,17 +257,20 @@ function New-PerformanceNativeSource {
 #endif
 '@ 'on_update_work_increment'
     $text = Replace-ExactlyOnce $text @'
-        if (g_ready_notify_requested.exchange(
+        if (g_ready_notify_requested.load(std::memory_order_acquire)
+            && g_ready_notify_requested.exchange(
                 false, std::memory_order_acq_rel))
 '@ @'
 #if ZSF_PERF_SNAPSHOT_PROFILE
-        if (g_performance_publish_requested.exchange(
+        if (g_performance_publish_requested.load(std::memory_order_acquire)
+            && g_performance_publish_requested.exchange(
                 false, std::memory_order_acq_rel))
         {
             notify_performance_on_update_work();
         }
 #endif
-        if (g_ready_notify_requested.exchange(
+        if (g_ready_notify_requested.load(std::memory_order_acquire)
+            && g_ready_notify_requested.exchange(
                 false, std::memory_order_acq_rel))
 '@ 'game_thread_on_update_publish_call'
     $directory = Split-Path -Parent $DestinationPath
@@ -313,11 +319,12 @@ function Build-PerformanceNativeDll {
         'set', '"VCToolsInstallDir="', '&&',
         'call', ('"{0}"' -f $developerShell),
         ('-vcvars_ver={0}' -f $toolsetVersion), '&&',
-        'cl.exe', '/nologo', '/std:c++20', '/EHsc', '/MD', '/LD', '/W4',
+        'cl.exe', '/nologo', '/std:c++20', '/EHsc', '/MD', '/LD', '/W4', '/utf-8',
         '/DUNICODE', '/D_UNICODE',
         '/DZSF_NATIVE_DIAGNOSTICS=0',
         '/DZSF_PERF_SNAPSHOT_PROFILE=1',
         '/O2', '/GL',
+        ('/I"{0}"' -f (Join-Path $repoRoot 'NativeBridge')),
         ('/Fo"{0}"' -f $object),
         ('"{0}"' -f $SourcePath),
         '/link', '/LTCG', '/OPT:REF', '/OPT:ICF',

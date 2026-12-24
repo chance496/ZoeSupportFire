@@ -3,6 +3,9 @@
 #ifndef ZSF_NATIVE_DIAGNOSTICS
 #define ZSF_NATIVE_DIAGNOSTICS 0
 #endif
+#ifndef ZSF_GLIDER_CAUSE_TRACE
+#define ZSF_GLIDER_CAUSE_TRACE 0
+#endif
 #include <windows.h>
 
 #include <atomic>
@@ -10,31 +13,44 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
+#include "ue4ss_lifecycle.hpp"
+#include "glider_load_guard.hpp"
+#include "mounted_sp_guard.hpp"
+#if ZSF_GLIDER_CAUSE_TRACE
+#include "glider_cause_trace.hpp"
+#endif
 
 namespace
 {
     // The public wrapper is bypassed by live combat callers.
-    // Hook the shared implementation body instead; OnDamage call stacks from
-    // the 1.0.3.101283 shipping build resolve inside this function.
-    constexpr std::uintptr_t kDamageEntryRva = 0x2C226A0;
-    constexpr std::uintptr_t kResolveOwnerRva = 0x32BEC30;
+    // Hook the shared implementation body identified by 1.0.3 combat stacks.
+    // The corresponding 1.0.4 body, registered action/popup wrappers, member
+    // operands and reflection records are checked by native_game_contract
+    // against the current executable before building.
+    constexpr std::uintptr_t kDamageEntryRva = 0x2C256B0;
+    constexpr std::uintptr_t kResolveOwnerRva = 0x32D7BD0;
     // PalActionComponent::PlayAction queues a newly-created action. The
     // component normally promotes that queue on its next update, which is too
     // late for a synchronous damage rejection decision. While the Lua damage
     // callback is starting Zoe's roll, hook the two public queueing routes and
     // run the component's normal queue-transition routine immediately.
-    constexpr std::uintptr_t kPlayActionRva = 0x2BCC870;
-    constexpr std::uintptr_t kPlayActionByTypeRva = 0x2BCCAC0;
-    constexpr std::uintptr_t kAdvanceActionQueueRva = 0x2BD60D0;
+    constexpr std::uintptr_t kPlayActionRva = 0x2BCF7A0;
+    constexpr std::uintptr_t kPlayActionByTypeRva = 0x2BCF9F0;
+    constexpr std::uintptr_t kAdvanceActionQueueRva = 0x2BD9000;
     // PalDamagePopUpManager::AddDamagePopUp. The direct native body is used
     // rather than the reflected exec wrapper so a rejected hit can be stopped
     // before the multicast delegate copies it into the UI queue.
-    constexpr std::uintptr_t kDamagePopupRva = 0x2E5D6E0;
-    constexpr std::uint32_t kExpectedImageSize = 0x09FAD000;
-    constexpr std::uint32_t kExpectedTimestamp = 0x6A734822;
+    constexpr std::uintptr_t kDamagePopupRva = 0x2E65C10;
+    // Current registered SetSP exec and the direct riding-skill caller both
+    // reach this body. It writes SP/overheat without checking infinity SP.
+    constexpr std::uintptr_t kSetSPRva = 0x2C2C510;
+    constexpr std::size_t kCurrentSPOffset = 0x4B0;
+    constexpr std::uint32_t kExpectedImageSize = 0x0A011000;
+    constexpr std::uint32_t kExpectedTimestamp = 0x6A97E443;
 
     constexpr std::size_t kAttackerOffset = 0x48;
     constexpr std::size_t kNativeDamageOffset = 0x00;
@@ -99,6 +115,11 @@ namespace
         0x57,
         0x41, 0x54,
     };
+    // Four whole instructions; none use RIP-relative addressing or branches.
+    constexpr unsigned char kSetSPSignature[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40,
+        0x48, 0x83, 0xB9, 0x78, 0x01, 0x00, 0x00, 0x00,
+    };
     constexpr unsigned char kResolveOwnerSignature[] = {
         0x40, 0x53,
         0x48, 0x83, 0xEC, 0x20,
@@ -134,7 +155,6 @@ namespace
     constexpr std::uint64_t kPopupTokenLifetimeMs = 250;
     constexpr std::size_t kPopupTokenCapacity = 16;
     constexpr std::uint64_t kLuaAttachRetryMs = 250;
-    constexpr std::uint64_t kLuaAttachTimeoutMs = 60000;
 
     enum class PopupEvent : std::int64_t
     {
@@ -193,6 +213,7 @@ namespace
     using PlayActionFunction = void*(__fastcall*)(void*, void*, void*, void*);
     using PlayActionByTypeFunction = void*(__fastcall*)(void*, void*, void*, void*);
     using AdvanceActionQueueFunction = void(__fastcall*)(void*, void*, void*, void*);
+    using SetSPFunction = void(__fastcall*)(void*, std::int64_t, void*, void*);
 
     using GetLuaStateByModNameFunction = void*(__fastcall*)(const char*);
     using LuaIsGlobalFunction = bool(__fastcall*)(const void*, std::string_view);
@@ -207,6 +228,11 @@ namespace
     using LuaIsInteger = bool(__fastcall*)(const void*, std::int32_t);
     using LuaGetInteger = std::int64_t(__fastcall*)(const void*, std::int32_t);
     using LuaAutoConstructObject = void(__fastcall*)(const void*, void*);
+    using LuaNativeFunction = int(__fastcall*)(const void*);
+    using LuaRegisterFunction = void(__fastcall*)(const void*, const std::string&,
+        LuaNativeFunction const&);
+    using LuaGetModRef = void*(__fastcall*)(const void*);
+    using IsInGameThreadRawFunction = bool(__fastcall*)();
 
     struct InlineHook
     {
@@ -231,6 +257,9 @@ namespace
         LuaIsInteger is_integer{};
         LuaGetInteger get_integer{};
         LuaAutoConstructObject auto_construct_object{};
+        LuaRegisterFunction register_function{};
+        LuaGetModRef get_mod_ref{};
+        IsInGameThreadRawFunction is_in_game_thread_raw{};
     };
 
     struct HelicopterDamageReactionSnapshot
@@ -324,16 +353,26 @@ namespace
         bytes[kHumanStunOffset] = snapshot.human_stun;
     }
 
-    std::int32_t scale_mounted_damage(std::int32_t value)
+    // RouteV2 extension: 1000 + remaining percent for Zoe, 2000 + percent
+    // for the rider. Legacy route 2 retains the default 50% Zoe contract.
+    bool is_mounted_route(DamageRoute route)
+    {
+        const auto value = static_cast<std::int64_t>(route);
+        return route == DamageRoute::MountedZoe
+            || (value >= 1000 && value <= 1100)
+            || (value >= 2000 && value <= 2100);
+    }
+
+    std::int32_t scale_mounted_damage(std::int32_t value,
+        std::int32_t percent = kMountedDamagePercent)
     {
         if (value <= 0)
         {
             return value;
         }
         const auto scaled =
-            static_cast<std::int64_t>(value) * kMountedDamagePercent;
-        // Preserve at least one point for any positive hit while rounding up
-        // to the requested 50% damage multiplier.
+            static_cast<std::int64_t>(value) * percent;
+        // Round positive scaled hits up; zero percent fully absorbs the hit.
         return static_cast<std::int32_t>((scaled + 99) / 100);
     }
 
@@ -356,15 +395,12 @@ namespace
     AdvanceActionQueueFunction g_advance_action_queue{};
     ResolveOwnerFunction g_resolve_owner{};
     LuaApi g_lua{};
-    // LuaMadeSimple::Lua stores lua_State* as its first data member. This
-    // non-owning proxy is sufficient for the exported stack/call helpers and
-    // avoids constructing or destroying a second wrapper for the same state.
-    struct LuaProxy
-    {
-        void* state{};
-    };
-    LuaProxy g_lua_proxy{};
     std::atomic<const void*> g_lua_instance{};
+    // Stop waits for an already-running native Lua transaction; new hook
+    // transactions fail open while it owns this lock. Recursive acquisition
+    // permits nested native helpers on the same game thread, never another VM
+    // thread. The host's same-name start callback is the sole state owner.
+    std::recursive_mutex g_lua_lifetime_mutex;
 #if ZSF_NATIVE_DIAGNOSTICS
     std::atomic<std::uint64_t> g_entry_calls{};
     std::atomic<std::uint64_t> g_direct_hits{};
@@ -401,6 +437,9 @@ namespace
     std::atomic<std::uint64_t> g_action_gate_component_hits{};
     std::atomic<std::uint64_t> g_action_gate_class_matches{};
     std::atomic<bool> g_bridge_operational{};
+    std::atomic<bool> g_bridge_initialized{};
+    std::atomic<bool> g_bridge_retired{};
+    HMODULE g_pinned_hook_module{};
     std::atomic<bool> g_popup_hook_operational{};
     std::atomic<bool> g_ready_notified{};
     // 2026-08-20 crash-class fix: Lua may only ever run on the game thread.
@@ -415,7 +454,6 @@ namespace
     std::atomic<bool> g_gate_pull_requested{};
     std::atomic<bool> g_ready_notify_requested{};
     std::atomic<std::uint64_t> g_next_attach_attempt_ms{};
-    std::atomic<std::uint64_t> g_attach_deadline_ms{};
     thread_local bool g_inside_lua_callback{};
     thread_local bool g_inside_action_promotion{};
     SRWLOCK g_popup_token_lock = SRWLOCK_INIT;
@@ -476,25 +514,33 @@ namespace
         return begin >= region_begin && begin + length <= region_end;
     }
 
-    bool is_valid_game_object(void* object)
+    bool is_valid_game_object(void* object, std::size_t required_size = 0x10)
     {
         // Current shipping UObject checks reject pending-kill/unreachable flags
-        // with this same mask. VirtualQuery keeps a stale pointer from being
-        // dereferenced while avoiding another build-specific internal RVA.
-        if (!is_readable_region(object, 0x10))
+        // with this same mask. VirtualQuery is a preliminary bounds check;
+        // memory can disappear before the actual header read. Keep those reads
+        // inside a small SEH boundary, without swallowing any engine call.
+        if (required_size < 0x10 || !is_readable_region(object, required_size))
         {
             return false;
         }
-        void* vtable{};
-        std::uint32_t flags{};
-        std::memcpy(&vtable, object, sizeof(vtable));
-        std::memcpy(
-            &flags,
-            static_cast<unsigned char*>(object) + 0x08,
-            sizeof(flags));
-        return vtable != nullptr
-            && is_readable_region(vtable, sizeof(void*))
-            && (flags & 0x60000000U) == 0;
+        __try
+        {
+            void* vtable{};
+            std::uint32_t flags{};
+            std::memcpy(&vtable, object, sizeof(vtable));
+            std::memcpy(
+                &flags,
+                static_cast<unsigned char*>(object) + 0x08,
+                sizeof(flags));
+            return vtable != nullptr
+                && is_readable_region(vtable, sizeof(void*))
+                && (flags & 0x60000000U) == 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
     }
 
     DamageHitKey make_damage_hit_key(void* defender, void* damage_info)
@@ -656,9 +702,6 @@ namespace
     {
         const auto now = GetTickCount64();
         g_next_attach_attempt_ms.store(now, std::memory_order_release);
-        g_attach_deadline_ms.store(
-            now + kLuaAttachTimeoutMs,
-            std::memory_order_release);
         g_ready_notified.store(false, std::memory_order_release);
     }
 
@@ -704,11 +747,42 @@ namespace
     }
 
     template <typename FunctionType>
-    FunctionType export_by_ordinal(HMODULE module, std::uint16_t ordinal)
+    FunctionType export_by_name(HMODULE module, const char* name)
     {
-        return reinterpret_cast<FunctionType>(GetProcAddress(
-            module,
-            reinterpret_cast<const char*>(static_cast<std::uintptr_t>(ordinal))));
+        if (module == nullptr || name == nullptr || name[0] == '\0')
+        {
+            return nullptr;
+        }
+        const FARPROC address = GetProcAddress(module, name);
+        if (address == nullptr)
+        {
+            return nullptr;
+        }
+
+        // Refuse forwarded or non-code exports. A decorated C++ export name
+        // includes the function signature, so an ABI change fails closed
+        // instead of silently resolving an unrelated ordinal after UE4SS
+        // inserts or removes exports.
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(
+                reinterpret_cast<const void*>(address),
+                &region,
+                sizeof(region)) != sizeof(region)
+            || region.AllocationBase != module
+            || region.State != MEM_COMMIT
+            || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+        {
+            return nullptr;
+        }
+        constexpr DWORD executable = PAGE_EXECUTE
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY;
+        if ((region.Protect & executable) == 0)
+        {
+            return nullptr;
+        }
+        return reinterpret_cast<FunctionType>(address);
     }
 
     bool resolve_lua_api()
@@ -716,38 +790,84 @@ namespace
         HMODULE ue4ss = GetModuleHandleW(L"UE4SS.dll");
         if (ue4ss == nullptr)
         {
+            g_lua = {};
             return false;
         }
 
-        // RE-UE4SS v3.0.1 Beta #0, git c838a8ac export ordinals.
-        g_lua.get_lua_state_by_mod_name =
-            export_by_ordinal<GetLuaStateByModNameFunction>(ue4ss, 4103);
-        g_lua.is_global_function = export_by_ordinal<LuaIsGlobalFunction>(ue4ss, 3900);
-        g_lua.prepare_function_call = export_by_ordinal<LuaPrepareFunctionCall>(ue4ss, 3983);
-        g_lua.call_function = export_by_ordinal<LuaCallFunction>(ue4ss, 3709);
-        g_lua.get_stack_size = export_by_ordinal<LuaGetStackSize>(ue4ss, 3851);
-        g_lua.discard_value = export_by_ordinal<LuaDiscardValue>(ue4ss, 3741);
-        g_lua.set_integer = export_by_ordinal<LuaSetInteger>(ue4ss, 4070);
-        g_lua.set_bool = export_by_ordinal<LuaSetBool>(ue4ss, 4057);
-        g_lua.is_bool = export_by_ordinal<LuaIsBool>(ue4ss, 3896);
-        g_lua.get_bool = export_by_ordinal<LuaGetBool>(ue4ss, 3774);
-        g_lua.is_integer = export_by_ordinal<LuaIsInteger>(ue4ss, 3905);
-        g_lua.get_integer = export_by_ordinal<LuaGetInteger>(ue4ss, 3810);
-        g_lua.auto_construct_object = export_by_ordinal<LuaAutoConstructObject>(ue4ss, 3700);
+        // Resolve by stable export identity, never by ordinal. UE4SS commit
+        // 2281fa31 shifted these entries by 74 slots without changing their
+        // ABI; ordinal lookup consequently called unrelated functions and
+        // crashed at startup. The decorated names below encode the C++
+        // signatures, so reordering stays compatible while an ABI change
+        // leaves lua_ok false and prevents hook installation.
+        LuaApi resolved{};
+        resolved.get_lua_state_by_mod_name =
+            export_by_name<GetLuaStateByModNameFunction>(
+                ue4ss,
+                "get_lua_state_by_mod_name");
+        resolved.is_global_function = export_by_name<LuaIsGlobalFunction>(
+            ue4ss,
+            "?is_global_function@Lua@LuaMadeSimple@RC@@QEBA_NV?$basic_"
+            "string_view@DU?$char_traits@D@std@@@std@@@Z");
+        resolved.prepare_function_call = export_by_name<LuaPrepareFunctionCall>(
+            ue4ss,
+            "?prepare_function_call@Lua@LuaMadeSimple@RC@@QEBAXV?$basic_"
+            "string_view@DU?$char_traits@D@std@@@std@@@Z");
+        resolved.call_function = export_by_name<LuaCallFunction>(
+            ue4ss,
+            "?call_function@Lua@LuaMadeSimple@RC@@QEBAXHH@Z");
+        resolved.get_stack_size = export_by_name<LuaGetStackSize>(
+            ue4ss,
+            "?get_stack_size@Lua@LuaMadeSimple@RC@@QEBAHXZ");
+        resolved.discard_value = export_by_name<LuaDiscardValue>(
+            ue4ss,
+            "?discard_value@Lua@LuaMadeSimple@RC@@QEBAXH@Z");
+        resolved.set_integer = export_by_name<LuaSetInteger>(
+            ue4ss,
+            "?set_integer@Lua@LuaMadeSimple@RC@@QEBAX_J@Z");
+        resolved.set_bool = export_by_name<LuaSetBool>(
+            ue4ss,
+            "?set_bool@Lua@LuaMadeSimple@RC@@QEBAX_N@Z");
+        resolved.is_bool = export_by_name<LuaIsBool>(
+            ue4ss,
+            "?is_bool@Lua@LuaMadeSimple@RC@@QEBA_NH@Z");
+        resolved.get_bool = export_by_name<LuaGetBool>(
+            ue4ss,
+            "?get_bool@Lua@LuaMadeSimple@RC@@QEBA_NH@Z");
+        resolved.is_integer = export_by_name<LuaIsInteger>(
+            ue4ss,
+            "?is_integer@Lua@LuaMadeSimple@RC@@QEBA_NH@Z");
+        resolved.get_integer = export_by_name<LuaGetInteger>(
+            ue4ss,
+            "?get_integer@Lua@LuaMadeSimple@RC@@QEBA_JH@Z");
+        resolved.auto_construct_object = export_by_name<LuaAutoConstructObject>(
+            ue4ss,
+            "?auto_construct_object@LuaType@RC@@YAXAEBVLua@LuaMadeSimple@2@"
+            "PEAVUObject@Unreal@2@@Z");
+        resolved.register_function = export_by_name<LuaRegisterFunction>(
+            ue4ss,
+            "?register_function@Lua@LuaMadeSimple@RC@@QEBAXAEBV?$basic_string@DU?"
+            "$char_traits@D@std@@V?$allocator@D@2@@std@@AEBQ6AHAEBV123@@Z@Z");
+        resolved.get_mod_ref = export_by_name<LuaGetModRef>(ue4ss,
+            "?get_mod_ref@RC@@YAPEAVLuaMod@1@AEBVLua@LuaMadeSimple@1@@Z");
+        resolved.is_in_game_thread_raw = export_by_name<IsInGameThreadRawFunction>(ue4ss,
+            "?IsInGameThreadRaw@Unreal@RC@@YA_NXZ");
 
-        return g_lua.get_lua_state_by_mod_name != nullptr
-            && g_lua.is_global_function != nullptr
-            && g_lua.prepare_function_call != nullptr
-            && g_lua.call_function != nullptr
-            && g_lua.get_stack_size != nullptr
-            && g_lua.discard_value != nullptr
-            && g_lua.set_integer != nullptr
-            && g_lua.set_bool != nullptr
-            && g_lua.is_bool != nullptr
-            && g_lua.get_bool != nullptr
-            && g_lua.is_integer != nullptr
-            && g_lua.get_integer != nullptr
-            && g_lua.auto_construct_object != nullptr;
+        const bool complete = resolved.get_lua_state_by_mod_name != nullptr
+            && resolved.is_global_function != nullptr
+            && resolved.prepare_function_call != nullptr
+            && resolved.call_function != nullptr
+            && resolved.get_stack_size != nullptr
+            && resolved.discard_value != nullptr
+            && resolved.set_integer != nullptr
+            && resolved.set_bool != nullptr
+            && resolved.is_bool != nullptr
+            && resolved.get_bool != nullptr
+            && resolved.is_integer != nullptr
+            && resolved.get_integer != nullptr
+            && resolved.auto_construct_object != nullptr;
+        g_lua = complete ? resolved : LuaApi{};
+        return complete;
     }
 
     void restore_lua_stack(const void* lua, std::int32_t baseline)
@@ -764,9 +884,14 @@ namespace
         }
     }
 
+    // Event-driven mounted SP protection. No SP polling or timer is installed.
+#include "mounted_sp_runtime.inl"
+
     void notify_popup_event(PopupEvent event, std::uint64_t count = 1)
     {
 #if ZSF_NATIVE_DIAGNOSTICS
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return; }
         if (count == 0 || g_inside_lua_callback)
         {
             return;
@@ -801,30 +926,10 @@ namespace
 #endif
     }
 
-    bool try_attach_lua_state()
-    {
-        if (g_lua_instance.load(std::memory_order_acquire) != nullptr)
-        {
-            return true;
-        }
-        if (g_lua.get_lua_state_by_mod_name == nullptr)
-        {
-            return false;
-        }
-        void* state = g_lua.get_lua_state_by_mod_name(kLuaModName);
-        if (state == nullptr)
-        {
-            return false;
-        }
-        g_lua_proxy.state = state;
-        g_lua_instance.store(&g_lua_proxy, std::memory_order_release);
-        g_ready_notified.store(false, std::memory_order_release);
-        log_event("LUA_STATE_ATTACHED_BY_API");
-        return true;
-    }
-
     bool notify_lua_ready()
     {
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return false; }
         if (!g_bridge_operational.load(std::memory_order_acquire)
             || g_ready_notified.load(std::memory_order_acquire)
             || g_inside_lua_callback)
@@ -843,6 +948,7 @@ namespace
         g_inside_lua_callback = true;
         try
         {
+            register_mounted_sp_api(lua);
             g_lua.prepare_function_call(lua, kLuaReadyCallback);
             g_lua.set_bool(
                 lua,
@@ -867,6 +973,8 @@ namespace
 
     DamageRoute lua_damage_route(void* defender)
     {
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return DamageRoute::Foreign; }
         if (g_inside_lua_callback)
         {
             return DamageRoute::Foreign;
@@ -899,6 +1007,11 @@ namespace
             const auto route_value = g_lua.get_integer(lua, -1);
             restore_lua_stack(lua, baseline);
             g_inside_lua_callback = false;
+            if ((route_value >= 1000 && route_value <= 1100)
+                || (route_value >= 2000 && route_value <= 2100))
+            {
+                return static_cast<DamageRoute>(route_value);
+            }
             if (route_value == static_cast<std::int64_t>(DamageRoute::Zoe))
             {
                 return DamageRoute::Zoe;
@@ -929,6 +1042,8 @@ namespace
         void* damage_info,
         bool popup_boundary)
     {
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return false; }
         if (g_inside_lua_callback)
         {
             return false;
@@ -1077,6 +1192,53 @@ namespace
 #endif
     }
 
+    struct DodgeQueueSnapshot
+    {
+        void* current_action{};
+        void** queue_data{};
+        std::int32_t queue_count{};
+        void* first_queued_action{};
+    };
+
+    bool snapshot_dodge_queue(void* component, DodgeQueueSnapshot& snapshot)
+    {
+        snapshot = {};
+        // Header validity alone says nothing about the queue fields. Check the
+        // full field range, then guard every copy against invalidation between
+        // VirtualQuery and the read. The single-entry read is all promotion
+        // needs; multi-entry queues are never traversed or changed here.
+        if (!is_valid_game_object(component,
+                kActionQueueCountOffset + sizeof(std::int32_t))) return false;
+        __try
+        {
+            const auto* bytes = static_cast<const unsigned char*>(component);
+            std::memcpy(&snapshot.current_action, bytes + kCurrentActionOffset,
+                sizeof(snapshot.current_action));
+            std::memcpy(&snapshot.queue_data, bytes + kActionQueueDataOffset,
+                sizeof(snapshot.queue_data));
+            std::memcpy(&snapshot.queue_count, bytes + kActionQueueCountOffset,
+                sizeof(snapshot.queue_count));
+            if (snapshot.current_action == nullptr && snapshot.queue_count == 1)
+            {
+                if (!is_readable_region(snapshot.queue_data, sizeof(void*))) return false;
+                std::memcpy(&snapshot.first_queued_action, snapshot.queue_data,
+                    sizeof(snapshot.first_queued_action));
+            }
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            snapshot = {};
+            return false;
+        }
+    }
+
+    struct ActionPromotionScope
+    {
+        ActionPromotionScope() { g_inside_action_promotion = true; }
+        ~ActionPromotionScope() { g_inside_action_promotion = false; }
+    };
+
     bool try_promote_queued_dodge(void* component, void* queued_action)
     {
         if (!g_inside_lua_callback
@@ -1084,69 +1246,53 @@ namespace
             || component == nullptr
             || queued_action == nullptr
             || g_advance_action_queue == nullptr
-            || !is_valid_game_object(component)
             || !is_valid_game_object(queued_action))
         {
             return false;
         }
 
-        auto* component_bytes = static_cast<unsigned char*>(component);
-        void* current_action{};
-        void** queue_data{};
-        std::int32_t queue_count{};
-        std::memcpy(
-            &current_action,
-            component_bytes + kCurrentActionOffset,
-            sizeof(current_action));
-        std::memcpy(
-            &queue_data,
-            component_bytes + kActionQueueDataOffset,
-            sizeof(queue_data));
-        std::memcpy(
-            &queue_count,
-            component_bytes + kActionQueueCountOffset,
-            sizeof(queue_count));
+        DodgeQueueSnapshot before{};
+        if (!snapshot_dodge_queue(component, before)) return false;
 
         // prepare_roll_slot() guarantees an empty component. Requiring one
         // exact queued object keeps this bridge from advancing unrelated game
         // actions if the live layout or call path ever changes.
-        if (current_action != nullptr
-            || queue_data == nullptr
-            || queue_count != 1
-            || queue_data[0] != queued_action)
+        if (before.current_action != nullptr
+            || before.queue_data == nullptr
+            || before.queue_count != 1
+            || before.first_queued_action != queued_action)
         {
             log_action_event(
                 "ROLL_QUEUE_NOT_EXACT",
                 component,
                 queued_action,
-                current_action,
-                queue_count);
+                before.current_action,
+                before.queue_count);
             return false;
         }
 
-        g_inside_action_promotion = true;
-        // 직접 호출자로서는 실인자(component)만 의미가 있다. 나머지
-        // 세 슬롯은 어떤 바닐라 호출자든 남기는 휘발성 잔여값과 같다.
-        g_advance_action_queue(component, nullptr, nullptr, nullptr);
-        g_inside_action_promotion = false;
+        {
+            // Keep reentry blocked only around the existing engine call. A C++
+            // exception must propagate normally and still release this flag.
+            ActionPromotionScope promotion;
+            // 직접 호출자로서는 실인자(component)만 의미가 있다. 나머지
+            // 세 슬롯은 어떤 바닐라 호출자든 남기는 휘발성 잔여값과 같다.
+            g_advance_action_queue(component, nullptr, nullptr, nullptr);
+        }
 
-        std::memcpy(
-            &current_action,
-            component_bytes + kCurrentActionOffset,
-            sizeof(current_action));
-        std::memcpy(
-            &queue_count,
-            component_bytes + kActionQueueCountOffset,
-            sizeof(queue_count));
-        const bool promoted = current_action == queued_action
-            && queue_count == 0
-            && is_valid_game_object(current_action);
+        // Starting an action can run callbacks that retire its component.
+        // Obtain a new validated snapshot instead of reusing pre-call reads.
+        DodgeQueueSnapshot after{};
+        const bool promoted = snapshot_dodge_queue(component, after)
+            && after.current_action == queued_action
+            && after.queue_count == 0
+            && is_valid_game_object(after.current_action);
         log_action_event(
             promoted ? "ROLL_QUEUE_PROMOTED" : "ROLL_QUEUE_PROMOTION_FAILED",
             component,
             queued_action,
-            current_action,
-            queue_count);
+            after.current_action,
+            after.queue_count);
         return promoted;
     }
 
@@ -1167,6 +1313,8 @@ namespace
     // gating decisions themselves work purely on the cached integers.
     void pull_action_gate_context()
     {
+        std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock);
+        if (!lua_guard.owns_lock()) { return; }
         if (g_action_gate_faulted.load(std::memory_order_acquire))
         {
             // A caught fault retired the gate for the session.
@@ -1276,20 +1424,17 @@ namespace
         {
             return;
         }
-        if (g_ready_notify_requested.exchange(
+        if (g_ready_notify_requested.load(std::memory_order_acquire)
+            && g_ready_notify_requested.exchange(
                 false, std::memory_order_acq_rel))
         {
-            if (!notify_lua_ready()
-                && GetTickCount64()
-                       <= g_attach_deadline_ms.load(std::memory_order_acquire))
-            {
-                // Not attachable yet: stay armed while the attach window is
-                // open so a later hook entry retries.
-                g_ready_notify_requested.store(
-                    true, std::memory_order_release);
-            }
+            // Deferred Lua bootstrap can outlast the loading screen. A failed
+            // attempt waits for the next 250 ms request; do not permanently
+            // abandon this live owner or retry at every native hook entry.
+            notify_lua_ready();
         }
-        if (g_gate_pull_requested.exchange(false, std::memory_order_acq_rel))
+        if (g_gate_pull_requested.load(std::memory_order_acquire)
+            && g_gate_pull_requested.exchange(false, std::memory_order_acq_rel))
         {
             pull_action_gate_context();
         }
@@ -1548,10 +1693,8 @@ namespace
 
     void* action_object_class(void* action)
     {
-        if (!is_valid_game_object(action)
-            || !is_readable_region(
-                action,
-                kObjectClassPrivateOffset + sizeof(void*)))
+        if (!is_valid_game_object(
+                action, kObjectClassPrivateOffset + sizeof(void*)))
         {
             return nullptr;
         }
@@ -1570,6 +1713,10 @@ namespace
             play_request,
             action_class,
             r9_passthrough);
+        if (!g_bridge_operational.load(std::memory_order_acquire))
+        {
+            return action;
+        }
         if (component_is_gated(component))
         {
             g_action_gate_component_hits.fetch_add(
@@ -1602,6 +1749,10 @@ namespace
             action_target,
             action_type_r8,
             r9_passthrough);
+        if (!g_bridge_operational.load(std::memory_order_acquire))
+        {
+            return action;
+        }
         if (component_is_gated(component))
         {
             g_action_gate_component_hits.fetch_add(
@@ -1629,7 +1780,8 @@ namespace
         void* r8_passthrough,
         void* r9_passthrough)
     {
-        if (component_is_gated(component)
+        if (g_bridge_operational.load(std::memory_order_acquire)
+            && component_is_gated(component)
             && is_valid_game_object(component))
         {
             const int purged = seh_purge_blocked_queue(
@@ -1660,13 +1812,18 @@ namespace
         void* entry_r8,
         void* entry_r9,
         std::int32_t native_damage,
-        std::int32_t base_power)
+        std::int32_t base_power,
+        DamageRoute route = DamageRoute::MountedZoe)
     {
+        const auto route_value = static_cast<std::int64_t>(route);
+        const bool suppress_reaction = route_value < 2000;
+        const auto percent = route == DamageRoute::MountedZoe
+            ? kMountedDamagePercent : static_cast<std::int32_t>(route_value % 1000);
         auto* bytes = static_cast<unsigned char*>(damage_info);
         const std::int32_t scaled_native_damage =
-            scale_mounted_damage(native_damage);
+            scale_mounted_damage(native_damage, percent);
         const std::int32_t scaled_base_power =
-            scale_mounted_damage(base_power);
+            scale_mounted_damage(base_power, percent);
         std::memcpy(
             bytes + kNativeDamageOffset,
             &scaled_native_damage,
@@ -1675,9 +1832,10 @@ namespace
             bytes + kBasePowerOffset,
             &scaled_base_power,
             sizeof(scaled_base_power));
-        const auto snapshot = suppress_helicopter_damage_reaction(damage_info);
+        HelicopterDamageReactionSnapshot snapshot{};
+        if (suppress_reaction) snapshot = suppress_helicopter_damage_reaction(damage_info);
         g_damage_original(reaction_component, damage_info, entry_r8, entry_r9);
-        restore_helicopter_damage_reaction(damage_info, snapshot);
+        if (suppress_reaction) restore_helicopter_damage_reaction(damage_info, snapshot);
         std::memcpy(
             bytes + kNativeDamageOffset,
             &native_damage,
@@ -1695,7 +1853,9 @@ namespace
         void* r9_passthrough)
     {
         service_lua_requests_on_game_thread();
-        if (popup_manager == nullptr
+        if (!g_bridge_operational.load(std::memory_order_acquire)
+            || !g_popup_hook_operational.load(std::memory_order_acquire)
+            || popup_manager == nullptr
             || damage_info == nullptr
             || defender == nullptr
             || !is_valid_game_object(popup_manager)
@@ -1750,7 +1910,7 @@ namespace
         }
         notify_popup_event(PopupEvent::Expired, expired);
 
-        if (route == DamageRoute::MountedZoe)
+        if (is_mounted_route(route))
         {
             const auto replaced = store_damage_token(
                 hit,
@@ -1794,7 +1954,8 @@ namespace
         void* entry_r9)
     {
         service_lua_requests_on_game_thread();
-        if (reaction_component == nullptr
+        if (!g_bridge_operational.load(std::memory_order_acquire)
+            || reaction_component == nullptr
             || damage_info == nullptr
             || !is_valid_game_object(reaction_component))
         {
@@ -1836,7 +1997,7 @@ namespace
             &attacker,
             bytes + kAttackerOffset,
             sizeof(attacker));
-        if (route == DamageRoute::MountedZoe)
+        if (is_mounted_route(route))
         {
             std::int32_t native_damage{};
             std::int32_t base_power{};
@@ -1866,7 +2027,7 @@ namespace
                 entry_r8,
                 entry_r9,
                 native_damage,
-                base_power);
+                base_power, route);
             return;
         }
 
@@ -1902,29 +2063,10 @@ namespace
 #endif
                     return;
                 }
-                if (cached_decision == DamageDecision::Mounted)
-                {
-                    std::int32_t native_damage{};
-                    std::int32_t base_power{};
-                    std::memcpy(
-                        &native_damage,
-                        bytes + kNativeDamageOffset,
-                        sizeof(native_damage));
-                    std::memcpy(
-                        &base_power,
-                        bytes + kBasePowerOffset,
-                        sizeof(base_power));
-                    dispatch_mounted_damage(
-                        reaction_component,
-                        damage_info,
-                        entry_r8,
-                        entry_r9,
-                        native_damage,
-                        base_power);
-                    return;
-                }
+                // A popup token must not reapply mounted scaling after the
+                // current route has already returned to ordinary Zoe.
                 g_damage_original(
-                reaction_component, damage_info, entry_r8, entry_r9);
+                    reaction_component, damage_info, entry_r8, entry_r9);
                 return;
             }
             notify_popup_event(PopupEvent::Expired, expired);
@@ -2017,13 +2159,36 @@ namespace
         std::memcpy(destination + 6, &target_address, sizeof(target_address));
     }
 
+    // Installed detours and their trampolines have process lifetime. UE4SS
+    // does not provide a game-thread quiescence barrier for native uninstall;
+    // rewriting live entry bytes or freeing a trampoline there races callers.
+    // Retiring the bridge therefore disables its work, not the original-call
+    // path. Pin this DLL before publishing any jump, including partial setup.
+    bool pin_hook_module()
+    {
+        return g_pinned_hook_module != nullptr
+            || GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&g_bridge_operational),
+                &g_pinned_hook_module) != 0;
+    }
+
+    template <typename Function>
     bool install_inline_hook(
         InlineHook& hook,
         std::uintptr_t target_rva,
         const unsigned char* signature,
         std::size_t signature_size,
-        const void* detour)
+        const void* detour,
+        Function& original)
     {
+        if (hook.target != nullptr || signature_size < 12
+            || signature_size > sizeof(hook.original)
+            || target_rva > g_game_size
+            || signature_size > g_game_size - target_rva)
+        {
+            return false;
+        }
         hook.target = g_game_base + target_rva;
         hook.length = signature_size;
         if (std::memcmp(
@@ -2054,7 +2219,11 @@ namespace
             hook.target + hook.length);
 
         DWORD old_protect{};
-        if (!VirtualProtect(
+        if (!FlushInstructionCache(GetCurrentProcess(), hook.trampoline, hook.length + 14)
+            || !VirtualProtect(hook.trampoline, hook.length + 14,
+                PAGE_EXECUTE_READ, &old_protect)
+            || !pin_hook_module()
+            || !VirtualProtect(
                 hook.target,
                 hook.length,
                 PAGE_EXECUTE_READWRITE,
@@ -2064,39 +2233,26 @@ namespace
             hook = {};
             return false;
         }
+        // Publish the original-call destination BEFORE the entry can jump to
+        // its detour. Do not clear or repoint it after publishing the hook.
+        original = reinterpret_cast<Function>(hook.trampoline);
         write_absolute_jump(
             hook.target,
             detour,
             hook.length);
-        FlushInstructionCache(GetCurrentProcess(), hook.target, hook.length);
+        const bool flushed = FlushInstructionCache(
+            GetCurrentProcess(), hook.target, hook.length) != 0;
         DWORD ignored{};
-        VirtualProtect(hook.target, hook.length, old_protect, &ignored);
-        return true;
+        const bool protected_again = VirtualProtect(
+            hook.target, hook.length, old_protect, &ignored) != 0;
+        // A failure after publication must leave this original-call path
+        // intact. The caller keeps the bridge (or optional popup) inactive.
+        return flushed && protected_again;
     }
 
-    void remove_inline_hook(InlineHook& hook)
-    {
-        if (hook.target != nullptr && hook.length != 0)
-        {
-            DWORD old_protect{};
-            if (VirtualProtect(
-                    hook.target,
-                    hook.length,
-                    PAGE_EXECUTE_READWRITE,
-                    &old_protect))
-            {
-                std::memcpy(hook.target, hook.original, hook.length);
-                FlushInstructionCache(GetCurrentProcess(), hook.target, hook.length);
-                DWORD ignored{};
-                VirtualProtect(hook.target, hook.length, old_protect, &ignored);
-            }
-        }
-        if (hook.trampoline != nullptr)
-        {
-            VirtualFree(hook.trampoline, 0, MEM_RELEASE);
-        }
-        hook = {};
-    }
+    // Kept separate from combat routing: no Lua, actor search, timer, asset
+    // request or selection mutation is allowed in this completion guard.
+#include "glider_guard_runtime.inl"
 
     bool install_hooks()
     {
@@ -2105,27 +2261,21 @@ namespace
                 kPlayActionRva,
                 kPlayActionSignature,
                 sizeof(kPlayActionSignature),
-                reinterpret_cast<const void*>(&play_action_hook)))
+                reinterpret_cast<const void*>(&play_action_hook),
+                g_play_action_original))
         {
             return false;
         }
-        g_play_action_original = reinterpret_cast<PlayActionFunction>(
-            g_play_action_hook.trampoline);
-
         if (!install_inline_hook(
                 g_play_action_by_type_hook,
                 kPlayActionByTypeRva,
                 kPlayActionByTypeSignature,
                 sizeof(kPlayActionByTypeSignature),
-                reinterpret_cast<const void*>(&play_action_by_type_hook)))
+                reinterpret_cast<const void*>(&play_action_by_type_hook),
+                g_play_action_by_type_original))
         {
-            remove_inline_hook(g_play_action_hook);
-            g_play_action_original = nullptr;
             return false;
         }
-        g_play_action_by_type_original =
-            reinterpret_cast<PlayActionByTypeFunction>(
-                g_play_action_by_type_hook.trampoline);
 
         // Promotion-boundary hook. The internal caller pointer is repointed
         // to the trampoline so the dodge promotion path (and the hook body
@@ -2135,34 +2285,22 @@ namespace
                 kAdvanceActionQueueRva,
                 kAdvanceActionQueueSignature,
                 sizeof(kAdvanceActionQueueSignature),
-                reinterpret_cast<const void*>(&advance_action_queue_hook)))
+                reinterpret_cast<const void*>(&advance_action_queue_hook),
+                g_advance_action_queue))
         {
-            remove_inline_hook(g_play_action_by_type_hook);
-            remove_inline_hook(g_play_action_hook);
-            g_play_action_by_type_original = nullptr;
-            g_play_action_original = nullptr;
             return false;
         }
-        g_advance_action_queue = reinterpret_cast<AdvanceActionQueueFunction>(
-            g_advance_action_queue_hook.trampoline);
 
         if (!install_inline_hook(
                 g_damage_hook,
                 kDamageEntryRva,
                 kDamageEntrySignature,
                 sizeof(kDamageEntrySignature),
-                reinterpret_cast<const void*>(&damage_entry_hook)))
+                reinterpret_cast<const void*>(&damage_entry_hook),
+                g_damage_original))
         {
-            remove_inline_hook(g_advance_action_queue_hook);
-            remove_inline_hook(g_play_action_by_type_hook);
-            remove_inline_hook(g_play_action_hook);
-            g_advance_action_queue = nullptr;
-            g_play_action_by_type_original = nullptr;
-            g_play_action_original = nullptr;
             return false;
         }
-        g_damage_original = reinterpret_cast<DamageEntryFunction>(
-            g_damage_hook.trampoline);
 
         // UI suppression is optional. A game update that changes only this
         // signature must leave the proven damage rejection path operational.
@@ -2171,38 +2309,38 @@ namespace
                 kDamagePopupRva,
                 kDamagePopupSignature,
                 sizeof(kDamagePopupSignature),
-                reinterpret_cast<const void*>(&damage_popup_hook)))
+                reinterpret_cast<const void*>(&damage_popup_hook),
+                g_damage_popup_original))
         {
-            g_damage_popup_original = reinterpret_cast<DamagePopupFunction>(
-                g_damage_popup_hook.trampoline);
             g_popup_hook_operational.store(true, std::memory_order_release);
         }
         else
         {
-            remove_inline_hook(g_damage_popup_hook);
-            g_damage_popup_original = nullptr;
             g_popup_hook_operational.store(false, std::memory_order_release);
             clear_damage_tokens();
             log_event("DAMAGE_POPUP_HOOK_DISABLED");
         }
+        if (g_lua.register_function != nullptr && g_lua.get_mod_ref != nullptr
+            && g_lua.is_in_game_thread_raw != nullptr
+            && install_inline_hook(
+                g_set_sp_hook, kSetSPRva, kSetSPSignature,
+                sizeof(kSetSPSignature), reinterpret_cast<const void*>(&set_sp_hook),
+                g_set_sp_original))
+        {
+            g_sp_hook_operational.store(true, std::memory_order_release);
+        }
         return true;
     }
 
-    void remove_hooks()
+    void retire_hooks()
     {
-        // Stop new popup and damage callbacks before removing the action
-        // helpers they can invoke.
+        // Keep all published original-call pointers, entry bytes, executable
+        // trampolines and module code alive until the process exits. This is
+        // bounded (seven hooks once per process), not a per-reload allocation.
+        retire_glider_guard();
+        clear_mounted_sp_context();
+        g_sp_hook_operational.store(false, std::memory_order_release);
         g_popup_hook_operational.store(false, std::memory_order_release);
-        remove_inline_hook(g_damage_popup_hook);
-        g_damage_popup_original = nullptr;
-        remove_inline_hook(g_damage_hook);
-        g_damage_original = nullptr;
-        remove_inline_hook(g_advance_action_queue_hook);
-        g_advance_action_queue = nullptr;
-        remove_inline_hook(g_play_action_by_type_hook);
-        g_play_action_by_type_original = nullptr;
-        remove_inline_hook(g_play_action_hook);
-        g_play_action_original = nullptr;
         clear_damage_tokens();
     }
 
@@ -2227,6 +2365,13 @@ namespace
 
     bool initialize_bridge()
     {
+        // No native hot reinstallation over our own live entry bytes. Lua
+        // restarts still use on_lua_start/on_lua_stop without reinstalling.
+        if (g_bridge_retired.load(std::memory_order_acquire)
+            || g_bridge_initialized.exchange(true, std::memory_order_acq_rel))
+        {
+            return false;
+        }
         reset_lua_attach_window();
         g_game_base = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
         if (g_game_base == nullptr)
@@ -2273,6 +2418,7 @@ namespace
             && lua_ok
             && install_hooks();
         g_bridge_operational.store(hook_ok, std::memory_order_release);
+        if (hook_ok) initialize_glider_guard();
 
 #if ZSF_NATIVE_DIAGNOSTICS
         char line[896]{};
@@ -2303,10 +2449,15 @@ namespace
 
     void shutdown_bridge()
     {
+        g_bridge_retired.store(true, std::memory_order_release);
         g_bridge_operational.store(false, std::memory_order_release);
+        std::lock_guard lua_guard(g_lua_lifetime_mutex);
+        g_lua_instance.store(nullptr, std::memory_order_release);
+        g_ready_notify_requested.store(false, std::memory_order_release);
+        g_gate_pull_requested.store(false, std::memory_order_release);
+        close_action_gate();
         g_ready_notified.store(false, std::memory_order_release);
-        remove_hooks();
-        g_advance_action_queue = nullptr;
+        retire_hooks();
         log_event("BRIDGE_STOP");
 #if ZSF_NATIVE_DIAGNOSTICS
         if (g_log_file != INVALID_HANDLE_VALUE)
@@ -2318,12 +2469,11 @@ namespace
 #endif
     }
 
-    // Minimal ABI-compatible vtable for the installed RE-UE4SS build.
-    class ZoeNativeDodgeBridgeMod
+    class ZoeNativeDodgeBridgeMod : public UE4SSLifecycle
     {
       public:
-        virtual ~ZoeNativeDodgeBridgeMod() = default;
-        virtual void on_update()
+        ~ZoeNativeDodgeBridgeMod() override = default;
+        void on_update() override
         {
             if (!g_bridge_operational.load(std::memory_order_acquire))
             {
@@ -2353,8 +2503,7 @@ namespace
                 return;
             }
             const auto now = GetTickCount64();
-            if (now > g_attach_deadline_ms.load(std::memory_order_acquire)
-                || now < g_next_attach_attempt_ms.load(
+            if (now < g_next_attach_attempt_ms.load(
                     std::memory_order_acquire))
             {
                 return;
@@ -2364,47 +2513,53 @@ namespace
                 std::memory_order_release);
             if (g_lua_instance.load(std::memory_order_acquire) == nullptr)
             {
-                // Registry lookup only; this never pumps the lua_State.
-                if (!try_attach_lua_state())
-                {
-                    return;
-                }
+                // A stopping mod can remain in the registry until cleanup
+                // completes. Never reconstruct a Lua proxy from that registry;
+                // only an explicit same-name start may publish a fresh owner.
+                return;
             }
             g_ready_notify_requested.store(true, std::memory_order_release);
         }
-        virtual void on_unreal_init() {}
-        virtual void on_ui_init() {}
-        virtual void on_program_start() {}
-        virtual void on_lua_start_all_deprecated() {}
-        virtual void on_lua_start_self_deprecated() {}
-        virtual void on_lua_stop_all_deprecated() {}
-        virtual void on_lua_stop_self_deprecated() {}
-        virtual void on_dll_load() {}
-        virtual void render_tab() {}
-        virtual void on_lua_start_all() {}
-        virtual void on_lua_start_self(
-            void* lua,
-            void*,
-            void*,
-            void*)
+        using UE4SSLifecycle::on_lua_start;
+        using UE4SSLifecycle::on_lua_stop;
+        void on_lua_start(
+            RC::LuaMadeSimple::Lua& lua,
+            RC::LuaMadeSimple::Lua&,
+            RC::LuaMadeSimple::Lua&,
+            RC::LuaMadeSimple::Lua*) override
         {
+            std::lock_guard lua_guard(g_lua_lifetime_mutex);
+            if (g_bridge_retired.load(std::memory_order_acquire))
+            {
+                return;
+            }
             reset_lua_attach_window();
-            g_lua_instance.store(lua, std::memory_order_release);
+            clear_mounted_sp_context();
+            g_lua_instance.store(&lua, std::memory_order_release);
+            // The host has initialized this Lua state and its ModRef before
+            // firing on_lua_start. Publish the SP adapters now so a first
+            // mount does not wait for an unrelated native action/damage hook.
+            // Registration does not assume this callback is on the game thread.
+            try { register_mounted_sp_api(&lua); }
+            catch (...) { g_lua_failures.fetch_add(1, std::memory_order_relaxed); }
             log_event("LUA_STATE_ATTACHED");
             // Thread unknown for this callback; defer the notify to a
             // game-thread hook entry. Until it lands, the Lua side keeps its
             // designed reflected fallback for the damage contract.
             g_ready_notify_requested.store(true, std::memory_order_release);
         }
-        virtual void on_lua_stop_all() {}
-        virtual void on_lua_stop_self(
-            void*,
-            void*,
-            void*,
-            void*)
+        void on_lua_stop(
+            RC::LuaMadeSimple::Lua&,
+            RC::LuaMadeSimple::Lua&,
+            RC::LuaMadeSimple::Lua&,
+            RC::LuaMadeSimple::Lua*) override
         {
+            std::lock_guard lua_guard(g_lua_lifetime_mutex);
+            clear_mounted_sp_context();
             g_lua_instance.store(nullptr, std::memory_order_release);
             reset_lua_attach_window();
+            g_ready_notify_requested.store(false, std::memory_order_release);
+            g_gate_pull_requested.store(false, std::memory_order_release);
             clear_damage_tokens();
             // A detached Lua runtime can no longer refresh the gate context.
             // Close the gate so the hooks fall straight through to stock
@@ -2412,7 +2567,6 @@ namespace
             close_action_gate();
             log_event("LUA_STATE_DETACHED");
         }
-        virtual void on_cpp_mods_loaded() {}
     };
 }
 
@@ -2420,6 +2574,28 @@ extern "C" __declspec(dllexport) void* start_mod()
 {
     initialize_bridge();
     return new (std::nothrow) ZoeNativeDodgeBridgeMod();
+}
+
+extern "C" __declspec(dllexport) std::uint32_t ZSF_NativeLifecycleV1()
+{
+    return 1;
+}
+
+extern "C" __declspec(dllexport) std::uint32_t ZSF_NativeHookLifetimeV1()
+{
+    return 1;
+}
+
+extern "C" __declspec(dllexport) std::uint32_t ZSF_NativeMountedSPGuardV1()
+{
+    return 1;
+}
+
+extern "C" __declspec(dllexport) const char* ZSF_NativeGameProfileV1()
+{
+    // Packaging checks this alongside the UE4SS ABI contract so an old DLL
+    // cannot silently ship after only the game-specific source was updated.
+    return "Palworld_1.0.4_PE_6A97E443_0A011000";
 }
 
 extern "C" __declspec(dllexport) void uninstall_mod(void* mod)

@@ -1,10 +1,10 @@
-﻿{
+{
   "ModName": "ZOE Overhaul",
   "PackageName": "ZoeSupportFire",
   "Thumbnail": "thumbnail.png",
-  "Version": "0.9.41",
+  "Version": "0.9.57",
   "DebugMode": false,
-  "MinRevision": 82182,
+  "MinRevision": 102642,
   "Author": "chance",
   "Dependencies": [
     "UE4SSExperimentalPW",
@@ -12,6 +12,7 @@
   ],
   "Tags": [
     "UE4SS",
+    "Native",
     "PalSchema",
     "Gameplay"
   ],

@@ -83,6 +83,36 @@ do
         "the previous root remains the sole global owner")
 end
 
+-- Actor identity alone is not a safe callback lifetime: Palworld can retain
+-- the same Zoe address across recall and redeploy while destroying every
+-- attached component.  Deployment tokens must retire at that boundary.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    local actor_token = root:make_actor_token(root:next_action_id())
+    local target_token = root:make_token(root:next_action_id())
+    local runtime_token = root:make_runtime_token(root:next_action_id())
+    assert_equal(actor_token.deployment_serial, 0,
+        "fresh actor token captures the initial deployment lifetime")
+    assert_true(root:validate_token(actor_token).ok,
+        "fresh actor token is current")
+
+    assert_equal(root:advance_deployment_serial(false, "test_recall"), 1,
+        "recall advances the deployment lifetime")
+    assert_equal(root.zoe.deployment_serial, 1,
+        "published Zoe state exposes the deployment lifetime")
+    assert_equal(root:validate_token(actor_token).code,
+        "stale_deployment_serial",
+        "recall retires actor-scoped work without actor-address churn")
+    assert_equal(root:validate_token(target_token).code,
+        "stale_deployment_serial",
+        "recall retires target-scoped work as well")
+    assert_true(root:validate_token(runtime_token).ok,
+        "process-scoped cleanup work survives a deployment change")
+    assert_true(root:validate_token(
+        root:make_actor_token(root:next_action_id())
+    ).ok, "new deployment work captures the current lifetime")
+end
+
 do
     local root = assert((Runtime.acquire({}, logger)))
     local order = {}
@@ -127,12 +157,36 @@ do
     local pre = root:on_load_map_pre()
     assert_equal(pre.ok, false, "map-pre exposes cleanup failure")
     assert_equal(root.map_loading, true, "runtime remains fail-closed")
+    assert_equal(root.map_retirement_active, false,
+        "failed map-pre closes the retirement transaction")
+    assert_equal(root.map_retirement_epoch, nil,
+        "failed map-pre clears the retirement epoch")
     local post = root:on_load_map_post()
     assert_equal(post.ok, false, "map-post refuses unsafe resume")
     assert_equal(post.code, "map_pre_cleanup_failed",
         "map-post reports the exact blocked boundary")
     assert_equal(root.map_loading, true,
         "failed transition never schedules against the new world")
+    assert_equal(root.map_retirement_active, false,
+        "blocked map-post never reopens old-world retirement")
+end
+
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    root.map_loading = true
+    root.map_cleanup_complete = true
+    root.map_transition_serial = 7
+    root.resume_world_services = function()
+        return Result.err("expected_resume_failure", "test", "test")
+    end
+    local post = root:on_load_map_post()
+    assert_equal(post.ok, false, "map-post exposes resume failure")
+    assert_equal(root.map_loading, true,
+        "resume failure preserves the scheduling gate")
+    assert_equal(root.map_retirement_active, false,
+        "resume failure cannot authorize old-world lease retirement")
+    assert_equal(root.map_retirement_epoch, nil,
+        "resume failure has no retirement epoch")
 end
 
 do
@@ -255,7 +309,13 @@ do
         return Result.ok(false, "combat_idle", "test")
     end
 
-    local helicopter = { state = "MOUNTED" }
+    local helicopter = {
+        state = "MOUNTED",
+        party_observation_current = true,
+    }
+    function helicopter:is_native_ride_party_observation_current()
+        return self.party_observation_current == true
+    end
     local cached_context = { zoe_actor = {} }
     root.observation_context = cached_context
     root.zoe.deployment_baseline_committed = false
@@ -280,11 +340,20 @@ do
     assert_equal(root.party_watchdog_halted, true,
         "mounted watchdog enters the explicit idle state")
 
-    helicopter.state = "ABSENT"
+    helicopter.state = "BOARDING"
     assert_true(root:observe_tick({}).ok,
-        "party watchdog resumes after the mounted state ends")
+        "current accepted BOARDING session also defers the party scan")
+    assert_equal(scan_count, 0,
+        "accepted BOARDING gap cannot consume holder false evidence")
+
+    -- A true recall advances the deployment serial, making the scalar session
+    -- contract stale even while the state machine has not left MOUNTED yet.
+    helicopter.state = "MOUNTED"
+    helicopter.party_observation_current = false
+    assert_true(root:observe_tick({}).ok,
+        "party watchdog resumes for a stale mounted session")
     assert_equal(scan_count, 1,
-        "the first post-mount watchdog performs a full party scan")
+        "a stale mounted session performs a full party scan")
     assert_equal(root.party_scan_count, 1,
         "the resumed full party scan is counted once")
 end
@@ -300,7 +369,7 @@ do
     }, "unused").ok, "default party watchdog profile configures")
     assert_equal(default_profile.party_watchdog_profile,
         Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
-        "production defaults to the bounded watchdog profile")
+        "omitted library options retain the bounded watchdog fallback")
 
     local invalid = assert((Runtime.acquire({}, logger)))
     local invalid_result = invalid:configure_features({
@@ -392,6 +461,26 @@ do
         "the exact wake owns one new callback")
     assert_equal(bounded.party_recovery_attempts, 9,
         "the exact lifecycle wake grants one repair scan only")
+
+    -- If either native party hook is unavailable, bounded idle would miss a
+    -- future roster edit. Composite readiness therefore keeps a low-frequency
+    -- correctness poll after the fast initial budget instead of halting.
+    local degraded, degraded_scheduled = make_no_zoe_root(
+        Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY
+    )
+    degraded:set_party_lifecycle_hook_ready(false, "roster_hook_unavailable")
+    for _ = 1, 10 do
+        assert_true(degraded:observe_tick({}).ok,
+            "degraded watchdog observation succeeds")
+    end
+    assert_equal(degraded.party_watchdog_halted, false,
+        "missing roster wake capability cannot enter bounded idle")
+    assert_equal(#degraded_scheduled, 10,
+        "degraded watchdog retains one correctness callback")
+    assert_equal(degraded_scheduled[10].delay_ms, 10000,
+        "degraded watchdog switches to the low-frequency cadence")
+    assert_equal(degraded:status().party_lifecycle_hook_ready, false,
+        "status exposes composite lifecycle degradation")
 end
 
 -- A cold world can create PalPlayerController before its otomo holder. The
@@ -421,7 +510,11 @@ do
             return Result.ok(false, "holder_not_ready", "test")
         end
         self.state = "PARTY_ZOE_DEPLOYED"
+        root.zoe.state = "PARTY_ZOE_DEPLOYED"
+        root.zoe.deployment_active = true
         root.zoe.deployment_baseline_committed = true
+        root.zoe.context_authorized = true
+        root.zoe.context_quarantined = false
         return Result.ok(context, "observed", "test")
     end
     local combat = {}
@@ -482,6 +575,11 @@ do
     local context = { zoe_actor = {} }
     local observer = {}
     function observer:scan()
+        root.zoe.state = "PARTY_ZOE_DEPLOYED"
+        root.zoe.deployment_active = true
+        root.zoe.deployment_baseline_committed = true
+        root.zoe.context_authorized = true
+        root.zoe.context_quarantined = false
         return Result.ok(context, "observed", "test")
     end
     local calls = { combat = 0, helicopter = 0, target = 0 }
@@ -594,6 +692,31 @@ do
         "ground observation reaches the salvo service")
     assert_equal(observations, 1,
         "one ground observation is dispatched")
+
+    root.features.missile_salvo_enabled = false
+    local disabled = root:observe_weapon_service({}, "test_disabled")
+    assert_equal(disabled.code, "missile_salvo_disabled",
+        "an explicitly disabled salvo returns the established idle result")
+    assert_equal(observations, 1,
+        "a disabled salvo performs no service observation")
+
+    root.features.missile_salvo_enabled = true
+    root.missile_salvo_service = nil
+    local unavailable = root:observe_weapon_service({}, "test_unavailable")
+    assert_equal(unavailable.code, "missile_salvo_disabled",
+        "an unavailable salvo service keeps the established idle result")
+    assert_equal(observations, 1,
+        "an unavailable service performs no observation")
+
+    root.missile_salvo_service = salvo_service
+    salvo_service.validate_callback_token = function()
+        return Result.err("stale", "test stale token", "test")
+    end
+    local stale = root:observe_weapon_service({}, "test_stale")
+    assert_equal(stale.code, "stale_missile_salvo_callback_noop",
+        "a stale enabled callback keeps the established fail-closed result")
+    assert_equal(observations, 1,
+        "a stale callback performs no service observation")
 end
 
 -- Production voice work has three independent owners.  The 1 s ambient owner
@@ -648,6 +771,7 @@ do
     local context = { zoe_actor = {} }
     root.zoe.state = "PARTY_ZOE_DEPLOYED"
     root.zoe.deployment_active = true
+    root.zoe.context_authorized = true
     root.observation_context = context
     root:bind({ actions = actions, voice_director = voice })
 
@@ -693,6 +817,279 @@ do
         "recall cancels ambient owner")
     assert_equal(cancelled[#cancelled], "zoe_voice_deadline",
         "recall cancels deadline owner")
+end
+
+-- UNKNOWN preserves the scalar deployment verdict but must revoke every raw
+-- context and actor callback exactly once.  A poison wrapper makes accidental
+-- reuse observable; a later complete sample reauthorizes only its fresh table.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    local poison_reads = 0
+    local poison = setmetatable({}, {
+        __index = function(_, key)
+            poison_reads = poison_reads + 1
+            error("quarantined wrapper read: " .. tostring(key))
+        end,
+    })
+    local old_context = { zoe_actor = poison }
+    local fresh_context = { zoe_actor = {} }
+    root.zoe.state = "PARTY_ZOE_DEPLOYED"
+    root.zoe.actor_address = "9001"
+    root.zoe.deployment_active = true
+    root.zoe.deployment_baseline_committed = true
+    root.zoe.context_authorized = true
+    root.observation_context = old_context
+
+    local actions = {}
+    function actions:retire_stale_actor_callbacks() return 0 end
+    function actions:cancel_stale_lifetime_actions()
+        return Result.ok(true, "cancelled", "test")
+    end
+    function actions:schedule_unique()
+        return Result.ok(true, "scheduled", "test")
+    end
+    local phase = "unknown"
+    local observer = {
+        scan_retry_pending = true,
+        consecutive_inconclusive_scans = 1,
+        state = "PARTY_ZOE_DEPLOYED",
+    }
+    function observer:scan()
+        if phase == "unknown" then
+            root.zoe.context_authorized = false
+            root.zoe.context_quarantined = true
+            root.zoe.context_quarantine_reason = "test_probe_unknown"
+            root.zoe.context_quarantine_id = 1
+            root.observation_context = nil
+            return Result.ok(nil, "observation_inconclusive", "test")
+        end
+        self.scan_retry_pending = false
+        self.consecutive_inconclusive_scans = 0
+        root.zoe.context_authorized = true
+        root.zoe.context_quarantined = false
+        root.zoe.context_quarantine_reason = nil
+        return Result.ok(fresh_context, "observed", "test")
+    end
+    local quarantines = 0
+    local authorizations = 0
+    local service = {}
+    function service:on_context_quarantined()
+        quarantines = quarantines + 1
+        return Result.ok(true, "quarantined", "test")
+    end
+    function service:authorize_context()
+        authorizations = authorizations + 1
+        return Result.ok(true, "authorized", "test")
+    end
+    root:bind({
+        actions = actions,
+        dodge_counter = service,
+        missile_salvo = service,
+        observer = observer,
+        party_recovery_limit = 10,
+    })
+    local serial = root.deployment_serial
+    local generation = root.actor_generation
+    assert_true(root:observe_tick({}).ok, "UNKNOWN scan is controlled")
+    assert_equal(root.deployment_serial, serial,
+        "UNKNOWN is not a recall or deployment lifetime change")
+    assert_equal(root.zoe.deployment_active, true,
+        "UNKNOWN preserves the committed deployed scalar")
+    assert_equal(root.observation_context, nil,
+        "UNKNOWN drops the raw observation context")
+    assert_equal(root.actor_generation, generation + 1,
+        "UNKNOWN retires actor-scoped callbacks once")
+    assert_equal(quarantines, 2,
+        "both context-owning combat services are quarantined")
+    assert_true(root:observe_tick({}).ok,
+        "repeated UNKNOWN remains controlled")
+    assert_equal(root.actor_generation, generation + 1,
+        "repeated UNKNOWN does not redispatch retirement")
+    phase = "fresh"
+    assert_true(root:observe_tick({}).ok,
+        "fresh confirmed context recovers")
+    assert_equal(root.observation_context, fresh_context,
+        "only the fresh context is published")
+    assert_equal(authorizations, 2,
+        "both combat services resolve dirty leases before fan-out")
+    assert_equal(poison_reads, 0,
+        "quarantine never dereferences the retired wrapper")
+end
+
+-- A conclusive recalled scan is routed only to the helicopter's minimal
+-- predeployment boundary. It is never published as the active observation
+-- context or fanned out to ordinary service observation.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    assert_true(root:configure_features({
+        helicopter_enabled = true,
+        missile_salvo_enabled = false,
+    }, "unused").ok, "recalled predeployment runtime configures")
+    local actions = {}
+    function actions:schedule_unique(key)
+        return Result.ok(true, "scheduled", key)
+    end
+    local context = {
+        controller = {},
+        trainer = {},
+        zoe_actor = {},
+        zoe_primary_handle = "recalled_handle",
+    }
+    local phase = "recalled"
+    local observer = {
+        scan_retry_pending = false,
+        state = "PARTY_ZOE_RECALLED",
+    }
+    function observer:scan()
+        root.zoe.actor_address = "recalled_actor"
+        root.zoe.context_quarantine_applied_id = 0
+        root.zoe.context_quarantine_id = 0
+        root.zoe.context_quarantined = false
+        root.zoe.deployment_baseline_committed = true
+        root.zoe.primary_handle = context.zoe_primary_handle
+        if phase == "deployed" then
+            self.state = "PARTY_ZOE_DEPLOYED"
+            root.zoe.state = "PARTY_ZOE_DEPLOYED"
+            root.zoe.deployment_active = true
+            root.zoe.context_authorized = true
+        else
+            self.state = "PARTY_ZOE_RECALLED"
+            root.zoe.state = "PARTY_ZOE_RECALLED"
+            root.zoe.deployment_active = false
+            root.zoe.context_authorized = false
+        end
+        return Result.ok(context, "observed", "test")
+    end
+    local prime_calls = 0
+    local prime_context = nil
+    local observed_contexts = {}
+    local helicopter = { state = "ABSENT" }
+    function helicopter:is_native_ride_party_observation_current()
+        return false
+    end
+    function helicopter:prepare_partner_component_before_deploy(value)
+        prime_calls = prime_calls + 1
+        prime_context = value
+        return Result.ok(true, "primed", "test")
+    end
+    function helicopter:observe(value)
+        observed_contexts[#observed_contexts + 1] = value or false
+        return Result.ok(false, "idle", "test")
+    end
+    root:bind({
+        actions = actions,
+        helicopter = helicopter,
+        observer = observer,
+        party_recovery_limit = 10,
+    })
+
+    assert_true(root:observe_tick({}).ok,
+        "conclusive recalled observation stays healthy")
+    assert_equal(prime_calls, 1,
+        "conclusive recalled context primes exactly once per scan")
+    assert_equal(prime_context, context,
+        "prime receives the fresh fully assembled scan context")
+    assert_equal(root.observation_context, nil,
+        "recalled context is never published as active")
+    assert_equal(observed_contexts[1], false,
+        "ordinary helicopter observation receives nil while recalled")
+
+    observer.scan_retry_pending = true
+    assert_true(root:observe_tick({}).ok,
+        "inconclusive retry remains fail-open")
+    assert_equal(prime_calls, 1,
+        "an UNKNOWN/retry-pending scan cannot prime UObjects")
+
+    observer.scan_retry_pending = false
+    phase = "deployed"
+    assert_true(root:observe_tick({}).ok,
+        "deployed observation remains healthy")
+    assert_equal(prime_calls, 1,
+        "active Zoe is never sent through recalled predeployment")
+    assert_equal(root.observation_context, context,
+        "only the deployed context becomes active")
+end
+
+-- A late cold-start baseline may consume the initial scan budget on the same
+-- tick that recall retirement begins. Keep exactly enough watchdog ownership
+-- for that bounded cleanup to finish and the next scan to prime the component.
+do
+    local root = assert((Runtime.acquire({}, logger)))
+    assert_true(root:configure_features({
+        helicopter_enabled = true,
+        missile_salvo_enabled = false,
+        party_watchdog_profile =
+            Runtime.PARTY_WATCHDOG_PROFILES.IDLE_AFTER_INITIAL_RECOVERY,
+    }, "unused").ok, "late recalled baseline runtime configures")
+    root:set_party_lifecycle_hook_ready(true, "test")
+    local schedules = 0
+    local actions = {}
+    function actions:schedule_unique(key)
+        schedules = schedules + 1
+        return Result.ok(true, "scheduled", key)
+    end
+    local context = {
+        controller = {},
+        trainer = {},
+        zoe_actor = {},
+        zoe_primary_handle = "late_recalled_handle",
+    }
+    local observer = {
+        scan_retry_pending = false,
+        state = "PARTY_ZOE_RECALLED",
+    }
+    function observer:scan()
+        root.zoe.actor_address = "late_recalled_actor"
+        root.zoe.context_quarantine_applied_id = 0
+        root.zoe.context_quarantine_id = 0
+        root.zoe.context_quarantined = false
+        root.zoe.deployment_active = false
+        root.zoe.deployment_baseline_committed = true
+        root.zoe.primary_handle = context.zoe_primary_handle
+        root.zoe.state = "PARTY_ZOE_RECALLED"
+        return Result.ok(context, "observed", "test")
+    end
+    local prime_calls = 0
+    local helicopter = { state = "ABSENT" }
+    function helicopter:is_native_ride_party_observation_current()
+        return false
+    end
+    function helicopter:prepare_partner_component_before_deploy()
+        prime_calls = prime_calls + 1
+        if prime_calls == 1 then
+            return Result.ok(
+                false,
+                "partner_predeployment_retirement_pending",
+                "test"
+            )
+        end
+        return Result.ok(true, "partner_component_predeployed", "test")
+    end
+    function helicopter:observe()
+        return Result.ok(false, "idle", "test")
+    end
+    root:bind({
+        actions = actions,
+        helicopter = helicopter,
+        observer = observer,
+        party_recovery_limit = 10,
+    })
+    root.party_recovery_attempts = root.party_recovery_limit - 1
+
+    assert_true(root:observe_tick({}).ok,
+        "late baseline cleanup-pending sample stays healthy")
+    assert_equal(root.party_watchdog_halted, false,
+        "cleanup-pending predeployment postpones watchdog halt")
+    assert_equal(schedules, 1,
+        "cleanup-pending predeployment owns one follow-up scan")
+    assert_true(root:observe_tick({}).ok,
+        "follow-up predeployment sample stays healthy")
+    assert_equal(prime_calls, 2,
+        "the follow-up scan gets the first safe prime opportunity")
+    assert_equal(root.party_watchdog_halted, true,
+        "successful predeployment lets the bounded watchdog sleep")
+    assert_equal(schedules, 1,
+        "successful predeployment schedules no extra scan")
 end
 
 print("PASS p2_runtime_transaction_test")

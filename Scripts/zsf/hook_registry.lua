@@ -49,6 +49,19 @@ function HookRegistry:register_resource(
             uninstaller,
             uninstall_validator
         )
+        if not compensation.ok then
+            -- A rejected install may already have mutated native state. Keep
+            -- its cleanup route and block duplicate registration until retry.
+            self.entries[key] = {
+                key = key,
+                kind = kind,
+                uninstaller = uninstaller,
+                uninstall_validator = uninstall_validator,
+                install_result = install_result,
+                uninstall_attempts = 1,
+                last_uninstall_failure = compensation,
+            }
+        end
         self.logger:result("ERROR", "registration_failed", install_result, {
             compensation_code = compensation.code,
             compensation_ok = compensation.ok == true,
@@ -89,6 +102,19 @@ function HookRegistry:register_hook(key, path, before, after)
     end
 
     local runtime_generation = self.root.runtime_generation
+    local api = self.api
+    -- UE4SS may deliver a native callback after unregister returns. Runtime
+    -- generations alone cannot cover clear/reinstall in the same runtime.
+    -- Native closures retain only this revocable cell, never the handler.
+    local cell = { active = true, root = self.root, logger = self.logger }
+    local function retire()
+        cell.active = false
+        cell.before = nil
+        cell.after = nil
+        cell.before_bridge = nil
+        cell.root = nil
+        cell.logger = nil
+    end
     local function guard(phase, callback)
         if type(callback) ~= "function" then
             return nil
@@ -97,49 +123,47 @@ function HookRegistry:register_hook(key, path, before, after)
         -- 문자열을 새로 만들면 계측이 측정 대상 자체를 무겁게 만든다.
         local scope_key = "hook:" .. key .. ":" .. phase
         local noop_scope_key = scope_key .. ":noop"
+        local operation = "hook_callback:" .. key .. ":" .. phase
+        cell[phase] = callback
         return function(...)
+            if cell.active ~= true then return nil end
+            local root, logger = cell.root, cell.logger
             local scope = nil
             if Profiler.enabled then
                 scope = Profiler.begin()
             end
-            if self.root.active ~= true
-                or self.root.runtime_generation ~= runtime_generation
+            if root.active ~= true
+                or root.runtime_generation ~= runtime_generation
             then
                 if Profiler.enabled then
                     Profiler.finish(noop_scope_key, scope)
                 end
-                self.logger:emit("DEBUG", "hook_callback_noop", {
-                    key = key,
-                    phase = phase,
-                    reason = "stale_runtime_generation",
-                })
+                if type(logger.is_enabled) ~= "function"
+                    or logger:is_enabled("DEBUG")
+                then
+                    logger:emit("DEBUG", "hook_callback_noop", {
+                        key = key,
+                        phase = phase,
+                        reason = "stale_runtime_generation",
+                    })
+                end
                 return nil
             end
-            local arguments = table.pack(...)
-            local callback_result = Result.call(
-                "hook_callback:" .. key .. ":" .. phase,
-                function()
-                    return callback(table.unpack(arguments, 1, arguments.n))
-                end,
-                function()
-                    return true
-                end
-            )
+            -- Avoid per-hit argument/Result/meta tables and validator
+            -- closures. Preserve false, zero returns and trailing nils.
+            local returned = table.pack(pcall(cell[phase], ...))
             if Profiler.enabled then
                 Profiler.finish(scope_key, scope)
             end
-            if not callback_result.ok then
-                self.logger:result("ERROR", "hook_callback_failed", callback_result, {
+            if returned[1] ~= true then
+                logger:result("ERROR", "hook_callback_failed",
+                    Result.err("dispatch_failed", returned[2], operation), {
                     key = key,
                     phase = phase,
                 })
                 return nil
             end
-            return table.unpack(
-                callback_result.values,
-                1,
-                callback_result.values.n
-            )
+            return table.unpack(returned, 2, returned.n)
         end
     end
 
@@ -157,7 +181,7 @@ function HookRegistry:register_hook(key, path, before, after)
         key,
         "hook",
         function()
-            local before_id, after_id = self.api.RegisterHook(
+            local before_id, after_id = api.RegisterHook(
                 path,
                 guarded_before,
                 guarded_after
@@ -166,7 +190,11 @@ function HookRegistry:register_hook(key, path, before, after)
             return handles
         end,
         function()
-            return self.api.UnregisterHook(
+            -- Sever UObject-owning upvalues even if native removal fails.
+            -- The registry retains the handles for an explicit cleanup retry.
+            retire()
+            if handles == nil then return true end
+            return api.UnregisterHook(
                 path,
                 handles.before_id,
                 handles.after_id

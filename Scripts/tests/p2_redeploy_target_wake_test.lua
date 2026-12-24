@@ -44,6 +44,7 @@ assert_true(
     root.observer:accept_lifecycle_context(first_context, true).ok,
     "first Zoe deploy lifecycle"
 )
+root:advance_deployment_serial(true, "test_first_deploy")
 assert_equal(root.combat.state, "DORMANT", "first deploy race baseline")
 
 local first_target = root.combat_observer:accept_native_target(
@@ -63,9 +64,43 @@ assert_true(
     root.observer:accept_lifecycle_context(first_context, false).ok,
     "first Zoe recall lifecycle"
 )
+root:advance_deployment_serial(false, "test_first_recall")
 assert_true(
     root.combat_observer.state:dormant("test_first_zoe_recalled").ok,
     "combat returns dormant after recall"
+)
+
+-- Palworld may reuse the same Zoe address across recall/deploy. Actor
+-- generation alone must not merge target evidence from the retired deployment.
+local same_actor_generation = root.actor_generation
+assert_true(
+    root.observer:accept_lifecycle_context(first_context, true).ok,
+    "same-address Zoe redeploy lifecycle"
+)
+root:advance_deployment_serial(true, "test_same_actor_redeploy")
+assert_equal(root.actor_generation, same_actor_generation,
+    "same-address redeploy keeps actor generation")
+local merged_before_same_actor = root.combat.native_target_events_merged
+local same_actor_target = root.combat_observer:accept_native_target(
+    mock.objects.target,
+    "otomo_controller.AttackForEnemy",
+    first_context
+)
+assert_true(same_actor_target.ok,
+    "same-address redeploy accepts fresh hostile evidence")
+assert_equal(root.combat.native_target_events_merged,
+    merged_before_same_actor,
+    "retired deployment target evidence is never merged")
+assert_equal(root.combat.target_deployment_serial, root.deployment_serial,
+    "target binds to the current deployment serial")
+assert_true(
+    root.observer:accept_lifecycle_context(first_context, false).ok,
+    "same-address Zoe second recall lifecycle"
+)
+root:advance_deployment_serial(false, "test_same_actor_second_recall")
+assert_true(
+    root.combat_observer.state:dormant("test_same_actor_recalled").ok,
+    "same-address redeploy returns dormant after recall"
 )
 
 local first_generation = root.actor_generation
@@ -80,6 +115,7 @@ assert_true(
     root.observer:accept_lifecycle_context(second_context, true).ok,
     "second Zoe deploy lifecycle"
 )
+root:advance_deployment_serial(true, "test_second_actor_deploy")
 assert_equal(
     root.actor_generation,
     first_generation + 1,
@@ -99,6 +135,30 @@ assert_equal(
     root.actor_generation,
     "target binds to the active second Zoe generation"
 )
+
+-- Recall acceptance runs inside OnChangeOtomoActive's native pre-hook.  The
+-- dispatcher already proved Zoe identity, so the observer must publish the
+-- scalar boundary without probing or retaining the soon-to-be-destroyed actor.
+local poison_reads = 0
+local poison_actor = setmetatable({}, {
+    __index = function(_, member)
+        poison_reads = poison_reads + 1
+        error("recall observer read poison actor: " .. tostring(member))
+    end,
+})
+local generation_before_poison_recall = root.actor_generation
+local poison_recall = root.observer:accept_lifecycle_context({
+    zoe_actor = poison_actor,
+}, false)
+assert_true(poison_recall.ok,
+    "recall accepts dispatcher-proven identity without UObject reflection")
+assert_equal(poison_reads, 0,
+    "recall observer never dereferences the retiring actor")
+assert_equal(root.observation_context, nil,
+    "recall observer never caches the retiring actor context")
+assert_equal(root.actor_generation, generation_before_poison_recall,
+    "recall does not need a native address probe to change actor generation")
+root:advance_deployment_serial(false, "test_poison_actor_recall")
 
 assert_true(root:teardown("redeploy_target_wake_test").ok, "teardown")
 assert_equal(mock:count(mock.hooks), 1,

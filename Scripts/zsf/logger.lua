@@ -13,6 +13,16 @@ local LEVELS = {
 
 local FILTERED_RESULT = Result.ok(false, "log_filtered", "structured_log")
 
+local function normalize_level(level)
+    -- Production hot paths already pass these uppercase constants. Keep the
+    -- permissive conversion for other callers without repeating it for each
+    -- filtered event. The minimum level stays live, not cached.
+    if LEVELS[level] ~= nil then
+        return level
+    end
+    return tostring(level or "INFO"):upper()
+end
+
 local function encode(value)
     local encoded = tostring(value)
     encoded = encoded:gsub("%%", "%%25")
@@ -46,7 +56,7 @@ function Logger:is_enabled(level)
     if self.minimum_level == "OFF" then
         return false
     end
-    local normalized_level = tostring(level or "INFO"):upper()
+    local normalized_level = normalize_level(level)
     local event_level = LEVELS[normalized_level] or LEVELS.INFO
     local minimum_level = LEVELS[self.minimum_level] or LEVELS.INFO
     return event_level >= minimum_level
@@ -56,7 +66,7 @@ function Logger:emit(level, event, fields)
     if self.minimum_level == "OFF" then
         return FILTERED_RESULT
     end
-    local normalized_level = tostring(level or "INFO"):upper()
+    local normalized_level = normalize_level(level)
     if not self:is_enabled(normalized_level) then
         return FILTERED_RESULT
     end

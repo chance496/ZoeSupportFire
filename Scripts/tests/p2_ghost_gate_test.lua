@@ -102,6 +102,7 @@ mock.zoe_most_hate = nil
 zoe_current.TargetActor = nil
 zoe_current.GetClass = function()
     return {
+        IsValid = function() return true end,
         GetFullName = function()
             return "BlueprintGeneratedClass /Game/Pal/Blueprint/Controller/"
                 .. "AIAction/Otomo/BP_AIAction_OtomoStandby."
@@ -128,6 +129,7 @@ assert_true(root.combat.selected_target_address ~= nil,
 observer.probe_retry_streak = 0
 zoe_current.GetClass = function()
     return {
+        IsValid = function() return true end,
         GetFullName = function()
             return "Class /Script/Pal.PalAIActionCombat_Standard"
         end,

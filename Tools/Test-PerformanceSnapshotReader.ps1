@@ -28,4 +28,24 @@ foreach ($expected in @(
     }
 }
 
+# Emulate UE4SS keeping its log open for append: the reader must share both
+# reads and writes instead of File.ReadAllText's read-only sharing mode.
+$liveLog = Join-Path ([IO.Path]::GetTempPath()) `
+    ('zsf-performance-reader-{0}.log' -f [Guid]::NewGuid().ToString('N'))
+Copy-Item -LiteralPath $fixture -Destination $liveLog
+$writer = $null
+try {
+    $writer = [IO.File]::Open($liveLog, [IO.FileMode]::Open,
+        [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $liveOutput = @(& $reader -LogPath $liveLog)
+    if ($LASTEXITCODE -ne 0 -or
+        -not (($liveOutput -join "`n").Contains('PERF_SNAPSHOT_READ PASS'))) {
+        throw 'Performance snapshot reader cannot read a live writer-shared log'
+    }
+} finally {
+    if ($null -ne $writer) { $writer.Dispose() }
+    # Exact UUID-named test copy created above; never a caller-supplied path.
+    Remove-Item -LiteralPath $liveLog
+}
+
 Write-Output 'PERFORMANCE_SNAPSHOT_READER_TEST PASS'

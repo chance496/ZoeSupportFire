@@ -289,6 +289,7 @@ function GrenadeDiagnostics:schedule_post_detonation(
     local token = {
         action_id = record.action_id,
         actor_generation = record.token.actor_generation,
+        deployment_serial = record.token.deployment_serial,
         runtime_generation = record.token.runtime_generation,
     }
     local damage = service.actions:schedule(

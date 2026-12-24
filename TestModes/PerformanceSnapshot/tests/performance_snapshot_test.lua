@@ -72,8 +72,12 @@ environment.UnregisterConsoleCommandHandler = function(name)
 end
 environment.Key = {
     F8 = "F8",
-    F9 = "F9",
+    F7 = "F7",
 }
+environment.IsKeyBindRegistered = function(key, ...)
+    equal(select('#', ...), 0, "collision check must include bare key owners")
+    return keybinds[key] ~= nil
+end
 environment.RegisterKeyBind = function(key, handler)
     keybinds[key] = handler
     return true
@@ -346,7 +350,7 @@ equal(installed.ok, true, "snapshot install")
 equal(#lines, 0, "install remains silent")
 equal(commands[PerformanceSnapshot.COMMAND] ~= nil, true, "command installed")
 equal(type(keybinds.F8), "function", "F8 snapshot keybind installed")
-equal(type(keybinds.F9), "function", "F9 fire keybind installed")
+equal(type(keybinds.F7), "function", "F7 fire keybind installed")
 equal(root.performance_diagnostics_enabled, false,
     "shipping-parity profile disables diagnostic gates only")
 
@@ -386,6 +390,8 @@ environment.ZSF_NativePerformanceOnUpdateWorkV1(5)
 commands[PerformanceSnapshot.COMMAND]()
 equal(#lines, 1, "one command emits exactly one line")
 local line = lines[1]
+contains(line, '"snapshot_keybind_installed":true', "snapshot binding readiness reported")
+contains(line, '"machinegun_test_keybind_installed":true', "fire binding readiness reported")
 contains(line, PerformanceSnapshot.LINE_PREFIX, "snapshot prefix")
 contains(line, '"module_require_ms":2', "module require timing")
 contains(line, '"runtime_start_ms":6', "runtime start timing")
@@ -414,7 +420,7 @@ contains(line, '"diagnostic_gates_enabled":false',
 contains(line, '"machinegun_test_fire_activation_count":0',
     "synthetic fire starts inactive")
 contains(line, '"machinegun_test_fire_active":false',
-    "synthetic fire is inactive before F9")
+    "synthetic fire is inactive before F7")
 contains(line, '"timing_clock_supported":true', "timing clock")
 contains(
     line,
@@ -513,24 +519,24 @@ local input_calls_before_test = machinegun_input_original_calls
 equal(
     root.helicopter_service:mounted_machinegun_fire_input_down(),
     false,
-    "real input is false before F9"
+    "real input is false before F7"
 )
 equal(
     machinegun_input_original_calls,
     input_calls_before_test + 1,
-    "pre-F9 input delegates to the original method"
+    "pre-F7 input delegates to the original method"
 )
 
 local original_calls_after_precheck = machinegun_input_original_calls
-equal(keybinds.F9(), true, "F9 handler accepts one test hold")
+equal(keybinds.F7(), true, "F7 handler accepts one test hold")
 local first_deadline = probe.machinegun_test_fire_until
-equal(type(first_deadline), "number", "F9 installs a numeric deadline")
+equal(type(first_deadline), "number", "F7 installs a numeric deadline")
 equal(probe.machinegun_test_fire_activation_count, 1,
-    "F9 records one activation")
+    "F7 records one activation")
 equal(
     root.helicopter_service:mounted_machinegun_fire_input_down(),
     true,
-    "F9 forces input true during the hold"
+    "F7 forces input true during the hold"
 )
 equal(
     machinegun_input_original_calls,
@@ -538,11 +544,11 @@ equal(
     "synthetic input bypasses the original method"
 )
 
-equal(keybinds.F9(), true, "repeated F9 remains a handled keybind")
+equal(keybinds.F7(), true, "repeated F7 remains a handled keybind")
 equal(probe.machinegun_test_fire_until, first_deadline,
-    "repeated F9 does not extend an active deadline")
+    "repeated F7 does not extend an active deadline")
 equal(probe.machinegun_test_fire_activation_count, 1,
-    "repeated F9 does not count a second activation")
+    "repeated F7 does not count a second activation")
 
 fake_clock = first_deadline - 0.002
 equal(
@@ -570,8 +576,8 @@ equal(
     "expired input delegates back to the original method"
 )
 
-local stale_fire_handler = keybinds.F9
-equal(stale_fire_handler(), true, "F9 can arm a later independent hold")
+local stale_fire_handler = keybinds.F7
+equal(stale_fire_handler(), true, "F7 can arm a later independent hold")
 equal(type(probe.machinegun_test_fire_until), "number",
     "second independent hold is active before cleanup")
 local activations_before_cleanup =
@@ -595,13 +601,13 @@ equal(rawget(root, "performance_diagnostics_enabled"), nil,
 equal(probe.machinegun_test_fire_until, nil,
     "cleanup clears an active synthetic deadline")
 equal(stale_fire_handler(), true,
-    "stale F9 callback remains a harmless handled keybind")
+    "stale F7 callback remains a harmless handled keybind")
 equal(probe.machinegun_test_fire_until, nil,
-    "stale F9 callback cannot rearm after cleanup")
+    "stale F7 callback cannot rearm after cleanup")
 equal(
     probe.machinegun_test_fire_activation_count,
     activations_before_cleanup,
-    "stale F9 callback cannot increment activation count"
+    "stale F7 callback cannot increment activation count"
 )
 local restored_input_calls = machinegun_input_original_calls
 equal(
@@ -619,5 +625,28 @@ equal(
     nil,
     "native counter callback restored"
 )
+
+-- Reloads cannot unregister old UE4SS key handlers. Do not stack another
+-- callback or overwrite another mod when a key is occupied or uncertain.
+local retained_snapshot, retained_fire = keybinds.F8, keybinds.F7
+local checks = {
+    { label = "occupied", check = function() return true end },
+    { label = "unknown", check = function() return nil end },
+    { label = "throwing", check = function() error("lookup unavailable") end },
+    { label = "missing", check = false },
+}
+for _, case in ipairs(checks) do
+    environment.IsKeyBindRegistered = case.check
+    local retry = PerformanceSnapshot.prepare(environment)
+    root.hooks = HookRegistry.new(root, environment, logger)
+    equal(retry:install(root, environment, function() end).ok, true,
+        case.label .. " optional binding does not prevent profile install")
+    equal(retry.keybind_installed, false, case.label .. " snapshot not registered")
+    equal(retry.machinegun_test_keybind_installed, false,
+        case.label .. " fire not registered")
+    equal(keybinds.F8, retained_snapshot, case.label .. " F8 owner preserved")
+    equal(keybinds.F7, retained_fire, case.label .. " F7 owner preserved")
+    equal(root.hooks:clear("collision_test_done").ok, true, case.label .. " cleanup")
+end
 
 print("PERFORMANCE_SNAPSHOT_TEST PASS")

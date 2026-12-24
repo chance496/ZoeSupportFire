@@ -2,12 +2,16 @@ local Profiler = require("zsf.profiler")
 
 local Result = {}
 
-local function copy_values(packed, first)
-    local values = { n = packed.n - first + 1 }
-    for index = first, packed.n do
-        values[index - first + 1] = packed[index]
+local function remove_dispatch_status(packed)
+    -- pcall's private packed return is not shared with the callable. Reuse it
+    -- for the public values array, preserving zero returns and trailing nils.
+    local count = packed.n - 1
+    for index = 1, count do
+        packed[index] = packed[index + 1]
     end
-    return values
+    packed[packed.n] = nil
+    packed.n = count
+    return packed
 end
 
 function Result.ok(value, code, operation, meta)
@@ -39,7 +43,7 @@ function Result.err(code, message, operation, meta)
     }
 end
 
-function Result.call(operation, callable, validator)
+function Result.call(operation, callable, validator, ...)
     if Profiler.enabled then
         Profiler.tally("result_call")
     end
@@ -47,7 +51,9 @@ function Result.call(operation, callable, validator)
         return Result.err("invalid_callable", "callable is not a function", operation)
     end
 
-    local dispatched = table.pack(pcall(callable))
+    -- Forward arguments on Lua's stack. Callers can reuse a module-local
+    -- function instead of allocating a closure and a private argument array.
+    local dispatched = table.pack(pcall(callable, ...))
     if dispatched[1] ~= true then
         return Result.err(
             "dispatch_failed",
@@ -56,7 +62,7 @@ function Result.call(operation, callable, validator)
         )
     end
 
-    local values = copy_values(dispatched, 2)
+    local values = remove_dispatch_status(dispatched)
     if validator == nil then
         return {
             ok = true,
@@ -76,20 +82,22 @@ function Result.call(operation, callable, validator)
         )
     end
 
-    local checked = table.pack(
-        pcall(validator, table.unpack(values, 1, values.n))
+    -- Only the validator's verdict and reason belong to this contract; do
+    -- not allocate a second packed array for ignored extra return values.
+    local checked, accepted, message = pcall(
+        validator, table.unpack(values, 1, values.n)
     )
-    if checked[1] ~= true then
+    if checked ~= true then
         return Result.err(
             "validator_failed",
-            checked[2],
+            accepted,
             operation
         )
     end
-    if checked[2] ~= true then
+    if accepted ~= true then
         return Result.err(
             "verification_failed",
-            checked[3] or "validator rejected the result",
+            message or "validator rejected the result",
             operation
         )
     end

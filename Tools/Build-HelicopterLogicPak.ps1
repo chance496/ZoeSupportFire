@@ -1,16 +1,16 @@
 [CmdletBinding()]
 param(
     [string]$UnrealPak = 'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe',
+    [string]$Repak = 'E:\SteamLibrary\steamapps\common\Palworld\Mods\Tools\repak\repak.exe',
     [string]$BaseLogicPak,
     [string]$CookedProxyDirectory,
     [string]$CookedMountedMinigunDirectory,
     [string]$CookedMissileLauncherDirectory,
+    [string]$CookedGrenadeDirectory,
     [string]$CookedVoiceDirectory,
     [string]$CookedSystemDirectory,
     [string]$CookedModActorDirectory,
-    [string]$CookedMotorcycleDirectory,
     [string]$OutputPak,
-    [switch]$IncludeMotorcycle,
     [switch]$Force
 )
 
@@ -38,19 +38,22 @@ if ([string]::IsNullOrWhiteSpace($CookedVoiceDirectory)) {
     $CookedVoiceDirectory =
         'C:\Users\wjdck\Downloads\PalworldModdingKit\Saved\Cooked\Windows\Pal\Content\Mods\ZoeSupportFire\Voice'
 }
+if ([string]::IsNullOrWhiteSpace($CookedGrenadeDirectory)) {
+    $CookedGrenadeDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoePinkFragGrenade\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoePinkFragGrenade\Blueprints'
+}
+$grenadeAssetFiles = @(
+    (Join-Path $CookedGrenadeDirectory 'BP_ZoePinkFragGrenade_NPC.uasset')
+    (Join-Path $CookedGrenadeDirectory 'BP_ZoePinkFragGrenade_NPC.uexp')
+)
 if ([string]::IsNullOrWhiteSpace($CookedSystemDirectory)) {
     $CookedSystemDirectory = Join-Path $projectRoot `
-        'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System'
+        'NativeAssets\HelicopterPrefetch\Pal\Content\Mods\ZoeSupportFire\System'
 }
 if ([string]::IsNullOrWhiteSpace($CookedModActorDirectory)) {
     $CookedModActorDirectory = Join-Path $projectRoot `
         'NativeAssets\WarmupOwnershipAB\LuaOwned\Pal\Content\Mods\ZoeSupportFire'
 }
-if ([string]::IsNullOrWhiteSpace($CookedMotorcycleDirectory)) {
-    $CookedMotorcycleDirectory = Join-Path $projectRoot `
-        'NativeAssets\ZoeMotorcycleVisualProxy\Pal\Content\Mods\ZoeSupportFire\Motorcycle'
-}
-
 $logicAssetFiles = @(
     (Join-Path $CookedProxyDirectory 'BP_ZSFHelicopterVisualProxy.uasset')
     (Join-Path $CookedProxyDirectory 'BP_ZSFHelicopterVisualProxy.uexp')
@@ -88,54 +91,6 @@ $missileSalvoPakEntries = @($missileSalvoAssetNames | ForEach-Object {
         "Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/$assetName.$extension"
     }
 })
-$motorcycleTexturePackages = @(
-    'Textures\T_ZSFMoto_Body01_AO\SK_RSG_Bike_Body_01_Clean_AO',
-    'Textures\T_ZSFMoto_Body01_BC\SK_RSG_Bike_Body_01_Clean_BC',
-    'Textures\T_ZSFMoto_Body01_M\SK_RSG_Bike_Body_01_Clean_M',
-    'Textures\T_ZSFMoto_Body01_N\SK_RSG_Bike_Body_01_Clean_N',
-    'Textures\T_ZSFMoto_Body01_R\SK_RSG_Bike_Body_01_Clean_R',
-    'Textures\T_ZSFMoto_Body02_AO\SK_RSG_Bike_Body_02_Clean_AO',
-    'Textures\T_ZSFMoto_Body02_BC\SK_RSG_Bike_Body_02_Clean_BC',
-    'Textures\T_ZSFMoto_Body02_M\SK_RSG_Bike_Body_02_Clean_M',
-    'Textures\T_ZSFMoto_Body02_N\SK_RSG_Bike_Body_02_Clean_N',
-    'Textures\T_ZSFMoto_Body02_R\SK_RSG_Bike_Body_02_Clean_R'
-)
-$motorcycleRelativeFiles = @(
-    'BP_ZSFMotorcycleVisualProxy.uasset',
-    'BP_ZSFMotorcycleVisualProxy.uexp',
-    'Meshes\body_1_pack.uasset',
-    'Meshes\body_1_pack.uexp',
-    'Meshes\body_2.uasset',
-    'Meshes\body_2.uexp',
-    'Meshes\SK_RSG_Bike.uasset',
-    'Meshes\SK_RSG_Bike.uexp',
-    'Meshes\SK_RSG_Bike.ubulk',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uasset',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.uexp',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Back_Wheel.ubulk',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uasset',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.uexp',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_bike_Front_Wheel.ubulk',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uasset',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.uexp',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_depreciation_01.ubulk',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uasset',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.uexp',
-    'Meshes\SK_RSG_Bike_SK_rsg_LastGuns_rudder_01.ubulk'
-)
-foreach ($texturePackage in $motorcycleTexturePackages) {
-    foreach ($extension in @('uasset', 'uexp', 'ubulk')) {
-        $motorcycleRelativeFiles += "$texturePackage.$extension"
-    }
-}
-$motorcycleAssetFiles = @()
-if ($IncludeMotorcycle) {
-    $motorcycleAssetFiles = @(
-        $motorcycleRelativeFiles | ForEach-Object {
-            Join-Path $CookedMotorcycleDirectory $_
-        }
-    )
-}
 $voiceLineIds = @(
     'summon_01', 'summon_02', 'summon_03', 'summon_04',
     'combat_start_01', 'combat_start_02', 'combat_start_03',
@@ -207,11 +162,12 @@ $animationAssetFiles = @(
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFireFull.uasset')
     (Join-Path $animationSourceDirectory 'AM_ZoeSalvoFireFull.uexp')
 )
-foreach ($required in @($UnrealPak, $BaseLogicPak) + $logicAssetFiles +
+foreach ($required in @($UnrealPak, $Repak, $BaseLogicPak) + $logicAssetFiles +
     $mountedMinigunAssetFiles +
     $missileSalvoAssetFiles +
+    $grenadeAssetFiles +
     @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles +
-    $animationAssetFiles + $motorcycleAssetFiles) {
+    $animationAssetFiles) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required LogicMods build input is missing: $required"
     }
@@ -242,20 +198,21 @@ foreach ($metadataPath in @($voiceWarmupProvenance, $voiceWarmupIntrospection)) 
         throw "Missing staggered warmup metadata: $metadataPath"
     }
 }
-$voiceWarmup = Get-Content -LiteralPath $voiceWarmupProvenance `
-    -Raw -Encoding UTF8 | ConvertFrom-Json
 $voiceEvidence = Get-Content -LiteralPath $voiceWarmupIntrospection `
     -Raw -Encoding UTF8 | ConvertFrom-Json
-$staggeredHashes =
-    $voiceWarmup.variants.'V-B-priority-2-per-100ms'.cooked_sha256
+$prefetch = Get-Content -LiteralPath (Join-Path $projectRoot `
+    'NativeAssets\HelicopterPrefetch\PROVENANCE.json') -Raw -Encoding UTF8 |
+    ConvertFrom-Json
 $systemUassetHash = (Get-FileHash -LiteralPath $systemAssetFiles[0] `
     -Algorithm SHA256).Hash
 $systemUexpHash = (Get-FileHash -LiteralPath $systemAssetFiles[1] `
     -Algorithm SHA256).Hash
-if ($systemUassetHash -ne $staggeredHashes.uasset `
-    -or $systemUexpHash -ne $staggeredHashes.uexp) {
-    throw 'Production warmup is not the pinned priority 2-per-100ms V-B asset'
+if ($systemUassetHash -ne $prefetch.cooked_sha256.uasset `
+    -or $systemUexpHash -ne $prefetch.cooked_sha256.uexp) {
+    throw 'Production warmup is not the pinned V-B plus helicopter prefetch asset'
 }
+& (Join-Path $PSScriptRoot 'Test-HelicopterPrefetch.ps1') `
+    -CookedSystemDirectory $CookedSystemDirectory | Write-Verbose
 if ($voiceEvidence.catalog.core_assets -ne 10 `
     -or $voiceEvidence.catalog.voice_assets -ne 45 `
     -or $voiceEvidence.catalog.total_assets -ne 55 `
@@ -328,6 +285,11 @@ $deprecated = @(
             $_.Name -match '^BP_ZSFMountedMinigunComponent_D\d{3}\.(uasset|uexp)$' -or
             $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/') `
                 -match '^Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss\.(uasset|uexp)$' -or
+            # PalSchema registers the two Zoe weapon items and their actor
+            # classes. Never carry the legacy complete stock tables forward
+            # when the base PAK predates the compatibility migration.
+            $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/') `
+                -match '^(Pal/DataTable/Item/DT_ItemDataTable(?:_Common)?|PalEditor/DataTable/DT_ItemActorClassDataTable)\.(uasset|uexp)$' -or
             $_.Name -match '^IA_ZSF' -or
             $_.Name -match '^IMC_ZSF' -or
             $_.Name -match 'Helicopter.*(Input|Controller)' -or
@@ -342,12 +304,12 @@ foreach ($file in $deprecated) {
     Remove-Item -LiteralPath $file.FullName -Force
 }
 
-# 독립 ZoeMotorcycleGlider 안정화 기간에는 기존 base PAK에 남아 있을 수
-# 있는 오토바이 폐쇄(closure)도 임시 stage에서 명시적으로 제거한다.
+# 기존 base PAK에 남아 있을 수 있는 분리 기능의 폐쇄(closure)는 임시
+# stage에서 항상 제거한다. 아래 최종 목록 검사도 같은 경로의 재유입을
+# 거부한다.
 $existingMotorcycleStage = Join-Path $stageRoot `
     'Mods\ZoeSupportFire\Motorcycle'
-if (-not $IncludeMotorcycle -and
-    (Test-Path -LiteralPath $existingMotorcycleStage -PathType Container)) {
+if (Test-Path -LiteralPath $existingMotorcycleStage -PathType Container) {
     $stagePrefix = [IO.Path]::GetFullPath($stageRoot).TrimEnd('\') + '\'
     $motorcycleFull = [IO.Path]::GetFullPath($existingMotorcycleStage)
     if (-not $motorcycleFull.StartsWith(
@@ -395,18 +357,15 @@ foreach ($missileSalvoAssetFile in $missileSalvoAssetFiles) {
             (Split-Path -Leaf $missileSalvoAssetFile)) -Force
 }
 
-# Re-merge switch: the source closure remains available, but production builds
-# omit it by default while the standalone mod owns the feature.
-if ($IncludeMotorcycle) {
-    $motorcycleStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Motorcycle'
-    New-Item -ItemType Directory -Path $motorcycleStage -Force | Out-Null
-    foreach ($relativePath in $motorcycleRelativeFiles) {
-        $sourcePath = Join-Path $CookedMotorcycleDirectory $relativePath
-        $stageAssetPath = Join-Path $motorcycleStage $relativePath
-        New-Item -ItemType Directory -Path (Split-Path -Parent $stageAssetPath) `
-            -Force | Out-Null
-        Copy-Item -LiteralPath $sourcePath -Destination $stageAssetPath -Force
-    }
+# Palworld 1.0.4 added a PalProjectileMovementComponent property before its
+# inherited movement fields. Always overlay the migrated NPC grenade so an old
+# base PAK cannot restore its invalid unversioned property indices.
+$grenadeStage = Join-Path $stageRoot `
+    'Mods\ZoeSupportFire\Weapons\ZoePinkFragGrenade\Blueprints'
+New-Item -ItemType Directory -Path $grenadeStage -Force | Out-Null
+foreach ($grenadeAssetFile in $grenadeAssetFiles) {
+    Copy-Item -LiteralPath $grenadeAssetFile `
+        -Destination (Join-Path $grenadeStage (Split-Path -Leaf $grenadeAssetFile)) -Force
 }
 
 # Voice is an explicit allowlist. Overlay every catalog SoundWave so rebuilding
@@ -424,8 +383,8 @@ foreach ($voiceAssetFile in $voiceAssetFiles) {
 }
 
 # The pinned helper requests core assets immediately and 45 voice assets in
-# priority order, two per 100 ms. Always overlay the exact proven pair so a
-# rebuild from an older PAK cannot restore the startup burst.
+# priority order, two per 100 ms, then optionally prefetches six helicopter
+# assets. Pin the pair so a rebuild cannot restore an older startup path.
 $animationStage = Join-Path $stageRoot 'Mods\ZoeSupportFire\Animation'
 New-Item -ItemType Directory -Path $animationStage -Force | Out-Null
 foreach ($animationAssetFile in $animationAssetFiles) {
@@ -477,7 +436,10 @@ $responseLines = foreach ($file in $files) {
     [Text.UTF8Encoding]::new($false)
 )
 
-& $UnrealPak $temporaryPak "-Create=$responseFile"
+# With only mod-scoped assets, UnrealPak chooses a deeper common mount point.
+# Keep the established Content root explicitly for extraction and load parity.
+& $Repak pack --quiet --version V11 `
+    --mount-point '../../../Pal/Content/' $stageRoot $temporaryPak
 if ($LASTEXITCODE -ne 0) {
     throw "LogicMods PAK creation failed with exit code $LASTEXITCODE"
 }
@@ -486,6 +448,21 @@ if ($LASTEXITCODE -ne 0) {
     throw "LogicMods list verification failed with exit code $LASTEXITCODE"
 }
 $listText = $listOutput -join "`n"
+$logicEntries = @([regex]::Matches($listText,
+    '(?m)^LogPakFile: Display: "(?<path>[^"]+)" offset:') |
+    ForEach-Object { $_.Groups['path'].Value })
+$logicListedCount = [regex]::Match($listText,
+    '(?m)^LogPakFile: Display: (?<count>\d+) files \(')
+if (-not $logicListedCount.Success -or
+    [int]$logicListedCount.Groups['count'].Value -ne $logicEntries.Count) {
+    throw 'Built LogicMods PAK entry listing is incomplete.'
+}
+foreach ($entry in $logicEntries) {
+    if (-not $entry.StartsWith('Mods/ZoeSupportFire/',
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Stock or external asset leaked into LogicMods PAK: $entry"
+    }
+}
 foreach ($requiredEntry in @(
     'Mods/ZoeSupportFire/ModActor.uasset',
     'Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.uasset',
@@ -502,15 +479,7 @@ foreach ($requiredEntry in @(
         throw "Built LogicMods PAK is missing required entry: $requiredEntry"
     }
 }
-if ($IncludeMotorcycle) {
-    foreach ($relativePath in $motorcycleRelativeFiles) {
-        $requiredEntry = 'Mods/ZoeSupportFire/Motorcycle/' +
-            $relativePath.Replace('\', '/')
-        if ($listText -notmatch [regex]::Escape($requiredEntry)) {
-            throw "Built LogicMods PAK is missing motorcycle entry: $requiredEntry"
-        }
-    }
-} elseif ($listText -match 'Mods/ZoeSupportFire/Motorcycle/') {
+if ($listText -match 'Mods/ZoeSupportFire/Motorcycle/') {
     throw 'Standalone split build leaked ZoeSupportFire motorcycle assets'
 }
 foreach ($lineId in $voiceLineIds) {
@@ -557,9 +526,46 @@ foreach ($stockRifleOverlay in @(
     }
 }
 
+# The bundled repak compressed writer can list correctly while UnrealPak
+# rejects its entry headers. Use uncompressed V11 and verify every payload
+# through the engine reader before replacing any requested output.
+$verifyRoot = Join-Path $workRoot 'EngineVerified'
+$verifyOutput = @(& $UnrealPak $temporaryPak -Extract $verifyRoot 2>&1)
+if ($LASTEXITCODE -ne 0 -or ($verifyOutput -join "`n") -match 'LogPakFile: Error:') {
+    throw 'Built LogicMods PAK failed engine extraction verification.'
+}
+$verifiedFiles = @(Get-ChildItem -LiteralPath $verifyRoot -Recurse -File)
+if ($verifiedFiles.Count -ne $files.Count) {
+    throw 'Engine-extracted LogicMods PAK file count does not match stage.'
+}
+foreach ($file in $files) {
+    $relative = $file.FullName.Substring($stageRoot.Length).TrimStart('\', '/')
+    $verified = Join-Path $verifyRoot $relative
+    if (-not (Test-Path -LiteralPath $verified -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $file.FullName).Hash -ne
+        (Get-FileHash -LiteralPath $verified).Hash) {
+        throw "Engine-extracted LogicMods payload differs: $relative"
+    }
+}
+
 New-Item -ItemType Directory -Path (Split-Path -Parent $OutputPak) -Force |
     Out-Null
 Move-Item -LiteralPath $temporaryPak -Destination $OutputPak -Force
+# By default the base PAK is the output being replaced, and the copy in the work
+# folder is then its only backup. Keep the latest one at a fixed path.
+if ([IO.Path]::GetFullPath($BaseLogicPak) -eq [IO.Path]::GetFullPath($OutputPak) -and
+    (Get-FileHash -LiteralPath $sourceCopy).Hash -ne
+    (Get-FileHash -LiteralPath $OutputPak).Hash) {
+    $previousRoot = Join-Path $buildRoot 'PreviousLogicPak'
+    New-Item -ItemType Directory -Path $previousRoot -Force | Out-Null
+    Copy-Item -LiteralPath $sourceCopy -Force `
+        -Destination (Join-Path $previousRoot 'ZoeSupportFire.pak')
+    (Get-Item -LiteralPath (Join-Path $previousRoot 'ZoeSupportFire.pak')).IsReadOnly = $false
+}
+# The requested output is in place, so the work folder is no longer needed. A
+# failed build throws earlier and keeps it for diagnosis.
+try { Remove-Item -LiteralPath $workRoot -Recurse -Force }
+catch { Write-Warning "Work folder was not removed: $workRoot ($_)" }
 $outputFile = Get-Item -LiteralPath $OutputPak
 [pscustomobject]@{
     Output = $outputFile.FullName
@@ -586,9 +592,5 @@ $outputFile = Get-Item -LiteralPath $OutputPak
     SystemAssetSourceSHA256 = @($systemAssetFiles | ForEach-Object {
         (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
     })
-    MotorcycleIncluded = [bool]$IncludeMotorcycle
-    MotorcycleAssetSourceSHA256 = @($motorcycleAssetFiles | ForEach-Object {
-        (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash
-    })
-    WorkRoot = $workRoot
+    WorkRoot = if (Test-Path -LiteralPath $workRoot) { $workRoot } else { $null }
 }

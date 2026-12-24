@@ -43,6 +43,7 @@ function CombatState.new(root, logger)
         target_epoch = 0,
         target_action_id = nil,
         target_actor_generation = nil,
+        target_deployment_serial = nil,
         gameplay_mutation_count = 0,
         target_runtime_generation = nil,
         observer_scan_count = 0,
@@ -135,6 +136,7 @@ function CombatState:select_target(candidate, action_id)
     self.root.combat.selected_target_source = source
     self.root.combat.target_action_id = action_id
     self.root.combat.target_actor_generation = self.root.actor_generation
+    self.root.combat.target_deployment_serial = self.root.deployment_serial
     self.root.combat.target_runtime_generation = self.root.runtime_generation
     self.root.combat.last_cleared_reason = nil
     self.root.combat.last_cleared_target_address = nil
@@ -149,6 +151,8 @@ function CombatState:select_target(candidate, action_id)
         target_action_id = no_value(action_id),
         target_actor_generation = self.root.combat.target_actor_generation,
         target_address = address,
+        target_deployment_serial =
+            self.root.combat.target_deployment_serial,
         target_epoch = self.root.combat.target_epoch,
         target_runtime_generation = self.root.combat.target_runtime_generation,
     })
@@ -190,6 +194,7 @@ function CombatState:clear_target(reason)
     self.root.combat.selected_target_source = nil
     self.root.combat.target_action_id = nil
     self.root.combat.target_actor_generation = nil
+    self.root.combat.target_deployment_serial = nil
     self.root.combat.target_runtime_generation = nil
     self.logger:emit("INFO", "target_cleared", {
         candidate_presence_epoch = no_value(prior_presence_epoch),

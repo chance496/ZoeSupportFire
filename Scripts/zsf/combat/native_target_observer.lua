@@ -1,4 +1,6 @@
 local Result = require("zsf.result")
+local Profiler = require("zsf.profiler")
+local UnrealParam = require("zsf.unreal_param")
 
 local NativeTargetObserver = {}
 NativeTargetObserver.__index = NativeTargetObserver
@@ -42,6 +44,8 @@ NativeTargetObserver.BOUNDARIES = {
 NativeTargetObserver.HOOK_KEY = NativeTargetObserver.BOUNDARIES[3].key
 NativeTargetObserver.HOOK_PATH = NativeTargetObserver.BOUNDARIES[3].path
 NativeTargetObserver.ROUTE = NativeTargetObserver.BOUNDARIES[3].route
+
+local unwrap = UnrealParam.unwrap
 
 local function stable_address(ue, object)
     local valid = ue:is_valid(object)
@@ -125,6 +129,9 @@ function NativeTargetObserver.new(
         registered = {},
         context = nil,
         context_actor_generation = nil,
+        deployment_serial = tonumber(root.deployment_serial),
+        last_recall_serial = nil,
+        recall_retired = false,
         last_boundary_status = {},
     }, NativeTargetObserver)
 end
@@ -266,15 +273,147 @@ function NativeTargetObserver:schedule_director()
     return self.root:schedule_service_observation(0)
 end
 
-function NativeTargetObserver:on_zoe_lifecycle_event(event)
-    if self.active ~= true or self.root.active ~= true
-        or type(event) ~= "table" or event.is_zoe ~= true
-        or type(event.context) ~= "table"
+-- The lifecycle native pre-hook calls this before vanilla is allowed to
+-- destroy Zoe.  It deliberately performs only Lua-table retirement and
+-- scalar action cancellation: cached UE4SS wrappers are never inspected.
+function NativeTargetObserver:retire_recalled_deployment(event)
+    local event_serial = type(event) == "table"
+        and (tonumber(event.deployment_serial)
+            or tonumber(event.lifecycle_serial))
+        or nil
+    event_serial = event_serial or tonumber(self.root.deployment_serial)
+    if self.recall_retired == true
+        and (event_serial == nil
+            or event_serial == self.last_recall_serial)
+    then
+        return false
+    end
+    self.recall_retired = true
+    self.last_recall_serial = event_serial
+    self.deployment_serial = event_serial
+
+    self.context = nil
+    self.context_actor_generation = nil
+    self.handle_wire_attempts = 0
+    self.action_class_counts = nil
+    self.montage_class_counts = nil
+    self.last_observed_montage = nil
+    self.same_montage_ticks = nil
+    self:clear_melee_montage_assets()
+    self.root.missile_salvo_actor = nil
+
+    local function retire_combat_observer(observer)
+        if type(observer) ~= "table" then
+            return
+        end
+        observer.last_context = nil
+        observer.native_candidate = nil
+        observer.candidate_cache = {}
+        observer.presence_by_address = {}
+        observer.route_cache = {}
+        observer.verdict_cache = {}
+    end
+    retire_combat_observer(self.combat_observer)
+    if self.root.combat_observer ~= self.combat_observer then
+        retire_combat_observer(self.root.combat_observer)
+    end
+
+    local combat = self.root.combat
+    if type(combat) == "table" then
+        combat.last_cleared_reason = "zoe_recalled"
+        combat.last_cleared_target_address =
+            combat.selected_target_address
+        combat.last_cleared_target_epoch = combat.target_epoch
+        combat.selected_target_object = nil
+        combat.selected_target_address = nil
+        combat.selected_target_presence_epoch = nil
+        combat.selected_target_route = nil
+        combat.selected_target_source = nil
+        combat.target_action_id = nil
+        combat.target_actor_generation = nil
+        combat.target_deployment_serial = nil
+        combat.target_runtime_generation = nil
+        combat.target_verdict = "UNKNOWN"
+        combat.verdict_reason = "ZOE_RECALLED"
+        combat.state = "DORMANT"
+        combat.target_epoch = (tonumber(combat.target_epoch) or 0) + 1
+    end
+
+    -- root:advance_deployment_serial already severed every stale actor-token
+    -- user callback in pure Lua.  Do not call UE4SS CancelDelayedAction from
+    -- inside OnChangeOtomoActive's native pre-hook; the retained scalar guards
+    -- will no-op/cancel themselves on their next native tick.
+
+    local salvo = self.missile_salvo
+    if type(salvo) == "table" then
+        if type(salvo.on_zoe_lifecycle_changing) == "function" then
+            salvo:on_zoe_lifecycle_changing(event)
+        elseif type(salvo.on_zoe_recalled) == "function" then
+            salvo:on_zoe_recalled(event)
+        end
+    end
+    local dodge = self.root.dodge_counter_service
+    if type(dodge) == "table" then
+        if type(dodge.on_zoe_lifecycle_changing) == "function" then
+            dodge:on_zoe_lifecycle_changing(event)
+        elseif type(dodge.on_zoe_recalled) == "function" then
+            dodge:on_zoe_recalled(event)
+        end
+    end
+    return true
+end
+
+function NativeTargetObserver:on_zoe_lifecycle_changing(event)
+    if type(event) ~= "table" or event.is_zoe ~= true
         or type(event.active) ~= "boolean"
     then
         return nil
     end
+    local event_serial = tonumber(event.deployment_serial)
+        or tonumber(event.lifecycle_serial)
+        or tonumber(self.root.deployment_serial)
+    self.deployment_serial = event_serial
     if event.active == true then
+        self.recall_retired = false
+        -- Keep child retirement latches usable for legacy runtimes that do
+        -- not expose a deployment serial.  A fresh deploy is scalar proof of
+        -- a new lifetime even when this observer is their only listener.
+        local salvo = self.missile_salvo
+        if type(salvo) == "table"
+            and type(salvo.on_zoe_lifecycle_changing) == "function"
+        then
+            salvo:on_zoe_lifecycle_changing(event)
+        end
+        local dodge = self.root.dodge_counter_service
+        if type(dodge) == "table"
+            and type(dodge.on_zoe_lifecycle_changing) == "function"
+        then
+            dodge:on_zoe_lifecycle_changing(event)
+        end
+        return nil
+    end
+    self:retire_recalled_deployment(event)
+    return nil
+end
+
+function NativeTargetObserver:on_zoe_lifecycle_event(event)
+    if self.active ~= true or self.root.active ~= true
+        or type(event) ~= "table" or event.is_zoe ~= true
+        or type(event.active) ~= "boolean"
+    then
+        return nil
+    end
+    local event_serial = tonumber(event.deployment_serial)
+        or tonumber(event.lifecycle_serial)
+        or tonumber(self.root.deployment_serial)
+    self.deployment_serial = event_serial
+    if event.active == true then
+        self.recall_retired = false
+        if type(event.context) ~= "table"
+            or event.context.zoe_actor == nil
+        then
+            return nil
+        end
         self.context = event.context
         self.context_actor_generation = self.root.actor_generation
         -- 핸들 배선 은퇴(0.8.9): 오토모 조이의 컨트롤러는
@@ -284,7 +423,7 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
         -- (NativeAssets/ZoeShooterAnimeNoPunch/README.md) 배선 대상
         -- 자체가 소멸했다. 스케줄만 중단하고 본체는 3세션 정리
         -- 규칙과 함께 제거한다.
-        self:ensure_melee_watchdog()
+        self:ensure_melee_watchdog(event_serial)
         local hooks = self:ensure_hooks()
         if not hooks.ok then
             self.logger:result(
@@ -295,8 +434,10 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
             )
         end
     else
-        self.context = nil
-        self.context_actor_generation = nil
+        -- This is an idempotent backup for callers that have not yet wired
+        -- the native pre-hook path above.
+        self:retire_recalled_deployment(event)
+        return nil
     end
     local scheduled = self:schedule_director()
     if not scheduled.ok then
@@ -648,11 +789,22 @@ function NativeTargetObserver:schedule_missile_reservation(
     local route = boundary.route
     local phase = boundary.phase
     local token = self.root:make_actor_token(self.root:next_action_id())
+    local deployment_serial = token.deployment_serial
     local scheduled = self.root.actions:schedule_unique(
         "zsf_native_target_reserve",
         0,
         token,
         function()
+            if deployment_serial ~= nil
+                and deployment_serial
+                    ~= tonumber(self.root.deployment_serial)
+            then
+                return Result.ok(
+                    false,
+                    "native_target_reserve_deployment_stale",
+                    "native_target_reserve"
+                )
+            end
             -- 훅 시점과 콜백 시점 사이 회수·파괴 대비: 액터 생존 재검증.
             if type(context) ~= "table"
                 or context.zoe_actor == nil
@@ -714,7 +866,6 @@ function NativeTargetObserver:start()
         return Result.ok(false, "already_started", "native_target_start")
     end
     self.active = true
-    self:ensure_melee_watchdog()
     return self:ensure_hooks()
 end
 
@@ -733,7 +884,10 @@ local HANDLE_WIRE_KEY = "zsf_zoe_handle_wire"
 local HANDLE_WIRE_INTERVAL_MS = 500
 local HANDLE_WIRE_MAX_ATTEMPTS = 20
 
-function NativeTargetObserver:schedule_melee_free_handle_wire(zoe_actor)
+function NativeTargetObserver:schedule_melee_free_handle_wire(
+    zoe_actor,
+    deployment_serial
+)
     if self.root.actions == nil
         or type(self.root.actions.schedule_unique) ~= "function"
     then
@@ -741,12 +895,22 @@ function NativeTargetObserver:schedule_melee_free_handle_wire(zoe_actor)
     end
     self.handle_wire_attempts = 0
     local token = self.root:make_actor_token(self.root:next_action_id())
+    local serial = tonumber(deployment_serial) or token.deployment_serial
     self.root.actions:schedule_unique(
         HANDLE_WIRE_KEY,
         0,
         token,
         function()
-            return self:wire_melee_free_handle(zoe_actor)
+            if serial ~= nil
+                and serial ~= tonumber(self.root.deployment_serial)
+            then
+                return Result.ok(
+                    false,
+                    "zoe_handle_wire_deployment_stale",
+                    "zoe_handle_wire"
+                )
+            end
+            return self:wire_melee_free_handle(zoe_actor, serial)
         end
     )
 end
@@ -756,7 +920,7 @@ end
 -- 핸들의 근접 플래그가 false 로 읽힐 때까지 500ms 로 재예약하고, 성공
 -- 하면 사슬을 멈춘다(감시 아님 - 성공 시 자가 종료). 클래스만 써두면
 -- 매 무기 교체 때 게임의 SetupWeaponHandle 이 우리 핸들을 재구성한다.
-function NativeTargetObserver:rearm_handle_wire(zoe_actor)
+function NativeTargetObserver:rearm_handle_wire(zoe_actor, deployment_serial)
     self.handle_wire_attempts = (self.handle_wire_attempts or 0) + 1
     if self.handle_wire_attempts >= HANDLE_WIRE_MAX_ATTEMPTS then
         return
@@ -767,17 +931,39 @@ function NativeTargetObserver:rearm_handle_wire(zoe_actor)
         return
     end
     local token = self.root:make_actor_token(self.root:next_action_id())
+    local serial = tonumber(deployment_serial) or token.deployment_serial
     self.root.actions:schedule_unique(
         HANDLE_WIRE_KEY,
         HANDLE_WIRE_INTERVAL_MS,
         token,
         function()
-            return self:wire_melee_free_handle(zoe_actor)
+            if serial ~= nil
+                and serial ~= tonumber(self.root.deployment_serial)
+            then
+                return Result.ok(
+                    false,
+                    "zoe_handle_wire_deployment_stale",
+                    "zoe_handle_wire"
+                )
+            end
+            return self:wire_melee_free_handle(zoe_actor, serial)
         end
     )
 end
 
-function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
+function NativeTargetObserver:wire_melee_free_handle(
+    zoe_actor,
+    deployment_serial
+)
+    if deployment_serial ~= nil
+        and deployment_serial ~= tonumber(self.root.deployment_serial)
+    then
+        return Result.ok(
+            false,
+            "zoe_handle_wire_deployment_stale",
+            "zoe_handle_wire"
+        )
+    end
     local fields = {
         class_ok = false,
         handle_class_before = "unreadable",
@@ -951,7 +1137,7 @@ function NativeTargetObserver:wire_melee_free_handle(zoe_actor)
     fields.attempt = (self.handle_wire_attempts or 0) + 1
     self.logger:emit("INFO", "zoe_handle_wired", fields)
     if not settled then
-        self:rearm_handle_wire(zoe_actor)
+        self:rearm_handle_wire(zoe_actor, deployment_serial)
     end
     return Result.ok(settled, "zoe_handle_wire", "zoe_handle_wire")
 end
@@ -968,23 +1154,26 @@ local MELEE_WATCHDOG_KEY = "zsf_zoe_melee_suppressor"
 local MELEE_WATCHDOG_MS = 150
 local MELEE_CLASS_FRAGMENT = "BP_Action_NPC_MeleeAttack"
 
-function NativeTargetObserver:ensure_melee_watchdog()
+function NativeTargetObserver:ensure_melee_watchdog(deployment_serial)
     if self.active ~= true
+        or type(self.root.zoe) ~= "table"
+        or self.root.zoe.deployment_active ~= true
         or self.root.actions == nil
         or type(self.root.actions.schedule_unique) ~= "function"
     then
         return
     end
-    -- 상시 사슬이므로 런타임 세대 토큰을 쓴다. 액터 세대 토큰은 소환
-    -- 세대가 바뀔 때 청소기에 걸려 사슬이 조용히 끊긴다(런타임 종료
-    -- 시에는 registry teardown 이 키째 회수).
-    local token = self.root:make_runtime_token(self.root:next_action_id())
+    -- This work dereferences the deployed Zoe every 150ms, so it must be
+    -- deployment-scoped.  Recall advances the scalar serial before vanilla
+    -- can destroy the actor, invalidating the chain without an UObject probe.
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    local serial = tonumber(deployment_serial) or token.deployment_serial
     self.root.actions:schedule_unique(
         MELEE_WATCHDOG_KEY,
         MELEE_WATCHDOG_MS,
         token,
         function()
-            return self:melee_watchdog_tick()
+            return self:melee_watchdog_tick(serial)
         end
     )
 end
@@ -1004,14 +1193,78 @@ local MELEE_MONTAGE_ASSETS = {
     "/Game/Pal/Animation/Character/NPC/Female/Melee/"
         .. "AM_NPC_JumpAttack_Melee.AM_NPC_JumpAttack_Melee",
 }
+local MELEE_ASSET_RETRY_TICKS = 7
 
-function NativeTargetObserver:suppress_melee_montage(zoe)
+function NativeTargetObserver:clear_melee_montage_assets()
+    -- Only retire Lua references here; recall/map pre-hooks must never query
+    -- wrappers belonging to the departing deployment.
+    self.melee_montage_assets = nil
+    self.melee_asset_lifetime = nil
+    self.melee_asset_tick = 0
+end
+
+function NativeTargetObserver:begin_melee_montage_sample()
+    local lifetime = self.melee_asset_lifetime
+    if type(lifetime) ~= "table"
+        or lifetime.runtime_generation ~= self.root.runtime_generation
+        or lifetime.actor_generation ~= self.root.actor_generation
+        or lifetime.deployment_serial ~= self.root.deployment_serial
+    then
+        self:clear_melee_montage_assets()
+        self.melee_asset_lifetime = {
+            runtime_generation = self.root.runtime_generation,
+            actor_generation = self.root.actor_generation,
+            deployment_serial = self.root.deployment_serial,
+        }
+        self.melee_montage_assets = {}
+    end
+    self.melee_asset_tick = (self.melee_asset_tick or 0) + 1
+end
+
+function NativeTargetObserver:get_melee_montage_asset(asset_path)
+    local cache = self.melee_montage_assets
+    local entry = cache[asset_path]
+    if type(entry) == "table" and entry.object ~= nil then
+        -- The lookup result is deployment-scoped, but its validity is not:
+        -- asset unloading invalidates this entry immediately on the next tick.
+        if self.ue:is_valid(entry.object).ok then
+            if Profiler.enabled then Profiler.tally("melee_asset_cache_hit") end
+            return entry.object
+        end
+        cache[asset_path] = nil
+        entry = nil
+    end
+    if type(entry) == "table"
+        and self.melee_asset_tick < entry.retry_tick
+    then
+        return nil
+    end
+    local found = self.ue:static_find(asset_path)
+    if Profiler.enabled then Profiler.tally("melee_asset_lookup") end
+    if found.ok then
+        cache[asset_path] = { object = found.value }
+        return found.value
+    end
+    -- An unloaded asset cannot be playing. Retry discovery in about a second;
+    -- the active-montage and action layers still run on every 150 ms sample.
+    cache[asset_path] = {
+        retry_tick = self.melee_asset_tick + MELEE_ASSET_RETRY_TICKS,
+    }
+    return nil
+end
+
+function NativeTargetObserver:suppress_melee_montage(zoe, collect_census)
     pcall(function()
+        self:begin_melee_montage_sample()
+        local phase_started = Profiler.enabled and Profiler.begin() or nil
         local mesh = self.ue:method_object(zoe, "GetMainMesh")
+        if Profiler.enabled then Profiler.finish("melee:mesh", phase_started) end
         if not mesh.ok then
             return
         end
+        phase_started = Profiler.enabled and Profiler.begin() or nil
         local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
+        if Profiler.enabled then Profiler.finish("melee:anim", phase_started) end
         if not anim.ok then
             return
         end
@@ -1040,17 +1293,25 @@ function NativeTargetObserver:suppress_melee_montage(zoe)
         end
         -- 1층: 알려진 근접 몽타주 자산을 직접 조회(가림 무관).
         for _, asset_path in ipairs(MELEE_MONTAGE_ASSETS) do
-            local asset = self.ue:static_find(asset_path)
-            if asset.ok then
+            phase_started = Profiler.enabled and Profiler.begin() or nil
+            local asset = self:get_melee_montage_asset(asset_path)
+            if Profiler.enabled then
+                Profiler.finish("melee:asset_lookup", phase_started)
+            end
+            if asset ~= nil then
+                phase_started = Profiler.enabled and Profiler.begin() or nil
                 local playing = self.ue:method(
                     anim.value,
                     "Montage_IsPlaying",
                     nil,
-                    asset.value
+                    asset
                 )
+                if Profiler.enabled then
+                    Profiler.finish("melee:montage_playing", phase_started)
+                end
                 if playing.ok and unwrap(playing.value) == true then
                     stop_montage(
-                        asset.value,
+                        asset,
                         asset_path,
                         "melee_montage_stops"
                     )
@@ -1058,23 +1319,33 @@ function NativeTargetObserver:suppress_melee_montage(zoe)
             end
         end
         -- 2층(벨트): 현재 활성 몽타주의 _Melee 파편 + 인구조사.
+        phase_started = Profiler.enabled and Profiler.begin() or nil
         local montage = self.ue:method_object(
             anim.value,
             "GetCurrentActiveMontage"
         )
+        if Profiler.enabled then
+            Profiler.finish("melee:current_montage", phase_started)
+        end
         if not montage.ok then
             return
         end
         local montage_name = nil
+        phase_started = Profiler.enabled and Profiler.begin() or nil
         pcall(function()
             montage_name = tostring(montage.value:GetFullName())
         end)
+        if Profiler.enabled then
+            Profiler.finish("melee:montage_name", phase_started)
+        end
         if type(montage_name) ~= "string" then
             return
         end
-        self.montage_class_counts = self.montage_class_counts or {}
-        self.montage_class_counts[montage_name] =
-            (self.montage_class_counts[montage_name] or 0) + 1
+        if collect_census == true then
+            self.montage_class_counts = self.montage_class_counts or {}
+            self.montage_class_counts[montage_name] =
+                (self.montage_class_counts[montage_name] or 0) + 1
+        end
         -- 3층: 고착 루프 절단 - 0.8.3 실게임에서 AM_NPC_Female_Hit 이
         -- 30초 창에 218연속(약 33초 연속 재생) 관측. 정상 피격은 1초
         -- 미만 단발이므로 같은 몽타주 2초(14틱) 연속이면 병리다.
@@ -1099,22 +1370,42 @@ function NativeTargetObserver:suppress_melee_montage(zoe)
     end)
 end
 
-function NativeTargetObserver:melee_watchdog_tick()
+function NativeTargetObserver:melee_watchdog_tick(deployment_serial)
     if self.active ~= true or self.root.active ~= true then
         return Result.ok(false, "melee_watchdog_idle", "melee_watchdog")
     end
+    if deployment_serial ~= nil
+        and deployment_serial ~= tonumber(self.root.deployment_serial)
+    then
+        return Result.ok(
+            false,
+            "melee_watchdog_deployment_stale",
+            "melee_watchdog"
+        )
+    end
+    if type(self.root.zoe) ~= "table"
+        or self.root.zoe.deployment_active ~= true
+    then
+        return Result.ok(
+            false,
+            "melee_watchdog_recalled",
+            "melee_watchdog"
+        )
+    end
     -- 사슬을 먼저 잇는다 - 아래 판독이 어떤 이유로 실패해도 감시는
     -- 계속된다.
-    self:ensure_melee_watchdog()
+    self:ensure_melee_watchdog(deployment_serial)
     -- Mod Options 세대 동기화(0.9.1): 계약이 요구하는 "기존 이벤트"가
     -- 이 상시 사슬이다. 브리지 내부 1초 스로틀 + 공유 변수 1회 판독이
     -- 전부라 폴링 비용은 사실상 0이다.
     local mod_options = self.root.mod_options_bridge
+    local phase_started = Profiler.enabled and Profiler.begin() or nil
     if type(mod_options) == "table"
         and type(mod_options.sync) == "function"
     then
         mod_options:sync()
     end
+    if Profiler.enabled then Profiler.finish("melee:options", phase_started) end
     local zoe = self.root.missile_salvo_actor
     if zoe == nil or not self.ue:is_valid(zoe).ok then
         return Result.ok(false, "melee_watchdog_no_actor", "melee_watchdog")
@@ -1123,72 +1414,93 @@ function NativeTargetObserver:melee_watchdog_tick()
     -- 배치(현재 액션 판독 뒤)는 전투 종료 후 액션 슬롯이 비면 조기
     -- 반환(no_action)에 잘려 정확히 그 창의 주먹질(2026-08-22 사용자
     -- 보고 + 인구조사: 관측 자체가 0)을 놓쳤다.
-    self:suppress_melee_montage(zoe)
+    -- 운영 배포는 INFO 로그가 꺼져 있다. 그 상태에서 버려질 인구조사
+    -- 카운터·정렬·문자열 조립만 생략하고, 실제 몽타주/근접 판정은
+    -- 아래에서 똑같이 수행한다.
+    local collect_census = self.logger:is_enabled("INFO")
+    self:suppress_melee_montage(zoe, collect_census)
+    phase_started = Profiler.enabled and Profiler.begin() or nil
     local component = self.ue:method_object(zoe, "GetActionComponent")
+    if Profiler.enabled then
+        Profiler.finish("melee:action_component", phase_started)
+    end
     if not component.ok then
         return Result.ok(false, "melee_watchdog_no_component",
             "melee_watchdog")
     end
+    phase_started = Profiler.enabled and Profiler.begin() or nil
     local current = self.ue:method_object(component.value, "GetCurrentAction")
+    if Profiler.enabled then
+        Profiler.finish("melee:current_action", phase_started)
+    end
     if not current.ok then
         return Result.ok(false, "melee_watchdog_no_action", "melee_watchdog")
     end
     local class_name = nil
+    phase_started = Profiler.enabled and Profiler.begin() or nil
     pcall(function()
         local action_class = current.value:GetClass()
         if action_class ~= nil then
             class_name = tostring(action_class:GetFullName())
         end
     end)
+    if Profiler.enabled then
+        Profiler.finish("melee:action_class", phase_started)
+    end
     -- 액션 클래스 인구조사(0.7.6): 0.7.5 실게임에서 주먹질이 육안으로
     -- 계속되는데 preempt 0건 - 이 판독이 근접을 못 본다는 뜻이다(원장
     -- 08-19 run13: 근접의 실서식지는 컨트롤러 AI 트리일 수 있음). 30초
     -- 마다 관측된 클래스 분포를 이벤트로 남겨 실제 주먹질 클래스명을
     -- 다음 세션이 특정하게 한다.
-    if type(class_name) == "string" then
-        self.action_class_counts = self.action_class_counts or {}
-        self.action_class_counts[class_name] =
-            (self.action_class_counts[class_name] or 0) + 1
-    end
-    local census_now = os.time()
-    if census_now >= (self.next_action_census_at or 0)
-        and self.action_class_counts ~= nil
-    then
-        self.next_action_census_at = census_now + 30.0
-        local parts = {}
-        for name, count in pairs(self.action_class_counts) do
-            parts[#parts + 1] = { name = name, count = count }
+    if collect_census then
+        if type(class_name) == "string" then
+            self.action_class_counts = self.action_class_counts or {}
+            self.action_class_counts[class_name] =
+                (self.action_class_counts[class_name] or 0) + 1
         end
-        table.sort(parts, function(a, b)
-            return a.count > b.count
-        end)
-        local top = {}
-        for index = 1, math.min(5, #parts) do
-            top[#top + 1] = parts[index].name
-                .. " x" .. tostring(parts[index].count)
+        local census_now = os.time()
+        if census_now >= (self.next_action_census_at or 0)
+            and self.action_class_counts ~= nil
+        then
+            self.next_action_census_at = census_now + 30.0
+            local parts = {}
+            for name, count in pairs(self.action_class_counts) do
+                parts[#parts + 1] = { name = name, count = count }
+            end
+            table.sort(parts, function(a, b)
+                return a.count > b.count
+            end)
+            local top = {}
+            for index = 1, math.min(5, #parts) do
+                top[#top + 1] = parts[index].name
+                    .. " x" .. tostring(parts[index].count)
+            end
+            local montage_parts = {}
+            for name, count in pairs(self.montage_class_counts or {}) do
+                montage_parts[#montage_parts + 1] = {
+                    name = name,
+                    count = count,
+                }
+            end
+            table.sort(montage_parts, function(a, b)
+                return a.count > b.count
+            end)
+            local montage_top = {}
+            for index = 1, math.min(3, #montage_parts) do
+                montage_top[#montage_top + 1] = montage_parts[index].name
+                    .. " x" .. tostring(montage_parts[index].count)
+            end
+            if #top > 0 or #montage_top > 0 then
+                self.logger:emit("INFO", "zoe_action_census", {
+                    top_classes = #top > 0
+                        and table.concat(top, " / ") or "none",
+                    top_montages = #montage_top > 0
+                        and table.concat(montage_top, " / ") or "none",
+                })
+            end
+            self.action_class_counts = {}
+            self.montage_class_counts = {}
         end
-        local montage_parts = {}
-        for name, count in pairs(self.montage_class_counts or {}) do
-            montage_parts[#montage_parts + 1] = { name = name, count = count }
-        end
-        table.sort(montage_parts, function(a, b)
-            return a.count > b.count
-        end)
-        local montage_top = {}
-        for index = 1, math.min(3, #montage_parts) do
-            montage_top[#montage_top + 1] = montage_parts[index].name
-                .. " x" .. tostring(montage_parts[index].count)
-        end
-        if #top > 0 or #montage_top > 0 then
-            self.logger:emit("INFO", "zoe_action_census", {
-                top_classes = #top > 0
-                    and table.concat(top, " / ") or "none",
-                top_montages = #montage_top > 0
-                    and table.concat(montage_top, " / ") or "none",
-            })
-        end
-        self.action_class_counts = {}
-        self.montage_class_counts = {}
     end
     if type(class_name) ~= "string"
         or class_name:find(MELEE_CLASS_FRAGMENT, 1, true) == nil
@@ -1258,6 +1570,7 @@ function NativeTargetObserver:arm_probe_retry(reason, options)
         streak = self.probe_retry_streak or 0,
     })
     local token = self.root:make_actor_token(self.root:next_action_id())
+    local deployment_serial = token.deployment_serial
     actions:schedule_unique(
         PROBE_RETRY_WAKE_KEY,
         NativeTargetObserver.PROBE_RETRY_DELAY_MS,
@@ -1266,6 +1579,16 @@ function NativeTargetObserver:arm_probe_retry(reason, options)
             if self.active ~= true or self.root.active ~= true then
                 return Result.ok(false, "probe_retry_wake_inactive",
                     "native_target_probe_retry")
+            end
+            if deployment_serial ~= nil
+                and deployment_serial
+                    ~= tonumber(self.root.deployment_serial)
+            then
+                return Result.ok(
+                    false,
+                    "probe_retry_wake_deployment_stale",
+                    "native_target_probe_retry"
+                )
             end
             local context = self.context
             if type(context) == "table" then
@@ -1597,6 +1920,8 @@ function NativeTargetObserver:observe(context)
     if has_deployed_zoe(self.root, context) then
         self.context = context
         self.context_actor_generation = self.root.actor_generation
+        self.deployment_serial = tonumber(self.root.deployment_serial)
+        self:ensure_melee_watchdog(self.deployment_serial)
     else
         self.context = nil
         self.context_actor_generation = nil
@@ -1631,6 +1956,7 @@ function NativeTargetObserver:clear(reason)
     self.context = nil
     self.context_actor_generation = nil
     self.last_boundary_status = {}
+    self:clear_melee_montage_assets()
     return Result.combine("native_target_clear", results)
 end
 

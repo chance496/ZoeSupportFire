@@ -8,19 +8,9 @@
 -- 종료시키지 않고 평가만 일시 정지한다는 점에서 금지된 액션 강제 종료
 -- 경로와 다르며, run14 에서 살보 창의 AI 정지와 발사 무간섭이 실증됐다.
 local SalvoStillness = {}
+local UnrealParam = require("zsf.unreal_param")
 
-local function unwrap(value)
-    if value == nil then
-        return nil
-    end
-    local ok, result = pcall(function()
-        return value:get()
-    end)
-    if ok then
-        return result
-    end
-    return value
-end
+local unwrap = UnrealParam.unwrap
 
 -- 반환: (lease 테이블 또는 nil, 사유 문자열). movement_object 가 오면
 -- 잔여 속도를 함께 지운다. 사유는 acquired / already_disabled(외부 소유
@@ -30,7 +20,8 @@ end
 function SalvoStillness.acquire(ue, zoe, movement_object)
     local lease = nil
     local reason = "controller_unavailable"
-    pcall(function()
+    if zoe == nil or not ue:is_valid(zoe).ok then return nil, reason end
+    local dispatched, acquired = pcall(function()
         local controller = unwrap(zoe:GetController())
         if controller == nil or not ue:is_valid(controller).ok then
             return
@@ -43,19 +34,34 @@ function SalvoStillness.acquire(ue, zoe, movement_object)
         if actions_comp == nil or not ue:is_valid(actions_comp).ok then
             return
         end
-        if unwrap(actions_comp:IsComponentTickEnabled()) ~= true then
-            reason = "already_disabled"
+        local enabled = unwrap(actions_comp:IsComponentTickEnabled())
+        if enabled ~= true then
+            reason = enabled == false and "already_disabled"
+                or "tick_state_unavailable"
             return
         end
+        -- Record responsibility before a setter that can partially succeed
+        -- and then throw. Never strand disabled AI after failed verification.
+        lease = { actions_comp = actions_comp }
+        if not ue:is_valid(actions_comp).ok then return end
         actions_comp:SetComponentTickEnabled(false)
-        if unwrap(actions_comp:IsComponentTickEnabled()) == false then
-            lease = { actions_comp = actions_comp }
+        if ue:is_valid(actions_comp).ok
+            and unwrap(actions_comp:IsComponentTickEnabled()) == false
+        then
             reason = "acquired"
-        else
-            reason = "disable_failed"
+            return true
         end
     end)
-    if movement_object ~= nil then
+    if lease ~= nil and (not dispatched or acquired ~= true) then
+        reason = "disable_failed"
+        if SalvoStillness.release(ue, lease) then
+            lease = nil
+        else
+            -- The owning salvo will retry release at its normal terminal.
+            reason = "disable_failed_cleanup_retained"
+        end
+    end
+    if movement_object ~= nil and ue:is_valid(movement_object).ok then
         pcall(function()
             movement_object:StopMovementImmediately()
         end)
@@ -73,7 +79,8 @@ function SalvoStillness.release(ue, lease)
     pcall(function()
         if ue:is_valid(lease.actions_comp).ok then
             lease.actions_comp:SetComponentTickEnabled(true)
-            restored = true
+            restored = ue:is_valid(lease.actions_comp).ok
+                and unwrap(lease.actions_comp:IsComponentTickEnabled()) == true
         end
     end)
     return restored
@@ -109,7 +116,8 @@ function SalvoStillness.release_and_repair(ue, lease, zoe_actor, external_owner)
         end
         if unwrap(current:IsComponentTickEnabled()) == false then
             current:SetComponentTickEnabled(true)
-            repaired = unwrap(current:IsComponentTickEnabled()) == true
+            repaired = ue:is_valid(current).ok
+                and unwrap(current:IsComponentTickEnabled()) == true
         end
     end)
     return restored, repaired
@@ -131,7 +139,8 @@ function SalvoStillness.reenable_if_disabled(ue, component)
         end
         if unwrap(component:IsComponentTickEnabled()) == false then
             component:SetComponentTickEnabled(true)
-            reenabled = unwrap(component:IsComponentTickEnabled()) == true
+            reenabled = ue:is_valid(component).ok
+                and unwrap(component:IsComponentTickEnabled()) == true
         end
     end)
     return reenabled

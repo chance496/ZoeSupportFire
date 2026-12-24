@@ -2,18 +2,51 @@
 param(
     [string]$Configuration = 'Release',
     [string]$GameExecutable =
-        'E:\SteamLibrary\steamapps\common\Palworld\Pal\Binaries\Win64\Palworld-Win64-Shipping.exe'
+        'E:\SteamLibrary\steamapps\common\Palworld\Pal\Binaries\Win64\Palworld-Win64-Shipping.exe',
+    [string]$UE4SSDll,
+    [switch]$GliderCauseTrace,
+    [string]$ArtifactDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$modsRoot = Split-Path -Parent (Split-Path -Parent $repoRoot)
 $source = Join-Path $repoRoot 'NativeBridge\zoe_damage_bridge.cpp'
 $outputDirectory = Join-Path $repoRoot 'dlls'
 $buildDirectory = Join-Path $repoRoot 'Build\NativeDodgeBridge'
+if ($GliderCauseTrace) {
+    if ([string]::IsNullOrWhiteSpace($ArtifactDirectory)) { throw 'Diagnostic trace requires an isolated ArtifactDirectory.' }
+    $outputDirectory = [IO.Path]::GetFullPath($ArtifactDirectory)
+    $allowedTraceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'Build/GliderCauseTrace')) + [IO.Path]::DirectorySeparatorChar
+    if (-not ($outputDirectory + [IO.Path]::DirectorySeparatorChar).StartsWith($allowedTraceRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Diagnostic trace output must stay inside Build/GliderCauseTrace.'
+    }
+    $buildDirectory = Join-Path $repoRoot 'Build/GliderCauseTrace/native-objects'
+} elseif (-not [string]::IsNullOrWhiteSpace($ArtifactDirectory)) {
+    $outputDirectory = [IO.Path]::GetFullPath($ArtifactDirectory)
+    $allowedCandidateRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'Build')) + [IO.Path]::DirectorySeparatorChar
+    if (-not ($outputDirectory + [IO.Path]::DirectorySeparatorChar).StartsWith($allowedCandidateRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Candidate output must stay inside the repository Build directory.'
+    }
+    $buildDirectory = Join-Path $outputDirectory 'native-objects'
+}
 $objectDirectory = Join-Path $buildDirectory 'obj'
 $output = Join-Path $outputDirectory 'main.dll'
+$contractTest = Join-Path $PSScriptRoot 'Test-NativeBridgeUE4SSContract.ps1'
+$traceInputs = @()
+if ($GliderCauseTrace) {
+    $traceInputs = @(foreach ($name in @('zoe_damage_bridge.cpp','ue4ss_lifecycle.hpp',
+        'glider_load_guard.hpp','glider_load_signatures.hpp','glider_guard_runtime.inl',
+        'glider_cause_trace.hpp','glider_cause_runtime.inl')) {
+        $path = Join-Path $repoRoot ('NativeBridge/' + $name)
+        [pscustomobject]@{ Path=$path; Hash=(Get-FileHash -LiteralPath $path).Hash }
+    })
+}
+if ([string]::IsNullOrWhiteSpace($UE4SSDll)) {
+    $UE4SSDll = Join-Path $modsRoot 'NativeMods\UE4SS\UE4SS.dll'
+}
 
 function Get-PeRvaOffset {
     param(
@@ -74,25 +107,25 @@ if ($gamePeOffset -lt 0x40 -or
 }
 $gameTimestamp = [BitConverter]::ToUInt32($gameBytes, $gamePeOffset + 8)
 $gameImageSize = [BitConverter]::ToUInt32($gameBytes, $gamePeOffset + 24 + 56)
-if ($gameTimestamp -ne 0x6A734822 -or $gameImageSize -ne 0x09FAD000) {
+if ($gameTimestamp -ne 0x6A97E443 -or $gameImageSize -ne 0x0A011000) {
     throw ('Unsupported game executable: timestamp=0x{0:X8} image_size=0x{1:X8}' -f
         $gameTimestamp, $gameImageSize)
 }
 $bridgeSignatures = @(
-    @{ Label = 'damage_entry'; Rva = [uint32]0x2C226A0; Bytes = [byte[]]@(
+    @{ Label = 'damage_entry'; Rva = [uint32]0x2C256B0; Bytes = [byte[]]@(
         0x48,0x8B,0xC4,0x48,0x89,0x58,0x18,0x55,0x56,0x57,0x41,0x54) },
-    @{ Label = 'damage_popup'; Rva = [uint32]0x2E5D6E0; Bytes = [byte[]]@(
+    @{ Label = 'damage_popup'; Rva = [uint32]0x2E65C10; Bytes = [byte[]]@(
         0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,
         0x48,0x81,0xEC,0x60,0x01,0x00,0x00) },
-    @{ Label = 'resolve_owner'; Rva = [uint32]0x32BEC30; Bytes = [byte[]]@(
+    @{ Label = 'resolve_owner'; Rva = [uint32]0x32D7BD0; Bytes = [byte[]]@(
         0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0x48,0x85,0xC9) },
-    @{ Label = 'play_action'; Rva = [uint32]0x2BCC870; Bytes = [byte[]]@(
+    @{ Label = 'play_action'; Rva = [uint32]0x2BCF7A0; Bytes = [byte[]]@(
         0x40,0x55,0x48,0x8D,0xAC,0x24,0xD0,0xFE,0xFF,0xFF,
         0x48,0x81,0xEC,0x30,0x02,0x00,0x00) },
-    @{ Label = 'play_action_by_type'; Rva = [uint32]0x2BCCAC0; Bytes = [byte[]]@(
+    @{ Label = 'play_action_by_type'; Rva = [uint32]0x2BCF9F0; Bytes = [byte[]]@(
         0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x7C,0x24,0x18,0x55,
         0x48,0x8D,0xAC,0x24,0xD0,0xFE,0xFF,0xFF) },
-    @{ Label = 'advance_action_queue'; Rva = [uint32]0x2BD60D0; Bytes = [byte[]]@(
+    @{ Label = 'advance_action_queue'; Rva = [uint32]0x2BD9000; Bytes = [byte[]]@(
         0x40,0x53,0x56,0x57,0x41,0x54,0x48,0x83,0xEC,0x28,0x48,0x8B,0xF1) }
 )
 foreach ($entry in $bridgeSignatures) {
@@ -105,6 +138,14 @@ foreach ($entry in $bridgeSignatures) {
 }
 Write-Output ('NATIVE_DODGE_BRIDGE PASS game_timestamp=0x{0:X8} game_image_size=0x{1:X8}' -f
     $gameTimestamp, $gameImageSize)
+
+# Reject unsupported glider callback layouts before replacing the output DLL.
+# This relocates a read-only image in a private test process, never calls game code.
+& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case native_game_contract -GameExecutable $GameExecutable
+& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case glider_contract -GameExecutable $GameExecutable
+if ($GliderCauseTrace) {
+    & (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case glider_trace_contract -GameExecutable $GameExecutable
+}
 
 foreach ($path in @($source, $repoRoot)) {
     if (-not (Test-Path -LiteralPath $path)) {
@@ -152,6 +193,7 @@ $diagnostics = if ($Configuration -eq 'Debug') {
 } else {
     '/DZSF_NATIVE_DIAGNOSTICS=0'
 }
+$traceDefinition = if ($GliderCauseTrace) { '/DZSF_GLIDER_CAUSE_TRACE=1' } else { '/DZSF_GLIDER_CAUSE_TRACE=0' }
 $object = Join-Path $objectDirectory 'zoe_damage_bridge.obj'
 $pdb = Join-Path $buildDirectory 'zoe_damage_bridge.pdb'
 $importLibrary = Join-Path $buildDirectory 'zoe_damage_bridge.lib'
@@ -167,8 +209,8 @@ $command = @(
     'set', '"VCToolsInstallDir="', '&&',
     'call', ('"{0}"' -f $developerShell),
     ('-vcvars_ver={0}' -f $toolsetVersion), '&&',
-    'cl.exe', '/nologo', '/std:c++20', '/EHsc', '/MD', '/LD', '/W4',
-    '/DUNICODE', '/D_UNICODE', $diagnostics, $optimization,
+    'cl.exe', '/nologo', '/std:c++20', '/EHsc', '/MD', '/LD', '/W4', '/utf-8',
+    '/DUNICODE', '/D_UNICODE', $diagnostics, $traceDefinition, $optimization,
     ('/Fo"{0}"' -f $object),
     ('"{0}"' -f $source),
     '/link', $linkOptimization,
@@ -185,13 +227,29 @@ if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
     throw "Native dodge bridge output is missing: $output"
 }
 
+& $contractTest `
+    -BridgeSource $source `
+    -BridgeDll $output `
+    -UE4SSDll $UE4SSDll
+
+& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case hardening_contract
+& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case promotion_contract
+& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case stamina_contract
+
 $dllText = [Text.Encoding]::ASCII.GetString(
     [IO.File]::ReadAllBytes($output)
 )
+if ($GliderCauseTrace -ne $dllText.Contains('REQUEST_BEGIN')) {
+    throw 'Diagnostic trace marker does not match the requested build type.'
+}
 $requiredAbiMarkers = @(
     'ZSF_NativeDamageRouteV2',
     'ZSF_NativeDamageDecisionV2',
-    'ZSF_NativeBridgeOnReady'
+    'ZSF_NativeBridgeOnReady',
+    'ZSF_NativeMountedSPGuardV1',
+    'ZSF_NativeMountedSPAcquireV1',
+    'ZSF_NativeMountedSPReleaseV1',
+    'ZSF_NativeMountedSPValidateV1'
 )
 foreach ($marker in $requiredAbiMarkers) {
     if (-not $dllText.Contains($marker)) {
@@ -213,6 +271,14 @@ if ($Configuration -ne 'Debug') {
 }
 
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $output).Hash
+if ($GliderCauseTrace) {
+    foreach ($traceInput in $traceInputs) {
+        if ((Get-FileHash -LiteralPath $traceInput.Path).Hash -ne $traceInput.Hash) {
+            throw 'Native source changed during diagnostic build; do not install this artifact.'
+        }
+    }
+    $traceInputs | Export-Clixml -LiteralPath (Join-Path $outputDirectory 'build-inputs.xml')
+}
 $file = Get-Item -LiteralPath $output
 Write-Output "NATIVE_DODGE_BRIDGE PASS configuration=$Configuration"
 Write-Output "DLL $($file.FullName)"

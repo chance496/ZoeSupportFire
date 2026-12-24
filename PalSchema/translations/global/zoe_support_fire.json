@@ -1,10 +1,1 @@
-{
-  "DT_SkillNameText_Common": {
-    "PARTNERSKILL_ZoeSupportFire": "Helicopter Ride",
-    "ACTION_SKILL_ZoeHelicopterMachineGun": "Machine Gun Fire"
-  },
-  "DT_PalFirstActivatedInfoText": {
-    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "When activated, Zoe calls in an armed helicopter and boards it with you, letting you use its weapons.\nIn combat she fires a multi-guided missile launcher, occasionally dodge-rolls when hit, and counterattacks with a grenade.",
-    "PARTNERSKILL_ZoeSupportFire": "When activated, Zoe calls in an armed helicopter and boards it with you, letting you use its weapons.\nIn combat she fires a multi-guided missile launcher, occasionally dodge-rolls when hit, and counterattacks with a grenade."
-  }
-}
+{}

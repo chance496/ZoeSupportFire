@@ -17,6 +17,7 @@ local function assert_true(value, message)
 end
 
 local now = 1000
+local structured_logs = {}
 local api, mock = Mock.new({
     combat = {
         candidate_sources = {},
@@ -37,7 +38,9 @@ local started = Bootstrap.start({
     end,
     environment = {},
     performance_metrics_enabled = true,
-    sink = function() end,
+    sink = function(line)
+        structured_logs[#structured_logs + 1] = line
+    end,
 })
 assert_true(started.ok, "native target startup")
 local root = started.value
@@ -286,20 +289,259 @@ local suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
 assert_true(suppressor ~= nil, "the melee suppressor chain is armed")
 assert_equal(suppressor.delay_ms, 150,
     "the suppressor holds the proven 150ms cadence")
-mock:force_current_action(
+local melee_class_name =
     "BlueprintGeneratedClass /Game/Pal/Blueprint/Action/NPC/"
-        .. "BP_Action_NPC_MeleeAttackWithGun.BP_Action_NPC_MeleeAttackWithGun_C"
-)
+        .. "BP_Action_NPC_MeleeAttackWithGun."
+        .. "BP_Action_NPC_MeleeAttackWithGun_C"
+local montage_name =
+    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
+        .. "Melee/AM_NPC_NormalAttack_Melee."
+        .. "AM_NPC_NormalAttack_Melee"
+local census_montage = { address = 9957, valid = true }
+function census_montage:IsValid()
+    return self.valid == true
+end
+function census_montage:GetAddress()
+    return self.address
+end
+function census_montage:GetFullName()
+    return montage_name
+end
+function mock.objects.zoe_anim_instance:GetCurrentActiveMontage()
+    return census_montage
+end
+
+-- Shipping uses log_level=OFF. Diagnostic census tables and their 30-second
+-- sort/string pass must stay absent without changing the actual suppressor.
+local native_target = root.native_target_observer
+native_target.logger.minimum_level = "OFF"
+mock:force_current_action(melee_class_name)
+mock.playing_montages[census_montage] = true
 local preempts_before = mock.owner_action_preempt_requests
 assert_true(mock:invoke(suppressor.handle).ok, "the suppressor tick runs")
 assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
     "a gun-holding melee action is cancelled")
 assert_equal(root.combat.melee_preempts, 1, "the preempt is counted")
+assert_equal(native_target.action_class_counts, nil,
+    "log OFF skips action census allocation")
+assert_equal(native_target.montage_class_counts, nil,
+    "log OFF skips montage census allocation")
+assert_equal(native_target.next_action_census_at, nil,
+    "log OFF skips the census clock")
+assert_equal(native_target.same_montage_ticks, 1,
+    "log OFF preserves functional montage tracking")
+assert_equal(mock.playing_montages[census_montage], nil,
+    "log OFF still stops an active melee montage")
 suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
 assert_true(suppressor ~= nil, "the suppressor chain re-arms itself")
+
+-- The 14-tick pathological hit guard also remains functional while census
+-- work is disabled.
+montage_name =
+    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
+        .. "AM_NPC_Female_Hit.AM_NPC_Female_Hit"
+local ordinary_class_name =
+    "BlueprintGeneratedClass /Game/Pal/Blueprint/Action/NPC/"
+        .. "BP_Action_NPC_Wait.BP_Action_NPC_Wait_C"
+mock:force_current_action(ordinary_class_name)
+mock.playing_montages[census_montage] = true
+for _ = 1, 14 do
+    suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
+    assert_true(suppressor ~= nil, "the hit guard chain stays armed")
+    assert_true(mock:invoke(suppressor.handle).ok,
+        "the hit guard tick runs")
+end
+assert_equal(mock.playing_montages[census_montage], nil,
+    "log OFF still stops a 14-tick stuck hit montage")
+assert_equal(root.combat.stuck_hit_stops, 1,
+    "the stuck hit stop is counted")
+assert_equal(native_target.action_class_counts, nil,
+    "repeated log OFF ticks keep action census absent")
+assert_equal(native_target.montage_class_counts, nil,
+    "repeated log OFF ticks keep montage census absent")
+
+-- INFO sessions keep the existing census for diagnosis.
+native_target.logger.minimum_level = "INFO"
+native_target.next_action_census_at = os.time() + 30
+montage_name =
+    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
+        .. "AM_NPC_Female_Standby.AM_NPC_Female_Standby"
+mock:force_current_action(ordinary_class_name)
+suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
 assert_true(mock:invoke(suppressor.handle).ok, "a clear tick passes")
 assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
     "non-melee actions are untouched")
+assert_equal(native_target.action_class_counts[ordinary_class_name], 1,
+    "INFO keeps the action census")
+assert_equal(native_target.montage_class_counts[montage_name], 1,
+    "INFO keeps the montage census")
+local census_logs_before = 0
+for _, line in ipairs(structured_logs) do
+    if line:find("event=zoe_action_census", 1, true) ~= nil then
+        census_logs_before = census_logs_before + 1
+    end
+end
+native_target.next_action_census_at = 0
+suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
+assert_true(mock:invoke(suppressor.handle).ok,
+    "an expired INFO census tick passes")
+local census_logs_after = 0
+for _, line in ipairs(structured_logs) do
+    if line:find("event=zoe_action_census", 1, true) ~= nil then
+        census_logs_after = census_logs_after + 1
+    end
+end
+assert_equal(census_logs_after, census_logs_before + 1,
+    "INFO emits the existing 30-second census event")
+assert_equal(next(native_target.action_class_counts), nil,
+    "INFO clears action census after emission")
+assert_equal(next(native_target.montage_class_counts), nil,
+    "INFO clears montage census after emission")
+
+-- Recall is a destruction boundary. Poison every raw UObject-bearing cache,
+-- advance only the scalar deployment serial, and prove cleanup plus late
+-- callbacks never dispatch a method on those wrappers.
+do
+    local poison_calls = 0
+    local poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_calls = poison_calls + 1
+            error("recalled UObject member accessed: " .. tostring(member))
+        end,
+    })
+    local salvo = root.missile_salvo_service
+    local salvo_record = {
+        action_id = root:next_action_id(),
+        deployment_serial = root.deployment_serial,
+        generator = poison,
+        launcher = poison,
+        shooter = poison,
+        token = root:make_actor_token(root.next_action_sequence),
+        zoe_actor = poison,
+    }
+    salvo.record = salvo_record
+    salvo.protection = {
+        movement = poison,
+        parameter = poison,
+        shooter = poison,
+        stillness = { actions_comp = poison },
+    }
+    root.missile_salvo.action_id = salvo_record.action_id
+    root.missile_salvo.state = "ARMED"
+    root.missile_salvo_actor = poison
+    assert_true(salvo:schedule_equip_step(
+        salvo_record,
+        0,
+        function()
+            poison:late_salvo_callback()
+        end
+    ).ok, "poison salvo callback scheduled")
+    local salvo_entry = root.actions.entries["missile_salvo:equip_step"]
+    local late_salvo = mock.delayed[salvo_entry.handle].callback
+
+    local dodge = root.dodge_counter_service
+    local dodge_action_id = root:next_action_id()
+    local dodge_record = {
+        action = poison,
+        action_component = poison,
+        action_id = dodge_action_id,
+        actor = poison,
+        actor_address = "poison_zoe",
+        actor_generation = root.actor_generation,
+        attacker = poison,
+        deployment_serial = root.deployment_serial,
+        pending_grenade_keys = {},
+        runtime_generation = root.runtime_generation,
+        token = root:make_actor_token(dodge_action_id),
+    }
+    dodge.record = dodge_record
+    dodge.bullet_collision_snapshot = {
+        actor = poison,
+        components = { { component = poison } },
+    }
+    root.dodge_counter.action_id = dodge_action_id
+    root.dodge_counter.owner = "DODGE_COUNTER"
+    root.dodge_counter.owner_count = 1
+    root.dodge_counter.state = "ROLLING"
+    assert_true(dodge:schedule_dodge_window(dodge_record).ok,
+        "poison dodge callback scheduled")
+    local dodge_entry = root.actions.entries["p2_dodge_counter_window"]
+    local late_dodge = mock.delayed[dodge_entry.handle].callback
+    assert_true(dodge:schedule_counter_grenade(
+        dodge_record,
+        1,
+        0.1
+    ).ok, "poison grenade callback scheduled")
+    local grenade_key = "p2_dodge_counter_grenade:"
+        .. tostring(dodge_action_id)
+    local grenade_entry = root.actions.entries[grenade_key]
+    local late_grenade = mock.delayed[grenade_entry.handle].callback
+    local watchdog_entry = root.actions.entries[
+        "zsf_zoe_melee_suppressor"
+    ]
+    local late_watchdog = mock.delayed[watchdog_entry.handle].callback
+
+    native_target.context = { zoe_actor = poison, trainer = poison }
+    root.combat_observer.last_context = native_target.context
+    root.combat_observer.native_candidate = { target = poison }
+    root.combat_observer.candidate_cache.poison = { target = poison }
+    root.combat.selected_target_object = poison
+    root.combat.selected_target_address = "poison_target"
+    root.combat.target_deployment_serial = root.deployment_serial
+
+    local recall_serial = root:advance_deployment_serial(
+        false,
+        "poison_recall_test"
+    )
+    root.observation_context = nil
+    local recall_event = {
+        active = false,
+        deployment_serial = recall_serial,
+        is_zoe = true,
+        reason = "poison_recall_test",
+    }
+    native_target:on_zoe_lifecycle_changing(recall_event)
+    assert_equal(poison_calls, 0,
+        "recall pre-cleanup makes zero UObject calls")
+    assert_equal(salvo.record, nil, "recall drops salvo record")
+    assert_equal(salvo.protection, nil, "recall drops salvo leases")
+    assert_equal(dodge.record, nil, "recall drops dodge record")
+    assert_equal(dodge.bullet_collision_snapshot, nil,
+        "recall drops collision component wrappers")
+    assert_equal(native_target.context, nil,
+        "recall drops native target context")
+    assert_equal(root.combat_observer.last_context, nil,
+        "recall drops combat observer context")
+    assert_equal(root.combat_observer.native_candidate, nil,
+        "recall drops native target candidate")
+    assert_equal(root.combat.selected_target_object, nil,
+        "recall drops selected target UObject")
+    local retired_target_epoch = root.combat.target_epoch
+    native_target:on_zoe_lifecycle_event(recall_event)
+    root.actions:cancel_stale_lifetime_actions(
+        "simulated_native_lifecycle_after"
+    )
+    assert_equal(root.combat.target_epoch, retired_target_epoch,
+        "recall after-listener is an idempotent no-op")
+    assert_equal(poison_calls, 0,
+        "recall after-listener never revisits retired wrappers")
+    assert_equal(late_salvo(), nil,
+        "old salvo callback is a scalar-token no-op")
+    assert_equal(late_dodge(), nil,
+        "old dodge callback is a scalar-token no-op")
+    assert_equal(late_grenade(), nil,
+        "old grenade callback is a scalar-token no-op")
+    assert_equal(late_watchdog(), nil,
+        "old melee watchdog is a scalar-token no-op")
+    local late_salvo_observation = salvo:observe({ zoe_actor = poison })
+    assert_true(late_salvo_observation.ok
+            and late_salvo_observation.value == false,
+        "late salvo observation is rejected by the scalar deployment fence")
+    assert_equal(root.missile_salvo_actor, nil,
+        "late salvo observation cannot recache the recalled actor")
+    assert_equal(poison_calls, 0,
+        "late recalled callbacks make zero UObject calls")
+end
 
 assert_true(root:teardown("native_target_test").ok, "teardown")
 assert_equal(mock:count(mock.hooks), 1,
@@ -335,7 +577,7 @@ end
 assert_true(lazy_started.value:teardown("lazy_boundary_test").ok,
     "lazy teardown")
 assert_equal(lazy_mock:count(lazy_mock.hooks), 1,
-    "lazy runtime leaves only the process-lifetime shot bridge")
+    "only the process-lifetime shot bridge survives lazy teardown")
 assert_equal(lazy_mock:count(lazy_mock.delayed), 0, "lazy timers removed")
 
 local transient_api, transient_mock = Mock.new({
@@ -372,7 +614,7 @@ end
 assert_true(transient_started.value:teardown("transient_boundary_test").ok,
     "transient teardown")
 assert_equal(transient_mock:count(transient_mock.hooks), 1,
-    "transient runtime leaves only the process-lifetime shot bridge")
+    "only the process-lifetime shot bridge survives transient teardown")
 assert_equal(transient_mock:count(transient_mock.delayed), 0,
     "transient timers removed")
 
@@ -510,6 +752,8 @@ do
         GetCharacterMovement = function() return movement end,
         GetController = function() return controller end,
     }
+    root.zoe.context_authorized = true
+    root.zoe.context_quarantined = false
 
     -- acquire_protection 은 더 이상 정지 lease 를 만들지 않는다.
     salvo:acquire_protection(zoe)

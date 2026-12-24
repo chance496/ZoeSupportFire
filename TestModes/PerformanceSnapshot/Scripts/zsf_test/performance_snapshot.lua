@@ -830,6 +830,8 @@ function PerformanceSnapshot:collect()
         helicopter_tick_destroyed_count = self.metrics.helicopter_ticks.destroyed,
         helicopter_tick_unknown_count = self.metrics.helicopter_ticks.unknown,
 
+        snapshot_keybind_installed = self.keybind_installed == true,
+        machinegun_test_keybind_installed = self.machinegun_test_keybind_installed == true,
         machinegun_test_fire_activation_count = non_negative_integer(
             self.machinegun_test_fire_activation_count
         ),
@@ -1061,19 +1063,34 @@ function PerformanceSnapshot:install(root, api, sink)
         self.command_installed = true
     end
     -- 콘솔을 열 수 없는 환경(게임 내 콘솔 키가 동작하지 않는 설치)을 위한
-    -- 보조 입력. F8 한 번이 콘솔 명령 한 번과 동일하다. UE4SS 에는 키바인드
+    -- 보조 입력. F8은 콘솔 명령 한 번과 동일하다. UE4SS 에는 키바인드
     -- 해제 API 가 없지만 handler 가 root.active 를 검사하므로 teardown 후의
     -- 키 입력은 아무것도 출력하지 않는다. 등록 자체는 침묵한다.
     self.keybind_installed = false
     local register_key_bind = rawget(self.environment, "RegisterKeyBind")
+    local is_key_bind_registered = rawget(self.environment, "IsKeyBindRegistered")
     local key_enum = rawget(self.environment, "Key")
-    if type(register_key_bind) == "function"
-        and type(key_enum) == "table"
-        and key_enum.F8 ~= nil
-    then
-        self.keybind_installed = pcall(register_key_bind, key_enum.F8, handler)
+    local function register_unoccupied_key(key_name, callback)
+        -- Check the bare key, not just a modifier chord: UE4SS may dispatch a
+        -- different mod's unmodified binding even when modifiers are held.
+        -- Missing/uncertain collision checks disable only this optional input.
+        if type(register_key_bind) ~= "function"
+            or type(is_key_bind_registered) ~= "function"
+            or type(key_enum) ~= "table" or key_enum[key_name] == nil
+        then
+            return false
+        end
+        local checked, occupied = pcall(
+            is_key_bind_registered, key_enum[key_name]
+        )
+        if checked ~= true or occupied ~= false then return false end
+        local called, accepted = pcall(
+            register_key_bind, key_enum[key_name], callback
+        )
+        return called == true and accepted ~= false
     end
-    -- Optional, test-profile-only held WeaponUse input. F9 is deliberately
+    self.keybind_installed = register_unoccupied_key("F8", handler)
+    -- Optional, test-profile-only held WeaponUse input. F7 is deliberately
     -- separate from the shipping-parity sample window: one press keeps the
     -- measured machine-gun input boundary true for 1.2 seconds, then the real
     -- release path stops the loop without a second timer or service mutation.
@@ -1081,16 +1098,9 @@ function PerformanceSnapshot:install(root, api, sink)
         self:activate_machinegun_test_hold()
         return true
     end
-    if type(register_key_bind) == "function"
-        and type(key_enum) == "table"
-        and key_enum.F9 ~= nil
-    then
-        self.machinegun_test_keybind_installed = pcall(
-            register_key_bind,
-            key_enum.F9,
-            fire_handler
-        )
-    end
+    self.machinegun_test_keybind_installed = register_unoccupied_key(
+        "F7", fire_handler
+    )
     local cleanup = root.hooks:register_resource(
         "zz_local_performance_snapshot_cleanup",
         "test_profile",

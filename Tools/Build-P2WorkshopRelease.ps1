@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$OutputRoot,
     [string]$LuaCompiler,
@@ -10,8 +10,19 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Read-ReleaseJson {
+    param([Parameter(Mandatory)][string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and
+        $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        throw "Release JSON must be UTF-8 without BOM: $Path"
+    }
+    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    return $strictUtf8.GetString($bytes) | ConvertFrom-Json
+}
+
 $forbiddenReleaseMarkerPattern = [regex]::new(
-    'motorcycle|motorbike|bike|moto|오토바이|バイク|摩托车|Мотоцикл',
+    'motorcycle|motorbike|bike|moto|\uC624\uD1A0\uBC14\uC774|\u30D0\u30A4\u30AF|\u6469\u6258\u8F66|\u041C\u043E\u0442\u043E\u0446\u0438\u043A\u043B',
     [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
         [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
 )
@@ -50,7 +61,7 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
 }
 $outputFull = [System.IO.Path]::GetFullPath($OutputRoot)
 $infoPath = Join-Path $repoRoot 'Info.json'
-$info = Get-Content -Raw -Encoding UTF8 $infoPath | ConvertFrom-Json
+$info = Read-ReleaseJson -Path $infoPath
 
 if ($info.PackageName -ne 'ZoeSupportFire') {
     throw "Unexpected PackageName: $($info.PackageName)"
@@ -58,8 +69,13 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne 'ZOE Overhaul') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.Version -ne '0.9.41') {
-    throw "This Workshop release builder only accepts version 0.9.41; found $($info.Version)"
+if ($info.MinRevision -ne 102642) {
+    throw 'MinRevision must match the audited Palworld 1.0.4.102642 native profile.'
+}
+$packageVersion = $null
+if ([string]$info.Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
+    -not [version]::TryParse([string]$info.Version, [ref]$packageVersion)) {
+    throw "Workshop package version must be a valid major.minor.patch: $($info.Version)"
 }
 
 $helicopterReleaseCheck = Join-Path $PSScriptRoot 'Test-HelicopterRelease.ps1'
@@ -84,6 +100,9 @@ $dependencyDifference = @(
 )
 if ($dependencyDifference.Count -ne 0) {
     throw "Unexpected dependencies: $(@($info.Dependencies) -join ', ')"
+}
+if (@($info.Tags) -notcontains 'Native') {
+    throw 'Release metadata must disclose its native DLL with the Native tag.'
 }
 
 $installRules = @(
@@ -110,12 +129,17 @@ if ($ruleDifference.Count -ne 0) {
 }
 
 $trackerPath = Join-Path $repoRoot 'Workshop\.workshop.json'
-$tracker = Get-Content -Raw -Encoding UTF8 $trackerPath | ConvertFrom-Json
+$tracker = Read-ReleaseJson -Path $trackerPath
 if ([string]$tracker.publishedfileid -ne '3774098973') {
     throw "Unexpected Workshop item id: $($tracker.publishedfileid)"
 }
-if ([string]$tracker.last_published_version -ne '0.8.32') {
-    throw "The local Workshop tracker must identify 0.8.32 as the currently published version"
+if ([string]$tracker.last_published_version -notmatch '^\d+\.\d+\.\d+$' -or
+    [version]$tracker.last_published_version -gt [version]$info.Version) {
+    throw "Workshop tracker version must be valid and no newer than the package: $($tracker.last_published_version)"
+}
+$supportNotesPath = Join-Path $repoRoot 'Workshop\README.txt'
+if (-not (Test-Path -LiteralPath $supportNotesPath -PathType Leaf)) {
+    throw "Release installation and support notes are missing: $supportNotesPath"
 }
 
 $releaseName = "ZoeSupportFire-$($info.Version)-Workshop"
@@ -127,6 +151,14 @@ if (-not $stageRoot.StartsWith(
     )) {
     throw "Unsafe staging path: $stageRoot"
 }
+
+$sourceDll = Join-Path $repoRoot 'dlls\main.dll'
+if (-not (Test-Path -LiteralPath $sourceDll -PathType Leaf)) {
+    throw "Native dodge bridge is missing: $sourceDll"
+}
+$nativeContractCheck =
+    Join-Path $PSScriptRoot 'Test-NativeBridgeUE4SSContract.ps1'
+& $nativeContractCheck -BridgeDll $sourceDll
 
 New-Item -ItemType Directory -Force -Path $outputFull | Out-Null
 if (Test-Path -LiteralPath $stageRoot) {
@@ -142,11 +174,10 @@ foreach ($file in @('Info.json', 'enabled.txt', 'thumbnail.png')) {
 Copy-Item `
     -LiteralPath $trackerPath `
     -Destination (Join-Path $stageRoot '.workshop.json')
+Copy-Item `
+    -LiteralPath $supportNotesPath `
+    -Destination (Join-Path $stageRoot 'README.txt')
 
-$sourceDll = Join-Path $repoRoot 'dlls\main.dll'
-if (-not (Test-Path -LiteralPath $sourceDll -PathType Leaf)) {
-    throw "Native dodge bridge is missing: $sourceDll"
-}
 $dllBytes = [System.IO.File]::ReadAllBytes($sourceDll)
 if ($dllBytes.Length -lt 256) {
     throw "Native dodge bridge is unexpectedly small: $($dllBytes.Length) bytes"
@@ -177,12 +208,22 @@ foreach ($requiredExport in @('start_mod', 'uninstall_mod')) {
         throw "Native dodge bridge export is missing: $requiredExport"
     }
 }
+foreach ($requiredGuardMarker in @('STALE_BLOCKED', 'CURRENT_ALLOWED', 'DISABLED_UNVERIFIED_CAPTURE')) {
+    if (-not $dllAscii.Contains($requiredGuardMarker)) {
+        throw "Release native bridge is missing the common glider guard: $requiredGuardMarker"
+    }
+}
 foreach ($forbiddenNativeMarker in @(
     'zoe-native-dodge.log',
     'ZSF_NativeDamagePopupEvent',
     'ZSF_NativePerformanceOnUpdateWorkV1',
     'ZSF_PERF_SNAPSHOT_V1',
-    'zsf_perf_snapshot'
+    'zsf_perf_snapshot',
+    'REQUEST_BEGIN',
+    'CAPTURE_COPY',
+    'glider-cause-trace.log',
+    'STANDALONE_ONLY',
+    'ZSF_GliderStandaloneV1'
 )) {
     if ($dllAscii.IndexOf(
             $forbiddenNativeMarker,
@@ -205,9 +246,17 @@ Copy-Item `
 $sourceScripts = Join-Path $repoRoot 'Scripts'
 $stageScripts = Join-Path $stageRoot 'Scripts'
 $sourceMainText = Get-Content -LiteralPath (Join-Path $sourceScripts 'main.lua') -Raw -Encoding UTF8
-if ($sourceMainText -notmatch 'diagnostics_enabled\s*=\s*false' -or
-    $sourceMainText -notmatch 'log_level\s*=\s*["'']OFF["'']') {
-    throw 'Release main.lua must disable diagnostics and set log_level to OFF'
+foreach ($entrypointOption in @(
+    'diagnostics_enabled\s*=\s*false',
+    'glider_probe_enabled\s*=\s*false',
+    'party_roster_hook_enabled\s*=\s*false',
+    'party_watchdog_profile\s*=\s*"CONTROL"',
+    'log_level\s*=\s*"WARN"'
+)) {
+    if ([regex]::Matches($sourceMainText,
+        ('(?m)^\s*' + $entrypointOption + ',\s*$')).Count -ne 1) {
+        throw "Release main.lua violates the slot-safe production contract: $entrypointOption"
+    }
 }
 $pending = [System.Collections.Generic.Queue[string]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new(
@@ -228,6 +277,7 @@ $pending.Enqueue('main.lua')
 # require 걷기는 zsf.* 패턴만 따라가므로 루트 파일 2종은 명시 등재한다.
 $pending.Enqueue('PalModOptionsClient.lua')
 $pending.Enqueue('pmo_json.lua')
+$pending.Enqueue('VoiceFrameworkClient.lua')
 $requirePattern = '\brequire\s*(?:\(\s*)?["''](?<module>zsf(?:\.[A-Za-z0-9_]+)+)["'']\s*\)?'
 
 while ($pending.Count -gt 0) {
@@ -295,6 +345,9 @@ Copy-Item `
 # Reject every excluded standalone-feature marker in both staged PAK indexes.
 Assert-NoForbiddenPakEntries -Path (Join-Path $stageLogicMods $pakName)
 Assert-NoForbiddenPakEntries -Path (Join-Path $stagePaks $nativePakName)
+& (Join-Path $PSScriptRoot 'Test-PakCompatibility.ps1') `
+    -LogicPak (Join-Path $stageLogicMods $pakName) `
+    -NativePak (Join-Path $stagePaks $nativePakName) -UnrealPak $UnrealPak
 
 $sourcePalSchema = Join-Path $repoRoot 'PalSchema'
 $stagePalSchema = Join-Path $stageRoot 'PalSchema'
@@ -318,6 +371,7 @@ foreach ($path in @(
     '.workshop.json',
     'enabled.txt',
     'Info.json',
+    'README.txt',
     'thumbnail.png',
     'dlls/main.dll',
     'LogicMods/ZoeSupportFire.pak',
@@ -380,6 +434,7 @@ $requiredFiles = @(
     '.workshop.json',
     'enabled.txt',
     'Info.json',
+    'README.txt',
     'thumbnail.png',
     'dlls\main.dll',
     'LogicMods\ZoeSupportFire.pak',
@@ -398,8 +453,13 @@ $requiredFiles = @(
     'PalSchema\translations\ru\zoe_support_fire.json',
     'PalSchema\translations\zh-Hans\zoe_support_fire.json',
     'Scripts\main.lua',
+    'Scripts\VoiceFrameworkClient.lua',
     'Scripts\zsf\bootstrap.lua',
+    'Scripts\zsf\partner_data.lua',
     'Scripts\zsf\async_registry.lua',
+    'Scripts\zsf\lifecycle_dispatcher.lua',
+    'Scripts\zsf\glider_probe.lua',
+    'Scripts\zsf\party_recovery.lua',
     'Scripts\zsf\combat\dodge_counter.lua',
     'Scripts\zsf\combat\missile_salvo.lua',
     'Scripts\zsf\combat\shot_observer.lua',
@@ -418,6 +478,7 @@ foreach ($relativePath in $requiredFiles) {
 foreach ($forbiddenPath in @(
         'P2PalSchema',
         'Scripts\tests',
+        'Scripts\zsf_test',
         'Scripts\zsf\commands.lua',
         'Scripts\zsf\diagnostics.lua',
         'Scripts\zsf\combat\missile_action.lua',
@@ -453,7 +514,7 @@ if ($stageDllHash -ne $sourceDllHash) {
 
 Get-ChildItem -LiteralPath $stageRoot -Recurse -File -Filter '*.json' |
     ForEach-Object {
-        Get-Content -Raw -Encoding UTF8 $_.FullName | ConvertFrom-Json | Out-Null
+        Read-ReleaseJson -Path $_.FullName | Out-Null
     }
 
 if ([string]::IsNullOrWhiteSpace($LuaCompiler)) {
@@ -472,6 +533,17 @@ foreach ($luaFile in Get-ChildItem -LiteralPath $stageScripts -Recurse -File -Fi
         throw "Lua syntax validation failed: $($luaFile.FullName)"
     }
 }
+
+# Validate the actual allowlisted payload, including optional client adapters.
+& (Join-Path $PSScriptRoot 'Test-LuaLint.ps1') -ScriptsRoot $stageScripts
+if ([string]::IsNullOrWhiteSpace($LuaInterpreter)) {
+    $interpreterCommand = Get-Command 'lua' -ErrorAction SilentlyContinue
+    if ($null -eq $interpreterCommand) { throw 'lua is required for staged bootstrap validation' }
+    $LuaInterpreter = $interpreterCommand.Source
+}
+& $LuaInterpreter (Join-Path $PSScriptRoot 'Test-WorkshopBootstrap.lua') `
+    $stageScripts (Join-Path $sourceScripts 'tests/mock_ue4ss.lua')
+if ($LASTEXITCODE -ne 0) { throw 'Published payload bootstrap validation failed' }
 
 $allSourceModules = @(
     Get-ChildItem -LiteralPath (Join-Path $sourceScripts 'zsf') -Recurse -File -Filter '*.lua' |

@@ -865,11 +865,23 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     state.objects.hold_montage_asset = hold_montage_asset
     state.objects.hold_full_montage_asset = hold_full_montage_asset
     state.objects.pump_montage_asset = pump_montage_asset
-    -- 살보 보호 창 표면: 이동 컴포넌트 플래그 2종 + 피격 반응 2종 +
+    -- 살보 보호 창 표면: 이동 컴포넌트 플래그 3종 + 피격 반응 2종 +
     -- 피해율. 전부 원상 추적 대상이라 초기값은 스톡 상태다.
     local zoe_movement = object({ address = 9941 })
     state.objects.zoe_movement = zoe_movement
     state.salvo_movement_flags = {}
+    function zoe_movement:SetMoveDisableFlag(flag, value)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.salvo_movement_flags["move:" .. name] = value
+    end
+    function zoe_movement:IsMoveDisabled()
+        for flag, disabled in pairs(state.salvo_movement_flags) do
+            if flag:sub(1, 5) == "move:" and disabled == true then
+                return true
+            end
+        end
+        return false
+    end
     function zoe_movement:SetBlowVelocityDisableFlag(flag, value)
         local name = flag and (flag.text or tostring(flag)) or "unknown"
         state.salvo_movement_flags["blow:" .. name] = value
@@ -1041,8 +1053,12 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         end
         return nil
     end
-    function zoe:K2_SetActorRotation(rotation)
+    function zoe:K2_GetActorRotation()
+        return state.last_actor_rotation or { Pitch = 0, Yaw = 0, Roll = 0 }
+    end
+    function zoe:K2_SetActorRotation(rotation, teleport_physics)
         state.last_actor_rotation = rotation
+        state.last_actor_rotation_teleport_physics = teleport_physics
         state.actor_rotation_writes = (state.actor_rotation_writes or 0) + 1
         return true
     end

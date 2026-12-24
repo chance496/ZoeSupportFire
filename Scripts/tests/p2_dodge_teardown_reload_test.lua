@@ -36,6 +36,7 @@ local function bind_enemy_target(root, mock)
     root.combat.selected_target_address = tostring(target:GetAddress())
     root.combat.target_runtime_generation = root.runtime_generation
     root.combat.target_actor_generation = root.actor_generation
+    root.combat.target_deployment_serial = root.deployment_serial
 end
 
 local cycles = 100

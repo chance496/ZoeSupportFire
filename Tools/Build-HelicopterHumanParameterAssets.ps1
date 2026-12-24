@@ -88,6 +88,9 @@ foreach ($spec in $tableSpecs) {
     }
     $document = Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8 |
         ConvertFrom-Json
+    if ($null -eq $document.Exports[0].Table) {
+        throw "Cannot decode $($spec.Name) with mapping '$Mappings'. DumpUSMAP from the current game and pass its path with -Mappings; refusing RawExport fallback."
+    }
     $rows = @($document.Exports[0].Table.Data)
     $grassBossRows = @($rows | Where-Object { $_.Name -eq 'GrassBoss' })
     if ($grassBossRows.Count -ne 1) {
@@ -130,6 +133,9 @@ foreach ($spec in $tableSpecs) {
     }
     $verification = Get-Content -LiteralPath $verificationJson -Raw -Encoding UTF8 |
         ConvertFrom-Json
+    if ($null -eq $verification.Exports[0].Table) {
+        throw "Built human-parameter table did not decode: $($spec.Name)."
+    }
     $verifiedRows = @(
         $verification.Exports[0].Table.Data |
             Where-Object { $_.Name -eq 'GrassBoss' }

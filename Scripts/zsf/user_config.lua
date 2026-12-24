@@ -18,15 +18,6 @@ UserConfig.SCHEMA_VERSION = 6
 -- 메뉴 표시 순서 = 이 배열 순서. label 은 영문, desc 는 한국어 라벨.
 UserConfig.SCHEMA = {
     {
-        key = "helicopter_enabled",
-        i18n = { ja = "ヘリコプター機能を有効化", zh = "启用直升机功能", ru = "Включить вертолёт" },
-        label = "Enable Helicopter",
-        alias = "helicopter",
-        default = true,
-        kind = "boolean",
-        desc = "헬리콥터 기능 사용",
-    },
-    {
         key = "helicopter_flight_speed",
         i18n = { ja = "ヘリの基本飛行速度", zh = "直升机基础飞行速度", ru = "Базовая скорость полёта вертолёта" },
         choices = { 1000, 1500, 2000, 2500, 3000, 4000, 5000, 7000, 10000 },
@@ -49,6 +40,22 @@ UserConfig.SCHEMA = {
         max = 12000,
         kind = "number",
         desc = "헬기 가속(스프린트) 속도",
+    },
+    {
+        key = "helicopter_zoe_damage_reduction",
+        i18n = { ja = "ヘリ搭乗中のゾーイ被ダメージ軽減率", zh = "乘坐直升机时佐伊受到的伤害减免", ru = "Снижение урона Зое в вертолёте" },
+        label = "Mounted Zoe Damage Reduction",
+        desc = "헬기 탑승 중 조이 받는 피해 감소율",
+        kind = "number", default = 0.5, min = 0, max = 1,
+        choices = { 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1 },
+    },
+    {
+        key = "helicopter_player_damage_reduction",
+        i18n = { ja = "ヘリ搭乗中のプレイヤー被ダメージ軽減率", zh = "乘坐直升机时玩家受到的伤害减免", ru = "Снижение урона игроку в вертолёте" },
+        label = "Mounted Player Damage Reduction",
+        desc = "헬기 탑승 중 플레이어 받는 피해 감소율",
+        kind = "number", default = 0, min = 0, max = 1,
+        choices = { 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1 },
     },
     {
         key = "rocket_chance",
@@ -166,7 +173,9 @@ local function clamp(entry, value)
         return entry.default, true
     end
     local number = tonumber(value)
-    if number == nil then
+    if number == nil or number ~= number
+        or number == math.huge or number == -math.huge
+    then
         return entry.default, true
     end
     local clamped = number
@@ -214,23 +223,6 @@ end
 function UserConfig:apply()
     local v = self.values
     local root = self.root
-    pcall(function()
-        -- main.lua 의 기능 플래그는 빌드 단위 안전 스위치다. 사용자
-        -- 옵션은 그 허용 범위 안에서만 라이브 서비스를 켜고 끈다.
-        if self.helicopter_feature_base == nil then
-            self.helicopter_feature_base =
-                root.features.helicopter_enabled == true
-        end
-        if type(root.helicopter_service) == "table"
-            and type(root.helicopter_service.set_user_enabled) == "function"
-        then
-            root.helicopter_service:set_user_enabled(
-                self.helicopter_feature_base
-                    and v.helicopter_enabled == true,
-                "user_config"
-            )
-        end
-    end)
     pcall(function()
         DodgePolicy.CHANCE = v.dodge_chance
     end)
@@ -296,7 +288,9 @@ function UserConfig:changed_summary()
     for _, entry in ipairs(UserConfig.SCHEMA) do
         local value = self.values[entry.key]
         if value ~= entry.default then
-            parts[#parts + 1] = entry.alias .. "="
+            -- Every published setting has a canonical key; command aliases
+            -- are optional and must not make a settings sync fail.
+            parts[#parts + 1] = entry.key .. "="
                 .. serialize_value(entry, value)
         end
     end

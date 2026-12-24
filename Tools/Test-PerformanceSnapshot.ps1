@@ -275,12 +275,12 @@ $generatedNativePath = Join-Path $outputFull `
 $generatedNativeText = Get-Content -LiteralPath $generatedNativePath `
     -Raw -Encoding UTF8
 $onUpdateStart = $generatedNativeText.IndexOf(
-    'virtual void on_update()',
+    'void on_update() override',
     [StringComparison]::Ordinal
 )
 $onUpdateEnd = if ($onUpdateStart -ge 0) {
     $generatedNativeText.IndexOf(
-        'virtual void on_unreal_init()',
+        'using UE4SSLifecycle::on_lua_start;',
         $onUpdateStart,
         [StringComparison]::Ordinal
     )
@@ -312,6 +312,22 @@ if (-not $onUpdateBody.Contains('g_performance_publish_requested.store') -or
     $onUpdateBody.Contains('notify_performance_on_update_work') -or
     -not $gameThreadBody.Contains('notify_performance_on_update_work')) {
     throw 'Native snapshot violated update-thread/game-thread Lua handoff'
+}
+$publisherStart = $generatedNativeText.IndexOf('void notify_performance_on_update_work()')
+if ($publisherStart -lt 0 -or $publisherStart -ge $gameThreadStart) {
+    throw 'Native snapshot publisher was not found before the game-thread service'
+}
+$publisherBody = $generatedNativeText.Substring(
+    $publisherStart, $gameThreadStart - $publisherStart)
+foreach ($guard in @(
+    'std::unique_lock lua_guard(g_lua_lifetime_mutex, std::try_to_lock)',
+    'if (!lua_guard.owns_lock()) { return; }',
+    '!g_bridge_operational.load(std::memory_order_acquire)',
+    'g_inside_lua_callback'
+)) {
+    if (-not $publisherBody.Contains($guard)) {
+        throw "Native snapshot publisher lost a production lifetime guard: $guard"
+    }
 }
 if (Test-Path -LiteralPath (Join-Path $stage '.workshop.json')) {
     throw 'Local snapshot stage contains Workshop publishing metadata'
@@ -446,6 +462,6 @@ foreach ($releaseName in $protectedReleaseNames) {
 }
 
 Write-Output "PERFORMANCE_SNAPSHOT_TEST PASS output=$outputFull"
-Write-Output 'PERFORMANCE_SNAPSHOT_TEST output_policy=explicit-command-or-F8-plus-60s-automatic'
+Write-Output 'PERFORMANCE_SNAPSHOT_TEST output_policy=explicit-command-or-unoccupied-F8-plus-60s-automatic'
 Write-Output 'PERFORMANCE_SNAPSHOT_TEST production=unchanged workshop=clean active=unchanged save=untouched'
 Write-Output "PERFORMANCE_SNAPSHOT_TEST allowlist=$($expectedDifferences -join ',')"

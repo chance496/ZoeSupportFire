@@ -1,4 +1,5 @@
 local Result = require("zsf.result")
+local UnrealParam = require("zsf.unreal_param")
 
 local HelicopterService = {}
 HelicopterService.__index = HelicopterService
@@ -19,10 +20,38 @@ HelicopterService.STATES = {
     DESTROYED = "DESTROYED",
 }
 
+local DISMOUNT_RIDER_OBSERVATION = {
+    ACTIVE = "ACTIVE",
+    OFF = "OFF",
+    OFF_COMPAT = "OFF_COMPAT",
+    UNKNOWN = "UNKNOWN",
+}
+
 local TICK_KEY = "zsf_helicopter_tick"
+local PARTNER_PREPARE_KEY = "zsf_helicopter_partner_prepare"
+local PARTNER_PREPARE_DELAY_MS = 100
+local PARTNER_PREDEPLOY_ATTEMPT_LIMIT = 3
 local MACHINEGUN_FIRE_KEY = "zsf_helicopter_machinegun_fire"
 local MACHINEGUN_DISPATCH_FAILURE_LIMIT = 3
 local DESTROY_FINISH_KEY = "zsf_helicopter_destroy_finish"
+local RECALL_SURVIVOR_RECOVERY_KEY =
+    "zsf_helicopter_recall_survivor_recovery"
+-- The first deferred pass runs immediately after vanilla recall. Subsequent
+-- passes span two seconds so a respawning local pawn and a just-destroyed
+-- proxy can settle without ever retaining either UObject between callbacks.
+local RECALL_SURVIVOR_RECOVERY_BACKOFF_MS = {
+    100,
+    200,
+    300,
+    400,
+    500,
+    500,
+}
+local RECALL_SURVIVOR_RECOVERY_ATTEMPT_LIMIT =
+    #RECALL_SURVIVOR_RECOVERY_BACKOFF_MS + 1
+local RECALL_WORLD_FAULTS_KEY = "__ZSFHelicopterRecallWorldFaults"
+local PROXY_RECOVERY_TAG_PREFIX = "ZSFHelicopterProxy_"
+local PLAYER_INTERACT_SPHERE_TAG_PREFIX = "ZSFHelicopterSphere_"
 local PLAYER_VISUAL_RESTORE_KEY = "zsf_helicopter_player_visual_restore"
 local ZOE_VISUAL_RESTORE_KEY = "zsf_helicopter_zoe_visual_restore"
 local MOUNTED_CAMERA_FLAG = "ZSFHelicopter"
@@ -40,6 +69,15 @@ local PRIMARY_INTERACT_MAPPING_REFRESH_SECONDS = 1.0
 local MACHINEGUN_FIRE_INPUT_ACTIONS = { "WeaponUse" }
 local MACHINEGUN_FIRE_MAPPING_REFRESH_SECONDS = 1.0
 local MOUNTED_KEY_GUIDE_CLASS = "WBP_PalSkill_KeyGuide_C"
+
+local function recall_world_faults()
+    local faults = rawget(_G, RECALL_WORLD_FAULTS_KEY)
+    if type(faults) ~= "table" then
+        faults = {}
+        rawset(_G, RECALL_WORLD_FAULTS_KEY, faults)
+    end
+    return faults
+end
 local TICK_COMPLETE_RESULT = Result.ok(
     true,
     "helicopter_tick_complete",
@@ -120,6 +158,14 @@ local PARTNER_SKILL_DESCRIPTION_HOOK = {
     key = "zsf_helicopter_partner_skill_description",
     path = "/Script/Pal.PalUIUtility:GetPalFirstActivatedInfo",
 }
+local PARTNER_FORMATTED_DESCRIPTION_HOOK = {
+    key = "zsf_helicopter_partner_formatted_description",
+    path = "/Script/Pal.PalUIUtility:GetFormatedFirstActivatedInfoText",
+}
+local PARTNER_FIXED_RANK_DESCRIPTION_HOOK = {
+    key = "zsf_helicopter_partner_fixed_rank_description",
+    path = "/Script/Pal.PalUIUtility:GetFormatedFirstActivatedInfoTextFixedRank",
+}
 local PARTNER_COMPONENT_CLASS =
     "/Script/Pal.PalPartnerSkillParameterComponent"
 local ZOE_PARTNER_COMPONENT_PACKAGE =
@@ -127,10 +173,49 @@ local ZOE_PARTNER_COMPONENT_PACKAGE =
         .. "BP_ZoePartnerSkillParameterComponent"
 local ZOE_PARTNER_COMPONENT_CLASS =
     "BP_ZoePartnerSkillParameterComponent_C"
+local ZOE_PARTNER_COMPONENT_PATH =
+    ZOE_PARTNER_COMPONENT_PACKAGE .. "." .. ZOE_PARTNER_COMPONENT_CLASS
+local function partner_predeployment_actor_key(root)
+    local zoe = type(root) == "table" and root.zoe or nil
+    if type(zoe) ~= "table"
+        or root.runtime_generation == nil
+        or root.actor_generation == nil
+        or zoe.actor_address == nil
+        or zoe.primary_handle == nil
+    then
+        return nil
+    end
+    return table.concat({
+        tostring(root.runtime_generation),
+        tostring(root.actor_generation),
+        tostring(zoe.actor_address),
+        tostring(zoe.primary_handle),
+    }, ":")
+end
+local function partner_predeployment_mutation_key(root)
+    local zoe = type(root) == "table" and root.zoe or nil
+    if type(zoe) ~= "table"
+        or root.runtime_generation == nil
+        or zoe.actor_address == nil
+    then
+        return nil
+    end
+    -- UNKNOWN quarantine advances actor_generation even when the same live Zoe
+    -- is later rediscovered, and a very early native deployment can arrive
+    -- before the first party-handle scan. Use the conservative process+address
+    -- identity for the one-way Add fence. Address reuse can only suppress a new
+    -- mutation; it can never authorize a duplicate one.
+    return table.concat({
+        tostring(root.runtime_generation),
+        tostring(zoe.actor_address),
+    }, ":")
+end
 local PARAMETER_COMPONENT_CLASS =
     "/Script/Pal.PalCharacterParameterComponent"
 local RIDER_COMPONENT_CLASS =
     "/Script/Pal.PalRiderComponent"
+local HOMEWARD_ACTION_CLASS = "/Game/Pal/Blueprint/Action/Common/"
+    .. "BP_ActionReturnToBaseCamp.BP_ActionReturnToBaseCamp_C"
 local RIDE_MARKER_COMPONENT_CLASS =
     "/Script/Pal.PalRideMarkerComponent"
 local STATIC_PARAMETER_COMPONENT_CLASS =
@@ -141,6 +226,8 @@ local INTERACT_COMPONENT_CLASS =
     "/Script/Pal.PalInteractComponent"
 local CAPSULE_COMPONENT_CLASS =
     "/Script/Engine.CapsuleComponent"
+local SPHERE_COMPONENT_CLASS =
+    "/Script/Engine.SphereComponent"
 local SHOOTER_COMPONENT_CLASS =
     "/Script/Pal.PalShooterComponent"
 -- 0.9.18 실게임에서 Native Ride가 교체된 PalShooter 무기에 좌클릭을
@@ -300,13 +387,9 @@ local ROCKET_GRAVITY_SCALE = 0.1
 local ROCKET_MUZZLE_CLEARANCE = 120.0
 local ROCKET_MAX_POSITION_ERROR = 25.0
 local ROCKET_MAX_MUZZLE_DISTANCE_FROM_CONTROLLER = 750.0
-local SKILL_NAME_TEXT_TABLE_ID = 16
-local MACHINE_GUN_TEXT_ID = "ACTION_SKILL_ZoeHelicopterMachineGun"
--- 언어별 파트너 스킬 텍스트(0.8.13): 강제 기입 훅(on_partner_skill_
--- name/description)이 문화 불변으로 모든 언어를 덮어쓰던 것을, 부팅
--- 시 게임 언어 1회 판독으로 해당 언어 문자열을 쓰게 한다. 문자열
--- 집합은 PalSchema/translations 와 동일하게 유지한다(단일 진실 원본:
--- 두 파이프 모두 이 표의 값과 일치해야 한다).
+-- UI getters and the mounted Aim guide use these strings directly. Keep
+-- text out of startup DataTable registration and resolve the current game
+-- language when the UI requests it; global/unsupported languages use English.
 local PARTNER_SKILL_TEXTS = {
     ko = {
         name = "헬기 탑승",
@@ -633,18 +716,7 @@ local function rounded_integer(value)
     return math.ceil(value - 0.5)
 end
 
-local function unwrap(value)
-    if value == nil then
-        return nil
-    end
-    local ok, result = pcall(function()
-        return value:get()
-    end)
-    if ok then
-        return result
-    end
-    return value
-end
+local unwrap = UnrealParam.unwrap
 
 local function exact_boolean(value)
     return type(value) == "boolean", "expected an exact boolean"
@@ -688,19 +760,33 @@ local function comparable_text(value)
     return text
 end
 
+local function read_reflected_validity(object)
+    return object:IsValid()
+end
+
+local function invoke_reflected_method(object, method_name, ...)
+    return object[method_name](object, ...)
+end
+
 local function reflected_call(object, method_name, ...)
-    local arguments = table.pack(...)
-    local dispatched = table.pack(pcall(function()
-        local method = object[method_name]
-        return method(
-            object,
-            table.unpack(arguments, 1, arguments.n)
-        )
-    end))
-    if dispatched[1] ~= true then
-        return false, nil, reflected_value_text(dispatched[2])
+    -- This compact route bypasses UE:method. Its callers use UObject game
+    -- functions, not FName/RemoteUnrealParam operations; validate before the
+    -- __index lookup, including diagnostic snapshots and delayed readbacks.
+    if type(object) == "userdata"
+        or (type(object) == "table" and rawget(object, "IsValid") ~= nil)
+    then
+        local checked, live = pcall(read_reflected_validity, object)
+        if not checked or live ~= true then
+            return false, nil, "reflection owner is not verified live"
+        end
     end
-    return true, dispatched[2], nil
+    -- This helper exposes only the first return value. Forward varargs through
+    -- pcall directly; do not allocate two packs and capture closures per read.
+    local dispatched, value = pcall(invoke_reflected_method, object, method_name, ...)
+    if dispatched ~= true then
+        return false, nil, reflected_value_text(value)
+    end
+    return true, value, nil
 end
 
 local function reflected_result_value(ok, value)
@@ -741,9 +827,16 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         proxy_preload_attempt_generation = nil,
         controller_actor = nil,
         helicopter_actor = nil,
+        proxy_recovery_tag = nil,
+        proxy_world_address = nil,
+        proxy_player_address = nil,
+        proxy_runtime_generation = nil,
+        proxy_actor_generation = nil,
+        proxy_deployment_serial = nil,
         helicopter_visual = nil,
         helicopter_skeletal_mesh = nil,
         helicopter_animation = nil,
+        helicopter_session_serial = 0,
         session_token = nil,
         clearance_repositioned = false,
         zoe_camera_collision_snapshot = nil,
@@ -758,12 +851,17 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         zoe_visual_snapshot = nil,
         zoe_visual_restore_snapshot = nil,
         zoe_visual_owned = false,
+        character_visual_restore_contexts = {},
+        character_visual_restore_serial = 0,
         mounted_zoe_mesh_tick_snapshot = nil,
         visual_restore_blocked = false,
         player = nil,
         player_controller = nil,
         player_interact_component = nil,
         player_interact_sphere = nil,
+        player_interact_sphere_address = nil,
+        player_interact_sphere_tag = nil,
+        player_interact_sphere_owner_address = nil,
         zoe_interact_component = nil,
         zoe_interact_component_created = false,
         zoe = nil,
@@ -775,6 +873,26 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         partner_component_class_generation = nil,
         partner_component_deployment_active = nil,
         partner_component_recovery_key = nil,
+        partner_component_retry_after = 0.0,
+        partner_component_retry_actor_generation = nil,
+        partner_component_retry_deployment_serial = nil,
+        partner_lifecycle_serial = 0,
+        partner_prepare_deployment_serial = nil,
+        partner_prepare_generation = nil,
+        partner_prepare_pending = false,
+        partner_prepare_scheduled_serial = nil,
+        partner_predeploy_epoch_key = nil,
+        partner_component_add_mutation_key = nil,
+        partner_component_add_attempted_keys = {},
+        partner_predeploy_success_key = nil,
+        partner_predeploy_attempts = 0,
+        partner_component_add_attempted = false,
+        partner_predeploy_ready = false,
+        partner_predeploy_component_address = nil,
+        partner_predeploy_runtime_generation = nil,
+        partner_predeploy_actor_generation = nil,
+        partner_predeploy_actor_address = nil,
+        partner_predeploy_primary_handle = nil,
         mounted_partner_component_tick_snapshot = nil,
         mounted_ai_action_component_tick_snapshot = nil,
         mounted_damage_reaction_lease = nil,
@@ -818,6 +936,7 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_machinegun_fire_loop_session_token = nil,
         mounted_machinegun_fire_loop_mount_serial = nil,
         mounted_machinegun_fire_next_shot_at = nil,
+        mounted_machinegun_fire_callback_context = nil,
         mounted_machinegun_direct_shot_consecutive_failures = 0,
         mounted_machinegun_fire_fault_latched = false,
         mounted_machinegun_fire_key_names = {},
@@ -840,16 +959,21 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         mounted_session = nil,
         pending_boarding = nil,
         native_ride_lost_since = nil,
+        native_ride_lifecycle_transition_depth = 0,
+        native_getoff_transaction = nil,
         dismount_reason = nil,
         dismount_next_state = nil,
         dismount_attempts = 0,
         dismount_blocked = false,
         dismount_contained = false,
+        dismount_stale_retained = false,
         dismount_deadline = 0.0,
         next_dismount_retry_at = 0.0,
         proxy_cleanup_pending = false,
         proxy_cleanup_blocked = false,
         proxy_cleanup_actor = nil,
+        proxy_cleanup_transaction = nil,
+        proxy_cleanup_serial = 0,
         proxy_cleanup_attempts = 0,
         proxy_cleanup_deadline = 0.0,
         next_proxy_cleanup_at = 0.0,
@@ -857,8 +981,21 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         proxy_spawn_in_progress_token = nil,
         resummon_request = nil,
         post_dismount_reboard_lease = nil,
+        post_dismount_probe_serial = 0,
         landing_assist_active = nil,
         landing_assist_serial = 0,
+        destroyed_visual_transaction = nil,
+        destroyed_visual_serial = 0,
+        map_icon_local_restore_context = nil,
+        map_session_references_retired = false,
+        map_session_retirement_epoch = nil,
+        recall_retirement_serial = 0,
+        recalled_deployment_retired = false,
+        recall_action_retirement_pending = false,
+        recall_survivor_cleanup = nil,
+        recall_recovery_fault_latched = false,
+        recall_recovery_fault_reason = nil,
+        recall_recovery_fault_world_address = nil,
         tick_serial = 0,
         tick_driver = "unstarted",
         view_snapshot = nil,
@@ -870,6 +1007,9 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         movement = nil,
         state = HelicopterService.STATES.ABSENT,
         partner_interaction_latched = false,
+        partner_hold_armed = false,
+        partner_hold_consumed = false,
+        partner_hold_cycle_active = false,
         pending_native_partner_request = nil,
         mounted_interact_cycle = nil,
         mounted_interact_dispatch_active = false,
@@ -894,6 +1034,7 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         next_mounted_control_observe_at = 0.0,
         mounted_control_signature = nil,
         context_actor_generation = nil,
+        context_deployment_serial = nil,
         last_distance = nil,
         last_progress_at = nil,
         approach_started_at = nil,
@@ -920,10 +1061,22 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         controller_address = nil,
         helicopter_address = nil,
         proxy_address = nil,
+        proxy_recovery_tag = nil,
+        proxy_world_address = nil,
+        proxy_player_address = nil,
+        proxy_runtime_generation = nil,
+        proxy_actor_generation = nil,
+        proxy_deployment_serial = nil,
+        session_serial = 0,
         controller_mode = "unresolved",
         proxy_mode = "unresolved",
         partner_skill_ready = false,
         partner_component_prepared = false,
+        partner_component_prepare_pending = false,
+        partner_component_retry_after = 0.0,
+        partner_component_retry_reason = nil,
+        partner_component_predeploy_attempts = 0,
+        partner_component_predeployed = false,
         partner_component_tick_isolated = false,
         ai_action_component_tick_isolated = false,
         partner_skill_name = "None",
@@ -1076,10 +1229,15 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         ride_target_override_restores = 0,
         ride_target_override_skips = 0,
         ride_target_override_failures = 0,
+        ride_target_override_retirements = 0,
         native_ride_loss_grace_samples = 0,
         reduced_damage_hits = 0,
         zoe_zero_events = 0,
         partner_toggle_dispatches = 0,
+        partner_hold_fallback_dispatches = 0,
+        partner_hold_interaction_blocks = 0,
+        partner_hold_glider_blocks = 0,
+        partner_hold_native_coalesces = 0,
         mounted_interact_mapping_keys = "unresolved",
         mounted_interact_mapping_failures = 0,
         native_partner_requests = 0,
@@ -1124,6 +1282,19 @@ function HelicopterService.new(root, ue, logger, hooks, actions, options)
         partner_restriction_overrides = 0,
         partner_restriction_override_failures = 0,
         teardown_count = 0,
+        recall_survivor_recovery_attempts = 0,
+        recall_survivor_recovery_successes = 0,
+        recall_survivor_recovery_failures = 0,
+        recall_proxy_recovery_successes = 0,
+        recall_proxy_destroy_dispatches = 0,
+        recall_proxy_absence_verifications = 0,
+        recall_player_sphere_recovery_successes = 0,
+        recall_player_sphere_orphans = 0,
+        recall_player_identity_mismatches = 0,
+        recall_recovery_fault_latched = false,
+        recall_recovery_fault_reason = nil,
+        recall_recovery_fault_world_address = nil,
+        recall_recovery_fault_latches = 0,
         last_reason = "runtime_created",
     }
     return service
@@ -1146,6 +1317,205 @@ function HelicopterService:is_same(left, right)
         return false
     end
     return self:address(left) == self:address(right)
+end
+
+-- Only the synchronous LoadMapPre cleanup transaction may discard a lease
+-- without dereferencing its UObject wrappers. map_loading alone is not enough:
+-- a failed map-post resume deliberately leaves that flag set while the new
+-- world is still alive. Actor/deployment generations are intentionally not
+-- compared here because an older failed recall lease still belongs to the
+-- retiring service/world and must not block map cleanup.
+function HelicopterService:is_map_loading_retirement(record)
+    return type(record) == "table"
+        and self.root.map_loading == true
+        and self.root.map_cleanup_complete ~= true
+        and self.root.map_retirement_active == true
+        and self.root.map_retirement_epoch == self.root.map_transition_serial
+        and record.runtime_generation == self.root.runtime_generation
+end
+
+-- LoadMapPre is the one lifecycle boundary where the old UWorld owns final
+-- UObject destruction. A next-tick GetOff confirmation can never arrive after
+-- that world stops ticking, so retire every old-world wrapper without reading
+-- or restoring it. This authority exists only inside the exact synchronous map
+-- retirement transaction checked above; ordinary clear/hot reload stays
+-- fail-closed.
+function HelicopterService:retire_map_loading_session_references(reason)
+    local retirement = {
+        runtime_generation = self.root.runtime_generation,
+    }
+    if not self:is_map_loading_retirement(retirement) then
+        return false
+    end
+    self:release_mounted_sp_lease(self.mounted_session)
+    local retirement_epoch = self.root.map_retirement_epoch
+    if self.map_session_references_retired == true
+        and self.map_session_retirement_epoch == retirement_epoch
+    then
+        return true
+    end
+
+    -- An exact LoadMapPre supersedes deferred same-world recall recovery: the
+    -- retiring UWorld now owns destruction of every survivor.  Invalidate the
+    -- copied callback by serial before clear() cancels the registry entry, and
+    -- discard only scalar intent so no old wrapper is inspected and no false
+    -- UNKNOWN fault is persisted for a world that is already being destroyed.
+    self.recall_retirement_serial =
+        (self.recall_retirement_serial or 0) + 1
+    self.recall_survivor_cleanup = nil
+    self.recall_action_retirement_pending = false
+    self.root.helicopter.recall_retirement_serial =
+        self.recall_retirement_serial
+
+    if type(self.ride_target_override_lease) == "table" then
+        self.root.helicopter.ride_target_override_retirements =
+            self.root.helicopter.ride_target_override_retirements + 1
+    end
+    for _, context in ipairs({
+        self.mounted_machinegun_fire_callback_context,
+        self.map_icon_local_restore_context,
+        self.landing_assist_active,
+        self.destroyed_visual_transaction,
+    }) do
+        if type(context) == "table" then
+            rawset(context, "finished", true)
+            rawset(context, "retired", true)
+            rawset(context, "component", nil)
+            rawset(context, "widget", nil)
+            rawset(context, "zoe", nil)
+            rawset(context, "ai_component", nil)
+            rawset(context, "restore_ai", nil)
+        end
+    end
+    for _, context in pairs(self.character_visual_restore_contexts or {}) do
+        if type(context) == "table" then
+            rawset(context, "retired", true)
+            rawset(context, "snapshot", nil)
+        end
+    end
+    self.character_visual_restore_contexts = {}
+
+    local reference_fields = {
+        "controller_actor",
+        "helicopter_actor",
+        "helicopter_visual",
+        "helicopter_body_material",
+        "player",
+        "player_controller",
+        "zoe",
+        "rider_component",
+        "ride_marker",
+        "player_interact_component",
+        "player_interact_sphere",
+        "zoe_interact_component",
+        "partner_component",
+        "player_parameter",
+        "zoe_parameter",
+        "static_parameter",
+        "movement",
+        "zoe_movement_snapshot",
+        "zoe_state_snapshot",
+        "zoe_camera_collision_snapshot",
+        "zoe_shooter_snapshot",
+        "player_visual_snapshot",
+        "player_visual_restore_snapshot",
+        "zoe_visual_snapshot",
+        "zoe_visual_restore_snapshot",
+        "mounted_zoe_mesh_tick_snapshot",
+        "mounted_partner_component_tick_snapshot",
+        "mounted_ai_action_component_tick_snapshot",
+        "mounted_damage_reaction_lease",
+        "ride_target_override_lease",
+        "mounted_session",
+        "pending_boarding",
+        "native_getoff_transaction",
+        "mounted_active_skill_slot",
+        "mounted_player_shooter",
+        "mounted_zoe_shooter",
+        "mounted_machinegun_component",
+        "mounted_machinegun_aim_mesh",
+        "mounted_machinegun_fire_callback_context",
+        "mounted_machinegun_sound_actor",
+        "propeller_event",
+        "propeller_actor",
+        "landing_assist_active",
+        "landing_ai_restore_pending",
+        "destroyed_visual_transaction",
+        "map_icon_local_restore_context",
+        "proxy_cleanup_actor",
+        "proxy_cleanup_transaction",
+    }
+    for _, field in ipairs(reference_fields) do
+        rawset(self, field, nil)
+    end
+
+    self.session_token = nil
+    self.ride_marker_created = false
+    -- These flags own the same old-world passenger as the discarded
+    -- snapshots. Leaving player_attached set makes the first post-reentry
+    -- recall invent detach/visibility work with no mounted_session identity,
+    -- then latch player_identity_unknown against the NEW world. Only this
+    -- exact synchronous map-retirement boundary may forget that ownership;
+    -- ordinary GetOff/recall still require verified cleanup.
+    self.player_attached = false
+    self.zoe_attached = false
+    self.player_visual_owned = false
+    self.zoe_visual_owned = false
+    self.passengers_hidden_at = nil
+    self.player_interact_sphere_address = nil
+    self.player_interact_sphere_tag = nil
+    self.player_interact_sphere_owner_address = nil
+    self.mounted_camera_booms = {}
+    self.mounted_camera_framing_active = false
+    self.mounted_player_shoot_leases = {}
+    self.mounted_zoe_shoot_leases = {}
+    self.mounted_machinegun_sound_events = {}
+    self.mounted_machinegun_sound_playing = false
+    self.mounted_machinegun_sound_playing_id = nil
+    self.propeller_playing_id = nil
+    self.proxy_cleanup_pending = false
+    self.proxy_cleanup_blocked = false
+    self.proxy_cleanup_attempts = 0
+    self.proxy_cleanup_deadline = 0.0
+    self.next_proxy_cleanup_at = 0.0
+    self.proxy_cleanup_release_tick = 0
+    self.dismount_reason = nil
+    self.dismount_next_state = nil
+    self.dismount_attempts = 0
+    self.dismount_blocked = false
+    self.dismount_contained = false
+    self.dismount_stale_retained = false
+    self.dismount_deadline = 0.0
+    self.next_dismount_retry_at = 0.0
+    self.native_ride_lost_since = nil
+    self.pending_boarding = nil
+    self.mounted_session = nil
+    self.state = HelicopterService.STATES.ABSENT
+    self:release_mounted_damage_reaction_hook(
+        reason or "load_map_pre_retirement"
+    )
+
+    local helicopter = self.root.helicopter
+    helicopter.active = false
+    helicopter.state = HelicopterService.STATES.ABSENT
+    helicopter.controller_address = nil
+    helicopter.helicopter_address = nil
+    helicopter.proxy_address = nil
+    helicopter.proxy_recovery_tag = nil
+    helicopter.proxy_world_address = nil
+    helicopter.proxy_player_address = nil
+    helicopter.proxy_runtime_generation = nil
+    helicopter.proxy_actor_generation = nil
+    helicopter.proxy_deployment_serial = nil
+    helicopter.mounted_combat_context_ready = false
+    helicopter.partner_skill_ready = false
+    helicopter.last_reason = reason or "load_map_pre_retirement"
+    self.map_session_references_retired = true
+    self.map_session_retirement_epoch = retirement_epoch
+    self.logger:emit("INFO", "helicopter_map_session_references_retired", {
+        reason = reason or "load_map_pre_retirement",
+    })
+    return true
 end
 
 function HelicopterService:is_grassboss_actor(actor)
@@ -1345,21 +1715,60 @@ function HelicopterService:get_components(actor, class_path)
 end
 
 function HelicopterService:get_zoe_partner_component(actor)
-    local component = self:get_component(actor, ZOE_PARTNER_COMPONENT_PACKAGE
-        .. "." .. ZOE_PARTNER_COMPONENT_CLASS)
-    if self:is_valid(component) then
-        return component
-    end
-    component = self:get_component(actor, PARTNER_COMPONENT_CLASS)
+    local component = self:get_component(
+        actor,
+        ZOE_PARTNER_COMPONENT_PACKAGE .. "." .. ZOE_PARTNER_COMPONENT_CLASS
+    )
     return self:is_valid(component) and component or nil
 end
 
-function HelicopterService:ensure_single_zoe_partner_component(actor)
+function HelicopterService:get_zoe_partner_components(actor)
+    return self:get_components(
+        actor,
+        ZOE_PARTNER_COMPONENT_PACKAGE .. "." .. ZOE_PARTNER_COMPONENT_CLASS
+    )
+end
+
+function HelicopterService:can_mutate_partner_component(actor, context)
+    if self.root.party_transition_pending == true then
+        return false, "party_preset_settling"
+    end
+    if not self.active or self.user_enabled ~= true
+        or self.root.map_loading == true
+    then
+        return false, "service_not_mutable"
+    end
+    context = type(context) == "table" and context
+        or self.root.observation_context
+    if type(context) ~= "table"
+        or not self:is_local_authority(context.trainer, context.controller)
+    then
+        return false, "local_authority_required"
+    end
     actor = unwrap(actor)
     if not self:is_valid(actor) then
-        return nil, "actor_invalid"
+        return false, "actor_invalid"
     end
-    local components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
+    local authority_ok, authority = pcall(function()
+        return actor:HasAuthority()
+    end)
+    if not authority_ok or unwrap(authority) ~= true then
+        return false, "actor_authority_required"
+    end
+    return true, "local_authority_confirmed"
+end
+
+function HelicopterService:ensure_single_zoe_partner_component(actor, context)
+    actor = unwrap(actor)
+    local mutable, mutation_reason =
+        self:can_mutate_partner_component(actor, context)
+    if not mutable then
+        return nil, mutation_reason
+    end
+    -- Only this mod's exact Blueprint subclass is reusable. GrassBoss may have
+    -- a generic PalPartnerSkillParameterComponent supplied by another mod;
+    -- renaming or counting that foreign component would hijack its skill.
+    local components = self:get_zoe_partner_components(actor)
     if #components > 1 then
         self.logger:emit("ERROR", "helicopter_partner_component_duplicate", {
             count = #components,
@@ -1374,11 +1783,11 @@ function HelicopterService:ensure_single_zoe_partner_component(actor)
         self.partner_component_created = created_by_service
         return components[1], "component_reused"
     end
-    local created = self:create_session_partner_component(actor)
+    local created = self:create_session_partner_component(actor, context)
     if not self:is_valid(created) then
         return nil, "component_create_failed"
     end
-    components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
+    components = self:get_zoe_partner_components(actor)
     if #components ~= 1 then
         self.logger:emit("ERROR", "helicopter_partner_component_duplicate", {
             count = #components,
@@ -1411,38 +1820,90 @@ function HelicopterService:resolve_partner_component_class(force_reload)
     return nil
 end
 
-function HelicopterService:destroy_session_partner_component()
-    local component = self.partner_component
-    local created = self.partner_component_created == true
+function HelicopterService:release_partner_component_references(reason)
+    local released = self.partner_component ~= nil
+        or self.mounted_partner_component_tick_snapshot ~= nil
     self.pending_native_partner_request = nil
     self.root.helicopter.native_partner_request_pending = false
-    if self:is_valid(component) then
-        self:set_partner_toggle_ui_state(false, "partner_component_destroyed")
-    end
+    self.partner_hold_armed = false
+    self.partner_hold_consumed = false
+    self.partner_hold_cycle_active = false
+    self.partner_interaction_latched = false
     self.partner_component = nil
     self.partner_component_created = false
     self.partner_component_verified = false
     self.partner_component_deployment_active = nil
     self.partner_component_recovery_key = nil
+    self.partner_component_retry_after = 0.0
+    self.partner_component_retry_actor_generation = nil
+    self.partner_component_retry_deployment_serial = nil
+    self.mounted_partner_component_tick_snapshot = nil
     self.partner_toggle_ui_active = false
     self.root.helicopter.partner_skill_ready = false
     self.root.helicopter.partner_component_prepared = false
-    if not created or not self:is_valid(component) then
-        return
-    end
-
-    -- GrassBoss does not own a partner-skill component in the current stock
-    -- Blueprint. Keep the component instance-scoped instead of restoring the
-    -- incompatible whole BP_NPC_GrassBoss replacement that crashed world load.
-    pcall(function() component:K2_DestroyComponent(component) end)
-    self.logger:emit("INFO", "helicopter_transient_partner_component_destroyed", {
-        owner = "zoe_instance",
-    })
+    self.root.helicopter.partner_component_tick_isolated = false
+    self.root.helicopter.last_partner_component_release_reason =
+        reason or "partner_component_released"
+    return released
 end
 
-function HelicopterService:create_session_partner_component(actor)
+function HelicopterService:clear_partner_component_retry()
+    self.partner_component_retry_after = 0.0
+    self.partner_component_retry_actor_generation = nil
+    self.partner_component_retry_deployment_serial = nil
+    self.root.helicopter.partner_component_retry_after = 0.0
+    self.root.helicopter.partner_component_retry_reason = nil
+end
+
+function HelicopterService:defer_partner_component_retry(reason)
+    local retry_after = self:clock_now() + CONFIG.context_check_seconds
+    self.partner_component_retry_after = retry_after
+    self.partner_component_retry_actor_generation =
+        self.root.actor_generation or 0
+    self.partner_component_retry_deployment_serial =
+        self.root.deployment_serial or 0
+    self.root.helicopter.partner_component_retry_after = retry_after
+    self.root.helicopter.partner_component_retry_reason =
+        reason or "partner_component_retry_deferred"
+    return retry_after
+end
+
+function HelicopterService:is_partner_component_retry_deferred()
+    local actor_generation = self.root.actor_generation or 0
+    local deployment_serial = self.root.deployment_serial or 0
+    if self.partner_component_retry_actor_generation ~= actor_generation
+        or self.partner_component_retry_deployment_serial ~= deployment_serial
+    then
+        self:clear_partner_component_retry()
+        return false
+    end
+    local retry_after = tonumber(self.partner_component_retry_after) or 0.0
+    if self:clock_now() >= retry_after then
+        self:clear_partner_component_retry()
+        return false
+    end
+    return true
+end
+
+function HelicopterService:destroy_session_partner_component(reason)
+    -- The component is owned by Zoe and dies with that actor. Explicitly
+    -- destroying it creates a pending-kill wrapper that Lua can accidentally
+    -- probe during recall/resummon. Drop every Lua reference without invoking
+    -- IsValid/GetAddress/K2_DestroyComponent; a surviving actor keeps exactly
+    -- one component for the rest of its lifetime and a new actor is reacquired.
+    return self:release_partner_component_references(
+        reason or "partner_component_session_released"
+    )
+end
+
+function HelicopterService:create_session_partner_component(actor, context)
     actor = unwrap(actor) or self.zoe
-    if not self:is_valid(actor) then
+    local mutable, mutation_reason =
+        self:can_mutate_partner_component(actor, context)
+    if not mutable then
+        self.logger:emit("WARN", "helicopter_partner_component_mutation_rejected", {
+            reason = mutation_reason,
+        })
         return nil
     end
     if self:is_valid(self.partner_component) then
@@ -1472,6 +1933,41 @@ function HelicopterService:create_session_partner_component(actor)
         )
         return nil
     end
+    local mutation_key = partner_predeployment_mutation_key(self.root)
+    local actor_address = self:address(actor)
+    local committed_address = type(self.root.zoe) == "table"
+        and self.root.zoe.actor_address or nil
+    if mutation_key == nil or actor_address == nil
+        or committed_address == nil
+        or tostring(actor_address) ~= tostring(committed_address)
+    then
+        self.logger:emit("WARN", "helicopter_partner_component_add_rejected", {
+            actor_address = actor_address,
+            committed_address = committed_address,
+            reason = "actor_identity_unavailable",
+        })
+        return nil
+    end
+    local attempted_keys = self.partner_component_add_attempted_keys
+    if type(attempted_keys) ~= "table" then
+        attempted_keys = {}
+        self.partner_component_add_attempted_keys = attempted_keys
+    end
+    self.partner_component_add_mutation_key = mutation_key
+    self.partner_component_add_attempted =
+        attempted_keys[mutation_key] == true
+    if self.partner_component_add_attempted then
+        self.logger:emit("WARN", "helicopter_partner_component_add_rejected", {
+            actor_address = actor_address,
+            reason = "actor_lifetime_add_already_attempted",
+        })
+        return nil
+    end
+    -- Shared one-way mutation boundary for both recalled predeployment and the
+    -- active 100 ms fallback. Once native dispatch begins, a missing return or
+    -- delayed enumeration can never authorize another Add on the same actor.
+    attempted_keys[mutation_key] = true
+    self.partner_component_add_attempted = true
     local created = self.ue:method_object(
         actor,
         "AddComponentByClass",
@@ -1608,9 +2104,9 @@ function HelicopterService:destroy_session_ride_marker()
     self.ride_marker = nil
     self.ride_marker_created = false
     if created and self:is_valid(marker) then
-        -- Break riding state and detach before destruction. The raw component
-        -- can otherwise survive a Pal recall/redeploy as an attached remnant.
-        pcall(function() marker:SetRidingFlag(false) end)
+        -- Native GetOff owns the riding transition. Cleanup must not emit
+        -- another SetRidingFlag event after the marker has lost its rider.
+        -- Detach before destruction to avoid a remnant on recall/redeploy.
         pcall(function() marker:SetVisibility(false, false) end)
         pcall(function() marker:SetHiddenInGame(true, false) end)
         pcall(function()
@@ -1653,6 +2149,11 @@ end
 
 function HelicopterService:set_bp_state(state, reason)
     local previous = self.state
+    if previous == HelicopterService.STATES.MOUNTED
+        and state ~= HelicopterService.STATES.MOUNTED
+    then
+        self:release_mounted_sp_lease(self.mounted_session)
+    end
     self.state = state
     local root_state = self.root.helicopter
     root_state.state = state
@@ -1781,6 +2282,20 @@ function HelicopterService:restore_mounted_aim_speed_override(reason)
     if type(snapshot) ~= "table" or snapshot.value == nil then
         return false
     end
+    -- This setting belongs to the shared game CDO. A different riding mod can
+    -- take it over during our session; only undo the value we still own.
+    local readable, current = pcall(function()
+        if not self:is_valid(snapshot.object) then return nil end
+        return tonumber(unwrap(snapshot.object.AimingSpeedRateInRide))
+    end)
+    if not readable or current ~= 1.0 then
+        self.logger:emit("INFO", "helicopter_mounted_aim_speed_restore_skipped", {
+            reason = reason or "unspecified",
+            ownership = readable and current ~= nil
+                and "external_value" or "unreadable",
+        })
+        return false
+    end
     local restored = self:is_valid(snapshot.object) and pcall(function()
         snapshot.object.AimingSpeedRateInRide = snapshot.value
     end)
@@ -1859,30 +2374,14 @@ function HelicopterService:partner_skill_texts()
     return selected
 end
 
-function HelicopterService:mounted_machine_gun_text(world_context)
-    local utility = self:pal_master_data_tables_default()
-    local text_id = self.ue:fname(MACHINE_GUN_TEXT_ID)
-    if self:is_valid(utility) and text_id.ok then
-        local called, text_value = reflected_call(
-            utility,
-            "GetLocalizedText",
-            world_context,
-            SKILL_NAME_TEXT_TABLE_ID,
-            text_id.value
-        )
-        text_value = unwrap(text_value)
-        if called and text_value ~= nil then
-            return text_value, "localized_text_table"
-        end
-    end
-
+function HelicopterService:mounted_machine_gun_text(_world_context)
     local ftext = rawget(_G, "FText")
     if ftext ~= nil then
         local created, value = pcall(function()
             return ftext(self:partner_skill_texts().machine_gun)
         end)
         if created and value ~= nil then
-            return value, "culture_invariant_fallback"
+            return value, "localized_literal"
         end
     end
     return nil, "text_unavailable"
@@ -2280,9 +2779,13 @@ function HelicopterService:load_class(package_name, class_name)
 end
 
 function HelicopterService:load_object(object_path)
+    local present = self.ue:static_find(object_path)
+    if present.ok and self:is_valid(present.value) then
+        return present.value
+    end
     self.ue:load_asset(object_path)
     local found = self.ue:static_find(object_path)
-    return found.ok and found.value or nil
+    return found.ok and self:is_valid(found.value) and found.value or nil
 end
 
 function HelicopterService:resolve_proxy_class(force_reload)
@@ -2471,6 +2974,77 @@ function HelicopterService:make_session_token()
     }, ":")
 end
 
+local function session_owned_tag(prefix, session_token)
+    if type(prefix) ~= "string"
+        or type(session_token) ~= "string"
+        or session_token == ""
+    then
+        return nil
+    end
+    -- FName identity is process-local, but its text is the scalar hand-off
+    -- that survives recall. Keep only a conservative portable alphabet so the
+    -- same value can be reconstructed after every UObject reference is gone.
+    return prefix .. session_token:gsub("[^%w_%-]", "_")
+end
+
+local function proxy_recovery_identity_key(record)
+    if type(record) ~= "table"
+        or type(record.address) ~= "string"
+        or type(record.recovery_tag) ~= "string"
+        or type(record.session_token) ~= "string"
+        or type(record.world_address) ~= "string"
+        or type(record.player_address) ~= "string"
+        or type(record.runtime_generation) ~= "number"
+        or type(record.actor_generation) ~= "number"
+        or type(record.deployment_serial) ~= "number"
+    then
+        return nil
+    end
+    return table.concat({
+        record.address,
+        record.recovery_tag,
+        record.session_token,
+        record.world_address,
+        record.player_address,
+        tostring(record.runtime_generation),
+        tostring(record.actor_generation),
+        tostring(record.deployment_serial),
+    }, "|")
+end
+
+function HelicopterService:add_verified_owned_tag(
+    object,
+    property_name,
+    verifier_name,
+    tag_text
+)
+    if not self:is_valid(object)
+        or type(property_name) ~= "string"
+        or type(verifier_name) ~= "string"
+        or type(tag_text) ~= "string"
+    then
+        return false
+    end
+    local tag = self.ue:fname(tag_text)
+    if not tag.ok then
+        return false
+    end
+    local function has_tag()
+        local checked, present = pcall(function()
+            return object[verifier_name](object, tag.value)
+        end)
+        return checked and unwrap(present) == true
+    end
+    if has_tag() then
+        return true
+    end
+    local appended = pcall(function()
+        local tags = object[property_name]
+        tags[#tags + 1] = tag.value
+    end)
+    return appended and has_tag()
+end
+
 function HelicopterService:world()
     if not self:is_valid(self.player) then
         return nil
@@ -2478,6 +3052,7 @@ function HelicopterService:world()
     local ok, world = pcall(function()
         return self.player:GetWorld()
     end)
+    world = ok and unwrap(world) or nil
     return ok and self:is_valid(world) and world or nil
 end
 
@@ -2632,6 +3207,28 @@ function HelicopterService:spawn_actor_once(
             "helicopter_spawn"
         )
     end
+    local recovery_tag = session_owned_tag(
+        PROXY_RECOVERY_TAG_PREFIX,
+        tostring(session_token)
+    )
+    if recovery_tag == nil or not self:add_verified_owned_tag(
+        actor,
+        "Tags",
+        "ActorHasTag",
+        recovery_tag
+    ) then
+        self:begin_proxy_cleanup(
+            actor,
+            "spawn_recovery_tag_verification_failed",
+            session_token
+        )
+        return Result.err(
+            "post_spawn_invalid",
+            "spawned proxy did not retain its recovery tag",
+            "helicopter_spawn"
+        )
+    end
+    self.proxy_recovery_tag = recovery_tag
     return Result.ok(actor, "proxy_spawned", "helicopter_spawn")
 end
 
@@ -2683,43 +3280,223 @@ function HelicopterService:quiesce_proxy_actor(actor)
     apply(function() actor:SetActorHiddenInGame(true) end)
     apply(function() actor:SetActorEnableCollision(false) end)
     apply(function() actor:SetActorTickEnabled(false) end)
-    self:detach(actor)
+    if not self:detach(actor) then
+        quiesced = false
+    end
     return quiesced
+end
+
+function HelicopterService:proxy_cleanup_identity(actor, session_token)
+    local helicopter = self.root.helicopter
+    local requested_token = session_token ~= nil
+        and tostring(session_token) or nil
+    local active_token = self.session_token
+        or self.proxy_spawn_in_progress_token
+    active_token = active_token ~= nil and tostring(active_token) or nil
+    local ownership_present = requested_token ~= nil
+        or active_token ~= nil
+        or self.controller_actor ~= nil
+        or self.helicopter_actor ~= nil
+        or helicopter.proxy_address ~= nil
+        or self.proxy_world_address ~= nil
+
+    if actor == nil then
+        if ownership_present then
+            return nil, "owned_proxy_wrapper_missing"
+        end
+        return { empty = true }, "empty"
+    end
+    -- Reject stale callers using scalars before validating or addressing their
+    -- wrapper. A wrong token must not be able to quiesce any live actor.
+    if requested_token == nil or active_token == nil
+        or requested_token ~= active_token
+    then
+        return nil, "session_token_mismatch"
+    end
+
+    local runtime_generation = self.proxy_runtime_generation
+        or helicopter.proxy_runtime_generation
+        or self.root.runtime_generation
+    local actor_generation = self.proxy_actor_generation
+        or helicopter.proxy_actor_generation
+        or self.root.actor_generation
+    local deployment_serial = self.proxy_deployment_serial
+        or helicopter.proxy_deployment_serial
+        or self.root.deployment_serial
+    if runtime_generation ~= self.root.runtime_generation
+        or actor_generation ~= self.root.actor_generation
+        or deployment_serial ~= self.root.deployment_serial
+    then
+        return nil, "proxy_generation_mismatch"
+    end
+
+    -- Only now may the caller-provided wrapper be unwrapped. Session and
+    -- generation mismatches above are deliberately scalar-only so stale
+    -- callbacks cannot dereference an object from an older lifetime.
+    actor = unwrap(actor)
+    if actor == nil then
+        return nil, "owned_proxy_wrapper_missing"
+    end
+
+    local published_address = helicopter.proxy_address
+    local expected_address = published_address
+    if expected_address == nil and self.controller_actor ~= nil then
+        expected_address = self:address(self.controller_actor)
+    end
+    local spawn_owned = self.proxy_spawn_in_progress_token ~= nil
+        and tostring(self.proxy_spawn_in_progress_token) == requested_token
+    if expected_address == nil and not spawn_owned then
+        return nil, "proxy_address_missing"
+    end
+    if not self:is_valid(actor) then
+        return nil, "proxy_wrapper_invalid"
+    end
+    local actual_address = self:address(actor)
+    if type(actual_address) ~= "string"
+        or (expected_address ~= nil
+            and tostring(expected_address) ~= actual_address)
+    then
+        return nil, "proxy_address_mismatch"
+    end
+
+    local world_address = self.proxy_world_address
+        or helicopter.proxy_world_address
+    local player_address = self.proxy_player_address
+        or helicopter.proxy_player_address
+    if world_address == nil and self:is_valid(self.player) then
+        local world = self:world()
+        world_address = self:address(world)
+        player_address = player_address or self:address(self.player)
+    end
+    if type(world_address) ~= "string"
+        or type(player_address) ~= "string"
+    then
+        return nil, "proxy_world_identity_missing"
+    end
+    -- A synchronously returned deferred-spawn wrapper is locally owned by the
+    -- active spawn token before publication. Once a proxy has been published,
+    -- however, revalidate its reflected world, SessionToken and recovery tag
+    -- before the first mutation. Address equality alone is insufficient after
+    -- an Unreal world transition or address reuse.
+    local published_identity = type(published_address) == "string"
+        or not spawn_owned
+    if published_identity then
+        if self:is_valid(self.player) then
+            local current_player_address = self:address(self.player)
+            local current_world = self:world()
+            local current_world_address = self:address(current_world)
+            if current_player_address ~= tostring(player_address)
+                or current_world_address ~= tostring(world_address)
+            then
+                return nil, "proxy_player_world_mismatch"
+            end
+        end
+        local actor_world_ok, actor_world = pcall(function()
+            return unwrap(actor:GetWorld())
+        end)
+        local actor_world_address = actor_world_ok
+            and self:is_valid(actor_world) and self:address(actor_world) or nil
+        if actor_world_address ~= tostring(world_address) then
+            return nil, "proxy_actor_world_mismatch"
+        end
+        local token_ok, reflected_token = pcall(function()
+            return actor.SessionToken
+        end)
+        if not token_ok
+            or reflected_value_text(reflected_token) ~= requested_token
+        then
+            return nil, "proxy_reflected_session_mismatch"
+        end
+        local recovery_tag = self.proxy_recovery_tag
+            or helicopter.proxy_recovery_tag
+        if type(recovery_tag) ~= "string" then
+            return nil, "proxy_recovery_tag_missing"
+        end
+        local tag = self.ue:fname(recovery_tag)
+        local tag_ok, owns_tag = false, false
+        if tag.ok then
+            tag_ok, owns_tag = pcall(function()
+                return actor:ActorHasTag(tag.value)
+            end)
+        end
+        if not tag_ok or unwrap(owns_tag) ~= true then
+            return nil, "proxy_recovery_tag_mismatch"
+        end
+    end
+    return {
+        actor = actor,
+        actor_generation = actor_generation,
+        deployment_serial = deployment_serial,
+        reflected_identity_verified = published_identity,
+        player_address = tostring(player_address),
+        proxy_address = actual_address,
+        recovery_tag = self.proxy_recovery_tag
+            or helicopter.proxy_recovery_tag,
+        runtime_generation = runtime_generation,
+        session_token = requested_token,
+        world_address = tostring(world_address),
+    }, "exact"
 end
 
 function HelicopterService:destroy_actor(actor)
     if not self:is_valid(actor) then
-        return false
+        return "ALREADY_GONE", 0
     end
     -- K2_DestroyActor is the final operation on this wrapper. Never validate,
     -- read or destroy it again after the dispatch. Unreal may retain the
     -- pending-kill UObject in its global array until a later GC, so that array
     -- is not a destruction-completion signal.
-    return pcall(function()
+    local dispatched = pcall(function()
         actor:K2_DestroyActor()
     end)
+    if dispatched then
+        return "DISPATCHED", 1
+    end
+    -- Once invocation begins, a Lua/binding exception cannot prove that native
+    -- destruction did not start. Treat the wrapper as one-way consumed and
+    -- block replacement rather than retrying a possibly pending-kill object.
+    return "AMBIGUOUS", 1
 end
 
 function HelicopterService:retire_proxy_actors(primary, _session_token)
     local actor = unwrap(primary)
     if not self:is_valid(actor) then
-        return 0, 0, nil, true
+        return 0, 0, nil, true, "ALREADY_GONE"
     end
     local quiesced = self:quiesce_proxy_actor(actor)
-    if self:destroy_actor(actor) then
+    local destroy_state, attempted = self:destroy_actor(actor)
+    if destroy_state == "DISPATCHED" then
         -- Do not access actor below this point. The caller receives no wrapper
         -- after the one-way destruction boundary.
-        return 1, 1, nil, quiesced
+        return 1, attempted, nil, quiesced, destroy_state
     end
-    -- No destroy dispatch crossed the boundary, so retaining this already
-    -- hidden and inert wrapper for a bounded retry remains safe.
-    return 0, 1, actor, quiesced
+    -- ALREADY_GONE and AMBIGUOUS both consume the wrapper. The latter is a hard
+    -- fail-closed state; neither can ever be retried through this Lua alias.
+    return 0, attempted, nil, quiesced, destroy_state
 end
 
-function HelicopterService:complete_proxy_cleanup()
-    local owned = self.proxy_cleanup_pending == true
-        or self.proxy_cleanup_actor ~= nil
-        or (self.proxy_cleanup_release_tick or 0) > 0
+function HelicopterService:complete_proxy_cleanup(expected_id)
+    local transaction = self.proxy_cleanup_transaction
+    if type(transaction) ~= "table"
+        or (expected_id ~= nil and transaction.id ~= expected_id)
+        or self.proxy_cleanup_pending ~= true
+        or self.proxy_cleanup_blocked == true
+    then
+        return false
+    end
+    local phase = transaction.phase
+    if phase == "FENCE" then
+        if (self.tick_serial or 0)
+            < (self.proxy_cleanup_release_tick or 0)
+        then
+            return false
+        end
+    elseif phase ~= "EMPTY" then
+        -- IDENTITY_UNKNOWN, DESTROY_DISPATCH_AMBIGUOUS and invariant-fault
+        -- phases are terminal fail-closed ownership. An exact id is not
+        -- authority to turn them into a false cleanup success.
+        return false
+    end
     self.proxy_cleanup_pending = false
     self.proxy_cleanup_blocked = false
     self.proxy_cleanup_actor = nil
@@ -2727,14 +3504,48 @@ function HelicopterService:complete_proxy_cleanup()
     self.proxy_cleanup_deadline = 0.0
     self.next_proxy_cleanup_at = 0.0
     self.proxy_cleanup_release_tick = 0
-    if owned then
-        self.root.helicopter.proxy_cleanup_successes =
-            self.root.helicopter.proxy_cleanup_successes + 1
-    end
+    self.proxy_cleanup_transaction = nil
+    self.root.helicopter.proxy_cleanup_successes =
+        self.root.helicopter.proxy_cleanup_successes + 1
     return true
 end
 
-function HelicopterService:update_proxy_cleanup(now)
+-- Service clear is a terminal owner-retirement boundary, not evidence that a
+-- same-tick destroy fence elapsed. It may discard only a wrapper-free FENCE
+-- after teardown, and must not publish a normal cleanup success.
+function HelicopterService:retire_proxy_cleanup_for_clear(reason)
+    local transaction = self.proxy_cleanup_transaction
+    if type(transaction) ~= "table"
+        or transaction.phase ~= "FENCE"
+        or transaction.actor ~= nil
+        or self.proxy_cleanup_actor ~= nil
+        or self.proxy_cleanup_pending ~= true
+        or self.proxy_cleanup_blocked == true
+    then
+        return false
+    end
+    self.proxy_cleanup_pending = false
+    self.proxy_cleanup_blocked = false
+    self.proxy_cleanup_actor = nil
+    self.proxy_cleanup_attempts = 0
+    self.proxy_cleanup_deadline = 0.0
+    self.next_proxy_cleanup_at = 0.0
+    self.proxy_cleanup_release_tick = 0
+    self.proxy_cleanup_transaction = nil
+    self.logger:emit("DEBUG", "helicopter_proxy_cleanup_owner_retired", {
+        reason = reason or "service_clear",
+        transaction_id = transaction.id,
+    })
+    return true
+end
+
+function HelicopterService:update_proxy_cleanup(now, expected_id)
+    local transaction = self.proxy_cleanup_transaction
+    if expected_id ~= nil and (type(transaction) ~= "table"
+        or transaction.id ~= expected_id)
+    then
+        return false
+    end
     if self.proxy_cleanup_pending ~= true then
         return self.proxy_cleanup_blocked ~= true
     end
@@ -2742,53 +3553,68 @@ function HelicopterService:update_proxy_cleanup(now)
     if now < (self.next_proxy_cleanup_at or 0.0) then
         return false
     end
-    local actor = self.proxy_cleanup_actor
-    if actor == nil then
-        -- A successful K2_DestroyActor dispatch is fenced by one complete
-        -- service tick. The retired wrapper is never rediscovered or touched;
-        -- a long UObject GC delay therefore cannot block the next summon.
-        if (self.tick_serial or 0)
-            >= (self.proxy_cleanup_release_tick or 0)
-        then
-            return self:complete_proxy_cleanup()
-        end
-        return false
-    end
-
-    self.proxy_cleanup_attempts = self.proxy_cleanup_attempts + 1
-    self.root.helicopter.proxy_cleanup_attempts =
-        self.root.helicopter.proxy_cleanup_attempts + 1
-    self:quiesce_proxy_actor(actor)
-    if self:destroy_actor(actor) then
-        -- Never touch actor after this dispatch.
-        self.proxy_cleanup_actor = nil
-        self.proxy_cleanup_deadline = 0.0
-        self.proxy_cleanup_release_tick = (self.tick_serial or 0) + 1
-        self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
-        return false
-    end
-    local deadline_reached = (self.proxy_cleanup_deadline or 0.0) > 0.0
-        and now >= self.proxy_cleanup_deadline
-    if self.proxy_cleanup_attempts >= CONFIG.proxy_cleanup_retry_limit
-        or deadline_reached
+    -- No UObject wrapper is retained after any DestroyActor invocation. The
+    -- only pending state is a pure one-tick scalar fence.
+    if self.proxy_cleanup_actor ~= nil
+        or (type(transaction) == "table" and transaction.actor ~= nil)
     then
         self.proxy_cleanup_pending = false
         self.proxy_cleanup_blocked = true
+        self.proxy_cleanup_actor = nil
+        if type(transaction) == "table" then
+            transaction.actor = nil
+            transaction.phase = "WRAPPER_RETENTION_FAULT"
+        end
         self.root.helicopter.proxy_cleanup_failures =
             self.root.helicopter.proxy_cleanup_failures + 1
-        self.logger:emit("ERROR", "helicopter_proxy_cleanup_blocked", {
-            attempts = self.proxy_cleanup_attempts,
-            deadline_reached = deadline_reached,
-            reason = "destroy_dispatch_failed",
-        })
         return false
     end
-    self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
+    if (self.tick_serial or 0) >= (self.proxy_cleanup_release_tick or 0) then
+        return self:complete_proxy_cleanup(
+            type(transaction) == "table" and transaction.id or nil
+        )
+    end
     return false
 end
 
 function HelicopterService:begin_proxy_cleanup(actor, reason, session_token)
+    local existing = self.proxy_cleanup_transaction
+    if type(existing) == "table" then
+        -- Never inspect a new wrapper while any prior cleanup owns the one-way
+        -- boundary. Same-session repeats are idempotent; conflicts fail closed
+        -- without replacing the current transaction.
+        return false
+    end
     local now = self:clock_now()
+    local identity, identity_state =
+        self:proxy_cleanup_identity(actor, session_token)
+    self.proxy_cleanup_serial = (self.proxy_cleanup_serial or 0) + 1
+    local transaction = {
+        actor = type(identity) == "table" and identity.actor or nil,
+        actor_generation = type(identity) == "table"
+            and identity.actor_generation or self.root.actor_generation,
+        deployment_serial = type(identity) == "table"
+            and identity.deployment_serial or self.root.deployment_serial,
+        id = self.proxy_cleanup_serial,
+        identity_verified = type(identity) == "table"
+            and identity.reflected_identity_verified == true,
+        phase = identity_state,
+        player_address = type(identity) == "table"
+            and identity.player_address or nil,
+        proxy_address = type(identity) == "table"
+            and identity.proxy_address or nil,
+        reason = reason or "session_finish",
+        recovery_tag = type(identity) == "table"
+            and identity.recovery_tag or nil,
+        runtime_generation = type(identity) == "table"
+            and identity.runtime_generation or self.root.runtime_generation,
+        session_token = type(identity) == "table"
+            and identity.session_token
+            or (session_token ~= nil and tostring(session_token) or nil),
+        world_address = type(identity) == "table"
+            and identity.world_address or nil,
+    }
+    self.proxy_cleanup_transaction = transaction
     self.proxy_cleanup_pending = true
     self.proxy_cleanup_blocked = false
     self.proxy_cleanup_actor = nil
@@ -2796,30 +3622,73 @@ function HelicopterService:begin_proxy_cleanup(actor, reason, session_token)
     self.proxy_cleanup_deadline = 0.0
     self.next_proxy_cleanup_at = 0.0
     self.proxy_cleanup_release_tick = 0
-    local retired, attempted, retry_actor, quiesced =
-        self:retire_proxy_actors(actor, session_token)
+    if identity == nil then
+        self.proxy_cleanup_pending = false
+        self.proxy_cleanup_blocked = true
+        transaction.phase = "IDENTITY_UNKNOWN"
+        self.root.helicopter.proxy_cleanup_failures =
+            self.root.helicopter.proxy_cleanup_failures + 1
+        self.logger:emit("ERROR", "helicopter_proxy_cleanup_identity_unknown", {
+            reason = reason or "session_finish",
+            state = identity_state,
+        })
+        return false
+    end
+    if identity.empty == true then
+        transaction.phase = "EMPTY"
+        return self:complete_proxy_cleanup(transaction.id)
+    end
+
+    -- Audio/material/component aliases are severed while the exact proxy is
+    -- still live. No later path may rediscover them after DestroyActor.
+    self.helicopter_body_material = nil
+    self:stop_propeller_sound(reason or "session_finish")
+    if self.controller_actor ~= nil
+        and self:address(self.controller_actor) == identity.proxy_address
+    then
+        self.controller_actor = nil
+        self.helicopter_actor = nil
+        self.helicopter_visual = nil
+        self.movement = nil
+    end
+    local retired, attempted, _, quiesced, destroy_state =
+        self:retire_proxy_actors(identity.actor, session_token)
+    -- One-way boundary: drop every Lua alias before interpreting the return.
+    -- Even an exception can be post-dispatch and must never retain the wrapper.
+    identity.actor = nil
+    transaction.actor = nil
+    self.proxy_cleanup_actor = nil
+    transaction.destroy_state = destroy_state
+    transaction.destroy_dispatches = attempted
+    transaction.quiesced = quiesced
     self.proxy_cleanup_attempts = attempted
     self.root.helicopter.proxy_cleanup_attempts =
         self.root.helicopter.proxy_cleanup_attempts + attempted
     local completed = false
-    if retry_actor ~= nil then
-        self.proxy_cleanup_actor = retry_actor
-        self.proxy_cleanup_deadline =
-            now + CONFIG.proxy_cleanup_timeout_seconds
-        self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
-    elseif retired > 0 then
+    if destroy_state == "DISPATCHED" or destroy_state == "ALREADY_GONE" then
+        transaction.phase = "FENCE"
         self.proxy_cleanup_release_tick = (self.tick_serial or 0) + 1
         self.next_proxy_cleanup_at = now + CONFIG.proxy_cleanup_retry_seconds
     else
-        completed = self:complete_proxy_cleanup()
+        transaction.phase = "DESTROY_DISPATCH_AMBIGUOUS"
+        self.proxy_cleanup_pending = false
+        self.proxy_cleanup_blocked = true
+        self.root.helicopter.proxy_cleanup_failures =
+            self.root.helicopter.proxy_cleanup_failures + 1
+        self.logger:emit("ERROR", "helicopter_proxy_cleanup_blocked", {
+            attempts = attempted,
+            reason = "destroy_dispatch_ambiguous",
+            session_token = transaction.session_token,
+        })
     end
-    self.logger:emit(completed and "INFO" or "DEBUG",
+    self.logger:emit(self.proxy_cleanup_blocked and "ERROR" or "DEBUG",
         "helicopter_proxy_cleanup_started", {
             reason = reason or "session_finish",
             completed = completed,
             destroy_dispatches = retired,
+            destroy_state = destroy_state,
             quiesced = quiesced,
-            retry_retained = retry_actor ~= nil,
+            retry_retained = false,
         })
     return completed
 end
@@ -3509,24 +4378,31 @@ function HelicopterService:primary_interact_input_state(now)
     if not self:is_valid(self.player_controller) then
         return false, 0.0
     end
+    now = tonumber(now) or self:clock_now()
+    if now >= self.next_mounted_interact_mapping_refresh_at then
+        self:refresh_mounted_interact_mapping(now, false)
+    end
     local down = false
     local held_seconds = 0.0
-    for _, key in ipairs(self:primary_interact_keys(now, false)) do
-        local down_ok, pressed = pcall(function()
-            return self.player_controller:IsInputKeyDown(key)
-        end)
-        local is_pressed = down_ok and unwrap(pressed) == true
-        down = down or is_pressed
-        -- GetInputKeyTimeDown crosses the UObject boundary and is only needed
-        -- while the key is held. Preserve the old fallback when the cheaper
-        -- down-state query itself fails.
-        if is_pressed or not down_ok then
-            local held_ok, held = pcall(function()
-                return self.player_controller:GetInputKeyTimeDown(key)
+    for _, key_name in ipairs(self.mounted_interact_key_names) do
+        local key = self:key(key_name)
+        if key ~= nil then
+            local down_ok, pressed = pcall(function()
+                return self.player_controller:IsInputKeyDown(key)
             end)
-            held = held_ok and tonumber(unwrap(held)) or nil
-            if held ~= nil and held > held_seconds then
-                held_seconds = held
+            local is_pressed = down_ok and unwrap(pressed) == true
+            down = down or is_pressed
+            -- GetInputKeyTimeDown crosses the UObject boundary and is only
+            -- needed while the key is held. Preserve the old fallback when
+            -- the cheaper down-state query itself fails.
+            if is_pressed or not down_ok then
+                local held_ok, held = pcall(function()
+                    return self.player_controller:GetInputKeyTimeDown(key)
+                end)
+                held = held_ok and tonumber(unwrap(held)) or nil
+                if held ~= nil and held > held_seconds then
+                    held_seconds = held
+                end
             end
         end
     end
@@ -3554,7 +4430,14 @@ function HelicopterService:zoe_character_mesh()
     if not self:is_valid(self.zoe) then
         return nil
     end
-    local mesh = nil
+    -- Character.Mesh is a reflected property in the game object dump.
+    -- GetMesh is a native C++ accessor and need not be exposed as a UFunction.
+    -- Resolve only Zoe's primary mesh, never an arbitrary attached weapon or
+    -- the helicopter visual. Do not retain a lookup across deployments.
+    local mesh = unwrap(self:get_property(self.zoe, "Mesh"))
+    if self:is_valid(mesh) then
+        return mesh
+    end
     pcall(function()
         mesh = unwrap(self.zoe:GetMesh())
     end)
@@ -3589,19 +4472,40 @@ function HelicopterService:suspend_mounted_zoe_mesh_tick()
         was_enabled = read_value
         enabled_observed = true
     end
+    if not enabled_observed then
+        self.logger:emit("WARN", "helicopter_mounted_zoe_mesh_tick_unknown", {
+            gameplay_continues = true,
+        })
+        return false
+    end
+    if not was_enabled then
+        -- The live 2026-09-05 ride already exposes Tick=false here. That is
+        -- not our lease: GetOff or another engine owner may enable it later.
+        -- Do not write it or restore a captured false over that owner's work.
+        self.logger:emit("INFO", "helicopter_mounted_zoe_mesh_tick_already_disabled", {
+            changed = false,
+        })
+        return true
+    end
 
     local snapshot = {
         component = mesh,
         component_address = self:address(mesh),
         zoe_address = self:address(self.zoe),
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         runtime_generation = self.root.runtime_generation,
         enabled = was_enabled,
         enabled_observed = enabled_observed,
     }
+    -- Publish the restore lease first: a native setter can mutate its target
+    -- before throwing. Never guess the original Tick state on this path.
+    self.mounted_zoe_mesh_tick_snapshot = snapshot
     local disabled = pcall(function()
         mesh:SetComponentTickEnabled(false)
     end)
+    local verified, tick_enabled = reflected_call(mesh, "IsComponentTickEnabled")
+    disabled = disabled and verified and unwrap(tick_enabled) == false
     if not disabled then
         self.root.helicopter.mounted_zoe_mesh_tick_failures =
             (self.root.helicopter.mounted_zoe_mesh_tick_failures or 0) + 1
@@ -3609,10 +4513,10 @@ function HelicopterService:suspend_mounted_zoe_mesh_tick()
             component_address = snapshot.component_address,
             gameplay_continues = true,
         })
+        self:restore_mounted_zoe_mesh_tick("suspend_failed")
         return false
     end
 
-    self.mounted_zoe_mesh_tick_snapshot = snapshot
     self.root.helicopter.mounted_zoe_mesh_tick_suspensions =
         (self.root.helicopter.mounted_zoe_mesh_tick_suspensions or 0) + 1
     self.logger:emit("INFO", "helicopter_mounted_zoe_mesh_tick_suspended", {
@@ -3631,9 +4535,18 @@ function HelicopterService:restore_mounted_zoe_mesh_tick(reason)
     -- teardown recurse through a retained stale component wrapper.
     self.mounted_zoe_mesh_tick_snapshot = nil
 
+    if self:is_map_loading_retirement(snapshot) then
+        self.logger:emit("INFO", "helicopter_mounted_zoe_mesh_tick_retired", {
+            component_address = snapshot.component_address,
+            reason = reason or "map_loading",
+        })
+        return true
+    end
+
     local same_context =
         snapshot.runtime_generation == self.root.runtime_generation
         and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.deployment_serial == self.root.deployment_serial
         and snapshot.zoe_address == self:address(self.zoe)
     local component = snapshot.component
     local same_component = same_context
@@ -3881,6 +4794,18 @@ function HelicopterService:visible_character_snapshot(actor)
     return snapshot
 end
 
+function HelicopterService:retire_character_visual_restore_context(key)
+    local contexts = self.character_visual_restore_contexts
+    local context = type(contexts) == "table" and contexts[key] or nil
+    if type(context) ~= "table" then
+        return false
+    end
+    rawset(context, "retired", true)
+    rawset(context, "snapshot", nil)
+    contexts[key] = nil
+    return true
+end
+
 function HelicopterService:character_visual_matches(snapshot)
     if type(snapshot) ~= "table" or not self:is_valid(snapshot.actor) then
         return false
@@ -3954,20 +4879,109 @@ function HelicopterService:schedule_character_visual_restore_attempt(
     snapshot_field,
     role
 )
+    if self.recalled_deployment_retired == true then
+        return Result.ok(
+            false,
+            role .. "_visual_restore_deployment_retired",
+            "helicopter_visual"
+        )
+    end
+    local pending = self[snapshot_field]
+    if type(pending) ~= "table" then
+        self:retire_character_visual_restore_context(key)
+        return Result.ok(
+            false,
+            role .. "_visual_restore_not_pending",
+            "helicopter_visual"
+        )
+    end
+    if type(self.character_visual_restore_contexts) ~= "table" then
+        self.character_visual_restore_contexts = {}
+    end
+    local context = self.character_visual_restore_contexts[key]
+    local context_current = type(context) == "table"
+        and context.retired ~= true
+        and context.snapshot == pending
+        and context.snapshot_field == snapshot_field
+        and context.runtime_generation == self.root.runtime_generation
+        and context.actor_generation == self.root.actor_generation
+        and context.deployment_serial == self.root.deployment_serial
+        and context.map_transition_serial
+            == (tonumber(self.root.map_transition_serial) or 0)
+        and context.session_serial == self.helicopter_session_serial
+        and context.recall_retirement_serial
+            == (self.recall_retirement_serial or 0)
+    if not context_current then
+        self:retire_character_visual_restore_context(key)
+        self.character_visual_restore_serial =
+            (self.character_visual_restore_serial or 0) + 1
+        context = {
+            actor_generation = self.root.actor_generation,
+            deployment_serial = self.root.deployment_serial,
+            id = self.character_visual_restore_serial,
+            map_transition_serial =
+                tonumber(self.root.map_transition_serial) or 0,
+            recall_retirement_serial = self.recall_retirement_serial or 0,
+            retired = false,
+            runtime_generation = self.root.runtime_generation,
+            session_serial = self.helicopter_session_serial,
+            snapshot = pending,
+            snapshot_field = snapshot_field,
+        }
+        self.character_visual_restore_contexts[key] = context
+    end
+    local expected_id = context.id
     local token = self.root:make_runtime_token(self.root:next_action_id())
-    return self.actions:schedule(
+    local scheduled = self.actions:schedule(
         key,
         CONFIG.post_getoff_visual_restore_ms,
         token,
         function()
-            local pending = self[snapshot_field]
-            if type(pending) ~= "table" then
+            local current_context = type(
+                self.character_visual_restore_contexts
+            ) == "table" and self.character_visual_restore_contexts[key] or nil
+            local lifetime_current = current_context == context
+                and context.id == expected_id
+                and context.retired ~= true
+                and context.snapshot == self[snapshot_field]
+                and self.root.active == true
+                and self.root.map_loading ~= true
+                and self.recalled_deployment_retired ~= true
+                and self.recall_retirement_serial
+                    == context.recall_retirement_serial
+                and self.root.runtime_generation
+                    == context.runtime_generation
+                and self.root.actor_generation == context.actor_generation
+                and self.root.deployment_serial
+                    == context.deployment_serial
+                and (tonumber(self.root.map_transition_serial) or 0)
+                    == context.map_transition_serial
+                and self.helicopter_session_serial
+                    == context.session_serial
+            if not lifetime_current then
+                if current_context == context then
+                    self:retire_character_visual_restore_context(key)
+                else
+                    rawset(context, "retired", true)
+                    rawset(context, "snapshot", nil)
+                end
                 return Result.ok(
                     false,
-                    role .. "_visual_restore_not_pending",
+                    role .. "_visual_restore_lifetime_retired",
                     "helicopter_visual"
                 )
             end
+            if self.recall_retirement_serial
+                    ~= context.recall_retirement_serial
+                or self.recalled_deployment_retired == true
+            then
+                return Result.ok(
+                    false,
+                    role .. "_visual_restore_deployment_retired",
+                    "helicopter_visual"
+                )
+            end
+            local pending = context.snapshot
             pending.restore_attempts =
                 (pending.restore_attempts or 0) + 1
             local matched_before = self:character_visual_matches(pending)
@@ -3991,6 +5005,7 @@ function HelicopterService:schedule_character_visual_restore_attempt(
             end
             if restored and matched_after then
                 self[snapshot_field] = nil
+                self:retire_character_visual_restore_context(key)
                 if self.player_visual_restore_snapshot == nil
                     and self.zoe_visual_restore_snapshot == nil
                 then
@@ -4003,6 +5018,7 @@ function HelicopterService:schedule_character_visual_restore_attempt(
                 )
             end
             self.visual_restore_blocked = true
+            self:retire_character_visual_restore_context(key)
             self.root.helicopter.visual_restore_failures =
                 self.root.helicopter.visual_restore_failures + 1
             return Result.err(
@@ -4013,6 +5029,10 @@ function HelicopterService:schedule_character_visual_restore_attempt(
             )
         end
     )
+    if not scheduled.ok then
+        self:retire_character_visual_restore_context(key)
+    end
+    return scheduled
 end
 
 function HelicopterService:schedule_character_visual_restore(
@@ -4031,6 +5051,7 @@ function HelicopterService:schedule_character_visual_restore(
         end
         return Result.ok(false, "visual_snapshot_unavailable", "helicopter_visual")
     end
+    self:retire_character_visual_restore_context(key)
     self.actions:cancel(key, "visual_restore_replaced")
     snapshot.restore_attempts = 0
     self[snapshot_field] = snapshot
@@ -4219,15 +5240,63 @@ function HelicopterService:read_zoe_shooter_disabled(shooter)
     return disabled
 end
 
+function HelicopterService:capture_shooter_operation_context()
+    return {
+        root = self.root,
+        runtime_generation = self.root.runtime_generation,
+        actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
+        retirement_serial = self.recall_retirement_serial,
+        map_transition_serial = self.root.map_transition_serial,
+        map_loading = self.root.map_loading,
+        active = self.root.active,
+        zoe = self.zoe,
+        state = self.state,
+        session_token = self.session_token,
+    }
+end
+
+function HelicopterService:is_shooter_operation_context_current(context)
+    return self.root == context.root
+        and self.root.runtime_generation == context.runtime_generation
+        and self.root.actor_generation == context.actor_generation
+        and self.root.deployment_serial == context.deployment_serial
+        and self.recall_retirement_serial == context.retirement_serial
+        and self.root.map_transition_serial == context.map_transition_serial
+        and self.root.map_loading == context.map_loading
+        and self.root.active == context.active
+        and self.zoe == context.zoe
+        and self.state == context.state
+        and self.session_token == context.session_token
+end
+
+function HelicopterService:is_shooter_restore_snapshot_current(snapshot)
+    -- Ride/GetOff legitimately change deployment bookkeeping and service state.
+    -- A restoration lease instead follows the exact actor/session lifetime.
+    return snapshot.owner_root == self.root
+        and snapshot.runtime_generation == self.root.runtime_generation
+        and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.retirement_serial == self.recall_retirement_serial
+        and snapshot.map_transition_serial == self.root.map_transition_serial
+        and snapshot.owner_zoe == self.zoe
+        and snapshot.session_token == self.session_token
+end
+
 function HelicopterService:write_zoe_shooter_disabled(
     shooter,
     disabled,
     preserve_session_baseline
 )
+    local snapshot = self.zoe_shooter_snapshot
+    if type(snapshot) == "table"
+        and not self:is_shooter_restore_snapshot_current(snapshot)
+    then
+        self.zoe_shooter_snapshot = nil
+        return false
+    end
     if not self:is_valid(shooter) or type(disabled) ~= "boolean" then
         return false
     end
-    local snapshot = self.zoe_shooter_snapshot
     if type(snapshot) == "table"
         and not self:is_same(snapshot.component, shooter)
     then
@@ -4243,6 +5312,13 @@ function HelicopterService:write_zoe_shooter_disabled(
     if type(snapshot) ~= "table" then
         snapshot = {
             component = shooter,
+            owner_root = self.root,
+            runtime_generation = self.root.runtime_generation,
+            actor_generation = self.root.actor_generation,
+            retirement_serial = self.recall_retirement_serial,
+            map_transition_serial = self.root.map_transition_serial,
+            owner_zoe = self.zoe,
+            session_token = self.session_token,
             disabled_original = current,
             disabled_written = nil,
             disabled_owned = false,
@@ -4283,22 +5359,48 @@ end
 -- must run at every Ride ownership boundary (2026-08-26 Follow/Standby air-fire
 -- capture after dismount).
 function HelicopterService:quiesce_zoe_shooter_trigger(shooter, reason)
+    -- ReleaseTrigger/ChangeIsShooting can synchronously invoke native or mod
+    -- callbacks. A nested teardown must not release this Shooter recursively.
+    if self.zoe_shooter_quiesce_active == true then
+        return false
+    end
     if not self:is_valid(shooter) then
         return false
     end
+    local context = self:capture_shooter_operation_context()
+    local function context_current()
+        -- Scalar retirement is checked before even IsValid: an old-world
+        -- wrapper is not authority to inspect the object after a callback.
+        return self:is_shooter_operation_context_current(context)
+    end
+    self.zoe_shooter_quiesce_active = true
     local released = pcall(function()
         shooter:ReleaseTrigger()
     end)
-    local state_reset = pcall(function()
-        shooter:ChangeIsShooting(false, false)
-    end)
-    local observed, is_shooting = pcall(function()
-        return unwrap(shooter:IsShooting())
-    end)
+    local boundary_live = context_current() and self:is_valid(shooter)
+    local state_reset = false
+    if boundary_live then
+        -- These are independent latches. A failed ReleaseTrigger still permits
+        -- the second reset when the exact context and object remain live.
+        state_reset = pcall(function()
+            shooter:ChangeIsShooting(false, false)
+        end)
+        boundary_live = context_current() and self:is_valid(shooter)
+    end
+    local observed, is_shooting = false, nil
+    if boundary_live then
+        observed, is_shooting = pcall(function()
+            return unwrap(shooter:IsShooting())
+        end)
+        boundary_live = context_current() and self:is_valid(shooter)
+    end
+    self.zoe_shooter_quiesce_active = false
     local still_shooting = observed and is_shooting == true
     self.root.helicopter.zoe_shooter_trigger_quiesces =
         self.root.helicopter.zoe_shooter_trigger_quiesces + 1
-    if not released or not state_reset or still_shooting then
+    if not released or not state_reset or not observed or still_shooting
+        or type(is_shooting) ~= "boolean" or not boundary_live
+    then
         self.root.helicopter.zoe_shooter_trigger_quiesce_failures =
             self.root.helicopter.zoe_shooter_trigger_quiesce_failures + 1
         self.logger:emit(
@@ -4310,7 +5412,8 @@ function HelicopterService:quiesce_zoe_shooter_trigger(shooter, reason)
                     and tostring(is_shooting) or "unavailable",
                 reason = reason or "unspecified",
                 release_trigger_ok = released == true,
-                shooter_address = self:address(shooter) or "unavailable",
+                shooter_address = boundary_live
+                    and self:address(shooter) or "unavailable",
             }
         )
         return false
@@ -4319,6 +5422,7 @@ function HelicopterService:quiesce_zoe_shooter_trigger(shooter, reason)
 end
 
 function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)
+    local context = self:capture_shooter_operation_context()
     zoe = zoe or self.zoe
     if not self:is_valid(zoe) then
         return false, 0
@@ -4326,6 +5430,7 @@ function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)
     local shooters = {}
     local seen = {}
     local function add(shooter)
+        if not self:is_shooter_operation_context_current(context) then return end
         local address = self:is_valid(shooter) and self:address(shooter) or nil
         if address ~= nil and seen[address] == nil then
             seen[address] = true
@@ -4333,6 +5438,7 @@ function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)
         end
     end
     add(self:get_component(zoe, SHOOTER_COMPONENT_CLASS))
+    if not self:is_shooter_operation_context_current(context) then return false, 0 end
     for _, shooter in ipairs(
         self:get_components(zoe, SHOOTER_COMPONENT_CLASS)
     ) do
@@ -4340,38 +5446,68 @@ function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)
     end
     local quiesced = 0
     for _, shooter in ipairs(shooters) do
+        if not self:is_shooter_operation_context_current(context) then
+            return false, #shooters
+        end
         if self:quiesce_zoe_shooter_trigger(shooter, reason) then
             quiesced = quiesced + 1
         end
     end
-    return #shooters > 0 and quiesced == #shooters, #shooters
+    return self:is_shooter_operation_context_current(context)
+        and #shooters > 0 and quiesced == #shooters, #shooters
 end
 
 function HelicopterService:quiesce_zoe_shooter()
+    local context = self:capture_shooter_operation_context()
     if not self:is_valid(self.zoe) then
         return false
     end
     local resolved, shooter = pcall(function()
         return self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
     end)
-    if not resolved or not self:is_valid(shooter) then
+    if not self:is_shooter_operation_context_current(context)
+        or not resolved or not self:is_valid(shooter)
+    then
         return false
     end
     self:quiesce_all_zoe_shooter_triggers("raw_shooter_disabled")
+    -- A live release error still permits the independent disable gate. A
+    -- retired operation never reuses the Shooter captured before the callback.
+    if not self:is_shooter_operation_context_current(context) then return false end
     return self:write_zoe_shooter_disabled(shooter, true)
 end
 
 function HelicopterService:restore_zoe_shooter()
     local snapshot = self.zoe_shooter_snapshot
-    self.zoe_shooter_snapshot = nil
-    if type(snapshot) ~= "table" or not self:is_valid(snapshot.component) then
+    if type(snapshot) ~= "table" then
         return false
     end
-    if snapshot.disabled_owned ~= true then
+    if not self:is_shooter_restore_snapshot_current(snapshot) then
+        self.zoe_shooter_snapshot = nil
         return true
     end
+    if snapshot.disabled_owned ~= true then
+        self.zoe_shooter_snapshot = nil
+        return true
+    end
+    local tick = self.tick_serial or 0
+    if tick < (snapshot.restore_eligible_tick or 0)
+        or (snapshot.restore_attempts or 0) >= CONFIG.dismount_retry_limit
+    then
+        return false
+    end
+    if not self:is_valid(snapshot.component) then
+        self.zoe_shooter_snapshot = nil
+        return true
+    end
+    snapshot.restore_attempts = (snapshot.restore_attempts or 0) + 1
+    snapshot.restore_eligible_tick = tick + 1
     local current = self:read_zoe_shooter_disabled(snapshot.component)
-    if current == nil or current ~= snapshot.disabled_written then
+    if current == nil then
+        return false
+    end
+    if current ~= snapshot.disabled_written then
+        self.zoe_shooter_snapshot = nil
         self.root.helicopter.shooter_disable_restore_skips =
             self.root.helicopter.shooter_disable_restore_skips + 1
         return true
@@ -4380,11 +5516,22 @@ function HelicopterService:restore_zoe_shooter()
         snapshot.component.bIsDisableShootingTemporarily =
             snapshot.disabled_original
     end)
-    if restored then
+    if not self:is_shooter_restore_snapshot_current(snapshot) then
+        if self.zoe_shooter_snapshot == snapshot then self.zoe_shooter_snapshot = nil end
+        return true
+    end
+    local observed = nil
+    if restored then observed = self:read_zoe_shooter_disabled(snapshot.component) end
+    if restored and observed == snapshot.disabled_original then
+        self.zoe_shooter_snapshot = nil
         self.root.helicopter.shooter_disable_restores =
             self.root.helicopter.shooter_disable_restores + 1
+        return true
     end
-    return restored
+    -- Preserve the exact owned write on read/write failure. The next service
+    -- tick retries it within the existing bounded dismount transaction; no
+    -- unconditional false write is allowed on an arbitrary replacement.
+    return false
 end
 
 function HelicopterService:read_native_ride_target_override(parameter)
@@ -4440,6 +5587,7 @@ function HelicopterService:capture_native_ride_target_override()
         session_token = self.session_token,
         runtime_generation = self.root.runtime_generation,
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         zoe_address = self:address(self.zoe),
         rider_address = self:address(self.rider_component),
         marker_address = self:address(self.ride_marker),
@@ -4461,6 +5609,12 @@ function HelicopterService:observe_native_ride_target_override(
 )
     local lease = self.ride_target_override_lease
     if type(lease) ~= "table" then
+        return false
+    end
+    if self:is_map_loading_retirement(lease) then
+        return true
+    end
+    if lease.deployment_serial ~= self.root.deployment_serial then
         return false
     end
     if ride_dispatched == true then
@@ -4511,9 +5665,21 @@ function HelicopterService:clear_native_ride_target_override()
             self.mounted_session.ride_target_override_lease = nil
         end
     end
+    if self:is_map_loading_retirement(lease) then
+        release_lease()
+        self.root.helicopter.ride_target_override_retirements =
+            (self.root.helicopter.ride_target_override_retirements or 0) + 1
+        self.logger:emit("INFO", "helicopter_ride_target_override_retired", {
+            actor_generation = lease.actor_generation,
+            deployment_serial = lease.deployment_serial,
+            reason = "map_loading",
+        })
+        return true
+    end
     if tostring(lease.session_token) ~= tostring(self.session_token)
         or lease.runtime_generation ~= self.root.runtime_generation
         or lease.actor_generation ~= self.root.actor_generation
+        or lease.deployment_serial ~= self.root.deployment_serial
         or lease.zoe_address ~= self:address(self.zoe)
     then
         self.root.helicopter.ride_target_override_failures =
@@ -4761,6 +5927,7 @@ end
 -- 사격한다 (2026-08-17 매 하차 재현 보고). 하차마다 값을 기록하고 즉시
 -- 정상화한다. 위치·회전은 쓰지 않는다.
 function HelicopterService:normalize_zoe_dismount_physics(reason)
+    local context = self:capture_shooter_operation_context()
     if not self:is_valid(self.zoe) then
         return false
     end
@@ -4783,6 +5950,7 @@ function HelicopterService:normalize_zoe_dismount_physics(reason)
     report.character_action_preempted = self:preempt_zoe_character_action(
         reason or "post_dismount_normalize"
     ) == true
+    if not self:is_shooter_operation_context_current(context) then return false end
     if self:is_valid(movement) then
         pcall(function()
             local gravity = tonumber(unwrap(movement.GravityScale))
@@ -4912,6 +6080,80 @@ end
 -- 자유낙하하고(같이 떨어지는 그림), 착지하면 AI 를 되살린다. 헬기는
 -- 세션의 정상 복귀(RETURN)로 하늘로 떠난다. 그래도 낙하가 정체되면
 -- 플레이어 착지 시 옆으로 워프하는 예비 경로가 남는다.
+-- A new approach can supersede a landing assist before it ever owns a Ride
+-- snapshot. Carry only scalar restore intent across that handoff, never old
+-- UObject aliases. The new mounted owner or a cancelled approach consumes it.
+function HelicopterService:landing_ai_restore_is_current(pending)
+    return type(pending) == "table" and self.root.active == true
+        and self.root.map_loading ~= true
+        and self.recalled_deployment_retired ~= true
+        and pending.runtime_generation == self.root.runtime_generation
+        and pending.actor_generation == self.root.actor_generation
+        and pending.deployment_serial == self.root.deployment_serial
+        and type(self.root.zoe) == "table"
+        and pending.zoe_address == self.root.zoe.actor_address
+end
+
+function HelicopterService:handoff_landing_ai_restore()
+    local assist = self.landing_assist_active
+    if self:landing_ai_restore_is_current(assist)
+        and assist.finished ~= true and assist.retired ~= true
+        and assist.ai_suppressed == true
+    then
+        self.landing_ai_restore_pending = {
+            runtime_generation = assist.runtime_generation,
+            actor_generation = assist.actor_generation,
+            deployment_serial = assist.deployment_serial,
+            zoe_address = assist.zoe_address,
+            component_address = assist.ai_component_address,
+        }
+    end
+end
+
+function HelicopterService:restore_pending_landing_ai(reason)
+    local pending = self.landing_ai_restore_pending
+    if not self:landing_ai_restore_is_current(pending) then
+        self.landing_ai_restore_pending = nil
+        return true
+    end
+    if self.state ~= HelicopterService.STATES.ABSENT then return false end
+    local assist = self.landing_assist_active
+    if self:landing_ai_restore_is_current(assist)
+        and assist.finished ~= true and assist.retired ~= true
+    then
+        -- A fresh landing assist now owns the eventual restore.
+        self.landing_ai_restore_pending = nil
+        return true
+    end
+    local restored = false
+    pcall(function()
+        local zoe = self.zoe
+        if not self:is_valid(zoe) or self:address(zoe) ~= pending.zoe_address then return end
+        local controller = unwrap(zoe:GetController())
+        local component = self:zoe_ai_action_component(controller)
+        if not self:is_valid(component) then return end
+        if pending.component_address ~= self:address(component) then
+            -- A replacement component is not our disabled lease.
+            restored = true
+            return
+        end
+        local context = self:capture_shooter_operation_context()
+        self:quiesce_all_zoe_shooter_triggers("landing_handoff_restore", zoe)
+        if not self:is_shooter_operation_context_current(context) then return end
+        component:SetComponentTickEnabled(true)
+        restored = unwrap(component:IsComponentTickEnabled()) == true
+    end)
+    if restored then
+        self.landing_ai_restore_pending = nil
+    elseif pending.warned ~= true then
+        pending.warned = true
+        self.logger:emit("WARN", "helicopter_landing_handoff_restore_pending", {
+            reason = reason or "session_finish",
+        })
+    end
+    return restored
+end
+
 function HelicopterService:begin_post_dismount_landing_assist(reason)
     if self.root.active ~= true or type(self.root.actions) ~= "table"
         or type(self.root.actions.schedule) ~= "function"
@@ -4928,11 +6170,26 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
     -- Zoe unable to turn or refresh aim until the late warp fallback. Coalesce
     -- the same actor's still-live lease instead of creating two owners.
     local zoe_address = self:address(self.zoe)
+    local observer_zoe_address = type(self.root.zoe) == "table"
+        and self.root.zoe.actor_address or nil
+    if zoe_address == nil or type(observer_zoe_address) ~= "string"
+        or tostring(zoe_address) ~= observer_zoe_address
+    then
+        return false
+    end
     local active_assist = self.landing_assist_active
     if type(active_assist) == "table"
         and active_assist.finished ~= true
+        and active_assist.retired ~= true
         and zoe_address ~= nil
         and active_assist.zoe_address == zoe_address
+        and active_assist.session_serial
+            == self.helicopter_session_serial
+        and active_assist.runtime_generation
+            == self.root.runtime_generation
+        and active_assist.actor_generation == self.root.actor_generation
+        and active_assist.deployment_serial
+            == self.root.deployment_serial
     then
         active_assist.coalesced = (active_assist.coalesced or 0) + 1
         self.logger:emit(
@@ -4947,28 +6204,37 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         return true
     end
     if type(active_assist) == "table" then
-        if type(active_assist.restore_ai) == "function" then
-            active_assist.restore_ai()
-        end
+        -- A non-matching assist belongs to an older lifetime. The new assist
+        -- takes over any still-disabled AI lease; the old owner may only drop
+        -- aliases and must never restore a possibly replacement component.
         active_assist.finished = true
+        active_assist.retired = true
+        active_assist.ai_component = nil
+        active_assist.zoe = nil
+        active_assist.restore_ai = nil
         self.landing_assist_active = nil
     end
     self.landing_assist_serial = (self.landing_assist_serial or 0) + 1
     local my_serial = self.landing_assist_serial
     local service = self
     local assist = {
+        actor_generation = self.root.actor_generation,
         ai_component = nil,
         ai_suppressed = false,
         combat_cancelled = false,
         combat_cancel_route = "not_attempted",
         coalesced = 0,
+        deployment_serial = self.root.deployment_serial,
         freefall_started = false,
         grounded_streak = 0,
         iterations = 0,
         last_z = nil,
         preemptions = 0,
         reason = reason or "dismount",
+        retired = false,
+        runtime_generation = self.root.runtime_generation,
         serial = my_serial,
+        session_serial = self.helicopter_session_serial,
         stuck_samples = 0,
         warped = false,
         zoe = self.zoe,
@@ -4976,7 +6242,17 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         ai_reassertions = 0,
     }
     self.landing_assist_active = assist
+    local function assist_is_current()
+        -- Cancellation can retire the deployment before this Lua stack
+        -- unwinds. Check scalar ownership even inside one callback.
+        return assist.finished ~= true and assist.retired ~= true
+            and service:landing_ai_restore_is_current(assist)
+            and service.landing_assist_active == assist
+            and service.landing_assist_serial == my_serial
+            and service.helicopter_session_serial == assist.session_serial
+    end
     local function suppress_ai()
+        if not assist_is_current() then return end
         if not service:is_valid(assist.ai_component) then
             assist.ai_component = nil
             pcall(function()
@@ -4985,6 +6261,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
                     service:zoe_ai_action_component(controller)
                 if service:is_valid(component) then
                     assist.ai_component = component
+                    assist.ai_component_address = service:address(component)
                 end
             end)
         end
@@ -5000,6 +6277,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             local wrote = pcall(function()
                 assist.ai_component:SetComponentTickEnabled(false)
             end) == true
+            if not assist_is_current() then return end
             local verify_ok, enabled_after = pcall(function()
                 return assist.ai_component:IsComponentTickEnabled()
             end)
@@ -5015,6 +6293,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             return
         end
         assist.ai_suppressed = false
+        local context = service:capture_shooter_operation_context()
         -- AllCancel can leave PalShooter's own bIsShooting latch armed even
         -- though the weapon trigger was released. Clear both halves before
         -- the first restored AI tick can consume the last Ride aim direction.
@@ -5026,6 +6305,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
                 assist.zoe
             )
         end
+        if not service:is_shooter_operation_context_current(context) then return end
         -- 보조는 하차 뒤 최대 60초를 살 수 있어, 그 사이 조이 소환 플랩이
         -- 컨트롤러·컴포넌트를 갈아치울 수 있다. 죽은 컴포넌트에 네이티브
         -- 호출을 보내지 않는다 (pcall 은 네이티브 접근 위반을 못 잡는다).
@@ -5044,14 +6324,34 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             service.landing_assist_active = nil
         end
         assist.finished = true
+        assist.retired = true
+        assist.ai_component = nil
+        assist.zoe = nil
+        assist.restore_ai = nil
+    end
+    local function retire_active_assist_without_restore()
+        assist.lifetime_retired = true
+        -- A newer session or lifetime owns every current component lease.
+        -- Retire only Lua aliases; restoring the old ActionsComp here could
+        -- re-enable AI while the new mounted session deliberately suppresses it.
+        if service.landing_assist_active == assist then
+            service.landing_assist_active = nil
+        end
+        assist.finished = true
+        assist.retired = true
+        assist.ai_component = nil
+        assist.zoe = nil
+        assist.restore_ai = nil
     end
     -- 하차 순간의 전투 청산. 캐릭터 액션(루트모션 스텝)을 선점하고, AI
     -- 액션을 취소해 이동 요청 잔재까지 지운다. 취소 뒤 곧바로 AI 틱을
     -- 멈춰 낙하 중 재교전을 막는다.
     local function clear_combat_for_freefall()
+        if not assist_is_current() then return false end
         if service:preempt_zoe_character_action("landing_assist") then
             assist.preemptions = assist.preemptions + 1
         end
+        if not assist_is_current() then return false end
         pcall(function()
             local controller = unwrap(service.zoe:GetController())
             local component = service:zoe_ai_action_component(controller)
@@ -5060,22 +6360,51 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
                 return
             end
             assist.ai_component = component
+            assist.ai_component_address = service:address(component)
             local cancelled, route =
                 service:dispatch_zoe_ai_all_cancel(component)
+            if not assist_is_current() then return end
             assist.combat_cancelled = cancelled == true
             assist.combat_cancel_route = route
         end)
+        if not assist_is_current() then return false end
         suppress_ai()
+        return assist_is_current()
     end
     local run_assist
     local function schedule_next()
+        if not assist_is_current() then
+            retire_active_assist_without_restore()
+            return false
+        end
         local token = service.root:make_actor_token(service.root:next_action_id())
-        service.root.actions:schedule(
+        local scheduled, result = pcall(service.root.actions.schedule,
+            service.root.actions,
             "zsf_landing_assist:" .. tostring(token.action_id),
             300,
             token,
             run_assist
         )
+        if not scheduled or type(result) ~= "table" or result.ok ~= true then
+            -- No callback means even the iteration timeout cannot run. This
+            -- synchronous invocation still owns the current lease; undo its
+            -- AI suppression now rather than leaving an unserviceable owner.
+            assist.schedule_failed = true
+            if service:landing_ai_restore_is_current(assist)
+                and service.helicopter_session_serial == assist.session_serial
+                and service.landing_assist_active == assist
+            then
+                retire_active_assist()
+            else
+                retire_active_assist_without_restore()
+            end
+            service.logger:emit("WARN", "helicopter_landing_assist_schedule_failed", {
+                code = scheduled and type(result) == "table" and result.code
+                    or "schedule_exception",
+            })
+            return false
+        end
+        return true
     end
     local function finish(outcome, state)
         if service.landing_assist_active ~= assist then
@@ -5131,10 +6460,32 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         ) == true
     end
     run_assist = function()
-        if service.landing_assist_serial ~= my_serial then
+        if assist.finished == true or assist.retired == true then
+            return Result.ok(false, "assist_retired", "landing_assist")
+        end
+        local newer_session_active =
+            service.state == HelicopterService.STATES.APPROACHING
+            or service.state == HelicopterService.STATES.BOARDING
+            or service.state == HelicopterService.STATES.MOUNTED
+        local root_zoe_address = type(service.root.zoe) == "table"
+            and service.root.zoe.actor_address or nil
+        local lifetime_retired = service.root.active ~= true
+            or service.root.map_loading == true
+            or service.recalled_deployment_retired == true
+            or service.landing_assist_active ~= assist
+            or service.root.runtime_generation ~= assist.runtime_generation
+            or service.root.actor_generation ~= assist.actor_generation
+            or service.root.deployment_serial ~= assist.deployment_serial
+            or service.helicopter_session_serial ~= assist.session_serial
+            or root_zoe_address ~= assist.zoe_address
+        if service.landing_assist_serial ~= my_serial
+            or newer_session_active
+            or lifetime_retired
+        then
             -- A newer assist owns the same AI Tick lease. Restoring from this
             -- retired callback would punch a hole through the newer guard.
-            assist.finished = true
+            -- This scalar gate intentionally precedes every UObject read.
+            retire_active_assist_without_restore()
             return Result.ok(false, "assist_superseded", "landing_assist")
         end
         assist.iterations = assist.iterations + 1
@@ -5148,11 +6499,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
             or service.state == HelicopterService.STATES.MOUNTED
         then
             -- 새 세션이 시작됐다. 그 세션의 하차가 새 보조를 연다.
-            if worked() then
-                finish("superseded_by_new_session", state)
-            else
-                retire_active_assist()
-            end
+            retire_active_assist_without_restore()
             return Result.ok(false, "assist_superseded", "landing_assist")
         end
         local airborne = state.airborne_mode and not state.base_present
@@ -5190,10 +6537,18 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
         -- write. Verify and renew the suppression on every airborne sample so
         -- root motion cannot take ownership of vertical velocity again.
         suppress_ai()
+        if not assist_is_current() then
+            retire_active_assist_without_restore()
+            return Result.ok(false, "assist_retired", "landing_assist")
+        end
         -- 첫 공중 확인: 전투를 청산하고 자유낙하를 시작한다.
         if not assist.freefall_started then
             assist.freefall_started = true
             clear_combat_for_freefall()
+            if not assist_is_current() then
+                retire_active_assist_without_restore()
+                return Result.ok(false, "assist_retired", "landing_assist")
+            end
             service.logger:emit("INFO", "helicopter_freefall_started", {
                 combat_cancelled = assist.combat_cancelled,
                 combat_cancel_route = assist.combat_cancel_route,
@@ -5211,6 +6566,10 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
                 -- 피격 반응 등이 새 액션을 밀어 넣었을 수 있다.
                 if assist.stuck_samples == 2 then
                     clear_combat_for_freefall()
+                    if not assist_is_current() then
+                        retire_active_assist_without_restore()
+                        return Result.ok(false, "assist_retired", "landing_assist")
+                    end
                 end
             else
                 assist.stuck_samples = 0
@@ -5229,7 +6588,7 @@ function HelicopterService:begin_post_dismount_landing_assist(reason)
     -- 하차 순간 즉시 첫 회를 실행한다. 전투 청산이 늦으면 낙하가 막힌
     -- 채 몇 초를 흘려보낸다 (21:35 실측).
     run_assist()
-    return true
+    return assist.schedule_failed ~= true and assist.lifetime_retired ~= true
 end
 
 function HelicopterService:restore_native_zoe_dismount_collision()
@@ -5263,14 +6622,36 @@ function HelicopterService:restore_native_zoe_dismount_collision()
     return profile_applied and collision_active
 end
 
-function HelicopterService:is_local_authority()
-    if not self:is_valid(self.player) then
+function HelicopterService:is_local_authority(player, controller)
+    player = unwrap(player) or self.player
+    controller = unwrap(controller) or self.player_controller
+    if not self:is_valid(player) or not self:is_valid(controller) then
         return false
     end
-    local ok, authority = pcall(function()
-        return self.player:HasAuthority()
+    local authority_ok, authority = pcall(function()
+        return player:HasAuthority()
     end)
-    return not ok or authority == true
+    if not authority_ok or unwrap(authority) ~= true then
+        return false
+    end
+
+    -- Listen-server/standalone controllers are both authoritative and local.
+    -- A dedicated server also has authority over remote players, so authority
+    -- alone is not permission to mutate a remote companion instance.
+    local local_ok, local_controller = pcall(function()
+        return controller:IsLocalController()
+    end)
+    if local_ok then
+        return unwrap(local_controller) == true
+    end
+
+    -- Some UE4SS builds do not expose IsLocalController. Only the local
+    -- controller owns PlayerInput, which is a safe fail-closed fallback on the
+    -- settled game-thread preparation path.
+    local input_ok, player_input = pcall(function()
+        return unwrap(controller.PlayerInput)
+    end)
+    return input_ok and self:is_valid(player_input)
 end
 
 function HelicopterService:clearance_available(location)
@@ -5386,8 +6767,23 @@ end
 function HelicopterService:spawn_session()
     local root_state = self.root.helicopter
     root_state.summon_attempts = root_state.summon_attempts + 1
+    -- A service can be recreated while an unresolved proxy still belongs to
+    -- this UWorld. Reacquire local-player-zero evidence before consulting the
+    -- process-local scalar world latch; cached actor wrappers are not proof of
+    -- either the current world or a world transition.
+    local world_fault = self:sync_recall_recovery_world_fault()
+    if world_fault == true
+        or self.recall_recovery_fault_latched == true
+    then
+        return Result.err(
+            "helicopter_recall_recovery_fault_latched",
+            "a recalled helicopter proxy could not be verified as removed",
+            "helicopter_summon"
+        )
+    end
     if self.proxy_cleanup_pending == true
         or self.proxy_cleanup_blocked == true
+        or type(self.proxy_cleanup_transaction) == "table"
         or self.dismount_blocked == true
         or self.dismount_contained == true
         or self.ride_target_override_lease ~= nil
@@ -5437,6 +6833,11 @@ function HelicopterService:spawn_session()
     self.boarding_weapon_wait_signature = nil
 
     self.session_token = self:make_session_token()
+    self.proxy_world_address = nil
+    self.proxy_player_address = nil
+    self.proxy_runtime_generation = nil
+    self.proxy_actor_generation = nil
+    self.proxy_deployment_serial = nil
     self.clearance_repositioned = false
     local spawned = self:spawn_actor(
         self.proxy_class,
@@ -5494,9 +6895,48 @@ function HelicopterService:spawn_session()
             "helicopter_summon"
         )
     end
-    root_state.controller_address = self:address(self.controller_actor)
-    root_state.helicopter_address = self:address(self.helicopter_actor)
-    root_state.proxy_address = self:address(self.controller_actor)
+    local proxy_address = self:address(self.controller_actor)
+    local player_address = self:address(self.player)
+    local player_world = self:world()
+    local player_world_address = self:address(player_world)
+    local proxy_world_ok, proxy_world = pcall(function()
+        return unwrap(self.controller_actor:GetWorld())
+    end)
+    local proxy_world_address = proxy_world_ok
+        and self:is_valid(proxy_world) and self:address(proxy_world) or nil
+    if type(proxy_address) ~= "string"
+        or type(player_address) ~= "string"
+        or type(player_world_address) ~= "string"
+        or proxy_world_address ~= player_world_address
+    then
+        self:finish_session("proxy_recovery_identity_unavailable")
+        return Result.err(
+            "post_spawn_invalid",
+            "proxy world/player recovery identity could not be verified",
+            "helicopter_summon"
+        )
+    end
+    self.proxy_world_address = player_world_address
+    self.proxy_player_address = player_address
+    self.proxy_runtime_generation = self.root.runtime_generation
+    self.proxy_actor_generation = self.root.actor_generation
+    self.proxy_deployment_serial = self.root.deployment_serial
+    -- Advance only after visual binding and exact proxy/player UWorld identity
+    -- are fully verified, immediately before the session is published. Failed
+    -- post-spawn setup must not retire callbacks from the still-current owner.
+    self:handoff_landing_ai_restore()
+    self.helicopter_session_serial =
+        (self.helicopter_session_serial or 0) + 1
+    root_state.session_serial = self.helicopter_session_serial
+    root_state.controller_address = proxy_address
+    root_state.helicopter_address = proxy_address
+    root_state.proxy_address = proxy_address
+    root_state.proxy_recovery_tag = self.proxy_recovery_tag
+    root_state.proxy_world_address = self.proxy_world_address
+    root_state.proxy_player_address = self.proxy_player_address
+    root_state.proxy_runtime_generation = self.proxy_runtime_generation
+    root_state.proxy_actor_generation = self.proxy_actor_generation
+    root_state.proxy_deployment_serial = self.proxy_deployment_serial
     root_state.summon_successes = root_state.summon_successes + 1
     local now = self:clock_now()
     self.approach_started_at = now
@@ -5513,6 +6953,8 @@ end
 
 function HelicopterService:partner_ready()
     return self.user_enabled == true
+        and self.recall_recovery_fault_latched ~= true
+        and self.recall_survivor_cleanup == nil
         and self:is_valid(self.partner_component)
         and self.partner_component_verified == true
         and self.visual_restore_blocked ~= true
@@ -5520,6 +6962,7 @@ function HelicopterService:partner_ready()
         and self.zoe_visual_restore_snapshot == nil
         and self.proxy_cleanup_pending ~= true
         and self.proxy_cleanup_blocked ~= true
+        and self.proxy_cleanup_transaction == nil
         and self.dismount_blocked ~= true
         and self.dismount_contained ~= true
         and self:is_zoe_available_for_session()
@@ -5593,6 +7036,7 @@ function HelicopterService:grant_post_dismount_reboard_lease(session)
         or session.phase ~= HelicopterService.STATES.MOUNTED
         or session.runtime_generation ~= self.root.runtime_generation
         or session.actor_generation ~= self.root.actor_generation
+        or session.deployment_serial ~= self.root.deployment_serial
         or session.zoe_address == nil
     then
         self:clear_post_dismount_reboard_lease("invalid_dismount_session")
@@ -5601,7 +7045,10 @@ function HelicopterService:grant_post_dismount_reboard_lease(session)
     self.post_dismount_reboard_lease = {
         runtime_generation = session.runtime_generation,
         actor_generation = session.actor_generation,
+        deployment_serial = session.deployment_serial,
         zoe_address = tostring(session.zoe_address),
+        source_session_token = self.session_token ~= nil
+            and tostring(self.session_token) or nil,
         -- The first successful spawn binds this one-use lease to that exact
         -- proxy session. It remains valid during approach, then native Ride
         -- consumes it before boarding confirmation begins.
@@ -5617,6 +7064,7 @@ function HelicopterService:validated_post_dismount_reboard_lease()
     if type(lease) ~= "table"
         or lease.runtime_generation ~= self.root.runtime_generation
         or lease.actor_generation ~= self.root.actor_generation
+        or lease.deployment_serial ~= self.root.deployment_serial
         or actor_address == nil
         or tostring(actor_address) ~= tostring(lease.zoe_address)
     then
@@ -5851,6 +7299,7 @@ end
 -- action's own timeout. End the exact character action immediately before
 -- boarding; this is separate from the controller ActionsComp Tick lease.
 function HelicopterService:preempt_zoe_character_action(reason)
+    local context = self:capture_shooter_operation_context()
     local component = self:zoe_action_component()
     if not self:is_valid(component) then
         self.root.helicopter.mounted_character_action_preempt_failures =
@@ -5870,7 +7319,13 @@ function HelicopterService:preempt_zoe_character_action(reason)
         return true
     end
     local previous = self.ue:method_object(component, "GetCurrentAction")
+    -- CancelAllAction may destroy the action and synchronously retire its
+    -- character. Keep diagnostic strings, never the cancelled UObject.
+    local description = log_enabled(self.logger, "INFO") and previous.ok
+        and self.ue:describe_object(previous.value) or {}
+    previous = nil
     local cancelled = self.ue:method(component, "CancelAllAction", nil)
+    if not self:is_shooter_operation_context_current(context) then return false end
     local verified = self.ue:method(
         component,
         "ActionIsEmpty",
@@ -5878,12 +7333,11 @@ function HelicopterService:preempt_zoe_character_action(reason)
     )
     local preempted = cancelled.ok
         and verified.ok and verified.value == true
+    if not self:is_shooter_operation_context_current(context) then return false end
     if preempted then
         self.root.helicopter.mounted_character_action_preemptions =
             self.root.helicopter.mounted_character_action_preemptions + 1
         if log_enabled(self.logger, "INFO") then
-            local description = previous.ok
-                and self.ue:describe_object(previous.value) or {}
             self.logger:emit(
                 "INFO",
                 "helicopter_zoe_character_action_preempted",
@@ -6029,6 +7483,7 @@ function HelicopterService:acquire_mounted_damage_reaction_lease(movement)
     local lease = {
         runtime_generation = self.root.runtime_generation,
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         zoe_address = self:address(self.zoe),
         movement = movement,
         movement_address = self:address(movement),
@@ -6077,6 +7532,7 @@ function HelicopterService:restore_mounted_damage_reaction_lease(reason)
     local same_context = lease.runtime_generation
             == self.root.runtime_generation
         and lease.actor_generation == self.root.actor_generation
+        and lease.deployment_serial == self.root.deployment_serial
         and lease.zoe_address == self:address(self.zoe)
     local movement = lease.movement
     local movement_current = same_context
@@ -6218,6 +7674,7 @@ function HelicopterService:suppress_mounted_partner_component_tick()
         component_address = self:address(component),
         zoe_address = self:address(self.zoe),
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         runtime_generation = self.root.runtime_generation,
         enabled = true,
     }
@@ -6253,9 +7710,18 @@ function HelicopterService:restore_mounted_partner_component_tick(reason)
         return true
     end
 
+    if self:is_map_loading_retirement(snapshot) then
+        self.logger:emit("INFO", "helicopter_partner_component_tick_retired", {
+            component_address = snapshot.component_address,
+            reason = reason or "map_loading",
+        })
+        return true
+    end
+
     local same_context =
         snapshot.runtime_generation == self.root.runtime_generation
         and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.deployment_serial == self.root.deployment_serial
         and snapshot.zoe_address == self:address(self.zoe)
     local component = snapshot.component
     local same_component = same_context
@@ -6332,6 +7798,7 @@ end
 -- 워프 된 것 같다")의 직접 원인이었다. 조이 자신을 instigator 로 넘긴다.
 -- 반환: ok(boolean), route(성공 함수명 또는 실패 지점).
 function HelicopterService:dispatch_zoe_ai_all_cancel(component)
+    local context = self:capture_shooter_operation_context()
     if not self:is_valid(component) then
         local controller_ok, controller = pcall(function()
             return unwrap(self.zoe:GetController())
@@ -6353,6 +7820,7 @@ function HelicopterService:dispatch_zoe_ai_all_cancel(component)
     -- 사라져 조준·회전이 동결된다. 소유자를 죽인 쪽이 복구 의무를
     -- 승계한다(missile_salvo restart_zoe_ai_actions 와 동일 계약).
     local function reenable_orphaned_tick()
+        if not self:is_shooter_operation_context_current(context) then return end
         -- 탑승 격리 리스가 틱을 소유 중이면 존중한다. 낙하 보조의 정지는
         -- 취소 직후 자기 순서로 다시 끄므로 이 복구와 공존한다.
         if self.root.helicopter.ai_action_component_tick_isolated == true then
@@ -6361,6 +7829,7 @@ function HelicopterService:dispatch_zoe_ai_all_cancel(component)
         pcall(function()
             if unwrap(component:IsComponentTickEnabled()) == false then
                 component:SetComponentTickEnabled(true)
+                if not self:is_shooter_operation_context_current(context) then return end
                 self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
                     reenabled =
                         unwrap(component:IsComponentTickEnabled()) == true,
@@ -6372,15 +7841,27 @@ function HelicopterService:dispatch_zoe_ai_all_cancel(component)
     local cancelled = pcall(function()
         component:AllCancelAction_Logic_HardScript_Reaction(zoe)
     end)
+    if not self:is_shooter_operation_context_current(context) then
+        return false, "lifetime_retired"
+    end
     if cancelled then
         reenable_orphaned_tick()
+        if not self:is_shooter_operation_context_current(context) then
+            return false, "lifetime_retired"
+        end
         return true, "AllCancelAction_Logic_HardScript_Reaction"
     end
     cancelled = pcall(function()
         component:AllCancelActionPriorThanSoftScript(zoe)
     end)
+    if not self:is_shooter_operation_context_current(context) then
+        return false, "lifetime_retired"
+    end
     if cancelled then
         reenable_orphaned_tick()
+        if not self:is_shooter_operation_context_current(context) then
+            return false, "lifetime_retired"
+        end
         return true, "AllCancelActionPriorThanSoftScript"
     end
     return false, "dispatch_failed"
@@ -6571,6 +8052,7 @@ function HelicopterService:enforce_mounted_ai_action_component_tick(reason)
     local same_context =
         snapshot.runtime_generation == self.root.runtime_generation
         and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.deployment_serial == self.root.deployment_serial
         and snapshot.zoe_address == self:address(self.zoe)
     local component = snapshot.component
     local same_component = same_context
@@ -6686,6 +8168,7 @@ function HelicopterService:suppress_mounted_ai_action_component_tick(reason)
     local exact_existing = type(existing) == "table"
         and existing.runtime_generation == self.root.runtime_generation
         and existing.actor_generation == self.root.actor_generation
+        and existing.deployment_serial == self.root.deployment_serial
         and existing.zoe_address == self:address(self.zoe)
         and existing.controller_address == controller_address
         and existing.component_address == component_address
@@ -6727,6 +8210,7 @@ function HelicopterService:suppress_mounted_ai_action_component_tick(reason)
 
     local snapshot = {
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         component = component,
         component_address = component_address,
         controller = controller,
@@ -6738,6 +8222,13 @@ function HelicopterService:suppress_mounted_ai_action_component_tick(reason)
         zoe_address = self:address(self.zoe),
     }
     self.mounted_ai_action_component_tick_snapshot = snapshot
+    local landing_pending = self.landing_ai_restore_pending
+    if self:landing_ai_restore_is_current(landing_pending)
+        and landing_pending.component_address == component_address
+    then
+        snapshot.enabled = true
+        self.landing_ai_restore_pending = nil
+    end
     if was_enabled == false then
         self.root.helicopter.ai_action_component_tick_already_disabled =
             (self.root.helicopter.ai_action_component_tick_already_disabled
@@ -6787,9 +8278,19 @@ function HelicopterService:restore_mounted_ai_action_component_tick(reason)
         return true
     end
 
+    if self:is_map_loading_retirement(snapshot) then
+        self.logger:emit("INFO", "helicopter_zoe_ai_action_tick_retired", {
+            component_address = snapshot.component_address,
+            controller_address = snapshot.controller_address,
+            reason = reason or "map_loading",
+        })
+        return true
+    end
+
     local same_context =
         snapshot.runtime_generation == self.root.runtime_generation
         and snapshot.actor_generation == self.root.actor_generation
+        and snapshot.deployment_serial == self.root.deployment_serial
         and snapshot.zoe_address == self:address(self.zoe)
     local controller = snapshot.controller
     local same_controller = same_context
@@ -7032,7 +8533,17 @@ function HelicopterService:set_partner_toggle_ui_state(running, reason)
 end
 
 function HelicopterService:ensure_partner_component(context)
-    if self.user_enabled ~= true then
+    if self.recall_recovery_fault_latched == true then
+        self.root.helicopter.partner_skill_ready = false
+        return Result.ok(
+            false,
+            "helicopter_recall_recovery_fault_latched",
+            "partner_component"
+        )
+    end
+    if not self.active or self.user_enabled ~= true
+        or self.root.map_loading == true
+    then
         return Result.ok(
             false,
             "helicopter_user_disabled",
@@ -7041,6 +8552,34 @@ function HelicopterService:ensure_partner_component(context)
     end
     if type(context) ~= "table" or not self:is_valid(context.zoe_actor) then
         return Result.ok(false, "zoe_context_unavailable", "partner_component")
+    end
+    local world_fault = self:sync_recall_recovery_world_fault()
+    if world_fault == true
+        or self.recall_recovery_fault_latched == true
+    then
+        self.root.helicopter.partner_skill_ready = false
+        return Result.ok(
+            false,
+            "helicopter_recall_recovery_fault_latched",
+            "partner_component"
+        )
+    end
+    if self:is_partner_component_retry_deferred() then
+        return Result.ok(
+            false,
+            "partner_component_retry_deferred",
+            "partner_component"
+        )
+    end
+    local mutable, mutation_reason = self:can_mutate_partner_component(
+        context.zoe_actor,
+        context
+    )
+    if not mutable then
+        self.root.helicopter.partner_skill_ready = false
+        self.root.helicopter.partner_component_prepared = false
+        self:defer_partner_component_retry(mutation_reason)
+        return Result.ok(false, mutation_reason, "partner_component")
     end
     local next_controller = context.controller
     if not self:is_valid(next_controller) and self:is_valid(context.trainer) then
@@ -7053,10 +8592,10 @@ function HelicopterService:ensure_partner_component(context)
     local controller_changed = not self:is_same(next_controller, self.player_controller)
     if zoe_changed then
         -- A world/deployment transition can replace the cached Zoe before the
-        -- next state-machine tick. Dispose the component while its old owner
-        -- is still reachable; never carry a transient marker across worlds.
+        -- next state-machine tick. Release Lua ownership without touching the
+        -- old component; it belongs to the old actor for that actor's lifetime.
         self:destroy_session_ride_marker()
-        self:destroy_session_partner_component()
+        self:destroy_session_partner_component("zoe_context_replaced")
         self.zoe_parameter = nil
         self.static_parameter = nil
     end
@@ -7065,8 +8604,11 @@ function HelicopterService:ensure_partner_component(context)
         self.rider_component = nil
         self.player_interact_component = nil
     end
-    self.zoe = context.zoe_actor
-    self.player = context.trainer
+    -- Repeated observations can wrap the same native actors in new userdata.
+    -- Keep the established aliases used by mounted lifetime guards until the
+    -- native identity changes; the comparisons above already prove that.
+    if zoe_changed then self.zoe = context.zoe_actor end
+    if player_changed then self.player = context.trainer end
     self.player_controller = next_controller
     -- BP_PalPlayerController is guaranteed to be loaded once this exact local
     -- controller exists. Register its Blueprint request event here, after world
@@ -7081,6 +8623,8 @@ function HelicopterService:ensure_partner_component(context)
     end
     self.context_actor_generation = context.actor_generation
         or self.root.actor_generation
+    self.context_deployment_serial = context.deployment_serial
+        or self.root.deployment_serial
     local deployment_active = self:is_zoe_available_for_session()
     local current_generation = self.root.actor_generation or 0
     if self.proxy_preload_attempt_generation ~= current_generation
@@ -7107,6 +8651,7 @@ function HelicopterService:ensure_partner_component(context)
         self.root.helicopter.partner_component_prepared = true
         self.root.helicopter.partner_skill_ready =
             deployment_active
+        self:clear_partner_component_retry()
         local current = Result.ok(
             self.partner_component,
             "partner_component_current",
@@ -7123,41 +8668,96 @@ function HelicopterService:ensure_partner_component(context)
         return current
     end
     local component = self:get_zoe_partner_component(self.zoe)
+    local ensure_reason = nil
+    local recovery_key = nil
+    local current_mutation_key = partner_predeployment_mutation_key(self.root)
+    local attempted_keys = self.partner_component_add_attempted_keys
+    if not self:is_valid(component)
+        and current_mutation_key ~= nil
+        and type(attempted_keys) == "table"
+        and attempted_keys[current_mutation_key] == true
+    then
+        -- AddComponentByClass may have mutated the recalled actor even when its
+        -- return/readback was lost. The active fallback may re-enumerate that
+        -- exact component on later settled observations, but it must never
+        -- issue a second Add for the same actor lifetime.
+        self.root.helicopter.partner_skill_ready = false
+        self.root.helicopter.partner_component_prepared = false
+        self:defer_partner_component_retry(
+            "partner_component_predeployment_creation_unverified"
+        )
+        return Result.ok(
+            false,
+            "partner_component_predeployment_creation_unverified",
+            "partner_component"
+        )
+    end
     if not self:is_valid(component) then
-        -- This branch is a one-shot recovery for a hot reload or an already
-        -- deployed Zoe. Normal deployment is handled synchronously by the
-        -- OnChangeOtomoActive pre-hook and never reaches this watchdog path.
+        -- This branch is a one-shot recovery for a hot reload or a freshly
+        -- deployed Zoe. Native lifecycle hooks only publish scalar intent;
+        -- component creation is always performed on this settled path.
         if deployment_active ~= true then
+            self:defer_partner_component_retry(
+                "partner_component_waiting_for_deployment"
+            )
             return Result.ok(
                 false,
                 "partner_component_waiting_for_deployment",
                 "partner_component"
             )
         end
-        local recovery_key = table.concat({
+        recovery_key = table.concat({
             tostring(self.root.runtime_generation or 0),
             tostring(self.root.actor_generation or 0),
+            tostring(self.root.deployment_serial or 0),
             tostring(self:address(self.zoe) or "unknown"),
         }, ":")
         if self.partner_component_recovery_key == recovery_key then
-            return Result.ok(
-                false,
-                "partner_component_recovery_already_attempted",
-                "partner_component"
-            )
+            local mutation_started = current_mutation_key ~= nil
+                and type(attempted_keys) == "table"
+                and attempted_keys[current_mutation_key] == true
+            if mutation_started then
+                self:defer_partner_component_retry(
+                    "partner_component_recovery_already_attempted"
+                )
+                return Result.ok(
+                    false,
+                    "partner_component_recovery_already_attempted",
+                    "partner_component"
+                )
+            end
+            -- Class/authority/identity lookup can fail before the one-way Add
+            -- boundary. Such a lookup is not a mutation attempt and must not
+            -- permanently consume this deployment's recovery opportunity.
+            self.partner_component_recovery_key = nil
         end
         self.partner_component_recovery_key = recovery_key
-        component = self:ensure_single_zoe_partner_component(self.zoe)
+        component, ensure_reason =
+            self:ensure_single_zoe_partner_component(self.zoe, context)
     end
     if not self:is_valid(component) then
+        local mutation_started = current_mutation_key ~= nil
+            and type(attempted_keys) == "table"
+            and attempted_keys[current_mutation_key] == true
+        if not mutation_started
+            and recovery_key ~= nil
+            and self.partner_component_recovery_key == recovery_key
+        then
+            self.partner_component_recovery_key = nil
+        end
+        self:defer_partner_component_retry(
+            ensure_reason or "partner_component_create_failed"
+        )
         self.root.helicopter.partner_skill_ready = false
         self.root.helicopter.partner_component_prepared = false
         return Result.err(
             "partner_component_create_failed",
-            "Zoe partner-skill component could not be created",
+            "Zoe partner-skill component could not be created: "
+                .. tostring(ensure_reason or "unknown"),
             "partner_component"
         )
     end
+    self:clear_partner_component_retry()
     local component_changed = not self:is_same(component, self.partner_component)
     self.partner_component = component
     if component_changed then
@@ -7264,6 +8864,7 @@ function HelicopterService:ensure_partner_component(context)
     end
 
     if not verified then
+        self:defer_partner_component_retry("partner_component_unverified")
         return Result.err(
             "partner_component_unverified",
             "name=" .. skill_name
@@ -7273,16 +8874,363 @@ function HelicopterService:ensure_partner_component(context)
             "partner_component"
         )
     end
+    self:clear_partner_component_retry()
     if self.state == HelicopterService.STATES.ABSENT then
         self:set_partner_toggle_ui_state(false, "partner_component_ready")
     end
     return Result.ok(component, "partner_component_ready", "partner_component")
 end
 
+function HelicopterService:release_partner_predeployment_references(reason)
+    -- Recalled party actors can remain alive for a long time while the party
+    -- watchdog is asleep. The component belongs to that actor, but Lua keeps
+    -- only scalar identity after preparation so map travel/GC cannot leave a
+    -- dormant UObject wrapper in the helicopter service.
+    self:release_partner_component_references(
+        reason or "partner_predeployment_released"
+    )
+    self.zoe = nil
+    self.player = nil
+    self.player_controller = nil
+    self.player_interact_component = nil
+    self.player_parameter = nil
+    self.zoe_parameter = nil
+    self.static_parameter = nil
+    self.rider_component = nil
+    self.context_actor_generation = nil
+    self.context_deployment_serial = nil
+    self.partner_component_class = nil
+    self.partner_component_class_generation = nil
+    self.component_class_cache[ZOE_PARTNER_COMPONENT_PATH] = nil
+end
+
+function HelicopterService:prepare_partner_component_before_deploy(context)
+    local root_zoe = type(self.root.zoe) == "table" and self.root.zoe or nil
+    if not self.active or self.user_enabled ~= true
+        or self.root.map_loading == true
+        or self.state ~= HelicopterService.STATES.ABSENT
+        or root_zoe == nil
+        or root_zoe.state ~= "PARTY_ZOE_RECALLED"
+        or root_zoe.deployment_active ~= false
+        or root_zoe.deployment_baseline_committed ~= true
+        or root_zoe.context_quarantined == true
+        or (tonumber(root_zoe.context_quarantine_id) or 0)
+            > (tonumber(root_zoe.context_quarantine_applied_id) or 0)
+        or self.recalled_deployment_retired ~= true
+        or self.pending_native_partner_request ~= nil
+        or self.partner_prepare_pending == true
+        or self.resummon_request ~= nil
+    then
+        return Result.ok(
+            false,
+            "partner_predeployment_not_safe",
+            "partner_predeployment"
+        )
+    end
+    if self.recall_recovery_fault_latched == true then
+        return Result.ok(
+            false,
+            "partner_predeployment_fault_latched",
+            "partner_predeployment"
+        )
+    end
+    if self.recall_action_retirement_pending == true
+        or self.recall_survivor_cleanup ~= nil
+    then
+        return Result.ok(
+            false,
+            "partner_predeployment_retirement_pending",
+            "partner_predeployment"
+        )
+    end
+    if type(context) ~= "table"
+        or context.zoe_actor == nil
+        or context.trainer == nil
+        or context.controller == nil
+        or context.zoe_primary_handle == nil
+        or root_zoe.primary_handle == nil
+        or tostring(context.zoe_primary_handle)
+            ~= tostring(root_zoe.primary_handle)
+    then
+        return Result.ok(
+            false,
+            "partner_predeployment_context_unavailable",
+            "partner_predeployment"
+        )
+    end
+
+    local actor_key = partner_predeployment_actor_key(self.root)
+    local mutation_key = partner_predeployment_mutation_key(self.root)
+    if actor_key == nil or mutation_key == nil then
+        return Result.ok(
+            false,
+            "partner_predeployment_identity_unavailable",
+            "partner_predeployment"
+        )
+    end
+    -- A successful actor-owned component survives ordinary recall. The scalar
+    -- actor/handle key lets later recalled scans skip without touching any
+    -- UObject wrapper at all.
+    if self.partner_predeploy_ready == true
+        and self.partner_predeploy_success_key == actor_key
+        and self.partner_predeploy_component_address ~= nil
+    then
+        return Result.ok(
+            false,
+            "partner_predeployment_current",
+            "partner_predeployment"
+        )
+    end
+
+    local runtime_generation = self.root.runtime_generation or 0
+    local actor_generation = self.root.actor_generation or 0
+    local deployment_serial = self.root.deployment_serial or 0
+    local actor_address = tostring(root_zoe.actor_address)
+    local primary_handle = tostring(root_zoe.primary_handle)
+    local epoch_key = actor_key .. ":" .. tostring(deployment_serial)
+    if self.partner_predeploy_epoch_key ~= epoch_key then
+        self.partner_predeploy_epoch_key = epoch_key
+        self.partner_predeploy_attempts = 0
+        -- Retry budgeting is recall-epoch scoped, but the mutation fence is
+        -- actor-lifetime scoped. Palworld normally keeps the same Zoe actor and
+        -- handle across recall/redeploy, so a new deployment serial must never
+        -- authorize a second ambiguous AddComponentByClass.
+        self.partner_component_add_mutation_key = mutation_key
+        self.partner_component_add_attempted =
+            type(self.partner_component_add_attempted_keys) == "table"
+            and self.partner_component_add_attempted_keys[mutation_key] == true
+        self.partner_predeploy_ready = false
+        self.partner_predeploy_success_key = nil
+        self.partner_predeploy_component_address = nil
+        self.partner_predeploy_runtime_generation = nil
+        self.partner_predeploy_actor_generation = nil
+        self.partner_predeploy_actor_address = nil
+        self.partner_predeploy_primary_handle = nil
+        self.root.helicopter.partner_component_predeploy_attempts = 0
+        self.root.helicopter.partner_component_predeployed = false
+    end
+    if self.partner_predeploy_attempts >= PARTNER_PREDEPLOY_ATTEMPT_LIMIT then
+        return Result.ok(
+            false,
+            "partner_predeployment_attempts_exhausted",
+            "partner_predeployment"
+        )
+    end
+
+    self.partner_predeploy_attempts = self.partner_predeploy_attempts + 1
+    self.root.helicopter.partner_component_predeploy_attempts =
+        self.partner_predeploy_attempts
+
+    -- This is intentionally smaller than ensure_partner_component(). It does
+    -- not install hooks, cache player/controller state, publish toggle events,
+    -- or mark the skill ready. Its only job is to let vanilla discover the
+    -- exact component during the *next* ActivateOtomo transaction.
+    local dispatched, outcome = pcall(function()
+        local mutable, mutation_reason = self:can_mutate_partner_component(
+            context.zoe_actor,
+            context
+        )
+        if not mutable then
+            return { ready = false, reason = mutation_reason }
+        end
+        local context_actor_address = self:address(context.zoe_actor)
+        if context_actor_address == nil
+            or tostring(context_actor_address) ~= actor_address
+        then
+            return {
+                ready = false,
+                reason = "partner_predeployment_identity_mismatch",
+            }
+        end
+
+        local components = self:get_zoe_partner_components(context.zoe_actor)
+        if #components > 1 then
+            return {
+                ready = false,
+                reason = "partner_predeployment_duplicate_detected",
+            }
+        end
+        local component = components[1]
+        local ensure_reason = "component_reused"
+        if not self:is_valid(component) then
+            if type(self.partner_component_add_attempted_keys) == "table"
+                and self.partner_component_add_attempted_keys[mutation_key]
+                    == true
+            then
+                return {
+                    ready = false,
+                    reason = "partner_predeployment_creation_unverified",
+                }
+            end
+            -- Resolve and validate the class before crossing the mutation
+            -- boundary. Once AddComponentByClass may have dispatched, this
+            -- actor lifetime is never allowed to issue a second Add.
+            local component_class = self:resolve_partner_component_class(false)
+                or self:resolve_partner_component_class(true)
+            if not self:is_valid(component_class) then
+                return {
+                    ready = false,
+                    reason = "partner_predeployment_class_unavailable",
+                }
+            end
+            component, ensure_reason =
+                self:ensure_single_zoe_partner_component(
+                    context.zoe_actor,
+                    context
+                )
+        end
+        if not self:is_valid(component) then
+            return {
+                ready = false,
+                reason = ensure_reason
+                    or "partner_predeployment_component_unavailable",
+            }
+        end
+
+        local name = self.ue:fname("ZoeSupportFire")
+        if not name.ok then
+            return {
+                ready = false,
+                reason = "partner_predeployment_fname_unavailable",
+            }
+        end
+        local set_name_ok, _, set_name_error = reflected_call(
+            component,
+            "SetName",
+            name.value
+        )
+        if not set_name_ok then
+            return {
+                ready = false,
+                reason = "partner_predeployment_set_name_failed:"
+                    .. tostring(set_name_error or "unknown"),
+            }
+        end
+        local name_ok, name_value, name_error =
+            reflected_call(component, "GetSkillName")
+        local skill_name = name_ok
+            and reflected_value_text(name_value) or "<unavailable>"
+        if not name_ok
+            or skill_name:find("ZoeSupportFire", 1, true) == nil
+        then
+            return {
+                ready = false,
+                reason = "partner_predeployment_name_unverified:"
+                    .. tostring(name_error or skill_name),
+            }
+        end
+        local component_address = self:address(component)
+        if component_address == nil then
+            return {
+                ready = false,
+                reason = "partner_predeployment_address_unavailable",
+            }
+        end
+
+        local identity_current = partner_predeployment_actor_key(self.root)
+            == actor_key
+            and (self.root.deployment_serial or 0) == deployment_serial
+            and type(self.root.zoe) == "table"
+            and self.root.zoe.state == "PARTY_ZOE_RECALLED"
+            and self.root.zoe.deployment_active == false
+            and self.root.map_loading ~= true
+        if not identity_current then
+            return {
+                ready = false,
+                reason = "partner_predeployment_identity_changed",
+            }
+        end
+        return {
+            ready = true,
+            component_address = tostring(component_address),
+        }
+    end)
+
+    local ready = dispatched == true
+        and type(outcome) == "table" and outcome.ready == true
+    local failure_reason = dispatched == true and type(outcome) == "table"
+        and outcome.reason or tostring(outcome or "unknown")
+    -- This is the finally boundary. No logging, telemetry publication or
+    -- return path is allowed to retain an acquired UObject wrapper.
+    self:release_partner_predeployment_references(
+        ready and "partner_predeployment_complete"
+            or "partner_predeployment_retry_pending"
+    )
+    if ready then
+        self.partner_predeploy_ready = true
+        self.partner_predeploy_success_key = actor_key
+        self.partner_predeploy_component_address = outcome.component_address
+        self.partner_predeploy_runtime_generation = runtime_generation
+        self.partner_predeploy_actor_generation = actor_generation
+        self.partner_predeploy_actor_address = actor_address
+        self.partner_predeploy_primary_handle = primary_handle
+        self.root.helicopter.partner_component_predeployed = true
+        self.logger:emit("INFO", "helicopter_partner_component_predeployed", {
+            actor_address = actor_address,
+            actor_generation = actor_generation,
+            attempts = self.partner_predeploy_attempts,
+            component_address = outcome.component_address,
+            deployment_serial = deployment_serial,
+            primary_handle = primary_handle,
+            runtime_generation = runtime_generation,
+        })
+    else
+        self.partner_predeploy_ready = false
+        self.partner_predeploy_success_key = nil
+        self.partner_predeploy_component_address = nil
+        self.partner_predeploy_runtime_generation = nil
+        self.partner_predeploy_actor_generation = nil
+        self.partner_predeploy_actor_address = nil
+        self.partner_predeploy_primary_handle = nil
+        self.root.helicopter.partner_component_predeployed = false
+        if self.partner_predeploy_attempts == 1
+            or self.partner_predeploy_attempts
+                >= PARTNER_PREDEPLOY_ATTEMPT_LIMIT
+        then
+            self.logger:emit(
+                self.partner_predeploy_attempts
+                    >= PARTNER_PREDEPLOY_ATTEMPT_LIMIT and "WARN" or "INFO",
+                self.partner_predeploy_attempts
+                    >= PARTNER_PREDEPLOY_ATTEMPT_LIMIT
+                    and "helicopter_partner_predeployment_exhausted"
+                    or "helicopter_partner_predeployment_retry_pending",
+                {
+                    actor_address = actor_address,
+                    actor_generation = actor_generation,
+                    attempts = self.partner_predeploy_attempts,
+                    creation_attempted =
+                        type(self.partner_component_add_attempted_keys)
+                            == "table"
+                        and self.partner_component_add_attempted_keys[
+                            mutation_key
+                        ] == true,
+                    deployment_serial = deployment_serial,
+                    reason = failure_reason,
+                    runtime_generation = runtime_generation,
+                }
+            )
+        end
+    end
+    if ready then
+        return Result.ok(
+            true,
+            "partner_component_predeployed",
+            "partner_predeployment"
+        )
+    end
+    return Result.ok(
+        false,
+        self.partner_predeploy_attempts >= PARTNER_PREDEPLOY_ATTEMPT_LIMIT
+            and "partner_predeployment_attempts_exhausted"
+            or "partner_predeployment_retry_pending",
+        "partner_predeployment"
+    )
+end
+
 function HelicopterService:is_current_partner_component_fast(component_parameter)
     local component = unwrap(component_parameter)
     local current = unwrap(self.partner_component)
-    if component == nil or current == nil then
+    if component == nil then
         return false
     end
     -- These UI queries run inside another native ProcessEvent. Compare only
@@ -7290,9 +9238,32 @@ function HelicopterService:is_current_partner_component_fast(component_parameter
     local component_ok, component_address = pcall(function()
         return component:GetAddress()
     end)
-    local current_ok, current_address = pcall(function()
-        return current:GetAddress()
-    end)
+    local current_ok = false
+    local current_address = nil
+    if current ~= nil then
+        current_ok, current_address = pcall(function()
+            return current:GetAddress()
+        end)
+    elseif self.partner_predeploy_ready == true
+        and self.root.map_loading ~= true
+        and self.recall_recovery_fault_latched ~= true
+        and self.partner_predeploy_success_key
+            == partner_predeployment_actor_key(self.root)
+        and self.partner_predeploy_runtime_generation
+            == (self.root.runtime_generation or 0)
+        and self.partner_predeploy_actor_generation
+            == (self.root.actor_generation or 0)
+        and tostring(self.partner_predeploy_actor_address)
+            == tostring(type(self.root.zoe) == "table"
+                and self.root.zoe.actor_address or nil)
+        and tostring(self.partner_predeploy_primary_handle)
+            == tostring(type(self.root.zoe) == "table"
+                and self.root.zoe.primary_handle or nil)
+        and self.partner_predeploy_component_address ~= nil
+    then
+        current_ok = true
+        current_address = self.partner_predeploy_component_address
+    end
     local same = component_ok and current_ok
         and tostring(component_address) == tostring(current_address)
     return same, component_ok and tostring(component_address) or nil
@@ -7332,6 +9303,9 @@ function HelicopterService:on_native_partner_coop_requested(
     if not self.active
         or self.user_enabled ~= true
         or self.root.map_loading == true
+        or (self.state == HelicopterService.STATES.ABSENT
+            and self.root.zoe.deployment_active ~= true
+            and not self:has_post_dismount_reboard_lease(nil))
         or self.partner_component_verified ~= true
         or self.state == HelicopterService.STATES.DISMOUNTING
         or self.state == HelicopterService.STATES.DESTROYED
@@ -7350,21 +9324,38 @@ function HelicopterService:on_native_partner_coop_requested(
 
     local runtime_generation = self.root.runtime_generation or 0
     local actor_generation = self.root.actor_generation or 0
+    local deployment_serial = self.root.deployment_serial or 0
     local pending = self.pending_native_partner_request
     if type(pending) == "table"
         and pending.runtime_generation == runtime_generation
         and pending.actor_generation == actor_generation
+        and pending.deployment_serial == deployment_serial
         and pending.controller_address == controller_address
         and pending.component_address == component_address
     then
         self.root.helicopter.native_partner_request_coalesces =
+        self.root.helicopter.native_partner_request_coalesces + 1
+        return nil
+    end
+    -- The mapped-input fallback can reach the stable tick a fraction earlier
+    -- than this Blueprint request on the same physical hold.  Its cycle latch
+    -- is scalar-only, so coalesce the late native echo here instead of queuing
+    -- a second toggle that would immediately return the fresh helicopter.
+    if self.state == HelicopterService.STATES.ABSENT
+        and self.partner_hold_cycle_active == true
+        and self.partner_hold_consumed == true
+    then
+        self.root.helicopter.native_partner_request_coalesces =
             self.root.helicopter.native_partner_request_coalesces + 1
+        self.root.helicopter.partner_hold_native_coalesces =
+            self.root.helicopter.partner_hold_native_coalesces + 1
         return nil
     end
 
     self.pending_native_partner_request = {
         runtime_generation = runtime_generation,
         actor_generation = actor_generation,
+        deployment_serial = deployment_serial,
         controller_address = controller_address,
         component_address = component_address,
         eligible_tick = (self.tick_serial or 0) + 1,
@@ -7372,6 +9363,12 @@ function HelicopterService:on_native_partner_coop_requested(
     self.root.helicopter.native_partner_requests =
         self.root.helicopter.native_partner_requests + 1
     self.root.helicopter.native_partner_request_pending = true
+    -- Suppress the fallback for this exact held-input cycle.  The stable tick
+    -- clears both scalars only after it observes the mapped key released.
+    if self.state == HelicopterService.STATES.ABSENT then
+        self.partner_hold_cycle_active = true
+        self.partner_hold_consumed = true
+    end
     self.logger:emit("INFO", "helicopter_native_partner_request_queued", {
         component_address = component_address,
         controller_address = controller_address,
@@ -7405,6 +9402,7 @@ function HelicopterService:dispatch_pending_native_partner_request(
     local current = request.runtime_generation
             == (self.root.runtime_generation or 0)
         and request.actor_generation == (self.root.actor_generation or 0)
+        and request.deployment_serial == (self.root.deployment_serial or 0)
         and current_controller_address ~= nil
         and current_controller_address == request.controller_address
         and current_component_address ~= nil
@@ -7422,6 +9420,21 @@ function HelicopterService:dispatch_pending_native_partner_request(
         return false
     end
 
+    if self.state == HelicopterService.STATES.ABSENT then
+        local gliding, glider_reason = self:partner_summon_gliding_state()
+        if gliding ~= false then
+            self.root.helicopter.native_partner_request_rejections =
+                self.root.helicopter.native_partner_request_rejections + 1
+            self.root.helicopter.partner_hold_glider_blocks =
+                self.root.helicopter.partner_hold_glider_blocks + 1
+            self.logger:emit("INFO", "helicopter_partner_summon_glider_blocked", {
+                reason = glider_reason or "glider_state_unknown",
+                source = "native_partner_skill_request",
+            })
+            return false
+        end
+    end
+
     self.root.helicopter.native_partner_request_dispatches =
         self.root.helicopter.native_partner_request_dispatches + 1
     return self:schedule_partner_toggle({
@@ -7429,6 +9442,177 @@ function HelicopterService:dispatch_pending_native_partner_request(
                 or self.state == HelicopterService.STATES.RETURNING)
             and "start" or "stop",
     }, "native_partner_skill_request")
+end
+
+function HelicopterService:partner_summon_hold_fallback_ready(
+    sampled_ride_active
+)
+    if self.state ~= HelicopterService.STATES.ABSENT
+        or self.pending_native_partner_request ~= nil
+        or self.partner_prepare_pending == true
+        or not self:partner_ready_for_contextual_input(sampled_ride_active)
+    then
+        return false
+    end
+
+    -- A controller-wide Coop request cannot identify which party entry owns
+    -- the UI.  The fallback is therefore narrower than that native path: it is
+    -- armed only for the exact Zoe actor and handle authorized by the current
+    -- party census.  This keeps another Pal's partner/passive skill untouched.
+    local context = self.root.observation_context
+    local root_zoe = type(self.root.zoe) == "table" and self.root.zoe or nil
+    if type(context) ~= "table" or root_zoe == nil
+        or context.zoe_primary_handle == nil
+        or root_zoe.primary_handle == nil
+        or tostring(context.zoe_primary_handle)
+            ~= tostring(root_zoe.primary_handle)
+        or not self:is_valid(context.zoe_actor)
+        or not self:is_valid(self.zoe)
+        or not self:is_same(context.zoe_actor, self.zoe)
+        or self.context_actor_generation ~= self.root.actor_generation
+        or self.context_deployment_serial ~= self.root.deployment_serial
+    then
+        return false
+    end
+    return true
+end
+
+function HelicopterService:is_partner_summon_interaction_active()
+    if self.partner_interaction_latched == true then
+        return true, "interaction_started"
+    end
+
+    local checks = {
+        { self.player_controller, "IsCooping", "controller_coop" },
+        { self.player, "IsCooping", "player_coop" },
+        { self.player_interact_component, "IsInteracting", "interacting" },
+        {
+            self.player_interact_component,
+            "IsOnePushInteracting",
+            "one_push_interacting",
+        },
+        {
+            self.player_interact_component,
+            "IsToggleInteracting",
+            "toggle_interacting",
+        },
+    }
+    for _, check in ipairs(checks) do
+        if self:is_valid(check[1]) then
+            local ok, value = reflected_call(check[1], check[2])
+            if ok and unwrap(value) == true then
+                return true, check[3]
+            end
+        end
+    end
+
+    local construction_open = false
+    if self:is_valid(self.player_controller) then
+        pcall(function()
+            construction_open =
+                unwrap(self.player_controller.isOpenConstructionMenu) == true
+        end)
+    end
+    if construction_open then
+        return true, "construction_menu"
+    end
+    return false, nil
+end
+
+function HelicopterService:partner_summon_gliding_state()
+    if not self:is_valid(self.player) then
+        return nil, "player_unavailable"
+    end
+    local component = nil
+    local member_ok = pcall(function()
+        component = unwrap(self.player.BP_GliderComponent)
+    end)
+    if not member_ok or not self:is_valid(component) then
+        return nil, "glider_component_unavailable"
+    end
+    local called, value = reflected_call(component, "IsGliding")
+    value = unwrap(value)
+    if not called or type(value) ~= "boolean" then
+        return nil, "glider_state_unavailable"
+    end
+    if value then
+        return true, "player_is_gliding"
+    end
+    return false, "player_not_gliding"
+end
+
+-- Some non-leading party slots expose only Zoe's individual handle until she
+-- is deployed.  In that ordering the component can be recovered safely on the
+-- settled 100 ms path, but vanilla has already missed its first UI/request
+-- enumeration.  Keep OnStartCoopRequest primary and repair only that missing
+-- summon: mapped Coop/ReloadAndCoop input, exact current Zoe context, one hold
+-- per release, and no UObject mutation inside a lifecycle hook.
+function HelicopterService:update_partner_summon_hold_fallback(
+    now,
+    sampled_ride_active
+)
+    local ready = self:partner_summon_hold_fallback_ready(sampled_ride_active)
+    local should_sample = ready or self.partner_hold_cycle_active == true
+    if not should_sample then
+        self.partner_hold_armed = false
+        return false
+    end
+
+    local down, held_seconds = self:primary_interact_input_state(now)
+    if not down then
+        -- A release after readiness arms the next cycle.  A key that was held
+        -- while Zoe/component discovery settled can never summon accidentally.
+        self.partner_hold_armed = ready
+        self.partner_hold_consumed = false
+        self.partner_hold_cycle_active = false
+        self.partner_interaction_latched = false
+        return false
+    end
+
+    self.partner_hold_cycle_active = true
+    if not ready or self.partner_hold_armed ~= true
+        or self.partner_hold_consumed == true
+        or self.pending_native_partner_request ~= nil
+    then
+        return false
+    end
+
+    local interacting, interaction_reason =
+        self:is_partner_summon_interaction_active()
+    if interacting then
+        self.partner_hold_consumed = true
+        self.root.helicopter.partner_hold_interaction_blocks =
+            self.root.helicopter.partner_hold_interaction_blocks + 1
+        self.logger:emit(
+            "INFO",
+            "helicopter_partner_hold_blocked_by_interaction",
+            { reason = interaction_reason or "interaction" }
+        )
+        return false
+    end
+    if held_seconds < CONFIG.partner_hold_seconds then
+        return false
+    end
+
+    local gliding, glider_reason = self:partner_summon_gliding_state()
+    if gliding ~= false then
+        self.partner_hold_consumed = true
+        self.root.helicopter.partner_hold_glider_blocks =
+            self.root.helicopter.partner_hold_glider_blocks + 1
+        self.logger:emit("INFO", "helicopter_partner_summon_glider_blocked", {
+            reason = glider_reason or "glider_state_unknown",
+            source = "mapped_partner_summon_hold_fallback",
+        })
+        return false
+    end
+
+    self.partner_hold_consumed = true
+    self.root.helicopter.partner_hold_fallback_dispatches =
+        self.root.helicopter.partner_hold_fallback_dispatches + 1
+    return self:schedule_partner_toggle(
+        { desired = "start" },
+        "mapped_partner_summon_hold_fallback"
+    )
 end
 
 function HelicopterService:on_partner_restriction_query(
@@ -7440,6 +9624,8 @@ function HelicopterService:on_partner_restriction_query(
     -- otherwise reports locked because human companions are outside the
     -- ordinary ride-Pal item path.
     if not self.active or self.user_enabled ~= true
+        or self.root.map_loading == true
+        or self.recall_recovery_fault_latched == true
         or not self:is_current_partner_component_fast(component_parameter)
     then
         return nil
@@ -7502,12 +9688,16 @@ function HelicopterService:partner_ready_for_contextual_input(
 )
     if not self.active
         or self.user_enabled ~= true
+        or self.recall_recovery_fault_latched == true
+        or self.recall_survivor_cleanup ~= nil
         or self.root.map_loading == true
         or self.partner_component == nil
         or self.partner_component_verified ~= true
         or self.dismount_blocked == true
         or self.dismount_contained == true
         or self.proxy_cleanup_blocked == true
+        or (self.proxy_cleanup_transaction ~= nil
+            and self.proxy_cleanup_pending ~= true)
         or self.visual_restore_blocked == true
         or self.state == HelicopterService.STATES.DISMOUNTING
         or self.state == HelicopterService.STATES.DESTROYED
@@ -7581,10 +9771,14 @@ function HelicopterService:on_skill_stop()
 end
 
 function HelicopterService:request_resummon(source)
-    if self.user_enabled ~= true then
+    if self.user_enabled ~= true
+        or self.recall_recovery_fault_latched == true
+    then
         return Result.ok(
             false,
-            "helicopter_user_disabled",
+            self.recall_recovery_fault_latched == true
+                and "helicopter_recall_recovery_fault_latched"
+                or "helicopter_user_disabled",
             "helicopter_resummon"
         )
     end
@@ -7657,6 +9851,14 @@ function HelicopterService:try_dispatch_resummon()
         return self:expire_resummon_request(
             "helicopter_resummon_proxy_cleanup_blocked",
             "the retired helicopter proxy could not be verified as removed"
+        )
+    end
+    if type(self.proxy_cleanup_transaction) == "table"
+        and self.proxy_cleanup_pending ~= true
+    then
+        return self:expire_resummon_request(
+            "helicopter_resummon_proxy_transaction_blocked",
+            "the prior proxy cleanup transaction remains terminal"
         )
     end
     if self.visual_restore_blocked == true then
@@ -7736,6 +9938,7 @@ function HelicopterService:schedule_partner_toggle(request, source)
     end
     local transition_pending = self.state == HelicopterService.STATES.RETURNING
         or self.proxy_cleanup_pending == true
+        or type(self.proxy_cleanup_transaction) == "table"
         or self.player_visual_restore_snapshot ~= nil
         or self.zoe_visual_restore_snapshot ~= nil
     if not transition_pending then
@@ -8315,79 +10518,2048 @@ function HelicopterService:maybe_emit_mounted_interact_census(now)
     return true
 end
 
-function HelicopterService:on_otomo_active_changed(
-    holder_parameter,
-    actor_parameter,
-    active_parameter
-)
-    if not self.active or self.user_enabled ~= true
+-- Ride/GetOff synchronously changes the holder's active-partner bookkeeping
+-- while the same live Zoe actor and its components remain owned by this
+-- session. The dispatcher reads only this scalar latch from its native
+-- lifecycle pre-hook; it must never infer the transition from BOARDING or
+-- MOUNTED state because a real recall can occur in either state.
+function HelicopterService:is_native_ride_lifecycle_transition()
+    return type(self.native_ride_lifecycle_transition_depth) == "number"
+        and self.native_ride_lifecycle_transition_depth > 0
+end
+
+-- A party observation already queued before Ride can run during the short
+-- BOARDING confirmation window. Expose only the scalar identity of an accepted
+-- native Ride session so runtime can defer that one destructive holder scan.
+-- A real recall advances deployment_serial first and therefore fails closed.
+function HelicopterService:is_native_ride_party_observation_current()
+    if self.active ~= true
         or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
     then
+        return false
+    end
+    local root_zoe = self.root.zoe
+    local actor_address = type(root_zoe) == "table"
+        and root_zoe.actor_address or nil
+    if type(actor_address) ~= "string" then
+        return false
+    end
+
+    local state = self.state
+    if state == HelicopterService.STATES.BOARDING
+        or state == HelicopterService.STATES.MOUNTED
+    then
+        local session = self.mounted_session
+        if type(session) ~= "table" or session.phase ~= state then
+            return false
+        end
+        local token_type = type(session.token)
+        local owner_token_type = type(session.owner_session_token)
+        local current_token_type = type(self.session_token)
+        local zoe_address_type = type(session.zoe_address)
+        local mount_count = self.root.helicopter.mount_count
+        if token_type ~= "string"
+            or owner_token_type ~= "string"
+            or current_token_type ~= "string"
+            or zoe_address_type ~= "string"
+            or type(mount_count) ~= "number"
+            or type(session.serial) ~= "number"
+        then
+            return false
+        end
+        local expected_serial = state == HelicopterService.STATES.BOARDING
+            and (mount_count + 1) or mount_count
+        local expected_token = session.owner_session_token
+            .. ":mount:" .. expected_serial
+        local phase_shape_current =
+            (state == HelicopterService.STATES.BOARDING
+                and type(self.pending_boarding) == "table")
+            or (state == HelicopterService.STATES.MOUNTED
+                and self.pending_boarding == nil)
+        return type(session.runtime_generation) == "number"
+            and session.runtime_generation == self.root.runtime_generation
+            and type(session.actor_generation) == "number"
+            and session.actor_generation == self.root.actor_generation
+            and type(session.deployment_serial) == "number"
+            and session.deployment_serial == self.root.deployment_serial
+            and self.context_actor_generation == self.root.actor_generation
+            and self.context_deployment_serial
+                == self.root.deployment_serial
+            and token_type == "string"
+            and session.serial == expected_serial
+            and session.token == expected_token
+            and phase_shape_current
+            and owner_token_type == "string"
+            and current_token_type == "string"
+            and session.owner_session_token == self.session_token
+            and zoe_address_type == "string"
+            and session.zoe_address == actor_address
+    end
+
+    local lease = self.post_dismount_reboard_lease
+    if (state ~= HelicopterService.STATES.RETURNING
+            and state ~= HelicopterService.STATES.APPROACHING)
+        or type(lease) ~= "table"
+    then
+        return false
+    end
+    local lease_address_type = type(lease.zoe_address)
+    local current_token_type = type(self.session_token)
+    local source_token_type = type(lease.source_session_token)
+    local common_current = type(lease.runtime_generation) == "number"
+        and lease.runtime_generation == self.root.runtime_generation
+        and type(lease.actor_generation) == "number"
+        and lease.actor_generation == self.root.actor_generation
+        and type(lease.deployment_serial) == "number"
+        and lease.deployment_serial == self.root.deployment_serial
+        and self.context_actor_generation == self.root.actor_generation
+        and self.context_deployment_serial == self.root.deployment_serial
+        and lease_address_type == "string"
+        and lease.zoe_address == actor_address
+        and source_token_type == "string"
+        and current_token_type == "string"
+    if not common_current then
+        return false
+    end
+    if state == HelicopterService.STATES.RETURNING then
+        return lease.session_token == nil
+            and lease.source_session_token == self.session_token
+    end
+    local bound_token_type = type(lease.session_token)
+    return bound_token_type == "string"
+        and lease.session_token == self.session_token
+end
+
+function HelicopterService:is_native_ride_boarding_session_current()
+    return self.state == HelicopterService.STATES.BOARDING
+        and self:is_native_ride_party_observation_current()
+end
+
+-- Recall runs before vanilla is allowed to tear down Zoe. This lifetime fence
+-- closes only the scalar native SP token, traverses no UObject snapshot,
+-- validates no wrapper, calls no reflected method, and schedules/cancels nothing. Mutable callback contexts
+-- are poisoned in place first so even a callback already copied out of the
+-- registry cannot retain or reach its deployment-owned UObject.
+function HelicopterService:retire_recalled_deployment(reason)
+    if self.recalled_deployment_retired == true then
+        return false
+    end
+    self:release_mounted_sp_lease(self.mounted_session)
+    local helicopter = self.root.helicopter
+    local retired_state = self.state
+    local previous_cleanup = self.recall_survivor_cleanup
+    local previous_is_table = type(previous_cleanup) == "table"
+    local recovery_world_address = previous_is_table
+        and previous_cleanup.recovery_world_address or nil
+    local central_cleanup = self.proxy_cleanup_transaction
+    local central_cleanup_is_table = type(central_cleanup) == "table"
+    local proxy_records = {}
+    local proxy_record_dropped = false
+    if previous_is_table
+        and type(previous_cleanup.proxy_records) == "table"
+    then
+        for _, record in ipairs(previous_cleanup.proxy_records) do
+            if type(record) == "table"
+                and type(record.address) == "string"
+                and type(record.session_token) == "string"
+                and type(record.recovery_tag) == "string"
+                and type(record.world_address) == "string"
+                and type(record.player_address) == "string"
+                and type(record.runtime_generation) == "number"
+                and type(record.actor_generation) == "number"
+                and type(record.deployment_serial) == "number"
+            then
+                proxy_records[#proxy_records + 1] = {
+                    address = record.address,
+                    actor_generation = record.actor_generation,
+                    counted_destroy_dispatches = tonumber(
+                        record.counted_destroy_dispatches
+                    ) or 0,
+                    deployment_serial = record.deployment_serial,
+                    destroy_identity_verified =
+                        record.destroy_identity_verified == true,
+                    destroy_boundary_state = type(
+                        record.destroy_boundary_state
+                    ) == "string" and record.destroy_boundary_state or nil,
+                    destroy_dispatches = tonumber(record.destroy_dispatches)
+                        or 0,
+                    phase = type(record.phase) == "string"
+                        and record.phase or "DISCOVER",
+                    player_address = record.player_address,
+                    query_contract_verified =
+                        record.query_contract_verified == true,
+                    recovery_tag = record.recovery_tag,
+                    runtime_generation = record.runtime_generation,
+                    session_token = record.session_token,
+                    verified_identity_key =
+                        type(record.verified_identity_key) == "string"
+                        and record.verified_identity_key or nil,
+                    verify_after_attempt = tonumber(
+                        record.verify_after_attempt
+                    ),
+                    world_address = record.world_address,
+                }
+            else
+                proxy_record_dropped = true
+            end
+        end
+    end
+    -- finish_session may already have crossed K2_DestroyActor and cleared all
+    -- public aliases when native recall begins. Inherit only the central
+    -- transaction's scalar identity. The recalled pre-hook remains a pure
+    -- reference retirement path and never reads the consumed wrapper.
+    if central_cleanup_is_table then
+        local central_address = rawget(central_cleanup, "proxy_address")
+        local central_actor_generation = rawget(
+            central_cleanup,
+            "actor_generation"
+        )
+        local central_deployment_serial = rawget(
+            central_cleanup,
+            "deployment_serial"
+        )
+        local central_player_address = rawget(
+            central_cleanup,
+            "player_address"
+        )
+        local central_recovery_tag = rawget(
+            central_cleanup,
+            "recovery_tag"
+        )
+        local central_runtime_generation = rawget(
+            central_cleanup,
+            "runtime_generation"
+        )
+        local central_session_token = rawget(
+            central_cleanup,
+            "session_token"
+        )
+        local central_world_address = rawget(
+            central_cleanup,
+            "world_address"
+        )
+        local central_complete = type(central_address) == "string"
+            and type(central_actor_generation) == "number"
+            and type(central_deployment_serial) == "number"
+            and type(central_player_address) == "string"
+            and type(central_recovery_tag) == "string"
+            and type(central_runtime_generation) == "number"
+            and type(central_session_token) == "string"
+            and type(central_world_address) == "string"
+        if central_complete then
+            local central_destroy_state = rawget(
+                central_cleanup,
+                "destroy_state"
+            )
+            local central_phase = rawget(central_cleanup, "phase")
+            local central_destroy_dispatches = tonumber(rawget(
+                central_cleanup,
+                "destroy_dispatches"
+            )) or 0
+            local central_destroy_started = central_destroy_dispatches > 0
+                or central_destroy_state == "DISPATCHED"
+                or central_destroy_state == "AMBIGUOUS"
+                or central_phase == "FENCE"
+                or central_phase == "DESTROY_DISPATCH_AMBIGUOUS"
+            if central_destroy_started and central_destroy_dispatches < 1 then
+                central_destroy_dispatches = 1
+            end
+            local central_boundary_state = central_destroy_state
+            if central_destroy_started
+                and central_boundary_state ~= "DISPATCHED"
+                and central_boundary_state ~= "AMBIGUOUS"
+                and central_boundary_state ~= "ALREADY_GONE"
+            then
+                central_boundary_state = central_phase
+                        == "DESTROY_DISPATCH_AMBIGUOUS"
+                    and "AMBIGUOUS" or "DISPATCHED"
+            end
+            local record = {
+                address = central_address,
+                actor_generation = central_actor_generation,
+                counted_destroy_dispatches = central_destroy_dispatches,
+                deployment_serial = central_deployment_serial,
+                destroy_boundary_state = central_boundary_state,
+                destroy_identity_verified = rawget(
+                    central_cleanup,
+                    "identity_verified"
+                ) == true,
+                destroy_dispatches = central_destroy_dispatches,
+                phase = central_destroy_started
+                    and "VERIFY_ABSENT" or "DISCOVER",
+                player_address = central_player_address,
+                -- Direct central cleanup verifies the actor identity, not the
+                -- UE4SS out-array binding used by deferred recall recovery.
+                -- An initially empty tag query must therefore remain UNKNOWN.
+                query_contract_verified = false,
+                recovery_tag = central_recovery_tag,
+                runtime_generation = central_runtime_generation,
+                session_token = central_session_token,
+                world_address = central_world_address,
+            }
+            local record_key = proxy_recovery_identity_key(record)
+            local duplicate = nil
+            local identity_conflict = false
+            for _, existing_record in ipairs(proxy_records) do
+                local existing_key =
+                    proxy_recovery_identity_key(existing_record)
+                if existing_key == record_key then
+                    duplicate = existing_record
+                    break
+                elseif existing_record.address == record.address
+                    and existing_record.recovery_tag == record.recovery_tag
+                    and existing_record.session_token == record.session_token
+                then
+                    -- Matching short identity with different world/player or
+                    -- generations is an address-reuse conflict, not a record
+                    -- that may inherit this destroy proof.
+                    identity_conflict = true
+                    break
+                end
+            end
+            if identity_conflict then
+                proxy_record_dropped = true
+            elseif duplicate == nil then
+                proxy_records[#proxy_records + 1] = record
+            elseif central_destroy_started then
+                duplicate.phase = "VERIFY_ABSENT"
+                duplicate.destroy_dispatches = math.max(
+                    tonumber(duplicate.destroy_dispatches) or 0,
+                    central_destroy_dispatches
+                )
+                duplicate.counted_destroy_dispatches = math.max(
+                    tonumber(duplicate.counted_destroy_dispatches) or 0,
+                    central_destroy_dispatches
+                )
+                if record.query_contract_verified == true then
+                    duplicate.query_contract_verified = true
+                    duplicate.verified_identity_key =
+                        record.verified_identity_key
+                end
+                duplicate.destroy_identity_verified =
+                    duplicate.destroy_identity_verified == true
+                    or record.destroy_identity_verified == true
+                duplicate.destroy_boundary_state =
+                    duplicate.destroy_boundary_state
+                    or record.destroy_boundary_state
+            end
+            if type(recovery_world_address) ~= "string" then
+                recovery_world_address = central_world_address
+            end
+        else
+            proxy_record_dropped = true
+        end
+    end
+    local proxy_address = type(helicopter) == "table"
+        and helicopter.proxy_address or nil
+    local proxy_recovery_tag = self.proxy_recovery_tag
+    if type(proxy_recovery_tag) ~= "string"
+        and type(helicopter) == "table"
+    then
+        proxy_recovery_tag = helicopter.proxy_recovery_tag
+    end
+    local proxy_address_type = type(proxy_address)
+    local proxy_token_type = type(self.session_token)
+    local proxy_tag_type = type(proxy_recovery_tag)
+    local proxy_identity_complete = type(self.proxy_world_address) == "string"
+        and type(self.proxy_player_address) == "string"
+        and type(self.proxy_runtime_generation) == "number"
+        and type(self.proxy_actor_generation) == "number"
+        and type(self.proxy_deployment_serial) == "number"
+    if proxy_address_type == "string"
+        and proxy_token_type == "string"
+        and proxy_tag_type == "string"
+        and proxy_identity_complete
+    then
+        local current_record = {
+            address = proxy_address,
+            actor_generation = self.proxy_actor_generation,
+            deployment_serial = self.proxy_deployment_serial,
+            destroy_dispatches = 0,
+            phase = "DISCOVER",
+            player_address = self.proxy_player_address,
+            query_contract_verified = false,
+            recovery_tag = proxy_recovery_tag,
+            runtime_generation = self.proxy_runtime_generation,
+            session_token = self.session_token,
+            world_address = self.proxy_world_address,
+        }
+        local current_key = proxy_recovery_identity_key(current_record)
+        local duplicate = false
+        local identity_conflict = false
+        for _, record in ipairs(proxy_records) do
+            local existing_key = proxy_recovery_identity_key(record)
+            if existing_key == current_key then
+                duplicate = true
+                break
+            elseif record.address == proxy_address
+                and record.recovery_tag == proxy_recovery_tag
+                and record.session_token == self.session_token
+            then
+                identity_conflict = true
+                break
+            end
+        end
+        if identity_conflict then
+            proxy_record_dropped = true
+        elseif not duplicate then
+            proxy_records[#proxy_records + 1] = current_record
+        end
+    elseif self.controller_actor ~= nil or self.helicopter_actor ~= nil then
+        proxy_record_dropped = true
+    end
+    if type(recovery_world_address) ~= "string" then
+        if type(self.proxy_world_address) == "string" then
+            recovery_world_address = self.proxy_world_address
+        elseif type(proxy_records[1]) == "table" then
+            recovery_world_address = proxy_records[1].world_address
+        end
+    end
+
+    local sphere_records = {}
+    local sphere_record_dropped = false
+    if previous_is_table
+        and type(previous_cleanup.sphere_records) == "table"
+    then
+        for _, record in ipairs(previous_cleanup.sphere_records) do
+            if type(record) == "table"
+                and type(record.address) == "string"
+                and type(record.owner_address) == "string"
+                and type(record.recovery_tag) == "string"
+            then
+                sphere_records[#sphere_records + 1] = {
+                    address = record.address,
+                    owner_address = record.owner_address,
+                    recovery_tag = record.recovery_tag,
+                }
+            else
+                sphere_record_dropped = true
+            end
+        end
+    end
+    local sphere_tag = self.player_interact_sphere_tag
+    local sphere_address = self.player_interact_sphere_address
+    local sphere_owner_address = self.player_interact_sphere_owner_address
+    if self.player_interact_sphere ~= nil
+        and type(sphere_address) == "string"
+        and type(sphere_tag) == "string"
+        and type(sphere_owner_address) == "string"
+    then
+        local duplicate = false
+        for _, record in ipairs(sphere_records) do
+            duplicate = duplicate
+                or (record.address == sphere_address
+                    and record.owner_address == sphere_owner_address
+                    and record.recovery_tag == sphere_tag)
+        end
+        if not duplicate then
+            sphere_records[#sphere_records + 1] = {
+                address = sphere_address,
+                owner_address = sphere_owner_address,
+                recovery_tag = sphere_tag,
+            }
+        end
+    end
+
+    local current_detach_player = self.player_attached == true
+        or retired_state == HelicopterService.STATES.BOARDING
+        or retired_state == HelicopterService.STATES.MOUNTED
+        or retired_state == HelicopterService.STATES.DISMOUNTING
+    local current_restore_visibility = self.player_visual_owned == true
+        or self.player_attached == true
+    local current_release_shoot = self.mounted_player_shoot_blocked == true
+        or self.mounted_player_shooter_address ~= nil
+    local current_restore_camera =
+        self.mounted_camera_framing_active == true
+    local detach_player = (previous_is_table
+            and previous_cleanup.detach_player == true)
+        or current_detach_player
+    local restore_player_visibility = (previous_is_table
+            and previous_cleanup.restore_player_visibility == true)
+        or current_restore_visibility
+    local release_player_shoot_flag = (previous_is_table
+            and previous_cleanup.release_player_shoot_flag == true)
+        or current_release_shoot
+    local restore_camera_offset = (previous_is_table
+            and previous_cleanup.restore_camera_offset == true)
+        or current_restore_camera
+    local player_recovery_needed = detach_player
+        or restore_player_visibility
+        or release_player_shoot_flag
+        or restore_camera_offset
+    local expected_player_address = previous_is_table
+        and previous_cleanup.expected_player_address or nil
+    local expected_player_session_token = previous_is_table
+        and previous_cleanup.expected_player_session_token or nil
+    local expected_player_mount_token = previous_is_table
+        and previous_cleanup.expected_player_mount_token or nil
+    local expected_player_runtime_generation = previous_is_table
+        and previous_cleanup.expected_player_runtime_generation or nil
+    local expected_player_actor_generation = previous_is_table
+        and previous_cleanup.expected_player_actor_generation or nil
+    local expected_player_deployment_serial = previous_is_table
+        and previous_cleanup.expected_player_deployment_serial or nil
+    local player_identity_missing = previous_is_table
+        and previous_cleanup.player_identity_missing == true or false
+    local player_identity_conflict = previous_is_table
+        and previous_cleanup.player_identity_conflict == true or false
+    local session_player_address = nil
+    local session_owner_token = nil
+    local session_mount_token = nil
+    local session_runtime_generation = nil
+    local session_actor_generation = nil
+    local session_deployment_serial = nil
+    if type(self.mounted_session) == "table" then
+        session_player_address = rawget(
+            self.mounted_session,
+            "player_address"
+        )
+        session_owner_token = rawget(
+            self.mounted_session,
+            "owner_session_token"
+        )
+        session_mount_token = rawget(self.mounted_session, "token")
+        session_runtime_generation = rawget(
+            self.mounted_session,
+            "runtime_generation"
+        )
+        session_actor_generation = rawget(
+            self.mounted_session,
+            "actor_generation"
+        )
+        session_deployment_serial = rawget(
+            self.mounted_session,
+            "deployment_serial"
+        )
+    end
+    local current_player_recovery_needed = current_detach_player
+        or current_restore_visibility
+        or current_release_shoot
+        or current_restore_camera
+    if current_player_recovery_needed then
+        local current_session_token = self.session_token
+        local session_identity_complete =
+            type(session_player_address) == "string"
+            and type(session_owner_token) == "string"
+            and type(session_mount_token) == "string"
+            and type(session_runtime_generation) == "number"
+            and type(session_actor_generation) == "number"
+            and type(session_deployment_serial) == "number"
+        if not session_identity_complete then
+            player_identity_missing = true
+        elseif type(current_session_token) ~= "string"
+            or session_owner_token ~= current_session_token
+            or session_mount_token:sub(
+                1,
+                #session_owner_token + #":mount:"
+            ) ~= session_owner_token .. ":mount:"
+        then
+            -- An internally consistent mounted_session is not sufficient: it
+            -- must still belong to the exact helicopter session being retired.
+            -- This comparison remains scalar-only inside the native pre-hook.
+            player_identity_conflict = true
+        elseif (type(expected_player_address) == "string"
+                and expected_player_address ~= session_player_address)
+            or (type(expected_player_session_token) == "string"
+                and expected_player_session_token ~= session_owner_token)
+            or (type(expected_player_mount_token) == "string"
+                and expected_player_mount_token ~= session_mount_token)
+            or (type(expected_player_runtime_generation) == "number"
+                and expected_player_runtime_generation
+                    ~= session_runtime_generation)
+            or (type(expected_player_actor_generation) == "number"
+                and expected_player_actor_generation
+                    ~= session_actor_generation)
+            or (type(expected_player_deployment_serial) == "number"
+                and expected_player_deployment_serial
+                    ~= session_deployment_serial)
+        then
+            player_identity_conflict = true
+        else
+            expected_player_address = session_player_address
+            expected_player_session_token = session_owner_token
+            expected_player_mount_token = session_mount_token
+            expected_player_runtime_generation = session_runtime_generation
+            expected_player_actor_generation = session_actor_generation
+            expected_player_deployment_serial = session_deployment_serial
+        end
+    end
+    if player_recovery_needed
+        and (type(expected_player_address) ~= "string"
+            or type(expected_player_session_token) ~= "string"
+            or type(expected_player_mount_token) ~= "string"
+            or type(expected_player_runtime_generation) ~= "number"
+            or type(expected_player_actor_generation) ~= "number"
+            or type(expected_player_deployment_serial) ~= "number")
+    then
+        player_identity_missing = true
+    end
+    self.recall_survivor_cleanup = {
+        actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
+        runtime_generation = self.root.runtime_generation,
+        recovery_world_address = recovery_world_address,
+        retirement_reason = reason or "zoe_recall_pre_hook",
+        retirement_state = retired_state,
+        detach_player = detach_player,
+        expected_player_address = expected_player_address,
+        expected_player_actor_generation =
+            expected_player_actor_generation,
+        expected_player_deployment_serial =
+            expected_player_deployment_serial,
+        expected_player_mount_token = expected_player_mount_token,
+        expected_player_runtime_generation =
+            expected_player_runtime_generation,
+        expected_player_session_token = expected_player_session_token,
+        player_identity_conflict = player_identity_conflict,
+        player_identity_missing = player_identity_missing,
+        release_player_shoot_flag = release_player_shoot_flag,
+        restore_camera_offset = restore_camera_offset,
+        restore_player_visibility = restore_player_visibility,
+        sphere_cleanup_needed = #sphere_records > 0,
+        sphere_identity_missing = (previous_is_table
+                and previous_cleanup.sphere_identity_missing == true)
+            or sphere_record_dropped
+            or (self.player_interact_sphere ~= nil
+                and #sphere_records == 0),
+        sphere_records = sphere_records,
+        proxy_cleanup_needed = #proxy_records > 0,
+        proxy_identity_missing = (previous_is_table
+                and previous_cleanup.proxy_identity_missing == true)
+            or proxy_record_dropped
+            or ((self.controller_actor ~= nil
+                    or self.helicopter_actor ~= nil)
+                and #proxy_records == 0),
+        proxy_records = proxy_records,
+        release_damage_hook = (previous_is_table
+                and previous_cleanup.release_damage_hook == true)
+            or
+            self.mounted_damage_reaction_hook_installed == true,
+    }
+    self.recall_retirement_serial =
+        (self.recall_retirement_serial or 0) + 1
+    self.recall_survivor_cleanup.retirement_serial =
+        self.recall_retirement_serial
+    self.recalled_deployment_retired = true
+    self.recall_action_retirement_pending = true
+
+    local fire_context = self.mounted_machinegun_fire_callback_context
+    if type(fire_context) == "table" then
+        rawset(fire_context, "retired", true)
+        rawset(fire_context, "component", nil)
+    end
+    local map_context = self.map_icon_local_restore_context
+    if type(map_context) == "table" then
+        rawset(map_context, "retired", true)
+        rawset(map_context, "widget", nil)
+    end
+    local landing_assist = self.landing_assist_active
+    if type(landing_assist) == "table" then
+        rawset(landing_assist, "finished", true)
+        rawset(landing_assist, "retired", true)
+        rawset(landing_assist, "zoe", nil)
+        rawset(landing_assist, "ai_component", nil)
+        rawset(landing_assist, "restore_ai", nil)
+    end
+    self.landing_ai_restore_pending = nil
+    local destroyed_visual = self.destroyed_visual_transaction
+    if type(destroyed_visual) == "table" then
+        rawset(destroyed_visual, "retired", true)
+        rawset(destroyed_visual, "phase", "RETIRED")
+    end
+    self.destroyed_visual_transaction = nil
+    for _, visual_context in pairs(
+        self.character_visual_restore_contexts or {}
+    ) do
+        if type(visual_context) == "table" then
+            rawset(visual_context, "retired", true)
+            rawset(visual_context, "snapshot", nil)
+        end
+    end
+    self.character_visual_restore_contexts = {}
+
+    self.component_class_cache = {}
+    self.proxy_class = nil
+    self.proxy_class_generation = nil
+    self.proxy_preload_attempt_generation = nil
+    self.controller_actor = nil
+    self.helicopter_actor = nil
+    self.helicopter_visual = nil
+    self.helicopter_skeletal_mesh = nil
+    self.helicopter_animation = nil
+    self.helicopter_body_material = nil
+    self.zoe_helicopter_body_texture = nil
+    self.session_token = nil
+    self.proxy_recovery_tag = nil
+    self.proxy_world_address = nil
+    self.proxy_player_address = nil
+    self.proxy_runtime_generation = nil
+    self.proxy_actor_generation = nil
+    self.proxy_deployment_serial = nil
+    self.clearance_repositioned = false
+
+    self.zoe_camera_collision_snapshot = nil
+    self.zoe_state_snapshot = nil
+    self.zoe_shooter_snapshot = nil
+    self.ride_target_override_lease = nil
+    self.mounted_camera_booms = {}
+    self.mounted_camera_framing_active = false
+    self.player_visual_snapshot = nil
+    self.player_visual_restore_snapshot = nil
+    self.player_visual_owned = false
+    self.zoe_visual_snapshot = nil
+    self.zoe_visual_restore_snapshot = nil
+    self.zoe_visual_owned = false
+    self.mounted_zoe_mesh_tick_snapshot = nil
+    self.mounted_partner_component_tick_snapshot = nil
+    self.mounted_ai_action_component_tick_snapshot = nil
+    self.mounted_damage_reaction_lease = nil
+    self.visual_restore_blocked = false
+
+    self.player = nil
+    self.player_controller = nil
+    self.player_interact_component = nil
+    self.player_interact_sphere = nil
+    self.player_interact_sphere_address = nil
+    self.player_interact_sphere_tag = nil
+    self.player_interact_sphere_owner_address = nil
+    self.zoe_interact_component = nil
+    self.zoe_interact_component_created = false
+    self.zoe = nil
+    self.player_parameter = nil
+    self.zoe_parameter = nil
+    self.static_parameter = nil
+    self.movement = nil
+
+    self.partner_component = nil
+    self.partner_component_created = false
+    self.partner_component_class = nil
+    self.partner_component_class_generation = nil
+    self.partner_component_deployment_active = nil
+    self.partner_component_recovery_key = nil
+    self.partner_component_retry_after = 0.0
+    self.partner_component_retry_actor_generation = nil
+    self.partner_component_retry_deployment_serial = nil
+    self.root.helicopter.partner_component_retry_after = 0.0
+    self.root.helicopter.partner_component_retry_reason = nil
+    self.partner_component_verified = false
+    self.partner_prepare_deployment_serial = nil
+    self.partner_prepare_generation = nil
+    self.partner_prepare_pending = false
+    self.partner_prepare_scheduled_serial = nil
+    self.partner_interaction_latched = false
+    self.partner_hold_armed = false
+    self.partner_hold_consumed = false
+    self.partner_hold_cycle_active = false
+    self.partner_toggle_ui_active = false
+    self.pending_native_partner_request = nil
+
+    self.gameplay_statics = nil
+    self.kismet_system = nil
+    self.pal_utility = nil
+    self.pal_master_data_tables = nil
+    self.pal_game_setting = nil
+    self.ak_gameplay_statics = nil
+    self.propeller_event = nil
+    self.propeller_actor = nil
+    self.propeller_playing_id = nil
+    self.rider_component = nil
+    self.ride_marker = nil
+    self.ride_marker_created = false
+
+    self.mounted_active_skill_slot = nil
+    self.mounted_active_skill_slot_address = nil
+    self.mounted_player_shooter = nil
+    self.mounted_player_shooter_address = nil
+    self.mounted_player_shoot_blocked = false
+    self.mounted_player_shoot_leases = {}
+    self.mounted_zoe_shooter = nil
+    self.mounted_zoe_shooter_address = nil
+    self.mounted_zoe_shoot_blocked = false
+    self.mounted_zoe_shoot_leases = {}
+    self.mounted_machinegun_component = nil
+    self.mounted_machinegun_component_address = nil
+    self.mounted_machinegun_component_created = false
+    self.mounted_machinegun_fixed_damage = nil
+    self.mounted_machinegun_class = nil
+    self.machinegun_static_mesh = nil
+    self.mounted_machinegun_aim_mesh = nil
+    self.mounted_machinegun_aim_mesh_address = nil
+    self.mounted_machinegun_aim_mesh_created = false
+    self.mounted_machinegun_muzzle_socket_verified = false
+    self.mounted_machinegun_muzzle_local_offset = nil
+    self.mounted_machinegun_trigger_down = false
+    self.mounted_machinegun_fire_loop_active = false
+    self.mounted_machinegun_fire_loop_component_address = nil
+    self.mounted_machinegun_fire_loop_session_token = nil
+    self.mounted_machinegun_fire_loop_mount_serial = nil
+    self.mounted_machinegun_fire_next_shot_at = nil
+    self.mounted_machinegun_fire_callback_context = nil
+    self.mounted_machinegun_direct_shot_consecutive_failures = 0
+    self.mounted_machinegun_fire_fault_latched = false
+    self.mounted_machinegun_fire_key_names = {}
+    self.mounted_machinegun_fire_mapping_player_input_address = nil
+    self.mounted_machinegun_fire_mapping_signature = nil
+    self.mounted_machinegun_sound_events = {}
+    self.mounted_machinegun_sound_actor = nil
+    self.mounted_machinegun_sound_playing = false
+    self.mounted_machinegun_sound_playing_id = nil
+    self.rocket_projectile_class = nil
+    self.rocket_weapon = nil
+    self.bullet_creator = nil
+    self.next_rocket_muzzle_index = 1
+    self.pending_machinegun_shots = {}
+
+    self.mounted_session = nil
+    self.pending_boarding = nil
+    self.native_ride_lost_since = nil
+    self.native_ride_lifecycle_transition_depth = 0
+    self.native_getoff_transaction = nil
+    self.dismount_reason = nil
+    self.dismount_next_state = nil
+    self.dismount_attempts = 0
+    self.dismount_blocked = false
+    self.dismount_contained = false
+    self.dismount_stale_retained = false
+    self.dismount_deadline = 0.0
+    self.next_dismount_retry_at = 0.0
+    self.proxy_cleanup_pending = false
+    self.proxy_cleanup_blocked = false
+    self.proxy_cleanup_actor = nil
+    self.proxy_cleanup_transaction = nil
+    self.proxy_cleanup_attempts = 0
+    self.proxy_cleanup_deadline = 0.0
+    self.next_proxy_cleanup_at = 0.0
+    self.proxy_cleanup_release_tick = 0
+    self.proxy_spawn_in_progress_token = nil
+    self.resummon_request = nil
+    self.post_dismount_reboard_lease = nil
+    self.landing_assist_active = nil
+    self.landing_assist_serial = (self.landing_assist_serial or 0) + 1
+    self.map_icon_local_restore_context = nil
+
+    self.view_snapshot = nil
+    self.zoe_movement_snapshot = nil
+    self.ride_aim_speed_rate_snapshot = nil
+    self.zoe_receive_damage_rate_snapshot = nil
+    self.mounted_damage_mode = nil
+    self.boarding_destination = nil
+    self.boarding_weapon_wait_signature = nil
+    self.passengers_hidden_at = nil
+    self.player_attached = false
+    self.zoe_attached = false
+    self.last_mounted_interact_dispatch_target = nil
+    self.mounted_interact_cycle = nil
+    self.mounted_interact_dispatch_active = false
+    self.mounted_native_interact_seen = false
+    self.mounted_interact_cleared_flags = nil
+    self.mounted_player_name = nil
+    self.input_keys = {}
+    self.mounted_control_signature = nil
+    self.pawn_heading_sync = nil
+    self.context_actor_generation = nil
+    self.context_deployment_serial = nil
+    self.last_distance = nil
+    self.last_progress_at = nil
+    self.approach_started_at = nil
+    self.return_started_at = nil
+    self.last_tick_clock = nil
+    self.tick_driver = "retirement_pending"
+    self.state = HelicopterService.STATES.ABSENT
+
+    if type(helicopter) == "table" then
+        helicopter.active = false
+        helicopter.state = HelicopterService.STATES.ABSENT
+        helicopter.controller_address = nil
+        helicopter.helicopter_address = nil
+        helicopter.proxy_address = nil
+        helicopter.proxy_recovery_tag = nil
+        helicopter.proxy_world_address = nil
+        helicopter.proxy_player_address = nil
+        helicopter.proxy_runtime_generation = nil
+        helicopter.proxy_actor_generation = nil
+        helicopter.proxy_deployment_serial = nil
+        helicopter.partner_skill_ready = false
+        helicopter.partner_component_prepared = false
+        helicopter.partner_component_prepare_pending = false
+        helicopter.partner_component_tick_isolated = false
+        helicopter.ai_action_component_tick_isolated = false
+        helicopter.partner_skill_active = false
+        helicopter.partner_skill_player_trigger = false
+        helicopter.partner_skill_toggle = false
+        helicopter.partner_skill_can_exec = false
+        helicopter.partner_skill_can_exec_coop = false
+        helicopter.mounted_combat_context_ready = false
+        helicopter.active_skill_slot_address = nil
+        helicopter.mounted_player_shooter_address = nil
+        helicopter.mounted_zoe_shooter_address = nil
+        helicopter.machinegun_muzzle_socket_verified = false
+        helicopter.mounted_machinegun_fire_loop_active = false
+        helicopter.mounted_machinegun_sound_playing = false
+        helicopter.propeller_playing_id = nil
+        helicopter.rocket_pending_shots = 0
+        helicopter.native_partner_request_pending = false
+        helicopter.tick_driver = "retirement_pending"
+        helicopter.last_reason = reason or "zoe_recall_pre_hook"
+        helicopter.recall_retirement_serial =
+            self.recall_retirement_serial
+    end
+    return true
+end
+
+function HelicopterService:cancel_recalled_deployment_actions()
+    if self.recall_action_retirement_pending ~= true then
+        return false
+    end
+    self.recall_action_retirement_pending = false
+    self.actions:cancel(PARTNER_PREPARE_KEY, "zoe_recall_retired")
+    self.actions:cancel(MACHINEGUN_FIRE_KEY, "zoe_recall_retired")
+    self.actions:cancel(DESTROY_FINISH_KEY, "zoe_recall_retired")
+    self.actions:cancel(PLAYER_VISUAL_RESTORE_KEY, "zoe_recall_retired")
+    self.actions:cancel(ZOE_VISUAL_RESTORE_KEY, "zoe_recall_retired")
+    self.actions:cancel("zsf_map_icon_local_restore", "zoe_recall_retired")
+    self.actions:cancel(
+        RECALL_SURVIVOR_RECOVERY_KEY,
+        "zoe_recall_retired"
+    )
+    self.actions:cancel(TICK_KEY, "zoe_recall_retired")
+    self.tick_driver = "dormant"
+    self.root.helicopter.tick_driver = "dormant"
+    return true
+end
+
+-- Terminal recall uncertainty is scoped to the positively identified UWorld,
+-- not merely this Lua service instance. The table stores scalars only so a
+-- runtime/service recreation cannot forget an unverified live proxy while no
+-- recalled UObject wrapper is kept reachable.
+function HelicopterService:latch_recall_recovery_fault(reason, cleanup)
+    local already_latched = self.recall_recovery_fault_latched == true
+    local fault_reason = already_latched
+        and self.recall_recovery_fault_reason
+        or reason or "recall_survivor_unknown"
+    local world_addresses = {}
+    local seen_world_addresses = {}
+    local function add_world_address(address)
+        if type(address) == "string"
+            and address ~= ""
+            and seen_world_addresses[address] ~= true
+        then
+            seen_world_addresses[address] = true
+            world_addresses[#world_addresses + 1] = address
+        end
+    end
+    if type(cleanup) == "table" then
+        add_world_address(cleanup.recovery_world_address)
+        for _, record in ipairs(cleanup.proxy_records or {}) do
+            if type(record) == "table" then
+                add_world_address(record.world_address)
+            end
+        end
+    end
+    add_world_address(self.proxy_world_address)
+    local faults = recall_world_faults()
+    for _, world_address in ipairs(world_addresses) do
+        faults[world_address] = {
+            reason = fault_reason,
+            runtime_generation = self.root.runtime_generation,
+            world_address = world_address,
+        }
+    end
+    if self.recall_recovery_fault_world_address == nil then
+        self.recall_recovery_fault_world_address = world_addresses[1]
+    end
+    self.root.helicopter.recall_recovery_fault_world_address =
+        self.recall_recovery_fault_world_address
+    if already_latched then
+        self.root.helicopter.recall_recovery_fault_latched = true
+        self.root.helicopter.recall_recovery_fault_reason = fault_reason
+        self.root.helicopter.partner_skill_ready = false
+        return false
+    end
+    self.recall_recovery_fault_latched = true
+    self.recall_recovery_fault_reason = fault_reason
+    self.resummon_request = nil
+    local helicopter = self.root.helicopter
+    helicopter.recall_recovery_fault_latched = true
+    helicopter.recall_recovery_fault_reason = fault_reason
+    helicopter.recall_recovery_fault_latches =
+        (helicopter.recall_recovery_fault_latches or 0) + 1
+    helicopter.partner_skill_ready = false
+    helicopter.partner_skill_active = false
+    helicopter.partner_skill_can_exec = false
+    helicopter.partner_skill_can_exec_coop = false
+    helicopter.last_reason = "helicopter_recall_recovery_fault_latched"
+    self.logger:emit("ERROR", "helicopter_recall_recovery_fault_latched", {
+        actor_generation = type(cleanup) == "table"
+            and cleanup.actor_generation or "unavailable",
+        attempts = type(cleanup) == "table"
+            and cleanup.attempts or 0,
+        deployment_serial = type(cleanup) == "table"
+            and cleanup.deployment_serial or "unavailable",
+        reason = fault_reason,
+        retirement_serial = type(cleanup) == "table"
+            and cleanup.retirement_serial or "unavailable",
+        runtime_generation = self.root.runtime_generation,
+        world_address = self.recall_recovery_fault_world_address
+            or "unavailable",
+    })
+    return true
+end
+
+-- Revalidate a world-scoped terminal latch using a fresh local-player-zero
+-- lookup. A cached player is never sufficient to clear a latch. A latch is
+-- released only when that lookup positively identifies a different UWorld
+-- which has no terminal recall fault of its own.
+function HelicopterService:sync_recall_recovery_world_fault()
+    local faults = recall_world_faults()
+    if self.recall_recovery_fault_latched ~= true
+        and next(faults) == nil
+    then
+        -- The normal healthy path pays no UObject lookup cost.
+        return false, nil
+    end
+    local _, _, evidence = self:fresh_local_player_for_recall_recovery()
+    local world_address = type(evidence) == "table"
+        and evidence.world_address or nil
+    if type(world_address) ~= "string" then
+        if self.recall_recovery_fault_latched == true then
+            return true, nil
+        end
+        -- With a persisted terminal fault somewhere in the process, failure
+        -- to identify the current local UWorld is not permission to assume it
+        -- is a different clean world. This is a transient fail-closed gate;
+        -- the next call retries fresh evidence without creating a broad latch.
+        return next(faults) ~= nil, nil
+    end
+    local persisted = faults[world_address]
+    if type(persisted) == "table" then
+        if self.recall_recovery_fault_latched == true
+            and type(self.recall_recovery_fault_world_address) == "string"
+            and self.recall_recovery_fault_world_address ~= world_address
+        then
+            self.recall_recovery_fault_latched = false
+            self.recall_recovery_fault_reason = nil
+            self.recall_recovery_fault_world_address = nil
+        end
+        self:latch_recall_recovery_fault(
+            type(persisted.reason) == "string"
+                and persisted.reason or "persisted_world_recall_fault",
+            {
+                recovery_world_address = world_address,
+                runtime_generation = self.root.runtime_generation,
+            }
+        )
+        return true, world_address
+    end
+    if self.recall_recovery_fault_latched == true
+        and type(self.recall_recovery_fault_world_address) == "string"
+        and self.recall_recovery_fault_world_address ~= world_address
+    then
+        -- Fresh local-player-zero evidence proves the old UWorld is no longer
+        -- current for this service. Retire its scalar process entry as part of
+        -- the same transition so stale pointer-text cannot accumulate or later
+        -- collide with an unrelated UWorld allocation.
+        faults[self.recall_recovery_fault_world_address] = nil
+        self.recall_recovery_fault_latched = false
+        self.recall_recovery_fault_reason = nil
+        self.recall_recovery_fault_world_address = nil
+        local helicopter = self.root.helicopter
+        helicopter.recall_recovery_fault_latched = false
+        helicopter.recall_recovery_fault_reason = nil
+        helicopter.recall_recovery_fault_world_address = nil
+    end
+    return self.recall_recovery_fault_latched == true, world_address
+end
+
+function HelicopterService:next_recall_survivor_recovery_delay()
+    local cleanup = self.recall_survivor_cleanup
+    if type(cleanup) ~= "table" then
         return nil
     end
-    local lifecycle_event = type(holder_parameter) == "table"
-        and holder_parameter.is_zoe == true and holder_parameter or nil
-    local actor = lifecycle_event and lifecycle_event.actor
-        or unwrap(actor_parameter)
-    local active = lifecycle_event and lifecycle_event.active
-        or unwrap(active_parameter)
-    if active == true then
-        self:wake_tick_driver("zoe_lifecycle_active")
+    local attempts = tonumber(cleanup.attempts) or 0
+    local delay = RECALL_SURVIVOR_RECOVERY_BACKOFF_MS[attempts]
+    if delay ~= nil then
+        return delay
     end
-    local is_current_zoe = (lifecycle_event ~= nil or self:is_valid(actor))
-        and self:is_valid(self.zoe)
-        and self:is_same(actor, self.zoe)
-    if is_current_zoe and active == false
-        and self.state == HelicopterService.STATES.ABSENT
-    then
-        -- A later stock recall invalidates an unused post-GetOff reboard
-        -- permission. The false event emitted synchronously by GetOff occurs
-        -- while DISMOUNTING, before that permission is granted.
-        self:clear_post_dismount_reboard_lease("zoe_recalled_while_absent")
+    for _, record in ipairs(cleanup.proxy_records or {}) do
+        if type(record) == "table"
+            and record.phase == "VERIFY_ABSENT"
+            and tonumber(record.verify_after_attempt) == attempts
+        then
+            -- A proxy first discovered at the end of the ordinary two-second
+            -- window still receives exactly one later absence query.
+            return 100
+        end
     end
-    if is_current_zoe and type(active) == "boolean"
-        and self:is_valid(self.partner_component)
-    then
-        if lifecycle_event == nil then
-            local observer = self.root.observer
-            local context = self.root.observation_context
-            if type(observer) == "table"
-                and type(observer.accept_lifecycle_context) == "function"
-                and type(context) == "table"
-            then
-                local accepted = observer:accept_lifecycle_context(
-                    context,
-                    active
+    return nil
+end
+
+-- The native pre-hook deliberately retained only scalar cleanup intent. This
+-- deferred path runs from LifecycleDispatcher's 0 ms game-thread action and
+-- reacquires the local player and live proxy through the current world. It
+-- never consults a wrapper retired by retire_recalled_deployment().
+function HelicopterService:schedule_recalled_survivor_recovery(delay_ms)
+    if type(self.recall_survivor_cleanup) ~= "table" then
+        return Result.ok(
+            false,
+            "recall_survivor_recovery_not_pending",
+            "helicopter_recall_recovery"
+        )
+    end
+    local retirement_serial = self.recall_retirement_serial or 0
+    local token = self.root:make_runtime_token(self.root:next_action_id())
+    local scheduled = self.actions:schedule(
+        RECALL_SURVIVOR_RECOVERY_KEY,
+        tonumber(delay_ms) or 0,
+        token,
+        function()
+            if self.recall_retirement_serial ~= retirement_serial then
+                return Result.ok(
+                    false,
+                    "recall_survivor_recovery_deployment_retired",
+                    "helicopter_recall_recovery"
                 )
-                if not accepted.ok then
-                    self.logger:result(
-                        "WARN",
-                        "helicopter_partner_lifecycle_rejected",
-                        accepted
+            end
+            local recovered = self:recover_recalled_survivors()
+            if type(self.recall_survivor_cleanup) == "table" then
+                local retry_delay =
+                    self:next_recall_survivor_recovery_delay()
+                if retry_delay ~= nil then
+                    self:schedule_recalled_survivor_recovery(retry_delay)
+                else
+                    local cleanup = self.recall_survivor_cleanup
+                    self:latch_recall_recovery_fault(
+                        "retry_schedule_exhausted",
+                        cleanup
                     )
+                    self.recall_survivor_cleanup = nil
+                end
+            end
+            return Result.ok(
+                recovered,
+                recovered and "recall_survivor_recovery_complete"
+                    or "recall_survivor_recovery_pending",
+                "helicopter_recall_recovery"
+            )
+        end
+    )
+    if not scheduled.ok or scheduled.value == false then
+        local cleanup = self.recall_survivor_cleanup
+        self:latch_recall_recovery_fault(
+            "recovery_schedule_failed",
+            cleanup
+        )
+        self.recall_survivor_cleanup = nil
+    end
+    return scheduled
+end
+
+function HelicopterService:fresh_local_player_for_recall_recovery()
+    local seed_found = self.ue:find_first("PalPlayerCharacter")
+    if not seed_found.ok or not self:is_valid(seed_found.value) then
+        return nil, nil, nil
+    end
+    local seed = unwrap(seed_found.value)
+    local function world_address(actor)
+        local read, world = pcall(function()
+            return unwrap(actor:GetWorld())
+        end)
+        if not read or not self:is_valid(world) then
+            return nil
+        end
+        return self:address(world)
+    end
+    local seed_world_address = world_address(seed)
+    if type(seed_world_address) ~= "string" then
+        return nil, nil, nil
+    end
+    local statics_found = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
+    local statics = statics_found.ok and statics_found.value or nil
+    if not self:is_valid(statics) then
+        return nil, nil, nil
+    end
+    -- The first UObject is only a same-world seed. GameplayStatics index 0 is
+    -- the engine's local pawn on a client/listen host, so no global player
+    -- array (and no unrelated pending-kill wrapper) crosses into Lua.
+    local queried, returned = pcall(function()
+        return statics:GetPlayerCharacter(seed, 0)
+    end)
+    local player = queried and unwrap(returned) or nil
+    if not self:is_valid(player) then
+        return nil, nil, nil
+    end
+    local player_address = self:address(player)
+    local player_world_address = world_address(player)
+    if type(player_address) ~= "string"
+        or type(player_world_address) ~= "string"
+        or player_world_address ~= seed_world_address
+    then
+        return nil, nil, nil
+    end
+    local controller = nil
+    pcall(function()
+        controller = unwrap(player:GetController())
+    end)
+    if not self:is_valid(controller) then
+        pcall(function()
+            controller = unwrap(player.Controller)
+        end)
+    end
+    if not self:is_local_authority(player, controller) then
+        return nil, nil, nil
+    end
+    return player, controller, {
+        player_address = player_address,
+        world_address = player_world_address,
+    }
+end
+
+function HelicopterService:recover_recalled_player_sphere(record, player)
+    if type(record) ~= "table"
+        or type(record.address) ~= "string"
+        or type(record.owner_address) ~= "string"
+        or type(record.recovery_tag) ~= "string"
+        or not self:is_valid(player)
+        or self:address(player) ~= record.owner_address
+    then
+        return false
+    end
+    local sphere_class = self:get_component_class(SPHERE_COMPONENT_CLASS)
+    local tag = self.ue:fname(record.recovery_tag)
+    if not self:is_valid(sphere_class) or not tag.ok then
+        return false
+    end
+    local components = {}
+    local queried, returned = pcall(function()
+        return player:GetComponentsByTag(
+            sphere_class,
+            tag.value
+        )
+    end)
+    returned = queried and unwrap(returned) or nil
+    local collection_readable = false
+    if type(returned) == "table"
+        and type(returned.ForEach) ~= "function"
+    then
+        components = returned
+        collection_readable = true
+    elseif returned ~= nil then
+        collection_readable = pcall(function()
+            returned:ForEach(function(_, element)
+                components[#components + 1] = unwrap(element)
+            end)
+        end)
+    end
+    if not queried or not collection_readable then
+        return false
+    end
+    local matching_count = 0
+    for _, component in ipairs(components) do
+        component = unwrap(component)
+        if self:is_valid(component)
+            and self:address(component) == record.address
+        then
+            local tag_ok, owns_tag = pcall(function()
+                return component:ComponentHasTag(tag.value)
+            end)
+            if tag_ok and unwrap(owns_tag) == true then
+                matching_count = matching_count + 1
+                pcall(function()
+                    component:K2_DetachFromComponent(1, 1, 1, false)
+                end)
+                -- One-way boundary: never validate or read component again.
+                return pcall(function()
+                    component:K2_DestroyComponent(component)
+                end) == true
+            end
+        end
+    end
+    -- An empty exact-tag query means owner teardown already consumed it. A
+    -- non-empty query with another address is an identity mismatch.
+    return matching_count == 0 and #components == 0
+end
+
+function HelicopterService:recover_recalled_player_shoot_flag(player)
+    local shooters = self:get_components(player, SHOOTER_COMPONENT_CLASS)
+    local restored = 0
+    for _, shooter in ipairs(shooters) do
+        local changed = self:write_mounted_player_shoot_flag(shooter, false)
+        if changed.ok then
+            restored = restored + 1
+        end
+    end
+    return restored > 0
+end
+
+function HelicopterService:recover_recalled_camera_offset(player, _controller)
+    local flag = self.ue:fname(MOUNTED_CAMERA_FLAG)
+    if not flag.ok then
+        return false
+    end
+    local actors = { player }
+    local seen = {}
+    local restored = 0
+    for _, actor in ipairs(actors) do
+        for _, boom in ipairs(
+            self:get_components(actor, SHOOTER_SPRING_ARM_COMPONENT_CLASS)
+        ) do
+            local address = self:is_valid(boom) and self:address(boom) or nil
+            if address ~= nil and seen[address] ~= true then
+                seen[address] = true
+                local ok = pcall(function()
+                    boom:UnregisterAdditionalOffset(flag.value)
+                    boom:ResetCameraInterp()
+                end)
+                if ok then
+                    restored = restored + 1
                 end
             end
         end
-        -- The pre-hook has already attached and named the component. The stock
-        -- activation handler owns HUD discovery and widget construction.
-        local available = active or self:is_native_ride_active()
-        self.partner_component_deployment_active = available
-        self.root.helicopter.partner_skill_ready =
-            available and self.partner_component_verified == true
     end
-    -- Keep the observer authoritative for actor identity and recall teardown.
-    -- This is a repair/watchdog wake, not the source of the UI component.
-    if lifecycle_event == nil
-        and type(self.root.wake_party_recovery) == "function"
+    return restored > 0
+end
+
+function HelicopterService:proxy_recovery_world_contract_current(
+    proxy_record,
+    player,
+    world_evidence
+)
+    local identity_key = proxy_recovery_identity_key(proxy_record)
+    if identity_key == nil
+        or type(world_evidence) ~= "table"
+        or type(world_evidence.player_address) ~= "string"
+        or type(world_evidence.world_address) ~= "string"
+        or proxy_record.runtime_generation ~= self.root.runtime_generation
+        or proxy_record.player_address ~= world_evidence.player_address
+        or proxy_record.world_address ~= world_evidence.world_address
+        or not self:is_valid(player)
+        or self:address(player) ~= proxy_record.player_address
     then
-        local scheduled = self.root:wake_party_recovery(
-            "OnChangeOtomoActive",
-            1
+        return false, nil
+    end
+    return true, identity_key
+end
+
+function HelicopterService:recover_recalled_proxy(
+    proxy_record,
+    player,
+    world_evidence
+)
+    if type(proxy_record) ~= "table" then
+        return false
+    end
+    local contract_current, identity_key =
+        self:proxy_recovery_world_contract_current(
+            proxy_record,
+            player,
+            world_evidence
+        )
+    if not contract_current then
+        proxy_record.last_query_state = "WORLD_OR_IDENTITY_UNKNOWN"
+        return false
+    end
+    local recovery_tag = self.ue:fname(proxy_record.recovery_tag)
+    if not recovery_tag.ok then
+        proxy_record.last_query_state = "TAG_BINDING_UNKNOWN"
+        return false
+    end
+    local statics_found = self.ue:static_find(GAMEPLAY_STATICS_DEFAULT)
+    local statics = statics_found.ok and statics_found.value or nil
+    if not self:is_valid(statics) then
+        proxy_record.last_query_state = "STATICS_UNKNOWN"
+        return false
+    end
+    local actors = {}
+    -- The engine performs the exact tag filter in the positively identified
+    -- UWorld. No class-wide proxy population, and therefore no unrelated
+    -- pending-kill wrapper, is ever enumerated by Lua.
+    local queried, returned = pcall(function()
+        return statics:GetAllActorsWithTag(
+            player,
+            recovery_tag.value,
+            actors
+        )
+    end)
+    returned = queried and unwrap(returned) or nil
+    if type(returned) == "table" and #returned > 0 then
+        actors = returned
+    end
+    if not queried or type(actors) ~= "table" then
+        proxy_record.last_query_state = "QUERY_UNKNOWN"
+        return false
+    end
+    if #actors == 0 then
+        -- A silent/unsupported out-array binding is indistinguishable from an
+        -- empty world until this same recovery first observed the exact live
+        -- address/tag/token in the same player/world/session contract. Only a
+        -- later callback after DestroyActor may consume that proof.
+        local boundary_state = proxy_record.destroy_boundary_state
+        local boundary_crossed = boundary_state == "DISPATCHED"
+            or boundary_state == "AMBIGUOUS"
+            or boundary_state == "ALREADY_GONE"
+        if proxy_record.phase == "VERIFY_ABSENT"
+            and proxy_record.query_contract_verified == true
+            and proxy_record.verified_identity_key == identity_key
+            and proxy_record.destroy_identity_verified == true
+            and boundary_crossed
+        then
+            proxy_record.last_query_state = "ABSENT_VERIFIED"
+            return true
+        end
+        proxy_record.last_query_state = "EMPTY_UNVERIFIED"
+        return false
+    end
+    if proxy_record.phase == "VERIFY_ABSENT" then
+        -- The exact query may transiently return the just-destroyed actor's
+        -- pending-kill wrapper. Never validate, address or otherwise touch an
+        -- element after the one-way destroy boundary. A non-empty engine-side
+        -- tag result does prove that this out-array binding works, so a later
+        -- empty result can verify absence without inspecting the wrapper.
+        if proxy_record.destroy_identity_verified == true then
+            proxy_record.query_contract_verified = true
+            proxy_record.verified_identity_key = identity_key
+        end
+        proxy_record.last_query_state = "PRESENT_AFTER_DESTROY"
+        return false
+    end
+    if #actors ~= 1 then
+        proxy_record.last_query_state = "AMBIGUOUS_TAG_RESULT"
+        return false
+    end
+    local actor = unwrap(actors[1])
+    if not self:is_valid(actor)
+        or self:address(actor) ~= proxy_record.address
+    then
+        proxy_record.last_query_state = "ADDRESS_UNKNOWN"
+        return false
+    end
+    local token_ok, session_token = pcall(function()
+        return actor.SessionToken
+    end)
+    local tag_ok, owns_tag = pcall(function()
+        return actor:ActorHasTag(recovery_tag.value)
+    end)
+    if not token_ok
+        or reflected_value_text(session_token) ~= proxy_record.session_token
+        or not tag_ok
+        or unwrap(owns_tag) ~= true
+    then
+        proxy_record.last_query_state = "SESSION_IDENTITY_UNKNOWN"
+        return false
+    end
+    proxy_record.query_contract_verified = true
+    proxy_record.verified_identity_key = identity_key
+    proxy_record.destroy_identity_verified = true
+    pcall(function() actor.TargetActor = nil end)
+    pcall(function() actor.MotionSourceActor = nil end)
+    pcall(function() actor:SetActorHiddenInGame(true) end)
+    pcall(function() actor:SetActorEnableCollision(false) end)
+    pcall(function() actor:SetActorTickEnabled(false) end)
+    pcall(function() actor:K2_DetachFromActor(1, 1, 1) end)
+    proxy_record.phase = "VERIFY_ABSENT"
+    local cleanup = self.recall_survivor_cleanup
+    proxy_record.verify_after_attempt = type(cleanup) == "table"
+        and (tonumber(cleanup.attempts) or 0) or 0
+    -- Use the same one-way dispatch boundary as ordinary session cleanup.
+    -- ALREADY_GONE, DISPATCHED and AMBIGUOUS all consume this Lua alias; none
+    -- permits a retry or a post-dispatch wrapper read.
+    local destroy_state, attempted = self:destroy_actor(actor)
+    actor = nil
+    proxy_record.destroy_boundary_state = destroy_state
+    proxy_record.destroy_dispatches =
+        (tonumber(proxy_record.destroy_dispatches) or 0)
+        + (tonumber(attempted) or 0)
+    if destroy_state == "DISPATCHED" then
+        proxy_record.last_query_state = "DESTROY_DISPATCHED"
+    elseif destroy_state == "ALREADY_GONE" then
+        proxy_record.last_query_state = "DESTROY_ALREADY_GONE"
+    else
+        proxy_record.last_query_state = "DESTROY_DISPATCH_AMBIGUOUS"
+    end
+    return false
+end
+
+function HelicopterService:recover_recalled_survivors()
+    local cleanup = self.recall_survivor_cleanup
+    if type(cleanup) ~= "table" then
+        return true
+    end
+    local helicopter = self.root.helicopter
+    cleanup.attempts = (cleanup.attempts or 0) + 1
+    helicopter.recall_survivor_recovery_attempts =
+        (helicopter.recall_survivor_recovery_attempts or 0) + 1
+    local identity_current = cleanup.runtime_generation
+            == self.root.runtime_generation
+        and cleanup.retirement_serial == self.recall_retirement_serial
+    if not identity_current then
+        self.recall_survivor_cleanup = nil
+        helicopter.recall_survivor_recovery_failures =
+            (helicopter.recall_survivor_recovery_failures or 0) + 1
+        return false
+    end
+
+    if cleanup.release_damage_hook == true then
+        self:release_mounted_damage_reaction_hook(
+            "zoe_recall_survivor_recovery"
+        )
+        cleanup.release_damage_hook = false
+    end
+    local needs_world_context = cleanup.detach_player == true
+        or cleanup.restore_player_visibility == true
+        or cleanup.release_player_shoot_flag == true
+        or cleanup.restore_camera_offset == true
+        or cleanup.sphere_cleanup_needed == true
+        or cleanup.proxy_cleanup_needed == true
+    local player, controller, world_evidence = nil, nil, nil
+    if needs_world_context then
+        player, controller, world_evidence =
+            self:fresh_local_player_for_recall_recovery()
+    end
+    local fresh_world_address = type(world_evidence) == "table"
+        and world_evidence.world_address or nil
+    if type(fresh_world_address) == "string" then
+        if cleanup.recovery_world_address == nil then
+            cleanup.recovery_world_address = fresh_world_address
+        elseif cleanup.recovery_world_address ~= fresh_world_address then
+            cleanup.recovery_world_conflict = true
+        end
+    end
+    local fresh_player_address = type(world_evidence) == "table"
+        and world_evidence.player_address or nil
+    local player_mutation_needed = cleanup.detach_player == true
+        or cleanup.restore_player_visibility == true
+        or cleanup.release_player_shoot_flag == true
+        or cleanup.restore_camera_offset == true
+    local expected_mount_prefix =
+        type(cleanup.expected_player_session_token) == "string"
+        and cleanup.expected_player_session_token .. ":mount:" or nil
+    local player_scalar_identity_current =
+        type(cleanup.expected_player_address) == "string"
+        and type(cleanup.expected_player_session_token) == "string"
+        and type(cleanup.expected_player_mount_token) == "string"
+        and type(cleanup.expected_player_runtime_generation) == "number"
+        and type(cleanup.expected_player_actor_generation) == "number"
+        and type(cleanup.expected_player_deployment_serial) == "number"
+        and cleanup.expected_player_runtime_generation
+            == self.root.runtime_generation
+        and cleanup.expected_player_mount_token:sub(
+            1,
+            #expected_mount_prefix
+        ) == expected_mount_prefix
+    local player_identity_current = not player_mutation_needed
+        or (player_scalar_identity_current
+            and cleanup.player_identity_missing ~= true
+            and cleanup.player_identity_conflict ~= true
+            and fresh_player_address == cleanup.expected_player_address)
+    if player ~= nil
+        and player_mutation_needed
+        and not player_identity_current
+        and cleanup.player_identity_reported ~= true
+    then
+        cleanup.player_identity_reported = true
+        helicopter.recall_player_identity_mismatches =
+            (helicopter.recall_player_identity_mismatches or 0) + 1
+    end
+    local detached = cleanup.detach_player ~= true
+    local visible = cleanup.restore_player_visibility ~= true
+    local shoot_flag = cleanup.release_player_shoot_flag ~= true
+    local camera = cleanup.restore_camera_offset ~= true
+    local sphere = cleanup.sphere_cleanup_needed ~= true
+    local proxy = cleanup.proxy_cleanup_needed ~= true
+    local proxy_query_state = "not_pending"
+    if player ~= nil and player_identity_current then
+        if cleanup.detach_player == true then
+            detached = pcall(function()
+                player:K2_DetachFromActor(1, 1, 1)
+            end) == true
+            if detached then cleanup.detach_player = false end
+        end
+        if cleanup.restore_player_visibility == true then
+            visible = self:force_character_visible(player)
+            if visible then cleanup.restore_player_visibility = false end
+        end
+        if cleanup.release_player_shoot_flag == true then
+            shoot_flag = self:recover_recalled_player_shoot_flag(player)
+            if shoot_flag then cleanup.release_player_shoot_flag = false end
+        end
+        if cleanup.restore_camera_offset == true then
+            camera = self:recover_recalled_camera_offset(player, controller)
+            if camera then cleanup.restore_camera_offset = false end
+        end
+    end
+    if player ~= nil then
+        if cleanup.sphere_cleanup_needed == true then
+            sphere = true
+            local remaining_sphere_records = {}
+            for _, sphere_record in ipairs(cleanup.sphere_records or {}) do
+                local sphere_recovered =
+                    self:recover_recalled_player_sphere(
+                        sphere_record,
+                        player
+                    )
+                sphere = sphere and sphere_recovered
+                if sphere_recovered then
+                    helicopter.recall_player_sphere_recovery_successes =
+                        (helicopter.recall_player_sphere_recovery_successes
+                            or 0) + 1
+                else
+                    remaining_sphere_records[
+                        #remaining_sphere_records + 1
+                    ] = sphere_record
+                end
+            end
+            cleanup.sphere_records = remaining_sphere_records
+            cleanup.sphere_cleanup_needed = #remaining_sphere_records > 0
+        end
+        if cleanup.proxy_cleanup_needed == true then
+            proxy = true
+            local remaining_proxy_records = {}
+            for _, proxy_record in ipairs(cleanup.proxy_records or {}) do
+                local proxy_recovered = self:recover_recalled_proxy(
+                    proxy_record,
+                    player,
+                    world_evidence
+                )
+                proxy_query_state = proxy_record.last_query_state
+                    or "unknown"
+                proxy = proxy and proxy_recovered
+                if proxy_recovered then
+                    helicopter.recall_proxy_recovery_successes =
+                        (helicopter.recall_proxy_recovery_successes or 0) + 1
+                    helicopter.recall_proxy_absence_verifications =
+                        (helicopter.recall_proxy_absence_verifications or 0) + 1
+                else
+                    local previous_dispatches = tonumber(
+                        proxy_record.counted_destroy_dispatches
+                    ) or 0
+                    local current_dispatches = tonumber(
+                        proxy_record.destroy_dispatches
+                    ) or 0
+                    if current_dispatches > previous_dispatches then
+                        helicopter.recall_proxy_destroy_dispatches =
+                            (helicopter.recall_proxy_destroy_dispatches or 0)
+                            + (current_dispatches - previous_dispatches)
+                        proxy_record.counted_destroy_dispatches =
+                            current_dispatches
+                    end
+                    remaining_proxy_records[#remaining_proxy_records + 1] =
+                        proxy_record
+                end
+            end
+            cleanup.proxy_records = remaining_proxy_records
+            cleanup.proxy_cleanup_needed = #remaining_proxy_records > 0
+        end
+    end
+    if cleanup.sphere_identity_missing == true
+        and cleanup.sphere_identity_reported ~= true
+    then
+        -- A sphere created before ownership tags existed cannot be
+        -- distinguished from another mod's generic SphereComponent. Keep the
+        -- fail-closed diagnostic, but every newly created sphere is tagged.
+        cleanup.sphere_identity_reported = true
+        helicopter.recall_player_sphere_orphans =
+            (helicopter.recall_player_sphere_orphans or 0) + 1
+    end
+    local retry_pending = cleanup.detach_player == true
+        or cleanup.restore_player_visibility == true
+        or cleanup.release_player_shoot_flag == true
+        or cleanup.restore_camera_offset == true
+        or cleanup.sphere_cleanup_needed == true
+        or cleanup.proxy_cleanup_needed == true
+        or cleanup.proxy_identity_missing == true
+        or cleanup.sphere_identity_missing == true
+        or cleanup.recovery_world_conflict == true
+    local post_destroy_verification_due = false
+    for _, record in ipairs(cleanup.proxy_records or {}) do
+        if type(record) == "table"
+            and record.phase == "VERIFY_ABSENT"
+            and tonumber(record.verify_after_attempt) == cleanup.attempts
+        then
+            post_destroy_verification_due = true
+            break
+        end
+    end
+    if retry_pending
+        and (cleanup.attempts < RECALL_SURVIVOR_RECOVERY_ATTEMPT_LIMIT
+            or post_destroy_verification_due)
+    then
+        helicopter.partner_skill_ready = false
+        return false
+    end
+
+    self.recall_survivor_cleanup = nil
+    local recovered = not retry_pending
+        and cleanup.proxy_identity_missing ~= true
+        and cleanup.sphere_identity_missing ~= true
+        and cleanup.player_identity_missing ~= true
+        and cleanup.player_identity_conflict ~= true
+    local counter = recovered and "recall_survivor_recovery_successes"
+        or "recall_survivor_recovery_failures"
+    helicopter[counter] = (helicopter[counter] or 0) + 1
+    if recovered
+        and self.user_enabled == true
+        and self.root.zoe.deployment_active == true
+        and self.partner_component_verified == true
+    then
+        -- A rapid re-deploy may finish settled component preparation while the
+        -- old proxy is still crossing its destroy fence. Restore the already
+        -- verified scalar UI readiness once that fence closes.
+        helicopter.partner_skill_ready = true
+    elseif not recovered then
+        local fault_reason = "survivor_cleanup_unknown"
+        if cleanup.proxy_cleanup_needed == true
+            or cleanup.proxy_identity_missing == true
+        then
+            fault_reason = "proxy_absence_unknown"
+        elseif player_mutation_needed
+            and not player_identity_current
+        then
+            fault_reason = "player_identity_unknown"
+        elseif cleanup.sphere_cleanup_needed == true
+            or cleanup.sphere_identity_missing == true
+        then
+            fault_reason = "player_sphere_absence_unknown"
+        end
+        self:latch_recall_recovery_fault(fault_reason, cleanup)
+    end
+    self.logger:emit(
+        recovered and "INFO" or "WARN",
+        "helicopter_recall_survivor_recovery",
+        {
+            attempts = cleanup.attempts,
+            camera = camera,
+            detached = detached,
+            player_found = player ~= nil,
+            player_sphere_orphaned =
+                cleanup.sphere_identity_missing == true,
+            player_identity_current = player_identity_current,
+            proxy = proxy,
+            proxy_identity_missing =
+                cleanup.proxy_identity_missing == true,
+            proxy_query_state = proxy_query_state,
+            recall_fault_latched =
+                self.recall_recovery_fault_latched == true,
+            retry_exhausted = retry_pending,
+            shoot_flag = shoot_flag,
+            sphere = sphere,
+            visible = visible,
+        }
+    )
+    return recovered
+end
+
+function HelicopterService:is_native_ride_lifecycle_event(event)
+    return self:is_native_ride_lifecycle_transition()
+        or (type(event) == "table"
+            and event.active == false
+            and event.ownership_transition == true)
+end
+
+function HelicopterService:call_with_native_ride_lifecycle_transition(callback)
+    local previous_depth =
+        type(self.native_ride_lifecycle_transition_depth) == "number"
+        and self.native_ride_lifecycle_transition_depth or 0
+    self.native_ride_lifecycle_transition_depth = previous_depth + 1
+    local returned = table.pack(pcall(callback))
+    -- pcall is the finally boundary: even a reflected dispatch error cannot
+    -- leave later, genuine recalls misclassified as native Ride bookkeeping.
+    self.native_ride_lifecycle_transition_depth = previous_depth
+    return table.unpack(returned, 1, returned.n)
+end
+
+function HelicopterService:record_partner_lifecycle_intent(active, event)
+    if type(active) ~= "boolean" then
+        return false
+    end
+    if active == false and self:is_native_ride_lifecycle_event(event) then
+        return true
+    end
+    self.partner_lifecycle_serial = (self.partner_lifecycle_serial or 0) + 1
+    self.partner_prepare_generation = self.root.actor_generation or 0
+    self.partner_prepare_deployment_serial = self.root.deployment_serial or 0
+    self.partner_prepare_pending = active == true
+    self.partner_prepare_scheduled_serial = nil
+    self.root.helicopter.partner_component_prepare_pending = active == true
+    self.root.helicopter.partner_lifecycle_serial = self.partner_lifecycle_serial
+    if active == true then
+        -- A new deployment may reuse the service object, but never any retired
+        -- wrapper or callback serial from the preceding actor lifetime.
+        self.recalled_deployment_retired = false
+    end
+    return true
+end
+
+function HelicopterService:partner_preparation_current(
+    serial,
+    actor_generation,
+    deployment_serial
+)
+    return self.active == true
+        and self.user_enabled == true
+        and self.root.map_loading ~= true
+        and self.partner_prepare_pending == true
+        and self.partner_lifecycle_serial == serial
+        and (self.root.actor_generation or 0) == actor_generation
+        and (self.root.deployment_serial or 0) == deployment_serial
+        and type(self.root.zoe) == "table"
+        and self.root.zoe.deployment_active == true
+end
+
+function HelicopterService:owns_partner_preparation(
+    serial,
+    actor_generation,
+    deployment_serial
+)
+    return self.partner_prepare_pending == true
+        and self.partner_lifecycle_serial == serial
+        and self.partner_prepare_generation == actor_generation
+        and self.partner_prepare_deployment_serial == deployment_serial
+end
+
+function HelicopterService:release_partner_preparation(
+    serial,
+    actor_generation,
+    deployment_serial,
+    reason
+)
+    if not self:owns_partner_preparation(
+        serial,
+        actor_generation,
+        deployment_serial
+    ) then
+        return false
+    end
+    if self.partner_prepare_scheduled_serial == serial then
+        self.partner_prepare_scheduled_serial = nil
+    end
+    self.partner_prepare_pending = false
+    self.root.helicopter.partner_component_prepare_pending = false
+    self.logger:emit("INFO", "helicopter_partner_preparation_released", {
+        actor_generation = actor_generation,
+        deployment_serial = deployment_serial,
+        reason = reason or "completed",
+        serial = serial,
+    })
+    return true
+end
+
+function HelicopterService:retire_stale_partner_preparation(reason)
+    if self.partner_prepare_pending ~= true then
+        return false
+    end
+    local serial = self.partner_lifecycle_serial or 0
+    local actor_generation = self.partner_prepare_generation
+    local deployment_serial = self.partner_prepare_deployment_serial
+    if actor_generation == (self.root.actor_generation or 0)
+        and deployment_serial == (self.root.deployment_serial or 0)
+    then
+        return false
+    end
+    self.actions:cancel(
+        PARTNER_PREPARE_KEY,
+        reason or "partner_preparation_stale"
+    )
+    local released = self:release_partner_preparation(
+        serial,
+        actor_generation,
+        deployment_serial,
+        reason or "partner_preparation_stale"
+    )
+    if released then
+        self:wake_tick_driver("partner_preparation_stale_released")
+    end
+    return released
+end
+
+function HelicopterService:schedule_partner_preparation(reason)
+    if not self.active or self.user_enabled ~= true
+        or self.root.map_loading == true
+        or self.partner_prepare_pending ~= true
+    then
+        return Result.ok(
+            false,
+            "partner_preparation_not_scheduled",
+            "partner_component"
+        )
+    end
+    local serial = self.partner_lifecycle_serial or 0
+    if self.partner_prepare_scheduled_serial == serial then
+        return Result.ok(
+            false,
+            "partner_preparation_already_scheduled",
+            "partner_component"
+        )
+    end
+    local actor_generation = self.partner_prepare_generation
+        or self.root.actor_generation or 0
+    local deployment_serial = self.partner_prepare_deployment_serial
+        or self.root.deployment_serial or 0
+    local token = self.root:make_actor_token(self.root:next_action_id())
+    local scheduled = self.actions:schedule(
+        PARTNER_PREPARE_KEY,
+        PARTNER_PREPARE_DELAY_MS,
+        token,
+        function()
+            if not self:partner_preparation_current(
+                serial,
+                actor_generation,
+                deployment_serial
+            ) then
+                local released = self:release_partner_preparation(
+                    serial,
+                    actor_generation,
+                    deployment_serial,
+                    "partner_preparation_retired"
+                )
+                if released then
+                    self:wake_tick_driver(
+                        "partner_preparation_retired_released"
+                    )
+                end
+                return Result.ok(
+                    false,
+                    "partner_preparation_retired",
+                    "partner_component"
+                )
+            end
+            local context = self.root.observation_context
+            if type(context) ~= "table" then
+                self:release_partner_preparation(
+                    serial,
+                    actor_generation,
+                    deployment_serial,
+                    "partner_preparation_context_unavailable"
+                )
+                self:wake_tick_driver(
+                    "partner_preparation_context_retry"
+                )
+                return Result.ok(
+                    false,
+                    "partner_preparation_context_unavailable",
+                    "partner_component"
+                )
+            end
+            local guarded = Result.call(
+                "partner_component_prepare_callback",
+                function()
+                    return self:ensure_partner_component(context)
+                end
+            )
+            local prepared = guarded.ok and guarded.value or Result.err(
+                "partner_component_prepare_threw",
+                guarded.message or guarded.code,
+                "partner_component"
+            )
+            if type(prepared) ~= "table"
+                or type(prepared.ok) ~= "boolean"
+            then
+                prepared = Result.err(
+                    "partner_component_prepare_invalid_result",
+                    "ensure_partner_component returned no Result",
+                    "partner_component"
+                )
+            end
+            local release_reason = prepared.ok and prepared.value ~= false
+                and "partner_component_prepared"
+                or "partner_component_prepare_retry"
+            self:release_partner_preparation(
+                serial,
+                actor_generation,
+                deployment_serial,
+                release_reason
+            )
+            self:wake_tick_driver(release_reason)
+            return prepared
+        end
+    )
+    if scheduled.ok and scheduled.value ~= false
+        and self:owns_partner_preparation(
+            serial,
+            actor_generation,
+            deployment_serial
+        )
+    then
+        self.partner_prepare_scheduled_serial = serial
+        self.logger:emit("INFO", "helicopter_partner_preparation_scheduled", {
+            actor_generation = actor_generation,
+            deployment_serial = deployment_serial,
+            delay_ms = PARTNER_PREPARE_DELAY_MS,
+            reason = reason or "zoe_lifecycle_active",
+            serial = serial,
+        })
+    elseif not scheduled.ok or scheduled.value == false then
+        local released = self:release_partner_preparation(
+            serial,
+            actor_generation,
+            deployment_serial,
+            "partner_preparation_schedule_failed"
+        )
+        if released then
+            self:wake_tick_driver("partner_preparation_schedule_retry")
+        end
+    end
+    return scheduled
+end
+
+function HelicopterService:on_otomo_active_changed(
+    event_parameter,
+    _actor_parameter,
+    active_parameter
+)
+    if not self.active then
+        return nil
+    end
+    local lifecycle_event = type(event_parameter) == "table"
+        and event_parameter.is_zoe == true and event_parameter or nil
+    local active = nil
+    if lifecycle_event ~= nil then
+        active = lifecycle_event.active
+    elseif type(active_parameter) == "boolean" then
+        active = active_parameter
+    end
+    if active == false then
+        if self:is_native_ride_lifecycle_event(lifecycle_event) then
+            return nil
+        end
+        -- Reference retirement remains permitted while the option is OFF; it
+        -- is cleanup only and prevents a component cached before the option
+        -- transition from surviving owner teardown.
+        self.partner_prepare_pending = false
+        self.partner_prepare_scheduled_serial = nil
+        self.root.helicopter.partner_component_prepare_pending = false
+        self:cancel_recalled_deployment_actions()
+        self:schedule_recalled_survivor_recovery(0)
+        self:release_partner_component_references("zoe_recall_after")
+        return nil
+    end
+    if active == true and type(self.recall_survivor_cleanup) == "table" then
+        -- Survivor cleanup is safety work, not feature preparation. A rapid
+        -- re-deploy changes the deployment-scoped runtime token even while the
+        -- user option is OFF, so re-arm cleanup with the current token before
+        -- the option gate. No partner component work crosses that gate.
+        self:cancel_recalled_deployment_actions()
+        self:schedule_recalled_survivor_recovery(0)
+    end
+    if self.root.map_loading == true then
+        return nil
+    end
+    if self.user_enabled ~= true then
+        return nil
+    end
+    if active == true then
+        if self.partner_prepare_pending ~= true then
+            -- Defensive fallback for direct tests/legacy callers. Production
+            -- lifecycle dispatch always records the intent in the pre-hook.
+            self:record_partner_lifecycle_intent(true)
+        end
+        local scheduled = self:schedule_partner_preparation(
+            "zoe_lifecycle_after"
         )
         if not scheduled.ok then
             self.logger:result(
                 "WARN",
-                "helicopter_partner_ui_wake_failed",
+                "helicopter_partner_preparation_schedule_failed",
                 scheduled
             )
         end
@@ -8400,134 +12572,42 @@ function HelicopterService:on_zoe_lifecycle_changed(event)
 end
 
 function HelicopterService:on_otomo_active_changing(
-    holder_parameter,
-    actor_parameter,
+    event_parameter,
+    _actor_parameter,
     active_parameter
 )
-    if not self.active or self.user_enabled ~= true
-        or self.root.map_loading == true
-    then
+    if not self.active then
         return nil
     end
-    local lifecycle_event = type(holder_parameter) == "table"
-        and holder_parameter.is_zoe == true and holder_parameter or nil
-    local holder = lifecycle_event and lifecycle_event.holder
-        or unwrap(holder_parameter)
-    local actor = lifecycle_event and lifecycle_event.actor
-        or unwrap(actor_parameter)
-    local active = lifecycle_event and lifecycle_event.active
-        or unwrap(active_parameter)
-    if active ~= true
-        or (lifecycle_event == nil and not self:is_grassboss_actor(actor))
-    then
+    local lifecycle_event = type(event_parameter) == "table"
+        and event_parameter.is_zoe == true and event_parameter or nil
+    local active = nil
+    if lifecycle_event ~= nil then
+        active = lifecycle_event.active
+    elseif type(active_parameter) == "boolean" then
+        active = active_parameter
+    end
+    if lifecycle_event ~= nil and active == false then
+        if self:is_native_ride_lifecycle_event(lifecycle_event) then
+            return nil
+        end
+        self:record_partner_lifecycle_intent(false, lifecycle_event)
+        self:retire_recalled_deployment("zoe_recall_pre_hook")
         return nil
     end
-
-    local context = lifecycle_event and lifecycle_event.context or nil
-    if type(context) ~= "table" then
-        local trainer = nil
-        local trainer_ok, trainer_value = reflected_call(
-            holder,
-            "TryGetOwnerControlledCharacter"
-        )
-        if trainer_ok then
-            trainer = unwrap(trainer_value)
-        end
-        local controller = nil
-        local controller_ok, controller_value = reflected_call(
-            trainer,
-            "GetController"
-        )
-        if controller_ok then
-            controller = unwrap(controller_value)
-        end
-        local previous_context = self.root.observation_context
-        context = {
-            controller = self:is_valid(controller) and controller
-                or (type(previous_context) == "table"
-                    and previous_context.controller or nil),
-            holder = holder,
-            trainer = self:is_valid(trainer) and trainer
-                or (type(previous_context) == "table"
-                    and previous_context.trainer or nil),
-            zoe_actor = actor,
-        }
-    end
-    self.root.observation_context = context
-    self.zoe = actor
-    self.player = context.trainer
-    self.player_controller = context.controller
-    self.context_actor_generation = self.root.actor_generation
-
-    local component = self:get_zoe_partner_component(actor)
-    local component_existed = self:is_valid(component)
-    local ensure_reason = "component_reused"
-    if not component_existed then
-        component, ensure_reason =
-            self:ensure_single_zoe_partner_component(actor)
-    else
-        local components = self:get_components(actor, PARTNER_COMPONENT_CLASS)
-        if #components ~= 1 then
-            component = nil
-            ensure_reason = "duplicate_detected"
-        else
-            local created_by_service =
-                self.partner_component_created == true
-                and self:is_same(components[1], self.partner_component)
-            component = components[1]
-            self.partner_component = component
-            self.partner_component_created = created_by_service
-        end
-    end
-    if not self:is_valid(component) then
-        self.logger:emit("ERROR", "helicopter_partner_pre_activation_failed", {
-            reason = ensure_reason or "component_unavailable",
-        })
+    if self.root.map_loading == true then
         return nil
     end
-
-    -- 이 함수는 네이티브 pre 훅 콜스택 안에서 실행된다. 스냅샷은 로그
-    -- (before_name)와 즉시 검증 필드만 필요하므로 최소 모드로 읽는다.
-    local before = self:partner_component_snapshot(
-        component,
-        context.trainer,
-        "name_only"
-    )
-    local name = self.ue:fname("ZoeSupportFire")
-    local set_name_ok = false
-    local set_name_error = name.ok and nil or name.code
-    if name.ok then
-        set_name_ok, _, set_name_error = reflected_call(
-            component,
-            "SetName",
-            name.value
-        )
+    if self.user_enabled ~= true then
+        return nil
     end
-    local after = self:partner_component_snapshot(
-        component,
-        context.trainer,
-        "verify"
-    )
-    self.partner_component = component
-    self.partner_component_deployment_active = false
-    self.partner_component_recovery_key = table.concat({
-        tostring(self.root.runtime_generation or 0),
-        tostring(self.root.actor_generation or 0),
-        tostring(self:address(actor) or "unknown"),
-    }, ":")
-    self.logger:emit("INFO", "helicopter_partner_pre_activation_prepared", {
-        after_active = after.has_active_skill,
-        after_can_exec = after.can_exec,
-        after_name = after.skill_name,
-        after_player_trigger = after.player_trigger,
-        after_toggle = after.toggle,
-        before_name = before.skill_name,
-        component_existed = component_existed,
-        ensure_reason = ensure_reason,
-        set_name_error = set_name_error,
-        set_name_ok = set_name_ok,
-        timing = "OnChangeOtomoActive_pre",
-    })
+    -- This callback runs inside native OnChangeOtomoActive. It is deliberately
+    -- scalar-only: no unwrap, IsValid, address, component enumeration,
+    -- AddComponentByClass, SetName, snapshot, scheduling, or UObject caching.
+    -- The after listener schedules all preparation from the fresh root context.
+    if lifecycle_event ~= nil then
+        self:record_partner_lifecycle_intent(active)
+    end
     return nil
 end
 
@@ -8536,58 +12616,40 @@ function HelicopterService:on_zoe_lifecycle_changing(event)
 end
 
 function HelicopterService:observe_partner_after_vanilla_activation(
-    actor_parameter,
+    event_parameter,
     active_parameter
 )
-    if not self.active or self.user_enabled ~= true
-        or self.root.map_loading == true
-    then
+    if not self.active then
         return nil
     end
-    local lifecycle_event = type(actor_parameter) == "table"
-        and actor_parameter.is_zoe == true and actor_parameter or nil
-    local actor = lifecycle_event and lifecycle_event.actor
-        or unwrap(actor_parameter)
-    local active = lifecycle_event and lifecycle_event.active
-        or unwrap(active_parameter)
-    if active ~= true
-        or (lifecycle_event == nil and not self:is_grassboss_actor(actor))
-    then
-        return
+    local lifecycle_event = type(event_parameter) == "table"
+        and event_parameter.is_zoe == true and event_parameter or nil
+    local active = nil
+    if lifecycle_event ~= nil then
+        active = lifecycle_event.active
+    elseif type(active_parameter) == "boolean" then
+        active = active_parameter
     end
-    local component = self:get_zoe_partner_component(actor)
-    if not self:is_valid(component) then
-        self.logger:emit("ERROR", "helicopter_partner_post_activation_missing", {})
-        return
+    if active == false then
+        if self:is_native_ride_lifecycle_event(lifecycle_event) then
+            return nil
+        end
+        self:cancel_recalled_deployment_actions()
+        self:release_partner_component_references("zoe_recall_observe_after")
+        return nil
     end
-    self.partner_component = component
-    local snapshot = self:partner_component_snapshot(component, self.player)
-    local verified = snapshot.skill_name:find("ZoeSupportFire", 1, true) ~= nil
-        and snapshot.player_trigger == true
-        and snapshot.toggle == true
-    self.partner_component_verified = verified
-    self.partner_component_deployment_active = true
-    self.root.helicopter.partner_component_prepared = verified
-    self.root.helicopter.partner_skill_ready = verified
-    self.root.helicopter.partner_skill_name = snapshot.skill_name
-    self.root.helicopter.partner_skill_active = snapshot.has_active_skill == true
-    self.root.helicopter.partner_skill_player_trigger =
-        snapshot.player_trigger == true
-    self.root.helicopter.partner_skill_toggle = snapshot.toggle == true
-    self.root.helicopter.partner_skill_can_exec = snapshot.can_exec == true
-    self.root.helicopter.partner_skill_can_exec_coop =
-        snapshot.can_exec_coop == true
-    self.logger:emit(verified and "INFO" or "WARN",
-        "helicopter_partner_post_activation_observed", {
-            can_exec = snapshot.can_exec,
-            can_exec_coop = snapshot.can_exec_coop,
-            has_active_skill = snapshot.has_active_skill,
-            player_trigger = snapshot.player_trigger,
-            skill_name = snapshot.skill_name,
-            timing = "OnChangeOtomoActive_post",
-            toggle = snapshot.toggle,
-            verified = verified,
-        })
+    if self.root.map_loading == true then
+        return nil
+    end
+    if self.user_enabled ~= true then
+        return nil
+    end
+    if active == true then
+        return self:schedule_partner_preparation(
+            "zoe_lifecycle_observe_after"
+        )
+    end
+    return nil
 end
 
 function HelicopterService:observe_partner_after_lifecycle(event)
@@ -8806,6 +12868,7 @@ end
 -- generation seen during this mount, leaving E/C skill slots and the equipped
 -- ground rifle itself untouched.
 function HelicopterService:acquire_mounted_zoe_shoot_block(shooter, reason)
+    local context = self:capture_shooter_operation_context()
     local shooter_address = self:is_valid(shooter)
         and self:address(shooter) or nil
     if shooter_address == nil then
@@ -8822,6 +12885,7 @@ function HelicopterService:acquire_mounted_zoe_shoot_block(shooter, reason)
     local reacquired = type(existing) == "table"
         and self:is_same(existing.object, shooter)
     local changed = self:write_mounted_zoe_shoot_flag(shooter, true)
+    if not self:is_shooter_operation_context_current(context) then return false end
     if not changed.ok then
         self.root.helicopter.mounted_zoe_shoot_block_failures =
             self.root.helicopter.mounted_zoe_shoot_block_failures + 1
@@ -8844,6 +12908,11 @@ function HelicopterService:acquire_mounted_zoe_shoot_block(shooter, reason)
         shooter,
         reason or "mounted_zoe_shoot_block"
     )
+    if not self:is_shooter_operation_context_current(context)
+        or not self:is_valid(shooter)
+    then
+        return false
+    end
     leases[shooter_address] = {
         address = shooter_address,
         object = shooter,
@@ -8859,13 +12928,15 @@ function HelicopterService:acquire_mounted_zoe_shoot_block(shooter, reason)
             shooter_address = shooter_address,
         })
     end
-    return true
+    return true, shooter_address
 end
 
 function HelicopterService:refresh_mounted_zoe_shoot_block(reason)
+    local context = self:capture_shooter_operation_context()
     local shooters = {}
     local seen = {}
     local function add(shooter)
+        if not self:is_shooter_operation_context_current(context) then return end
         local address = self:is_valid(shooter) and self:address(shooter) or nil
         if address ~= nil and seen[address] == nil then
             seen[address] = true
@@ -8873,6 +12944,7 @@ function HelicopterService:refresh_mounted_zoe_shoot_block(reason)
         end
     end
     add(self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS))
+    if not self:is_shooter_operation_context_current(context) then return false end
     for _, shooter in ipairs(
         self:get_components(self.zoe, SHOOTER_COMPONENT_CLASS)
     ) do
@@ -8884,11 +12956,14 @@ function HelicopterService:refresh_mounted_zoe_shoot_block(reason)
     local primary_address = nil
     local acquired = 0
     for _, shooter in ipairs(shooters) do
-        if self:acquire_mounted_zoe_shoot_block(shooter, reason) then
+        if not self:is_shooter_operation_context_current(context) then return false end
+        local accepted, shooter_address = self:acquire_mounted_zoe_shoot_block(shooter, reason)
+        if not self:is_shooter_operation_context_current(context) then return false end
+        if accepted then
             acquired = acquired + 1
             if primary == nil then
                 primary = shooter
-                primary_address = self:address(shooter)
+                primary_address = shooter_address
             end
         end
     end
@@ -8917,6 +12992,7 @@ function HelicopterService:refresh_mounted_zoe_shoot_block(reason)
 end
 
 function HelicopterService:release_mounted_zoe_shoot_blocks(reason)
+    local context = self:capture_shooter_operation_context()
     local leases = self.mounted_zoe_shoot_leases
     if type(leases) ~= "table" then
         leases = {}
@@ -8934,6 +13010,7 @@ function HelicopterService:release_mounted_zoe_shoot_blocks(reason)
     local remaining = {}
     local failed = 0
     for shooter_address, lease in pairs(leases) do
+        if not self:is_shooter_operation_context_current(context) then return false end
         local shooter = type(lease) == "table" and lease.object or nil
         if self:is_valid(shooter)
             and self:address(shooter) == tostring(shooter_address)
@@ -8944,12 +13021,15 @@ function HelicopterService:release_mounted_zoe_shoot_blocks(reason)
                 shooter,
                 (reason or "unspecified") .. "_before_flag_restore"
             )
+            if not self:is_shooter_operation_context_current(context) then return false end
             local changed = self:write_mounted_zoe_shoot_flag(shooter, false)
+            if not self:is_shooter_operation_context_current(context) then return false end
             if changed.ok then
                 self:quiesce_zoe_shooter_trigger(
                     shooter,
                     (reason or "unspecified") .. "_after_flag_restore"
                 )
+                if not self:is_shooter_operation_context_current(context) then return false end
                 self.root.helicopter.mounted_zoe_shoot_restores =
                     self.root.helicopter.mounted_zoe_shoot_restores + 1
                 self.logger:emit("INFO", "helicopter_zoe_base_weapon_restored", {
@@ -9343,6 +13423,7 @@ function HelicopterService:queue_mounted_machinegun_shot()
     end
     self.pending_machinegun_shots[#self.pending_machinegun_shots + 1] = {
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         component_address = self.mounted_machinegun_component_address,
         mount_serial = self.root.helicopter.mount_count,
         runtime_generation = self.root.runtime_generation,
@@ -9416,21 +13497,25 @@ function HelicopterService:observe_mounted_machinegun_cadence(now, final)
             self.root.helicopter.mounted_machinegun_cadence_peak_rps,
             shots_per_second
         )
-        self.logger:emit(
-            "INFO",
-            "helicopter_machinegun_dispatch_cadence_observed",
-            {
-                blueprint_counter = self:read_mounted_machinegun_shot_count()
-                    or "unavailable",
-                blueprint_counter_authoritative = false,
-                dispatch_count = count,
-                expected_shots_per_second = expected,
-                final = final == true,
-                interval_seconds = elapsed,
-                observed_dispatches = shots,
-                observed_dispatches_per_second = shots_per_second,
-            }
-        )
+        -- The Blueprint counter is diagnostic-only. Keep dispatch metrics
+        -- current without reflecting the component for a filtered INFO line.
+        if log_enabled(self.logger, "INFO") then
+            self.logger:emit(
+                "INFO",
+                "helicopter_machinegun_dispatch_cadence_observed",
+                {
+                    blueprint_counter = self:read_mounted_machinegun_shot_count()
+                        or "unavailable",
+                    blueprint_counter_authoritative = false,
+                    dispatch_count = count,
+                    expected_shots_per_second = expected,
+                    final = final == true,
+                    interval_seconds = elapsed,
+                    observed_dispatches = shots,
+                    observed_dispatches_per_second = shots_per_second,
+                }
+            )
+        end
     end
     if final == true then
         self.mounted_machinegun_cadence_last_at = nil
@@ -9629,6 +13714,12 @@ function HelicopterService:start_mounted_machinegun_fire_loop()
             "helicopter_machinegun_fire"
         )
     end
+    local previous_context = self.mounted_machinegun_fire_callback_context
+    if type(previous_context) == "table" then
+        previous_context.retired = true
+        previous_context.component = nil
+    end
+    self.mounted_machinegun_fire_callback_context = nil
     self.actions:cancel(MACHINEGUN_FIRE_KEY, "machinegun_fire_restart")
     local session_token = session.token
     local mount_serial = self.root.helicopter.mount_count
@@ -9640,22 +13731,44 @@ function HelicopterService:start_mounted_machinegun_fire_loop()
     self.mounted_machinegun_fire_next_shot_at =
         self:clock_now() + CONFIG.machinegun_shoot_interval
     self.mounted_machinegun_direct_shot_consecutive_failures = 0
+    local callback_context = {
+        component = component,
+        component_address = component_address,
+        session_token = session_token,
+        mount_serial = mount_serial,
+        retirement_serial = self.recall_retirement_serial or 0,
+        retired = false,
+    }
+    self.mounted_machinegun_fire_callback_context = callback_context
     local token = self.root:make_actor_token(self.root:next_action_id())
     local loop = self.actions:schedule_loop(
         MACHINEGUN_FIRE_KEY,
         MACHINEGUN_FIRE_POLL_MS,
         token,
         function()
+            if callback_context.retired == true
+                or self.recall_retirement_serial
+                    ~= callback_context.retirement_serial
+            then
+                return nil
+            end
             self:run_mounted_machinegun_due_steps(
-                component,
-                component_address,
-                session_token,
-                mount_serial
+                callback_context.component,
+                callback_context.component_address,
+                callback_context.session_token,
+                callback_context.mount_serial
             )
             return nil
         end
     )
     if not loop.ok or loop.value == false then
+        callback_context.retired = true
+        callback_context.component = nil
+        if self.mounted_machinegun_fire_callback_context
+            == callback_context
+        then
+            self.mounted_machinegun_fire_callback_context = nil
+        end
         self.mounted_machinegun_trigger_down = false
         self.mounted_machinegun_fire_loop_active = false
         self.mounted_machinegun_fire_loop_component_address = nil
@@ -9704,6 +13817,12 @@ function HelicopterService:stop_mounted_machinegun_fire(reason)
     self.mounted_machinegun_fire_loop_session_token = nil
     self.mounted_machinegun_fire_loop_mount_serial = nil
     self.mounted_machinegun_fire_next_shot_at = nil
+    local callback_context = self.mounted_machinegun_fire_callback_context
+    if type(callback_context) == "table" then
+        callback_context.retired = true
+        callback_context.component = nil
+    end
+    self.mounted_machinegun_fire_callback_context = nil
     local loop_cancelled = self.actions:cancel(
         MACHINEGUN_FIRE_KEY,
         reason or "machinegun_fire_stopped"
@@ -9754,7 +13873,9 @@ end
 
 function HelicopterService:update_mounted_machinegun_input(now)
     now = tonumber(now) or self:clock_now()
-    self:refresh_mounted_machinegun_fire_mapping(now, false)
+    if now >= self.next_mounted_machinegun_fire_mapping_refresh_at then
+        self:refresh_mounted_machinegun_fire_mapping(now, false)
+    end
     local input_held = self:mounted_machinegun_fire_input_down()
     if not input_held then
         self.mounted_machinegun_fire_fault_latched = false
@@ -9839,10 +13960,12 @@ function HelicopterService:release_mounted_machinegun_context(
     reason,
     restore_zoe_snapshot
 )
+    local context = self:capture_shooter_operation_context()
     self:clear_pending_machinegun_shots(reason or "mounted_context_released")
     self:stop_mounted_machinegun_fire(
         reason or "mounted_context_released"
     )
+    if not self:is_shooter_operation_context_current(context) then return false end
     self.mounted_machinegun_fire_fault_latched = false
     self.mounted_machinegun_fire_key_names = {}
     self.mounted_machinegun_fire_mapping_player_input_address = nil
@@ -9867,11 +13990,13 @@ function HelicopterService:release_mounted_machinegun_context(
     self.root.helicopter.machinegun_muzzle_socket_verified = false
     if component_created and self:is_valid(component) then
         pcall(function() component:K2_DestroyComponent(component) end)
+        if not self:is_shooter_operation_context_current(context) then return false end
         self.root.helicopter.mounted_machinegun_component_destroys =
             self.root.helicopter.mounted_machinegun_component_destroys + 1
     end
     if aim_created and self:is_valid(aim_mesh) then
         pcall(function() aim_mesh:K2_DestroyComponent(aim_mesh) end)
+        if not self:is_shooter_operation_context_current(context) then return false end
     end
     local session = self.mounted_session
     if type(session) == "table" then
@@ -9886,12 +14011,16 @@ function HelicopterService:release_mounted_machinegun_context(
 end
 
 function HelicopterService:clear_mounted_combat_context()
+    local context = self:capture_shooter_operation_context()
     self:release_mounted_machinegun_context(
         "mounted_context_cleared",
         false
     )
+    if not self:is_shooter_operation_context_current(context) then return false end
     self:release_mounted_zoe_shoot_blocks("mounted_context_cleared")
+    if not self:is_shooter_operation_context_current(context) then return false end
     self:release_mounted_player_shoot_blocks("mounted_context_cleared")
+    if not self:is_shooter_operation_context_current(context) then return false end
     self.mounted_active_skill_slot = nil
     self.mounted_active_skill_slot_address = nil
     self.next_mounted_combat_context_refresh_at = 0.0
@@ -9965,8 +14094,7 @@ function HelicopterService:cache_mounted_combat_context(
         and zoe_base_weapon_blocked
 end
 
--- PalUIUtility caches the stock GrassBoss partner-skill name independently of
--- the patched human parameter tables. Override only that one native result;
+-- Provide GrassBoss text only when the native UI asks for it. Override that result;
 -- every other character continues through the stock UI path unchanged.
 function HelicopterService:on_partner_skill_name(
     _context_parameter,
@@ -10016,8 +14144,8 @@ function HelicopterService:on_partner_skill_name(
 end
 
 -- The partner detail panels resolve their body text through a separate native
--- helper from the skill name. Patch only GrassBoss's output so a stale cached
--- text ID can never be rendered as PARTNERSKILL_ZoeSupportFire.
+-- helper from the skill name. Supply only GrassBoss's output without adding
+-- text rows or replacing its public HumanParameter text IDs.
 function HelicopterService:on_partner_skill_description(
     _context_parameter,
     _world_context_parameter,
@@ -10069,6 +14197,55 @@ function HelicopterService:on_partner_skill_description(
         end
     end
     return nil
+end
+
+function HelicopterService:partner_description_lookup_failed(reason)
+    self.root.helicopter.partner_ui_description_failures =
+        self.root.helicopter.partner_ui_description_failures + 1
+    if not self.partner_description_lookup_warning_logged then
+        self.partner_description_lookup_warning_logged = true
+        self.logger:emit("WARN", "helicopter_partner_description_lookup_failed", {
+            reason = reason,
+        })
+    end
+    return nil
+end
+
+-- Current stock menu/Palbox graphs request the formatted body. These native
+-- void functions pass Context followed by their declared parameters, with no
+-- extra return-value argument. Only this synchronous call owns the wrappers.
+function HelicopterService:on_partner_formatted_description(
+    _context_parameter, world_context_parameter, instance_id_parameter, out_text_parameter
+)
+    if not self.active or self.user_enabled ~= true then return nil end
+    local world = unwrap(world_context_parameter)
+    local instance_id = unwrap(instance_id_parameter)
+    if not self:is_valid(world) or instance_id == nil then
+        return self:partner_description_lookup_failed("invalid_world_or_instance")
+    end
+    local utility = self:pal_utility_default()
+    if not self:is_valid(utility) then
+        return self:partner_description_lookup_failed("pal_utility_unavailable")
+    end
+    -- Istance is the spelling of the actual game function, not a typo here.
+    local parameter = self.ue:method_object(utility,
+        "GetIndividualCharacterParameterByIstanceID", world, instance_id)
+    if not parameter.ok then
+        return self:partner_description_lookup_failed(parameter.code)
+    end
+    local character_id = self.ue:method(parameter.value, "GetCharacterID", nil)
+    if not character_id.ok or character_id.value == nil then
+        return self:partner_description_lookup_failed(character_id.code)
+    end
+    return self:on_partner_skill_description(nil, world_context_parameter,
+        character_id.value, out_text_parameter)
+end
+
+function HelicopterService:on_partner_fixed_rank_description(
+    _context_parameter, world_context_parameter, character_id_parameter, _rank_parameter, out_text_parameter
+)
+    return self:on_partner_skill_description(nil, world_context_parameter,
+        character_id_parameter, out_text_parameter)
 end
 
 function HelicopterService:mounted_damage_reaction_pawn(component)
@@ -10415,16 +14592,43 @@ function HelicopterService:on_map_icon_update_begin(
     helicopter.map_icon_local_flips = flips
     self:record_map_icon_probe("local_flip_applied")
     local service = self
-    self.root.actions:schedule_unique(
+    local previous_context = self.map_icon_local_restore_context
+    if type(previous_context) == "table" then
+        previous_context.retired = true
+        previous_context.widget = nil
+    end
+    local restore_context = {
+        retirement_serial = self.recall_retirement_serial or 0,
+        retired = false,
+        widget = widget,
+    }
+    self.map_icon_local_restore_context = restore_context
+    local restore_scheduled = self.root.actions:schedule_unique(
         "zsf_map_icon_local_restore",
         0,
         self.root:make_actor_token(self.root:next_action_id()),
         function()
+            if restore_context.retired == true
+                or service.recall_retirement_serial
+                    ~= restore_context.retirement_serial
+            then
+                return Result.ok(
+                    false,
+                    "map_icon_local_restore_deployment_retired",
+                    "map_icon_local_flip"
+                )
+            end
             local restored = pcall(function()
-                if service:is_valid(widget) then
-                    widget["Is Local"] = true
+                local restore_widget = restore_context.widget
+                if service:is_valid(restore_widget) then
+                    restore_widget["Is Local"] = true
                 end
             end)
+            restore_context.retired = true
+            restore_context.widget = nil
+            if service.map_icon_local_restore_context == restore_context then
+                service.map_icon_local_restore_context = nil
+            end
             if not restored then
                 service:record_map_icon_probe("local_restore_failed")
             end
@@ -10435,6 +14639,18 @@ function HelicopterService:on_map_icon_update_begin(
             )
         end
     )
+    if not restore_scheduled.ok or restore_scheduled.value == false then
+        pcall(function()
+            if self:is_valid(restore_context.widget) then
+                restore_context.widget["Is Local"] = true
+            end
+        end)
+        restore_context.retired = true
+        restore_context.widget = nil
+        if self.map_icon_local_restore_context == restore_context then
+            self.map_icon_local_restore_context = nil
+        end
+    end
     return nil
 end
 
@@ -10644,6 +14860,12 @@ function HelicopterService:sync_mounted_pawn_heading(now)
         return
     end
     local sync = self.pawn_heading_sync
+    if sync ~= nil and sync.session_token ~= self.session_token then
+        -- Revert/verification failures belong to one summoned helicopter.
+        -- A later summon must probe its own player and native rotation owner.
+        self.pawn_heading_sync = nil
+        sync = nil
+    end
     if sync ~= nil and sync.disabled then
         return
     end
@@ -10652,6 +14874,7 @@ function HelicopterService:sync_mounted_pawn_heading(now)
     end
     if sync == nil then
         sync = {
+            session_token = self.session_token,
             converged = 0,
             disabled = false,
             last_written_yaw = nil,
@@ -10780,7 +15003,7 @@ function HelicopterService:on_player_map_info(
     local local_confirmed = false
     pcall(function()
         local state = unwrap(state_parameter)
-        if state == nil or not self:is_valid(self.player_controller) then
+        if not self:is_valid(state) or not self:is_valid(self.player_controller) then
             return
         end
         local called, owner = pcall(function()
@@ -11064,6 +15287,18 @@ function HelicopterService:install_hooks()
             function(...)
                 return self:on_partner_skill_description(...)
             end
+        ),
+        self.hooks:register_hook(
+            PARTNER_FORMATTED_DESCRIPTION_HOOK.key,
+            PARTNER_FORMATTED_DESCRIPTION_HOOK.path,
+            nil,
+            function(...) return self:on_partner_formatted_description(...) end
+        ),
+        self.hooks:register_hook(
+            PARTNER_FIXED_RANK_DESCRIPTION_HOOK.key,
+            PARTNER_FIXED_RANK_DESCRIPTION_HOOK.path,
+            nil,
+            function(...) return self:on_partner_fixed_rank_description(...) end
         ),
     }
     -- 탑승 피격 반응 훅(OnDamageReaction)은 지상 전투에서도 피격마다
@@ -11979,6 +16214,7 @@ function HelicopterService:process_pending_machinegun_shots()
             and shot.session_token == self.mounted_session.token
             and shot.runtime_generation == self.root.runtime_generation
             and shot.actor_generation == self.root.actor_generation
+            and shot.deployment_serial == self.root.deployment_serial
             and shot.mount_serial == self.root.helicopter.mount_count
             and shot.component_address
                 == self.mounted_machinegun_component_address
@@ -12036,55 +16272,192 @@ function HelicopterService:cached_parameter(actor, field)
     return nil
 end
 
-function HelicopterService:begin_mounted_sp_session(session)
-    local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
-    if type(session) ~= "table" or not self:is_valid(parameter) then
-        self.root.helicopter.sp_failures =
-            self.root.helicopter.sp_failures + 1
-        return false
-    end
-    local sp = self.ue:method(parameter, "GetSP", non_nil)
-    local snapshot = {
-        parameter = parameter,
-        sp = sp.ok and copy_fixed_point(sp.value) or nil,
-        infinity = nil,
-        overheat = nil,
-    }
-    pcall(function()
-        snapshot.infinity = unwrap(parameter.bIsInfinitySP)
-        snapshot.overheat = unwrap(parameter.IsSPOverheat)
-    end)
-    if snapshot.sp == nil
-        or type(snapshot.infinity) ~= "boolean"
-        or type(snapshot.overheat) ~= "boolean"
+function HelicopterService:is_mounted_sp_session_current(session, snapshot)
+    -- Reject retirement by scalar identity before touching a retained UObject.
+    if type(session) ~= "table" or self.mounted_session ~= session
+        or self.active ~= true or self.root.active ~= true
+        or self.root.map_loading == true or self.finish_session_in_progress == true
+        or self.state ~= HelicopterService.STATES.MOUNTED
+        or session.phase ~= HelicopterService.STATES.MOUNTED
+        or session.runtime_generation ~= self.root.runtime_generation
+        or session.actor_generation ~= self.root.actor_generation
+        or session.deployment_serial ~= self.root.deployment_serial
+        or session.owner_session_token ~= tostring(self.session_token)
     then
-        self.root.helicopter.sp_failures =
-            self.root.helicopter.sp_failures + 1
         return false
     end
-    session.sp_snapshot = snapshot
-    local reset = self.ue:method(parameter, "ResetSP", nil)
-    local flags = pcall(function()
-        parameter.bIsInfinitySP = true
-        parameter.IsSPOverheat = false
-    end)
-    if not reset.ok or not flags then
-        self.root.helicopter.sp_failures =
-            self.root.helicopter.sp_failures + 1
-        self:restore_mounted_sp_session(session)
+    if snapshot ~= nil then
+        -- These retained aliases were checked against the native session on
+        -- acquisition. Compare Lua identities during the repeated reads so a
+        -- healthy refresh does not resolve every rider/marker address again.
+        return session.sp_snapshot == snapshot
+            and snapshot.owner_root == self.root
+            and snapshot.mount_token == session.token
+            and snapshot.map_transition_serial == self.root.map_transition_serial
+            and rawequal(snapshot.parameter, self.zoe_parameter)
+            and rawequal(snapshot.zoe, self.zoe) and rawequal(snapshot.player, self.player)
+            and rawequal(snapshot.rider, self.rider_component)
+            and rawequal(snapshot.marker, self.ride_marker)
+    end
+    if session.zoe_address == nil
+        or session.zoe_address ~= self:address(self.zoe)
+        or session.player_address == nil
+        or session.player_address ~= self:address(self.player)
+        or session.rider_address == nil
+        or session.rider_address ~= self:address(self.rider_component)
+        or session.marker_address == nil
+        or session.marker_address ~= self:address(self.ride_marker)
+    then
         return false
     end
+    return true
+end
+
+function HelicopterService:validate_mounted_sp_lease(parameter_address, lease_id)
+    -- Called only for a native decrease on the cached exact parameter. No
+    -- UObject access, address lookup, SP read, or periodic refresh is needed.
+    local session = self.mounted_session
+    local snapshot = type(session) == "table" and session.sp_snapshot or nil
+    return type(parameter_address) == "number" and type(lease_id) == "number"
+        and snapshot ~= nil and session.sp_ready == true
+        and session.sp_native_enabled == true
+        and session.sp_native_lease == lease_id and lease_id > 0
+        and snapshot.parameter_numeric_address == parameter_address
+        and self:is_mounted_sp_session_current(session, snapshot)
+end
+
+function HelicopterService:release_mounted_sp_lease(session)
+    if type(session) ~= "table" then return true end
+    local lease_id, release = session.sp_native_lease, session.sp_native_release
+    -- Invalidate Lua permission before crossing the native boundary. Even a
+    -- failed release leaves a cached native pointer unable to suppress costs.
+    session.sp_native_enabled = false
+    session.sp_native_retired = true
+    session.sp_ready = false
+    session.sp_native_lease = nil
+    session.sp_native_release = nil
+    if type(lease_id) ~= "number" or lease_id <= 0 then return true end
+    local ok, released = false, false
+    if type(release) == "function" then ok, released = pcall(release, lease_id) end
+    local counter = ok and released == true and "sp_native_releases"
+        or "sp_native_release_failures"
+    self.root.helicopter[counter] = (self.root.helicopter[counter] or 0) + 1
+    -- Recall and LoadMapPre require scalar-only cleanup: do not inspect a
+    -- parameter, retry a native call, or emit a logger callback here.
+    return ok and released == true
+end
+
+function HelicopterService:begin_mounted_sp_session(session)
+    local snapshot = type(session) == "table" and session.sp_snapshot or nil
+    if not self:is_mounted_sp_session_current(session, snapshot) then return false end
+    local acquire = rawget(_G, "ZSF_NativeMountedSPAcquireV1")
+    local release = rawget(_G, "ZSF_NativeMountedSPReleaseV1")
+    if type(acquire) ~= "function" or type(release) ~= "function"
+        or type(rawget(_G, "ZSF_NativeMountedSPValidateV1")) ~= "function"
+    then
+        return false
+    end
+    if snapshot == nil then
+        local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
+        if not self:is_valid(parameter)
+            or not self:is_mounted_sp_session_current(session)
+        then
+            return false
+        end
+        local sp = self.ue:method(parameter, "GetSP", non_nil)
+        if not self:is_mounted_sp_session_current(session)
+            or parameter ~= self.zoe_parameter
+        then
+            return false
+        end
+        local address = self:address(parameter)
+        local numeric_address = tonumber(address)
+        snapshot = {
+            parameter = parameter, parameter_address = address,
+            parameter_numeric_address = numeric_address,
+            owner_root = self.root, zoe = self.zoe, player = self.player,
+            rider = self.rider_component, marker = self.ride_marker,
+            mount_token = session.token,
+            map_transition_serial = self.root.map_transition_serial,
+            sp = sp.ok and copy_fixed_point(sp.value) or nil,
+        }
+        local flags = pcall(function()
+            snapshot.infinity = unwrap(parameter.bIsInfinitySP)
+            snapshot.overheat = unwrap(parameter.IsSPOverheat)
+        end)
+        if snapshot.sp == nil or not flags
+            or numeric_address == nil or numeric_address <= 0
+            or numeric_address % 1 ~= 0
+            or type(snapshot.infinity) ~= "boolean"
+            or type(snapshot.overheat) ~= "boolean"
+            or not self:is_mounted_sp_session_current(session)
+        then
+            return false
+        end
+        session.sp_snapshot = snapshot
+    end
+    if not self:is_valid(snapshot.parameter)
+        or self:address(snapshot.parameter) ~= snapshot.parameter_address
+        or not self:is_mounted_sp_session_current(session, snapshot)
+    then
+        return false
+    end
+    if not session.sp_prepared then
+        local parameter = snapshot.parameter
+        local reset = self.ue:method(parameter, "ResetSP", nil)
+        if not self:is_mounted_sp_session_current(session, snapshot) then return false end
+        if not reset.ok then return false end
+        local flags = pcall(function()
+            parameter.bIsInfinitySP = true
+            parameter.IsSPOverheat = false
+        end)
+        if not self:is_mounted_sp_session_current(session, snapshot) then return false end
+        if not flags then return false end
+        session.sp_prepared = true
+    end
+    local acquired, lease_id = pcall(acquire, snapshot.parameter_numeric_address)
+    if not acquired or type(lease_id) ~= "number" or lease_id <= 0
+        or lease_id % 1 ~= 0
+    then
+        return false
+    end
+    if not self:is_mounted_sp_session_current(session, snapshot) then
+        -- Acquisition can reenter a retirement callback. The returned token
+        -- must be closed without publishing it into a replacement session.
+        pcall(release, lease_id)
+        return false
+    end
+    session.sp_native_lease = lease_id
+    session.sp_native_release = release
+    session.sp_native_enabled = true
+    session.sp_ready = true
     self.root.helicopter.sp_sessions = self.root.helicopter.sp_sessions + 1
     return true
 end
 
 function HelicopterService:restore_mounted_sp_session(session)
+    self:release_mounted_sp_lease(session)
     local snapshot = type(session) == "table" and session.sp_snapshot or nil
     if type(snapshot) ~= "table" then
         return true
     end
     session.sp_snapshot = nil
-    if not self:is_valid(snapshot.parameter) then
+    session.sp_prepared = nil
+    local function current()
+        return snapshot.owner_root == self.root
+            and self.mounted_session == session
+            and self.root.map_loading ~= true
+            and session.runtime_generation == self.root.runtime_generation
+            and session.actor_generation == self.root.actor_generation
+            and session.owner_session_token == tostring(self.session_token)
+            and snapshot.map_transition_serial == self.root.map_transition_serial
+            and rawequal(snapshot.zoe, self.zoe)
+            and rawequal(snapshot.parameter, self.zoe_parameter)
+    end
+    if not current() then return false end
+    if not self:is_valid(snapshot.parameter)
+        or snapshot.parameter_address ~= self:address(snapshot.parameter)
+    then
         self.root.helicopter.sp_failures =
             self.root.helicopter.sp_failures + 1
         return false
@@ -12095,6 +16468,7 @@ function HelicopterService:restore_mounted_sp_session(session)
         nil,
         snapshot.sp
     )
+    if not current() then return false end
     local restored_flags = pcall(function()
         snapshot.parameter.bIsInfinitySP = snapshot.infinity
         snapshot.parameter.IsSPOverheat = snapshot.overheat
@@ -12110,12 +16484,16 @@ function HelicopterService:restore_mounted_sp_session(session)
 end
 
 function HelicopterService:try_begin_mounted_sp_session(session, now)
-    if type(session) ~= "table" or session.phase ~= HelicopterService.STATES.MOUNTED then
+    local snapshot = type(session) == "table" and session.sp_snapshot or nil
+    if not self:is_mounted_sp_session_current(session, snapshot) then
+        self:release_mounted_sp_lease(session)
         return false
     end
-    if session.sp_ready == true or type(session.sp_snapshot) == "table" then
-        session.sp_ready = true
-        return true
+    if session.sp_native_retired == true then return false end
+    if session.sp_ready == true then
+        -- This existing 0.5-second caller is now a scalar lifetime guard only.
+        return snapshot ~= nil and self:validate_mounted_sp_lease(
+            snapshot.parameter_numeric_address, session.sp_native_lease)
     end
     if session.sp_exhausted == true then
         return false
@@ -12128,6 +16506,8 @@ function HelicopterService:try_begin_mounted_sp_session(session, now)
         self.logger:emit("INFO", "helicopter_mounted_sp_ready", {
             attempts = session.sp_attempts,
             gameplay_continues = true,
+            native_lease = session.sp_native_lease,
+            parameter_address = session.sp_snapshot.parameter_numeric_address,
         })
         return true
     end
@@ -12143,6 +16523,7 @@ function HelicopterService:try_begin_mounted_sp_session(session, now)
     end
 
     session.sp_exhausted = true
+    self:restore_mounted_sp_session(session)
     self.logger:emit("WARN", "helicopter_mounted_sp_unavailable", {
         attempts = session.sp_attempts,
         gameplay_continues = true,
@@ -12169,6 +16550,7 @@ function HelicopterService:try_prepare_mounted_combat_context(now, marker)
     local exact_session = session.runtime_generation
             == self.root.runtime_generation
         and session.actor_generation == self.root.actor_generation
+        and session.deployment_serial == self.root.deployment_serial
         and session.player_address == self:address(self.player)
         and session.zoe_address == self:address(self.zoe)
         and session.rider_address == self:address(self.rider_component)
@@ -12302,12 +16684,14 @@ function HelicopterService:before_native_damage(
     if defender_is_player then
         self.root.helicopter.mounted_player_damage_observations =
             self.root.helicopter.mounted_player_damage_observations + 1
-        self.logger:emit("INFO", "helicopter_mounted_player_damage_observed", {
-            base_power = tonumber(base_power) or 0,
-            defender_address = self:address(defender) or "unavailable",
-            native_damage = tonumber(native_damage) or 0,
-            reaction_suppressed = false,
-        })
+        if log_enabled(self.logger, "INFO") then
+            self.logger:emit("INFO", "helicopter_mounted_player_damage_observed", {
+                base_power = tonumber(base_power) or 0,
+                defender_address = self:address(defender) or "unavailable",
+                native_damage = tonumber(native_damage) or 0,
+                reaction_suppressed = false,
+            })
+        end
         return false
     end
     if not defender_is_zoe then
@@ -12324,12 +16708,14 @@ function HelicopterService:before_native_damage(
     end
     self.root.helicopter.reduced_damage_hits =
         self.root.helicopter.reduced_damage_hits + 1
-    self.logger:emit("INFO", "helicopter_zoe_damage_reduced", {
-        defender_address = self:address(defender) or "unavailable",
-        multiplier = 0.50,
-        native_damage = tonumber(native_damage) or 0,
-        base_power = tonumber(base_power) or 0,
-    })
+    if log_enabled(self.logger, "INFO") then
+        self.logger:emit("INFO", "helicopter_zoe_damage_reduced", {
+            defender_address = self:address(defender) or "unavailable",
+            multiplier = 0.50,
+            native_damage = tonumber(native_damage) or 0,
+            base_power = tonumber(base_power) or 0,
+        })
+    end
     return true
 end
 
@@ -12418,7 +16804,7 @@ function HelicopterService:create_session_player_interact_sphere()
         return self.player_interact_sphere
     end
     local sphere_class = self:get_component_class(
-        "/Script/Engine.SphereComponent"
+        SPHERE_COMPONENT_CLASS
     )
     if sphere_class == nil then
         return nil
@@ -12443,6 +16829,35 @@ function HelicopterService:create_session_player_interact_sphere()
         return nil
     end
     local sphere = created.value
+    local tag_text = session_owned_tag(
+        PLAYER_INTERACT_SPHERE_TAG_PREFIX,
+        self.session_token
+    )
+    if tag_text == nil or not self:add_verified_owned_tag(
+        sphere,
+        "ComponentTags",
+        "ComponentHasTag",
+        tag_text
+    ) then
+        pcall(function() sphere:K2_DestroyComponent(sphere) end)
+        self.logger:emit(
+            "WARN",
+            "helicopter_player_interact_sphere_tag_failed",
+            {}
+        )
+        return nil
+    end
+    local sphere_address = self:address(sphere)
+    local owner_address = self:address(self.player)
+    if sphere_address == nil or owner_address == nil then
+        pcall(function() sphere:K2_DestroyComponent(sphere) end)
+        self.logger:emit(
+            "WARN",
+            "helicopter_player_interact_sphere_identity_failed",
+            {}
+        )
+        return nil
+    end
     local radius = CONFIG.mounted_interact_sphere_radius
     -- 채널 협소화가 반지름 확장보다 먼저다. 부분 구성은 기본
     -- 프로파일(OverlapAllDynamic)의 광역 구체를 남기므로 실패 시
@@ -12465,9 +16880,13 @@ function HelicopterService:create_session_player_interact_sphere()
         return nil
     end
     self.player_interact_sphere = sphere
+    self.player_interact_sphere_address = sphere_address
+    self.player_interact_sphere_tag = tag_text
+    self.player_interact_sphere_owner_address = owner_address
     self.logger:emit("INFO", "helicopter_player_interact_sphere_ready", {
         configured = configured,
         radius = radius,
+        recovery_tag = tag_text,
     })
     return sphere
 end
@@ -12475,6 +16894,9 @@ end
 function HelicopterService:destroy_session_player_interact_sphere()
     local sphere = self.player_interact_sphere
     self.player_interact_sphere = nil
+    self.player_interact_sphere_address = nil
+    self.player_interact_sphere_tag = nil
+    self.player_interact_sphere_owner_address = nil
     if self:is_valid(sphere) then
         pcall(function()
             sphere:K2_DetachFromComponent(1, 1, 1, false)
@@ -12634,6 +17056,9 @@ function HelicopterService:clear_user_toggle_requests(reason)
     self.pending_native_partner_request = nil
     self.root.helicopter.native_partner_request_pending = false
     self.partner_interaction_latched = false
+    self.partner_hold_armed = false
+    self.partner_hold_consumed = false
+    self.partner_hold_cycle_active = false
     self.mounted_native_interact_seen = false
     self:clear_post_dismount_reboard_lease(
         reason or "helicopter_user_disabled"
@@ -12679,20 +17104,19 @@ function HelicopterService:set_user_enabled(enabled, reason)
         local recovery = nil
         local context = self.root.observation_context
         if self.active and type(context) == "table"
-            and self:is_valid(context.zoe_actor)
+            and type(self.root.zoe) == "table"
+            and self.root.zoe.deployment_active == true
         then
             -- Rebuild only the partner-skill surface. Enabling never summons a
-            -- helicopter by itself.
-            observed = self:observe(context)
-            if type(observed) == "table" and observed.ok == true then
-                -- observe() performs its first wake before the recovered
-                -- context is assigned. Wake once more so a map transition
-                -- that occurred while OFF cannot leave the new UI dormant.
-                self:wake_tick_driver("helicopter_user_enabled_observed")
-            end
+            -- helicopter by itself and never performs component reflection in
+            -- the option callback; it uses the same settled lifecycle fence.
+            self:record_partner_lifecycle_intent(true)
+            observed = self:schedule_partner_preparation(
+                "helicopter_user_enabled"
+            )
         end
         if self.active and (type(observed) ~= "table"
-            or observed.ok ~= true)
+            or observed.ok ~= true or observed.value == false)
             and type(self.root.wake_party_recovery) == "function"
         then
             -- The cached party context may have gone stale while the feature
@@ -12725,6 +17149,12 @@ function HelicopterService:set_user_enabled(enabled, reason)
     self.root.helicopter.user_transition_pending = true
     self:clear_user_toggle_requests(transition_reason)
     self:set_partner_toggle_ui_state(false, transition_reason)
+    self.partner_lifecycle_serial = (self.partner_lifecycle_serial or 0) + 1
+    self.partner_prepare_pending = false
+    self.partner_prepare_scheduled_serial = nil
+    self.root.helicopter.partner_component_prepare_pending = false
+    self.actions:cancel(PARTNER_PREPARE_KEY, transition_reason)
+    self:release_partner_component_references(transition_reason)
 
     local transition = nil
     if self.state == HelicopterService.STATES.ABSENT then
@@ -13049,7 +17479,7 @@ end
 function HelicopterService:rider_marker_state()
     local rider = self.rider_component
     if not self:is_valid(rider) then
-        return false
+        return nil, "rider_invalid"
     end
     -- RidingMarker is the replicated ownership field on PalRiderComponent.
     -- Prefer it over BP_PalPlayerController.IsRiding(), whose cached value can
@@ -13057,15 +17487,18 @@ function HelicopterService:rider_marker_state()
     local called, marker = reflected_call(rider, "GetRideMarker")
     marker = unwrap(marker)
     if not called then
-        return nil
+        return nil, "marker_dispatch_failed"
+    end
+    if marker == nil then
+        return false, "marker_native_null"
     end
     if not self:is_valid(marker) then
-        return false
+        return nil, "marker_invalid"
     end
-    if self:is_valid(self.ride_marker) then
-        return self:is_same(marker, self.ride_marker)
-    end
-    return true
+    -- Any live marker proves native Ride ownership. Treating a foreign marker
+    -- as OFF would let a stale helicopter session destroy components still
+    -- owned by another Ride transaction.
+    return true, "marker_present"
 end
 
 function HelicopterService:mounted_rider_state()
@@ -13097,146 +17530,433 @@ function HelicopterService:mounted_rider_state()
     return marker_state
 end
 
-function HelicopterService:dismount_rider_state()
-    local marker_state = self:rider_marker_state()
-    if marker_state == true then
-        return true
+function HelicopterService:dismount_rider_observation()
+    local rider = self.rider_component
+    if not self:is_valid(rider) then
+        -- A cached rider can become invalid before native ownership has fully
+        -- unwound during death, recall or pawn replacement. Controller false is
+        -- not sufficient proof that the old marker has been released, while a
+        -- cached controller true is not authority to mutate an unknown rider.
+        return DISMOUNT_RIDER_OBSERVATION.UNKNOWN, "rider_invalid"
     end
-    if self:is_valid(self.rider_component) then
-        local called, riding = reflected_call(self.rider_component, "IsRiding")
-        riding = unwrap(riding)
-        if called and type(riding) == "boolean" then
-            return riding
-        end
+
+    local marker_state, marker_reason = self:rider_marker_state()
+    if marker_state == true then
+        return DISMOUNT_RIDER_OBSERVATION.ACTIVE, marker_reason
+    end
+
+    local rider_called, rider_riding = reflected_call(rider, "IsRiding")
+    rider_riding = unwrap(rider_riding)
+    if rider_called and rider_riding == true then
+        return DISMOUNT_RIDER_OBSERVATION.ACTIVE, "rider_active"
     end
     if marker_state == false then
-        return false
+        return DISMOUNT_RIDER_OBSERVATION.OFF, marker_reason
     end
-    -- Controller state is only a compatibility fallback when the owning rider
-    -- component exposes neither its marker nor IsRiding result.
-    if self:is_valid(self.player_controller) then
-        local called, riding = reflected_call(
-            self.player_controller,
-            "IsRiding"
-        )
-        riding = unwrap(riding)
-        if called and type(riding) == "boolean" then
-            return riding
+    if rider_called and rider_riding == false then
+        if self:is_valid(self.player_controller) then
+            local controller_called, controller_riding = reflected_call(
+                self.player_controller,
+                "IsRiding"
+            )
+            controller_riding = unwrap(controller_riding)
+            if controller_called and controller_riding == true then
+                return DISMOUNT_RIDER_OBSERVATION.ACTIVE,
+                    "controller_active"
+            end
         end
+        -- Compatibility only: when GetRideMarker is unavailable, require this
+        -- explicit false on two different service ticks before accepting OFF.
+        return DISMOUNT_RIDER_OBSERVATION.OFF_COMPAT,
+            "rider_false_marker_unknown"
+    end
+    return DISMOUNT_RIDER_OBSERVATION.UNKNOWN,
+        marker_reason or "ride_state_unavailable"
+end
+
+function HelicopterService:dismount_rider_state()
+    local observation = self:dismount_rider_observation()
+    if observation == DISMOUNT_RIDER_OBSERVATION.ACTIVE then
+        return true
+    end
+    if observation == DISMOUNT_RIDER_OBSERVATION.OFF then
+        return false
     end
     return nil
 end
 
-function HelicopterService:native_get_off(reason)
-    local rider = self.rider_component
-    if not self:is_valid(rider) then
-        return self:clear_native_ride_target_override()
+function HelicopterService:is_native_getoff_transaction_current(transaction)
+    if type(transaction) ~= "table" then
+        return false
     end
-    local riding_before = self:dismount_rider_state()
-    if riding_before == false then
-        return self:clear_native_ride_target_override()
+    local session_token = self.session_token ~= nil
+        and tostring(self.session_token) or nil
+    return transaction.runtime_generation == self.root.runtime_generation
+        and transaction.actor_generation == self.root.actor_generation
+        and transaction.deployment_serial == self.root.deployment_serial
+        and transaction.session_token == session_token
+end
+
+function HelicopterService:is_native_getoff_retry_fenced()
+    local transaction = self.native_getoff_transaction
+    if type(transaction) ~= "table" then
+        return false
     end
-    -- Refresh the last value owned by this exact native Ride before GetOff.
-    -- The baseline was captured before Ride, so cleanup can distinguish the
-    -- mounted ballistic target from a target Zoe already owned beforehand.
-    if not self:observe_native_ride_target_override(nil, true) then
-        self.logger:emit("WARN", "helicopter_ride_target_override_observe_failed", {
+    if not self:is_native_getoff_transaction_current(transaction) then
+        return true
+    end
+    local eligible_tick = math.max(
+        tonumber(transaction.confirmation_eligible_tick) or 0,
+        tonumber(transaction.cleanup_eligible_tick) or 0
+    )
+    return (self.tick_serial or 0) < eligible_tick
+end
+
+function HelicopterService:is_passenger_restore_retry_fenced()
+    return (self.tick_serial or 0)
+        < (tonumber(self.passenger_restore_eligible_tick) or 0)
+end
+
+function HelicopterService:has_passenger_restore_residuals()
+    local flight_snapshot = self.zoe_movement_snapshot
+    local current_flight_snapshot = type(flight_snapshot) == "table"
+        and flight_snapshot.owner_session_token == tostring(self.session_token)
+    return current_flight_snapshot
+        or self.zoe_shooter_snapshot ~= nil
+        or self.zoe_receive_damage_rate_snapshot ~= nil
+        or self.ride_aim_speed_rate_snapshot ~= nil
+        or self.zoe_state_snapshot ~= nil
+        or self.player_visual_snapshot ~= nil
+        or self.zoe_visual_snapshot ~= nil
+        or self.ride_target_override_lease ~= nil
+        or self.mounted_damage_reaction_lease ~= nil
+        or self.mounted_zoe_mesh_tick_snapshot ~= nil
+        or self.mounted_partner_component_tick_snapshot ~= nil
+        or self.mounted_ai_action_component_tick_snapshot ~= nil
+end
+
+function HelicopterService:has_stale_native_getoff_transaction()
+    local transaction = self.native_getoff_transaction
+    return type(transaction) == "table"
+        and not self:is_native_getoff_transaction_current(transaction)
+end
+
+function HelicopterService:retain_stale_native_getoff_lifetime(reason)
+    if not self:has_stale_native_getoff_transaction() then
+        return false
+    end
+    if self.dismount_stale_retained ~= true then
+        self.root.helicopter.dismount_failures =
+            self.root.helicopter.dismount_failures + 1
+        self.logger:emit(
+            "ERROR",
+            "helicopter_dismount_stale_lifetime_retained",
+            { reason = reason or self.dismount_reason or "dismount_unconfirmed" }
+        )
+    end
+    self.dismount_blocked = true
+    self.dismount_stale_retained = true
+    return true
+end
+
+function HelicopterService:native_getoff_transaction_for(reason)
+    local transaction = self.native_getoff_transaction
+    if transaction ~= nil then
+        if self:is_native_getoff_transaction_current(transaction) then
+            return transaction
+        end
+        self.logger:emit("ERROR", "helicopter_native_getoff_transaction_stale", {
             reason = reason or "unspecified",
         })
+        return nil
     end
+    transaction = {
+        actor_generation = self.root.actor_generation,
+        compatibility_off_samples = 0,
+        created_tick = self.tick_serial or 0,
+        deployment_serial = self.root.deployment_serial,
+        fallback_attempted = false,
+        runtime_generation = self.root.runtime_generation,
+        session_token = self.session_token ~= nil
+            and tostring(self.session_token) or nil,
+        stock_attempted = false,
+        homeward_action_address = reason == "native_homeward_action"
+            and self:homeward_action_address() or nil,
+    }
+    self.native_getoff_transaction = transaction
+    return transaction
+end
 
-    -- BP_PalPlayerController.GetOffSupportPal obtains the rider character from
-    -- the controller and calls PalUtility.GetOffFromPal(rider, true, false).
-    -- Use that exact stock Blueprint path, but intentionally omit the
-    -- Blueprint's later SetActiveActor(false): Zoe must remain deployed.
-    local rider_actor = self.player
-    if self:is_valid(self.player_controller) then
-        local rider_called, candidate = reflected_call(
-            self.player_controller,
-            "GetRiderCharacter"
-        )
-        candidate = unwrap(candidate)
-        if rider_called and self:is_valid(candidate) then
-            rider_actor = candidate
-        end
+function HelicopterService:observe_confirmed_native_getoff(
+    transaction,
+    observation
+)
+    if observation == DISMOUNT_RIDER_OBSERVATION.OFF then
+        transaction.compatibility_off_samples = 0
+        transaction.compatibility_off_tick = nil
+        return true
     end
-    local utility = self:pal_utility_default()
-    if self:is_valid(utility) and self:is_valid(rider_actor) then
-        local called, returned, dispatch_error = reflected_call(
-            utility,
-            "GetOffFromPal",
-            rider_actor,
-            true,
-            false
+    if observation ~= DISMOUNT_RIDER_OBSERVATION.OFF_COMPAT then
+        transaction.compatibility_off_samples = 0
+        transaction.compatibility_off_tick = nil
+        return false
+    end
+    local tick = self.tick_serial or 0
+    if transaction.compatibility_off_tick ~= tick then
+        transaction.compatibility_off_tick = tick
+        transaction.compatibility_off_samples =
+            (transaction.compatibility_off_samples or 0) + 1
+    end
+    return transaction.compatibility_off_samples >= 2
+end
+
+function HelicopterService:finish_confirmed_native_getoff(transaction, reason)
+    local tick = self.tick_serial or 0
+    if transaction.cleanup_eligible_tick ~= nil
+        and tick < transaction.cleanup_eligible_tick
+    then
+        return false
+    end
+    if not self:clear_native_ride_target_override() then
+        -- A failed conditional restore can be transient, but retrying the same
+        -- reflected wrapper in the same service tick recreates the pending-kill
+        -- double-dispatch hazard this transaction is meant to remove.
+        transaction.cleanup_eligible_tick = tick + 1
+        self.logger:emit(
+            "WARN",
+            "helicopter_ride_target_override_cleanup_pending",
+            { reason = reason or "unspecified" }
         )
-        returned = unwrap(returned)
-        local riding_after = self:dismount_rider_state()
-        if called and (returned == true or riding_after == false)
-        then
+        return false
+    end
+    transaction.cleanup_eligible_tick = nil
+    if transaction.completion_recorded ~= true then
+        transaction.completion_recorded = true
+        if transaction.fallback_state == "DISPATCHED" then
+            self.root.helicopter.fallback_getoff_calls =
+                self.root.helicopter.fallback_getoff_calls + 1
+            self.logger:emit("WARN", "helicopter_getoff_fallback_completed", {
+                path = "rider_component",
+                reason = reason or "unspecified",
+            })
+        elseif transaction.stock_state == "DISPATCHED" then
             self.root.helicopter.native_getoff_calls =
                 self.root.helicopter.native_getoff_calls + 1
             self.logger:emit("INFO", "helicopter_native_getoff_completed", {
                 path = "pal_utility",
                 reason = reason or "unspecified",
             })
-            if not self:clear_native_ride_target_override() then
-                self.logger:emit(
-                    "WARN",
-                    "helicopter_ride_target_override_cleanup_pending",
-                    { reason = reason or "unspecified" }
-                )
-                return false
-            end
-            return true
         end
-        self.logger:emit("WARN", "helicopter_native_getoff_unconfirmed", {
-            dispatch_error = dispatch_error or "<none>",
-            reason = reason or "unspecified",
-            returned = reflected_value_text(returned),
-            riding_after = riding_after,
-        })
+    end
+    transaction.cleanup_completed = true
+    if self.passenger_restore_native_getoff_active ~= true then
+        self.native_getoff_transaction = nil
+    end
+    return true
+end
+
+function HelicopterService:native_get_off(reason)
+    local transaction = self:native_getoff_transaction_for(reason)
+    if transaction == nil then
+        return false
+    end
+    if transaction.confirmed_off == true
+        and transaction.cleanup_completed == true
+    then
+        -- restore_passengers can retain this scalar completion while a
+        -- separate damage/flight lease needs another tick.  OFF was already
+        -- authoritative for this exact session; never reread Rider or create
+        -- a second stock GetOff during that residual cleanup.
+        return true
+    end
+    if transaction.confirmed_off == true then
+        return self:finish_confirmed_native_getoff(transaction, reason)
     end
 
-    -- Defensive compatibility fallback only. The Boolean pair still matches
-    -- the stock Blueprint (skip animation, allow animation cancellation).
-    local called, returned, dispatch_error = reflected_call(
-        rider,
-        "GetOff",
-        true,
-        false
-    )
-    returned = unwrap(returned)
-    local riding_after = self:dismount_rider_state()
-    local completed = called and (returned == true or riding_after == false)
-    if completed then
-        self.root.helicopter.fallback_getoff_calls =
-            self.root.helicopter.fallback_getoff_calls + 1
-        if not self:clear_native_ride_target_override() then
+    local tick = self.tick_serial or 0
+    if transaction.confirmation_eligible_tick ~= nil
+        and tick < transaction.confirmation_eligible_tick
+    then
+        -- After a native ownership mutation, do not even validate the cached
+        -- Rider/Marker wrapper again until a later service tick.
+        return false
+    end
+    local observation, observation_reason =
+        self:dismount_rider_observation()
+    if self:observe_confirmed_native_getoff(transaction, observation) then
+        transaction.confirmed_off = true
+        return self:finish_confirmed_native_getoff(transaction, reason)
+    end
+    if observation ~= DISMOUNT_RIDER_OBSERVATION.ACTIVE then
+        -- UNKNOWN and the first compatibility OFF sample are observations of
+        -- retained Ride wrappers too.  Fence them just like a native
+        -- ownership dispatch: a synchronous second clear in this same tick
+        -- must not re-enter restore_passengers and touch its damage/AI/mesh/
+        -- partner leases again.
+        transaction.confirmation_eligible_tick = math.max(
+            tonumber(transaction.confirmation_eligible_tick) or 0,
+            tick + 1
+        )
+        self.logger:emit("DEBUG", "helicopter_native_getoff_confirmation_pending", {
+            observation = observation,
+            observation_reason = observation_reason,
+            reason = reason or "unspecified",
+        })
+        return false
+    end
+
+    if transaction.stock_attempted == true then
+        -- An eligible confirmation tick may still observe ACTIVE after the
+        -- one-way stock call (or while deciding whether an unavailable stock
+        -- path may use its fallback).  That observation also consumed the
+        -- retained Rider/Marker wrappers, so a second clear in this exact tick
+        -- must stop before restore_passengers re-enters any retained lease.
+        transaction.confirmation_eligible_tick = math.max(
+            tonumber(transaction.confirmation_eligible_tick) or 0,
+            tick + 1
+        )
+    end
+
+    if transaction.stock_attempted ~= true then
+        transaction.stock_attempted = true
+        transaction.stock_attempt_tick = tick
+        transaction.confirmation_eligible_tick = tick + 1
+        -- Refresh the last value owned by this exact native Ride before GetOff.
+        if not self:observe_native_ride_target_override(nil, true) then
             self.logger:emit(
                 "WARN",
-                "helicopter_ride_target_override_cleanup_pending",
+                "helicopter_ride_target_override_observe_failed",
                 { reason = reason or "unspecified" }
             )
+        end
+
+        -- BP_PalPlayerController.GetOffSupportPal obtains the rider character
+        -- and calls PalUtility.GetOffFromPal(rider, true, false). Dispatch it at
+        -- most once, then inspect no Ride UObject again until a later tick.
+        local rider_actor = self.player
+        if self:is_valid(self.player_controller) then
+            local rider_called, candidate = reflected_call(
+                self.player_controller,
+                "GetRiderCharacter"
+            )
+            candidate = unwrap(candidate)
+            if rider_called and self:is_valid(candidate) then
+                rider_actor = candidate
+            end
+        end
+        local utility = self:pal_utility_default()
+        if not self:is_valid(utility) or not self:is_valid(rider_actor) then
+            transaction.stock_state = "UNAVAILABLE"
+            self.logger:emit("WARN", "helicopter_native_getoff_unavailable", {
+                reason = reason or "unspecified",
+            })
             return false
         end
+        local transition_ok, called, returned, dispatch_error =
+            self:call_with_native_ride_lifecycle_transition(function()
+                -- Keep the original cloud action/montage alive. Ordinary
+                -- dismounts retain the stock false (cancel animation) flag.
+                local preserve_animation = transaction.homeward_action_address ~= nil
+                    and transaction.homeward_action_address == self:homeward_action_address()
+                return reflected_call(
+                    utility,
+                    "GetOffFromPal",
+                    rider_actor,
+                    true,
+                    preserve_animation
+                )
+            end)
+        if not transition_ok then
+            dispatch_error = reflected_value_text(called)
+            called = false
+            returned = nil
+        end
+        transaction.stock_returned = reflected_value_text(unwrap(returned))
+        transaction.stock_dispatch_error = dispatch_error
+        if called then
+            transaction.stock_state = "DISPATCHED"
+            transaction.deployment_serial = self.root.deployment_serial
+            if type(self.ride_target_override_lease) == "table" then
+                self.ride_target_override_lease.deployment_serial =
+                    self.root.deployment_serial
+            end
+        else
+            -- reflected_call cannot distinguish a pre-dispatch binding failure
+            -- from an exception after the native call began. Never issue a
+            -- second ownership mutation for this ambiguous result.
+            transaction.stock_state = "AMBIGUOUS"
+            self.logger:emit("WARN", "helicopter_native_getoff_unconfirmed", {
+                dispatch_error = dispatch_error or "<none>",
+                reason = reason or "unspecified",
+                returned = transaction.stock_returned,
+                riding_after = "deferred",
+            })
+        end
+        return false
     end
-    self.logger:emit(
-        completed and "WARN" or "ERROR",
-        completed and "helicopter_getoff_fallback_completed"
-            or "helicopter_getoff_failed",
-        {
-            dispatch_error = dispatch_error or "<none>",
-            reason = reason or "unspecified",
-            returned = reflected_value_text(returned),
-            riding_after = riding_after,
-        }
-    )
-    return completed
+
+    -- The low-level compatibility path is permitted only when the stock
+    -- utility was proven unavailable before any native dispatch, and never in
+    -- the same service tick. An ambiguous or successful stock dispatch waits
+    -- for bounded confirmation instead of mutating Ride ownership twice.
+    if transaction.stock_state == "UNAVAILABLE"
+        and transaction.fallback_attempted ~= true
+        and tick > (transaction.stock_attempt_tick or tick)
+    then
+        local rider = self.rider_component
+        if not self:is_valid(rider) then
+            return false
+        end
+        transaction.fallback_attempted = true
+        transaction.fallback_attempt_tick = tick
+        transaction.confirmation_eligible_tick = tick + 1
+        local transition_ok, called, returned, dispatch_error =
+            self:call_with_native_ride_lifecycle_transition(function()
+                local preserve_animation = transaction.homeward_action_address ~= nil
+                    and transaction.homeward_action_address == self:homeward_action_address()
+                return reflected_call(rider, "GetOff", true, preserve_animation)
+            end)
+        if not transition_ok then
+            dispatch_error = reflected_value_text(called)
+            called = false
+            returned = nil
+        end
+        transaction.fallback_returned = reflected_value_text(unwrap(returned))
+        transaction.fallback_dispatch_error = dispatch_error
+        if called then
+            transaction.fallback_state = "DISPATCHED"
+            transaction.deployment_serial = self.root.deployment_serial
+            if type(self.ride_target_override_lease) == "table" then
+                self.ride_target_override_lease.deployment_serial =
+                    self.root.deployment_serial
+            end
+        else
+            transaction.fallback_state = "AMBIGUOUS"
+            self.logger:emit("ERROR", "helicopter_getoff_failed", {
+                dispatch_error = dispatch_error or "<none>",
+                reason = reason or "unspecified",
+                returned = transaction.fallback_returned,
+                riding_after = "deferred",
+            })
+        end
+        return false
+    end
+    return false
 end
 
 function HelicopterService:request_boarding_voice(mount_serial)
     self.root.helicopter.boarding_voice_requests =
         self.root.helicopter.boarding_voice_requests + 1
+    if type(self.root.is_external_voice_active) == "function"
+        and self.root:is_external_voice_active()
+        and type(self.root.queue_voice_event) == "function"
+    then
+        return self.root:queue_voice_event(
+            "helicopter_boarding",
+            { mount_serial = mount_serial },
+            "helicopter_boarding"
+        )
+    end
     local voice = self.root.voice_director_service
     if voice == nil
         or type(voice.request_helicopter_boarding) ~= "function"
@@ -13412,9 +18132,10 @@ function HelicopterService:seat_passengers()
             phase = "pre_ride",
         })
     end
-    local ride_ok, mounted = pcall(function()
-        return rider:Ride(marker, true)
-    end)
+    local ride_ok, mounted =
+        self:call_with_native_ride_lifecycle_transition(function()
+            return rider:Ride(marker, true)
+        end)
     mounted = unwrap(mounted)
     self:observe_native_ride_target_override(ride_ok, false)
     local rider_check_ok, rider_riding = pcall(function()
@@ -13544,7 +18265,9 @@ function HelicopterService:seat_passengers()
             if not bridge_ready then
                 -- Fallback only. The native callback returns false for this
                 -- session, so the two 50% paths can never stack.
-                parameter.AdditionalEnemyReceiveDamageRate = 0.50
+                local values = self.root.user_config and self.root.user_config.values or {}
+                parameter.AdditionalEnemyReceiveDamageRate =
+                    1 - (tonumber(values.helicopter_zoe_damage_reduction) or 0.5)
             end
             mounted_receive_damage_rate =
                 parameter.AdditionalEnemyReceiveDamageRate
@@ -13556,9 +18279,11 @@ function HelicopterService:seat_passengers()
     local pending_serial = self.root.helicopter.mount_count + 1
     local session = {
         token = tostring(self.session_token) .. ":mount:" .. pending_serial,
+        owner_session_token = tostring(self.session_token),
         phase = HelicopterService.STATES.BOARDING,
         runtime_generation = self.root.runtime_generation,
         actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
         player_address = self:address(self.player),
         zoe_address = self:address(self.zoe),
         rider_address = self:address(rider),
@@ -13612,6 +18337,7 @@ function HelicopterService:confirm_boarding(now)
         and session.phase == HelicopterService.STATES.BOARDING
         and session.runtime_generation == self.root.runtime_generation
         and session.actor_generation == self.root.actor_generation
+        and session.deployment_serial == self.root.deployment_serial
         and session.player_address == self:address(self.player)
         and session.zoe_address == self:address(self.zoe)
         and session.rider_address == self:address(self.rider_component)
@@ -13673,6 +18399,9 @@ function HelicopterService:confirm_boarding(now)
         + CONFIG.mounted_combat_context_timeout_seconds
     self.pending_boarding = nil
     self.native_ride_lost_since = nil
+    -- A confirmed new Ride is a new ownership epoch. No GetOff transaction
+    -- from a rejected/retired boarding attempt may cross into it.
+    self.native_getoff_transaction = nil
     self:set_bp_state(HelicopterService.STATES.MOUNTED, "native_pal_ride")
     -- 첫 위젯 표본이 이미 참 방향을 읽도록 탑승 확정 즉시 1회 동기화.
     self:sync_mounted_pawn_heading(self:clock_now())
@@ -13759,8 +18488,9 @@ function HelicopterService:confirm_boarding(now)
     -- 플레이어로 간주되어 모든 아이콘을 로컬로 취급한다.
     self.mounted_player_name = nil
     pcall(function()
-        local state = unwrap(self.player_controller.PlayerState)
-        if state ~= nil then
+        local read = self.ue:member(self.player_controller, "PlayerState")
+        local state = read.ok and unwrap(read.value) or nil
+        if self:is_valid(state) then
             -- 비교측과 같은 형태 관용 판독으로 정규화한다(래퍼 문자열
             -- 이 잡히면 nil - 비교가 판별 불가로 처리).
             self.mounted_player_name = comparable_text(state:GetPlayerName())
@@ -13812,6 +18542,22 @@ function HelicopterService:confirm_boarding(now)
 end
 
 function HelicopterService:restore_passengers(reason)
+    self:release_mounted_sp_lease(self.mounted_session)
+    if self:is_native_getoff_retry_fenced() then
+        -- This guard intentionally precedes every retained UObject lease. A
+        -- synchronous second return/lifecycle request in the native dispatch
+        -- tick must not repeat damage, AI, mesh or target cleanup.
+        return false
+    end
+    if self:is_passenger_restore_retry_fenced() then
+        -- native_get_off may already have consumed its transaction after an
+        -- authoritative OFF while a retryable flight/damage lease remains.
+        -- The whole passenger restore transaction is still one-way for this
+        -- tick; never revisit any retained wrapper synchronously.
+        return false
+    end
+    local restore_tick = self.tick_serial or 0
+    self.passenger_restore_eligible_tick = restore_tick + 1
     if self.state ~= HelicopterService.STATES.DISMOUNTING then
         local now = self:clock_now()
         self:set_bp_state(
@@ -13850,13 +18596,21 @@ function HelicopterService:restore_passengers(reason)
         reason or "passengers_restored"
     )
     self.dismount_attempts = self.dismount_attempts + 1
-    if not self:native_get_off(reason or "passengers_restored") then
+    self.passenger_restore_native_getoff_active = true
+    local native_getoff_completed = self:native_get_off(
+        reason or "passengers_restored"
+    )
+    self.passenger_restore_native_getoff_active = false
+    if not native_getoff_completed then
         self.root.helicopter.dismount_retries =
             self.root.helicopter.dismount_retries + 1
         self.next_dismount_retry_at = self:clock_now()
             + CONFIG.dismount_retry_seconds
         return false
     end
+    -- GetOff has confirmed the new native ownership. From here every
+    -- restoration belongs to this exact lifetime, including SetSP delegates.
+    local passenger_context = self:capture_shooter_operation_context()
     local player_visual_snapshot = self.player_visual_snapshot
     local zoe_visual_snapshot = self.zoe_visual_snapshot
     if type(player_visual_snapshot) ~= "table"
@@ -13871,14 +18625,21 @@ function HelicopterService:restore_passengers(reason)
     self.zoe_visual_snapshot = nil
     local mounted_session = self.mounted_session
     self:restore_mounted_sp_session(mounted_session)
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     self:restore_mounted_aim_speed_override(reason or "passengers_restored")
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     -- Exact shooter/weapon references remain live until native GetOff has
     -- completed; only now may the mounted combat context be discarded.
+    local combat_cleanup_context = self:capture_shooter_operation_context()
     self:clear_mounted_combat_context()
+    if not self:is_shooter_operation_context_current(combat_cleanup_context) then return false end
     self:restore_mounted_camera_framing()
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     self:restore_zoe_camera_collision()
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     self.boarding_destination = nil
     self:restore_expected_character_visual(player_visual_snapshot)
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     -- GetOff may enqueue a vanilla visibility update after returning. Reapply
     -- the exact pre-Ride flags once after that callback has unwound, then
     -- explicitly unhide the ordinary visible-player case. Pal's GetOff path
@@ -13889,7 +18650,9 @@ function HelicopterService:restore_passengers(reason)
         self.visual_restore_blocked = true
     end
     self:destroy_session_ride_marker()
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     self:detach(self.controller_actor)
+    if not self:is_shooter_operation_context_current(passenger_context) then return false end
     if self:is_valid(self.helicopter_visual) then
         pcall(function()
             self.helicopter_visual:SetComponentTickEnabled(true)
@@ -13902,6 +18665,7 @@ function HelicopterService:restore_passengers(reason)
     end
     if self:is_valid(self.zoe) then
         self:restore_zoe_flight()
+        if not self:is_shooter_operation_context_current(passenger_context) then return false end
         if type(self.zoe_state_snapshot) == "table" then
             -- Preserve GetOffFromPal's authoritative collision result. The
             -- snapshot restores only non-visual state and never relocates Zoe.
@@ -13909,6 +18673,7 @@ function HelicopterService:restore_passengers(reason)
         end
         self:restore_native_zoe_dismount_collision()
         self:normalize_zoe_dismount_physics(reason or "passengers_restored")
+        if not self:is_shooter_operation_context_current(passenger_context) then return false end
         if type(zoe_visual_snapshot) == "table" then
             self:restore_expected_character_visual(zoe_visual_snapshot)
             -- Native GetOff can enqueue one later render-state callback. This
@@ -13928,10 +18693,13 @@ function HelicopterService:restore_passengers(reason)
     -- Keep Zoe's trigger disabled until the native rider has fully detached
     -- and her ordinary movement/visibility state has been restored. Releasing
     -- it before GetOff can let an AI-owned trigger resume during dismount.
+    local shooter_cleanup_context = self:capture_shooter_operation_context()
     self:restore_zoe_shooter()
+    if not self:is_shooter_operation_context_current(shooter_cleanup_context) then return false end
     self:quiesce_all_zoe_shooter_triggers(
         "dismount_raw_shooter_restored"
     )
+    if not self:is_shooter_operation_context_current(shooter_cleanup_context) then return false end
     local parameter = self:cached_parameter(self.zoe, "zoe_parameter")
     if self:is_valid(parameter) then
         if self.zoe_receive_damage_rate_snapshot ~= nil then
@@ -13951,6 +18719,26 @@ function HelicopterService:restore_passengers(reason)
     self.view_snapshot = nil
     self.pending_boarding = nil
     self.native_ride_lost_since = nil
+    if self:has_passenger_restore_residuals() then
+        self.root.helicopter.dismount_retries =
+            self.root.helicopter.dismount_retries + 1
+        self.next_dismount_retry_at = self:clock_now()
+            + CONFIG.dismount_retry_seconds
+        self.logger:emit("WARN", "helicopter_passenger_restore_pending", {
+            damage_reaction_lease =
+                self.mounted_damage_reaction_lease ~= nil,
+            flight_snapshot = type(self.zoe_movement_snapshot) == "table",
+            reason = reason or "passengers_restored",
+        })
+        return false
+    end
+    local completed_getoff = self.native_getoff_transaction
+    if type(completed_getoff) == "table"
+        and completed_getoff.confirmed_off == true
+        and completed_getoff.cleanup_completed == true
+    then
+        self.native_getoff_transaction = nil
+    end
     if self.dismount_next_state == HelicopterService.STATES.RETURNING then
         self:grant_post_dismount_reboard_lease(mounted_session)
     end
@@ -14109,7 +18897,11 @@ function HelicopterService:contain_unconfirmed_dismount(reason)
     self.zoe_attached = false
     self.view_snapshot = nil
     local proxy = self.controller_actor
-    self:begin_proxy_cleanup(proxy, reason or "dismount_unconfirmed")
+    self:begin_proxy_cleanup(
+        proxy,
+        reason or "dismount_unconfirmed",
+        self.session_token
+    )
     self.logger:emit("ERROR", "helicopter_dismount_contained", {
         attempts = self.dismount_attempts,
         reason = reason or "dismount_unconfirmed",
@@ -14119,6 +18911,11 @@ end
 
 function HelicopterService:update_dismount(now)
     if self.state ~= HelicopterService.STATES.DISMOUNTING then
+        return false
+    end
+    if self:retain_stale_native_getoff_lifetime(
+        self.dismount_reason or "dismount_unconfirmed"
+    ) then
         return false
     end
     local deadline_reached = (self.dismount_deadline or 0.0) > 0.0
@@ -14153,6 +18950,32 @@ function HelicopterService:update_dismount(now)
 end
 
 function HelicopterService:begin_return(reason)
+    if self.state == HelicopterService.STATES.DESTROYED then
+        return Result.ok(
+            false,
+            "helicopter_destroy_already_started",
+            "helicopter_return"
+        )
+    end
+    if self.state == HelicopterService.STATES.DISMOUNTING
+        and (self.dismount_next_state == HelicopterService.STATES.DESTROYED
+            or self.dismount_next_state == HelicopterService.STATES.ABSENT)
+    then
+        return Result.ok(
+            false,
+            self.dismount_next_state == HelicopterService.STATES.DESTROYED
+                and "helicopter_destroy_pending"
+                or "helicopter_forced_teardown_pending",
+            "helicopter_return"
+        )
+    end
+    if self:is_native_getoff_retry_fenced() then
+        return Result.ok(
+            false,
+            "helicopter_dismount_pending",
+            "helicopter_return"
+        )
+    end
     if self.state == HelicopterService.STATES.ABSENT then
         return Result.ok(false, "already_absent", "helicopter_return")
     end
@@ -14178,7 +19001,184 @@ function HelicopterService:begin_return(reason)
     return self:start_return_motion(reason)
 end
 
+function HelicopterService:is_destroyed_visual_transaction_current(
+    transaction
+)
+    if type(transaction) ~= "table"
+        or transaction.retired == true
+        or self.destroyed_visual_transaction ~= transaction
+        or self.active ~= true
+        or self.root.active ~= true
+        or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
+        or self.state ~= HelicopterService.STATES.DESTROYED
+    then
+        return false
+    end
+    local helicopter = self.root.helicopter
+    local root_zoe = self.root.zoe
+    return transaction.runtime_generation == self.root.runtime_generation
+        and transaction.actor_generation == self.root.actor_generation
+        and transaction.deployment_serial == self.root.deployment_serial
+        and transaction.map_transition_serial
+            == (tonumber(self.root.map_transition_serial) or 0)
+        and transaction.recall_retirement_serial
+            == (self.recall_retirement_serial or 0)
+        and transaction.session_serial == self.helicopter_session_serial
+        and transaction.session_token == self.session_token
+        and type(helicopter) == "table"
+        and transaction.proxy_address == helicopter.proxy_address
+        and type(root_zoe) == "table"
+        and transaction.zoe_address == root_zoe.actor_address
+end
+
+function HelicopterService:retire_destroyed_visual_transaction(expected_id)
+    local transaction = self.destroyed_visual_transaction
+    if type(transaction) ~= "table"
+        or (expected_id ~= nil and transaction.id ~= expected_id)
+    then
+        return false
+    end
+    rawset(transaction, "retired", true)
+    rawset(transaction, "phase", "RETIRED")
+    self.destroyed_visual_transaction = nil
+    return true
+end
+
+function HelicopterService:complete_destroyed_visual(expected_id, force_due)
+    local transaction = self.destroyed_visual_transaction
+    if type(transaction) ~= "table" or transaction.id ~= expected_id then
+        return Result.ok(
+            false,
+            "destroyed_visual_transaction_stale",
+            "helicopter_destroy"
+        )
+    end
+    if not self:is_destroyed_visual_transaction_current(transaction) then
+        self:retire_destroyed_visual_transaction(expected_id)
+        return Result.ok(
+            false,
+            "destroyed_visual_lifetime_retired",
+            "helicopter_destroy"
+        )
+    end
+    if force_due ~= true and self:clock_now() < transaction.due_at then
+        return Result.ok(
+            false,
+            "destroyed_visual_waiting",
+            "helicopter_destroy"
+        )
+    end
+    if transaction.phase == "FINISHING" then
+        return Result.ok(
+            false,
+            "destroyed_visual_finish_in_progress",
+            "helicopter_destroy"
+        )
+    end
+    transaction.phase = "FINISHING"
+    local finished = self:finish_session("zoe_hp_zero")
+    if finished ~= true then
+        -- A current GetOff fence can only delay completion. Retain scalar
+        -- ownership for the stable tick driver; never report a false success.
+        transaction.phase = "WAITING"
+        return Result.ok(
+            false,
+            "destroyed_visual_finish_pending",
+            "helicopter_destroy"
+        )
+    end
+    transaction.phase = "COMPLETED"
+    transaction.retired = true
+    if self.destroyed_visual_transaction == transaction then
+        self.destroyed_visual_transaction = nil
+    end
+    return Result.ok(
+        true,
+        "destroyed_visual_complete",
+        "helicopter_destroy"
+    )
+end
+
+function HelicopterService:update_destroyed_visual(now)
+    local transaction = self.destroyed_visual_transaction
+    if type(transaction) ~= "table" then
+        return false
+    end
+    if not self:is_destroyed_visual_transaction_current(transaction) then
+        self:retire_destroyed_visual_transaction(transaction.id)
+        return false
+    end
+    if (tonumber(now) or self:clock_now()) < transaction.due_at then
+        return false
+    end
+    local completed = self:complete_destroyed_visual(transaction.id, true)
+    return completed.ok and completed.value == true
+end
+
 function HelicopterService:start_destroyed_visual(reason)
+    local existing = self.destroyed_visual_transaction
+    if type(existing) == "table"
+        and self:is_destroyed_visual_transaction_current(existing)
+    then
+        return Result.ok(
+            false,
+            "destroyed_visual_already_started",
+            "helicopter_destroy"
+        )
+    end
+    if type(existing) == "table" then
+        self:retire_destroyed_visual_transaction(existing.id)
+    end
+
+    local helicopter = self.root.helicopter
+    local root_zoe = self.root.zoe
+    local proxy_address = type(helicopter) == "table"
+        and helicopter.proxy_address or nil
+    local zoe_address = type(root_zoe) == "table"
+        and root_zoe.actor_address or nil
+    local session_token = type(self.session_token) == "string"
+        and self.session_token or nil
+    local identity_complete = type(proxy_address) == "string"
+        and type(zoe_address) == "string"
+        and type(session_token) == "string"
+        and type(self.helicopter_session_serial) == "number"
+        and self.proxy_runtime_generation == self.root.runtime_generation
+        and self.proxy_actor_generation == self.root.actor_generation
+        and self.proxy_deployment_serial == self.root.deployment_serial
+        and type(self.proxy_world_address) == "string"
+        and type(self.proxy_player_address) == "string"
+        and self:is_valid(self.controller_actor)
+        and self:address(self.controller_actor) == proxy_address
+    if not identity_complete then
+        self:finish_session("zoe_hp_zero_identity_unavailable")
+        return Result.err(
+            "destroyed_visual_identity_unavailable",
+            "the exact helicopter session identity could not be proven",
+            "helicopter_destroy"
+        )
+    end
+
+    self.destroyed_visual_serial =
+        (self.destroyed_visual_serial or 0) + 1
+    local now = self:clock_now()
+    local transaction = {
+        actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
+        due_at = now + (CONFIG.destroyed_visual_ms / 1000.0),
+        id = self.destroyed_visual_serial,
+        map_transition_serial =
+            tonumber(self.root.map_transition_serial) or 0,
+        phase = "WAITING",
+        proxy_address = proxy_address,
+        recall_retirement_serial = self.recall_retirement_serial or 0,
+        retired = false,
+        runtime_generation = self.root.runtime_generation,
+        session_serial = self.helicopter_session_serial,
+        session_token = session_token,
+        zoe_address = zoe_address,
+    }
+    self.destroyed_visual_transaction = transaction
     self:set_bp_state(
         HelicopterService.STATES.DESTROYED,
         reason or "zoe_hp_zero"
@@ -14188,35 +19188,143 @@ function HelicopterService:start_destroyed_visual(reason)
         self.controller_actor:SetActorEnableCollision(false)
     end)
     local token = self.root:make_runtime_token(self.root:next_action_id())
+    local expected_id = transaction.id
     local scheduled = self.actions:schedule(
         DESTROY_FINISH_KEY,
         CONFIG.destroyed_visual_ms,
         token,
         function()
-            self:finish_session("zoe_hp_zero")
-            return Result.ok(true, "destroyed_visual_complete", "helicopter_destroy")
+            return self:complete_destroyed_visual(expected_id, false)
         end
     )
     if not scheduled.ok then
-        self:finish_session("zoe_hp_zero_schedule_failed")
+        transaction.due_at = now
+        return self:complete_destroyed_visual(expected_id, true)
     end
+    return scheduled
 end
 
 function HelicopterService:on_zoe_zero_hp()
+    if self.state == HelicopterService.STATES.DISMOUNTING then
+        local transaction = self.native_getoff_transaction
+        local promotable = self.dismount_next_state
+                == HelicopterService.STATES.RETURNING
+            and type(transaction) == "table"
+            and self:is_native_getoff_transaction_current(transaction)
+            and self.dismount_blocked ~= true
+            and self.dismount_contained ~= true
+            and self.dismount_stale_retained ~= true
+            and self.proxy_cleanup_pending ~= true
+            and self.proxy_cleanup_blocked ~= true
+            and self.proxy_cleanup_transaction == nil
+        if not promotable then
+            return false
+        end
+        -- GetOff already owns this tick. Promote only Lua scalars; UI was
+        -- turned off by begin_return and no retained UObject may be revisited.
+        self.dismount_next_state = HelicopterService.STATES.DESTROYED
+        self.dismount_reason = "zoe_hp_zero"
+        self.pending_native_partner_request = nil
+        self.root.helicopter.native_partner_request_pending = false
+        self.resummon_request = nil
+        self.root.helicopter.zoe_zero_events =
+            self.root.helicopter.zoe_zero_events + 1
+        return true
+    end
+    if self:is_native_getoff_retry_fenced() then
+        return false
+    end
     if self.state ~= HelicopterService.STATES.MOUNTED then
-        return
+        return false
     end
     self.root.helicopter.zoe_zero_events =
         self.root.helicopter.zoe_zero_events + 1
     self:set_partner_toggle_ui_state(false, "zoe_hp_zero")
+    self.pending_native_partner_request = nil
+    self.root.helicopter.native_partner_request_pending = false
+    self.resummon_request = nil
     self.dismount_next_state = HelicopterService.STATES.DESTROYED
     self.dismount_reason = "zoe_hp_zero"
     if self:restore_passengers("zoe_hp_zero") then
         self:continue_after_dismount()
     end
+    return true
+end
+
+-- Resolve a due mounted-health sample before an ordinary native partner
+-- request is dispatched.  A same-tick zero-HP observation owns the terminal
+-- transition, so a queued skill-stop must never send GetOff first and then
+-- race a second teardown path against it.
+function HelicopterService:check_mounted_health(now)
+    if self.state ~= HelicopterService.STATES.MOUNTED
+        or now < (self.next_health_check_at or 0.0)
+    then
+        return true
+    end
+
+    self.next_health_check_at = now + CONFIG.health_check_seconds
+    local player_parameter = self:cached_parameter(
+        self.player,
+        "player_parameter"
+    )
+    local player_hp = self:read_hp_raw(player_parameter)
+    local zoe_parameter = self:cached_parameter(
+        self.zoe,
+        "zoe_parameter"
+    )
+    -- Read-only liveness check. Incoming damage is reduced once by either the
+    -- native bridge or the reflected fallback selected at mount time; this
+    -- loop never grants HP or immortality.
+    local zoe_hp = self:read_hp_raw(zoe_parameter)
+    if type(player_hp) == "number" and player_hp <= 0 then
+        self.pending_native_partner_request = nil
+        self.root.helicopter.native_partner_request_pending = false
+        self.resummon_request = nil
+        self:force_teardown("player_dead")
+        return false
+    end
+    if type(zoe_hp) == "number" and zoe_hp <= 0 then
+        self:on_zoe_zero_hp()
+        return false
+    end
+    return true
 end
 
 function HelicopterService:finish_session(reason)
+    -- Native trigger release, component destruction and UI dispatch can call
+    -- back into teardown before this stack unwinds. Keep one cleanup owner;
+    -- pending GetOff and exceptions release the guard for a later retry.
+    if self.finish_session_in_progress == true then
+        return false
+    end
+    self.finish_session_in_progress = true
+    self:release_mounted_sp_lease(self.mounted_session)
+    local completed, result = pcall(self.finish_session_owned, self, reason)
+    self.finish_session_in_progress = false
+    if not completed then
+        error(result, 0)
+    end
+    return result
+end
+
+function HelicopterService:finish_session_owned(reason)
+    if self:is_native_getoff_retry_fenced() then
+        return false
+    end
+    if self:is_passenger_restore_retry_fenced()
+        and self:has_passenger_restore_residuals()
+    then
+        -- A direct lifecycle finish must honor the same wrapper boundary as
+        -- restore_passengers.  In particular, do not immediately retry a
+        -- retained damage/flight restore after OFF removed the GetOff fence.
+        return false
+    end
+    local destroyed_visual = self.destroyed_visual_transaction
+    if type(destroyed_visual) == "table"
+        and destroyed_visual.phase ~= "FINISHING"
+    then
+        self:retire_destroyed_visual_transaction(destroyed_visual.id)
+    end
     self.actions:cancel(DESTROY_FINISH_KEY, reason or "session_finish")
     self:set_partner_toggle_ui_state(false, reason or "session_finish")
     self:stop_mounted_machinegun_fire(reason or "session_finish")
@@ -14249,38 +19357,22 @@ function HelicopterService:finish_session(reason)
     end
     self:restore_mounted_aim_speed_override(reason or "session_finish")
     self:restore_mounted_camera_framing()
+    local combat_cleanup_context = self:capture_shooter_operation_context()
     self:clear_mounted_combat_context()
+    if not self:is_shooter_operation_context_current(combat_cleanup_context) then return false end
     self:restore_zoe_camera_collision()
     self:restore_zoe_shooter()
-    -- 사격 중 하차 등으로 스냅샷 복원이 어긋나면 조이 사수의 임시 사격
-    -- 비활성 플래그나 눌린 트리거가 남을 수 있다. 그러면 이후 전투에서
-    -- 원거리 공격이 막혀 AI 가 근접(주먹질)으로 폴백한다 (2026-08-17
-    -- 16:5x 보고). 세션이 끝나면 스냅샷 소유권과 무관하게 확실히 푼다.
+    if self.zoe_shooter_snapshot ~= nil then
+        return false
+    end
+    -- Preserve the historical stuck-trigger cleanup, but the raw disable bit
+    -- belongs exclusively to the conditional lease above. A pre-existing true
+    -- value, an unrelated replacement or an absent lease cannot authorize a
+    -- forced false write at session end.
     if self:is_valid(self.zoe) then
-        local resolved, zoe_shooter = pcall(function()
-            return self:get_component(self.zoe, SHOOTER_COMPONENT_CLASS)
-        end)
-        if resolved and self:is_valid(zoe_shooter) then
-            self:quiesce_all_zoe_shooter_triggers(
-                "session_finish_failsafe"
-            )
-            local cleared = false
-            pcall(function()
-                if unwrap(zoe_shooter.bIsDisableShootingTemporarily)
-                    == true
-                then
-                    zoe_shooter.bIsDisableShootingTemporarily = false
-                    cleared = true
-                end
-            end)
-            if cleared then
-                self.logger:emit(
-                    "INFO",
-                    "helicopter_zoe_shooter_failsafe_cleared",
-                    { reason = reason or "session_finish" }
-                )
-            end
-        end
+        local context = self:capture_shooter_operation_context()
+        self:quiesce_all_zoe_shooter_triggers("session_finish_failsafe")
+        if not self:is_shooter_operation_context_current(context) then return false end
     end
     -- 정상 해제가 소유권 가드에 걸려 실패한 채 세션이 끝나면, 라이드가
     -- 남긴 조준 오버라이드가 고착되어 하차 후에도 마지막 조준점으로만
@@ -14378,6 +19470,9 @@ function HelicopterService:finish_session(reason)
     self:destroy_session_ride_marker()
     local actor = self.controller_actor
     local session_token = self.session_token
+    -- The dynamic material is outered to the proxy visual. Sever the Lua edge
+    -- before the proxy crosses K2_DestroyActor's one-way pending-kill boundary.
+    self.helicopter_body_material = nil
     -- Stop the Wwise loop while the attachment actor is still valid. This
     -- single teardown path also covers map changes and exceptional cleanup.
     self:stop_propeller_sound(reason or "session_finish")
@@ -14401,6 +19496,12 @@ function HelicopterService:finish_session(reason)
     self.helicopter_actor = nil
     self.controller_actor = nil
     self.session_token = nil
+    self.proxy_recovery_tag = nil
+    self.proxy_world_address = nil
+    self.proxy_player_address = nil
+    self.proxy_runtime_generation = nil
+    self.proxy_actor_generation = nil
+    self.proxy_deployment_serial = nil
     self.clearance_repositioned = false
     self.movement = nil
     self.helicopter_visual = nil
@@ -14417,6 +19518,7 @@ function HelicopterService:finish_session(reason)
     self.boarding_weapon_wait_signature = nil
     self.mounted_control_signature = nil
     self.context_actor_generation = nil
+    self.context_deployment_serial = nil
     self.last_progress_at = nil
     self.approach_started_at = nil
     self.return_started_at = nil
@@ -14452,6 +19554,7 @@ function HelicopterService:finish_session(reason)
     self.mounted_session = nil
     self.ride_target_override_lease = nil
     self.native_ride_lost_since = nil
+    self.native_getoff_transaction = nil
     self.dismount_next_state = nil
     self.dismount_reason = nil
     self.dismount_attempts = 0
@@ -14462,6 +19565,12 @@ function HelicopterService:finish_session(reason)
     self.root.helicopter.controller_address = nil
     self.root.helicopter.helicopter_address = nil
     self.root.helicopter.proxy_address = nil
+    self.root.helicopter.proxy_recovery_tag = nil
+    self.root.helicopter.proxy_world_address = nil
+    self.root.helicopter.proxy_player_address = nil
+    self.root.helicopter.proxy_runtime_generation = nil
+    self.root.helicopter.proxy_actor_generation = nil
+    self.root.helicopter.proxy_deployment_serial = nil
     if type(self.resummon_request) == "table" then
         self.resummon_request.eligible_tick = math.max(
             tonumber(self.resummon_request.eligible_tick) or 0,
@@ -14472,6 +19581,7 @@ function HelicopterService:finish_session(reason)
         HelicopterService.STATES.ABSENT,
         reason or "session_finished"
     )
+    self:restore_pending_landing_ai(reason or "session_finished")
     if self.user_enabled ~= true then
         -- The native GetOff and proxy teardown are complete. Only now is it
         -- safe to remove the transient partner-skill component.
@@ -14522,6 +19632,12 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
     then
         return
     end
+    local zoe_address = self:address(self.zoe)
+    if zoe_address == nil then
+        return
+    end
+    self.post_dismount_probe_serial =
+        (self.post_dismount_probe_serial or 0) + 1
     local service = self
     local chain = {
         -- 프로브 시각: 하차 후 1, 2.5, 5, 9, 15초. 공중 정지 2회 연속이면
@@ -14529,6 +19645,11 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
         delays_ms = { 1000, 1500, 2500, 4000, 6000 },
         reason = reason or "session_finish",
         serial = 0,
+        owner_serial = self.post_dismount_probe_serial,
+        runtime_generation = self.root.runtime_generation,
+        actor_generation = self.root.actor_generation,
+        deployment_serial = self.root.deployment_serial,
+        zoe_address = zoe_address,
         idle_shooter_reset_done = false,
         stuck_samples = 0,
         unstick_done = false,
@@ -14550,9 +19671,27 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
     end
     run_probe = function()
         chain.serial = chain.serial + 1
+        if chain.owner_serial ~= service.post_dismount_probe_serial
+            or chain.runtime_generation ~= service.root.runtime_generation
+            or chain.actor_generation ~= service.root.actor_generation
+            or chain.deployment_serial ~= service.root.deployment_serial
+        then
+            return Result.ok(
+                false,
+                "probe_superseded_identity",
+                "dismount_probe"
+            )
+        end
         local zoe = service.zoe
         if not service:is_valid(zoe) then
             return Result.ok(false, "probe_zoe_absent", "dismount_probe")
+        end
+        if service:address(zoe) ~= chain.zoe_address then
+            return Result.ok(
+                false,
+                "probe_superseded_identity",
+                "dismount_probe"
+            )
         end
         if service.state ~= HelicopterService.STATES.ABSENT then
             -- 새 세션이 시작됐다. 세션 중 상태는 세션 이벤트가 이미 찍는다.
@@ -14594,6 +19733,7 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
         -- 발밑에 얹힌 액터. 보이지 않는 프록시 위에 서서 같이 날아다니는
         -- 시나리오를 확정/기각하는 결정적 필드다.
         local base_actor = nil
+        local movement_base_actor_observed = false
         pcall(function()
             local direct = pcall(function()
                 base_actor = unwrap(zoe:GetMovementBaseActor(zoe))
@@ -14618,6 +19758,12 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
                 report.movement_base = "none"
             end
         end)
+        movement_base_actor_observed = base_actor ~= nil
+        -- The movement base is diagnostic evidence only. Drop the wrapper
+        -- before any recovery mutation; class text/address can never grant
+        -- destruction authority over an actor outside the central proxy
+        -- cleanup transaction.
+        base_actor = nil
         -- 캐릭터 액션 컴포넌트. AI 액션과 별개로, 라이드 잔존 액션이
         -- 남는 곳이 여기다.
         pcall(function()
@@ -14671,8 +19817,10 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
             end
         end)
         pcall(function()
-            local controller = zoe:GetController()
-            local component = controller:GetAIActionComponent()
+            service:restore_pending_landing_ai("post_dismount_probe")
+            local controller = unwrap(zoe:GetController())
+            local component = service:zoe_ai_action_component(controller)
+            if not service:is_valid(component) then return end
             local action = component:GetCurrentAction_BP()
             report.current_action = tostring(action:GetClass():GetFullName())
         end)
@@ -14688,10 +19836,14 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
             and no_character_action
             and not chain.idle_shooter_reset_done
         then
+            local context = service:capture_shooter_operation_context()
             local reset_ok, shooter_count =
                 service:quiesce_all_zoe_shooter_triggers(
                     "post_dismount_idle_action"
                 )
+            if not service:is_shooter_operation_context_current(context) then
+                return Result.ok(false, "probe_superseded_identity", "dismount_probe")
+            end
             report.idle_shooter_reset = tostring(reset_ok == true)
             report.idle_shooter_reset_count = shooter_count
             if reset_ok then
@@ -14728,8 +19880,8 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
         -- 공중 정지 2회 연속 확인 시 1회 un-stick. 잔존 캐릭터 액션을
         -- 선점하고, 틱·중력·시간 배율을 되살린 뒤, 이동을 멈추고 걷기
         -- 모드로 강제한다. 바닥이 없으면 엔진이 새 낙하로 전환해 중력
-        -- 적분이 재개된다. 발밑이 이 모드의 프록시면 그 액터만 파괴한다.
-        -- 위치·회전은 쓰지 않는다.
+        -- 적분이 재개된다. MovementBase는 진단 전용이며 여기서는 어떤
+        -- 액터도 파괴하지 않는다. 위치·회전도 쓰지 않는다.
         if chain.stuck_samples >= 2 and not chain.unstick_done
             and service:is_valid(movement)
         then
@@ -14757,24 +19909,17 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
                     dilation_forced = true
                 end
             end)
-            local base_destroyed = false
-            if base_actor ~= nil
-                and (report.movement_base or ""):find("ZSFHelicopter") ~= nil
-            then
-                base_destroyed = pcall(function()
-                    base_actor:K2_DestroyActor()
-                end)
-            end
             local mode_forced = pcall(function()
                 movement:StopMovementImmediately()
                 movement:SetMovementMode(1, 0)
             end)
             service.logger:emit("WARN", "helicopter_post_dismount_unstick", {
-                base_destroyed = base_destroyed,
                 character_action_preempted = preempted == true,
                 dilation_forced = dilation_forced,
                 gravity_forced = gravity_forced,
                 mode_forced = mode_forced == true,
+                movement_base_actor_observed =
+                    movement_base_actor_observed,
                 movement_base = report.movement_base or "unavailable",
                 probe_serial = chain.serial,
                 reason = chain.reason,
@@ -14788,6 +19933,12 @@ function HelicopterService:schedule_post_dismount_probe_chain(reason)
 end
 
 function HelicopterService:force_teardown(reason)
+    if self:retire_map_loading_session_references(reason) then
+        self.root.helicopter.teardown_count =
+            self.root.helicopter.teardown_count + 1
+        return true
+    end
+    self:release_mounted_sp_lease(self.mounted_session)
     if self.state == HelicopterService.STATES.MOUNTED
         or self.state == HelicopterService.STATES.BOARDING
         or self.state == HelicopterService.STATES.DISMOUNTING
@@ -14961,18 +20112,134 @@ function HelicopterService:update_user_disabled(now)
     end
 end
 
+-- Read only the original rider's current action: during full Ride the
+-- controller's Pawn is Zoe, not the player running the Homeward action.
+-- No global action scan, cached UObject, item replay, or action cancellation.
+function HelicopterService:homeward_action_address()
+    if not self:is_valid(self.player) then return nil end
+    local component = self.ue:method_object(self.player, "GetActionComponent")
+    if not component.ok or not self:is_valid(component.value) then return nil end
+    local owner = self.ue:method_object(component.value, "GetOwner")
+    if not owner.ok or not self:is_same(owner.value, self.player) then return nil end
+    local current = self.ue:method_object(component.value, "GetCurrentAction")
+    if not current.ok or not self:is_valid(current.value) then return nil end
+    local class = self.ue:static_find(HOMEWARD_ACTION_CLASS)
+    if not class.ok then return nil end
+    local matches = self.ue:method(current.value, "IsA", nil, class.value)
+    if not matches.ok or matches.value ~= true then return nil end
+    local ended = self.ue:member(current.value, "bIsEndAction")
+    if not ended.ok or ended.value ~= false then return nil end
+    local character = self.ue:method_object(current.value, "GetActionCharacter")
+    if not character.ok or not self:is_same(character.value, self.player) then return nil end
+    return self:address(current.value)
+end
+
+-- Homeward can stall BEFORE SyncTeleport starts (live phase=0). Detect its
+-- owned action as well as the native teleport phase, then stop renewing Ride
+-- leases and use the existing bounded GetOff. Never consume another charge.
+function HelicopterService:update_teleport_guard(now)
+    if self.root.map_loading == true
+        or self.context_actor_generation ~= self.root.actor_generation
+        or self.context_deployment_serial ~= self.root.deployment_serial then
+        return false
+    end
+    if self.teleport_guard_session ~= self.session_token then
+        self.teleport_guard_session = self.session_token
+        self.teleport_teardown_pending = false
+        self.teleport_teardown_reason = nil
+        self.next_teleport_check_at = 0
+    end
+    local pending = self.teleport_teardown_pending == true
+    if not pending then
+        if self.state ~= HelicopterService.STATES.MOUNTED
+            and self.state ~= HelicopterService.STATES.BOARDING then
+            return false
+        end
+        if now < (self.next_teleport_check_at or 0) then return false end
+        self.next_teleport_check_at = now + 0.1
+        if not self:is_valid(self.player_controller) then return false end
+        local read, teleporting = pcall(function()
+            local state = unwrap(self.player_controller.PlayerState)
+            if not self:is_valid(state) then return false end
+            local component = unwrap(state.SyncTeleportComp)
+            if not self:is_valid(component) then return false end
+            local phase = unwrap(component.SyncTeleportState)
+            if type(phase) == "number" then
+                return phase >= 1 and phase <= 3
+            end
+            local called, value = reflected_call(component, "IsTeleporting")
+            return called and unwrap(value) == true
+        end)
+        local homeward = self:homeward_action_address()
+        if homeward == nil and (not read or teleporting ~= true) then return false end
+        self.teleport_teardown_reason = homeward ~= nil
+            and "native_homeward_action" or "native_sync_teleport"
+        self.teleport_teardown_pending = true
+        self.pending_native_partner_request = nil
+        self.root.helicopter.native_partner_request_pending = false
+        self.resummon_request = nil
+        self.logger:emit("WARN", "helicopter_teleport_teardown_started", {
+            state = self.state, reason = self.teleport_teardown_reason,
+            homeward_action = homeward or "none", sync_teleport_started = read and teleporting == true,
+        })
+    end
+    -- This branch owns the tick even if GetOff needs another frame. Falling
+    -- through would re-disable AI and restart gun/input work during teleport.
+    if self.state == HelicopterService.STATES.DISMOUNTING then
+        self:update_dismount(now)
+    elseif self.state ~= HelicopterService.STATES.ABSENT then
+        self:force_teardown(self.teleport_teardown_reason or "native_sync_teleport")
+    end
+    if self.state == HelicopterService.STATES.ABSENT then
+        self.teleport_teardown_pending = false
+        self.logger:emit("WARN", "helicopter_teleport_teardown_complete", {
+            reason = self.teleport_teardown_reason or "native_sync_teleport", item_replayed = false,
+        })
+    end
+    return true
+end
+
 function HelicopterService:tick()
     if not self.active then
         return TICK_INACTIVE_RESULT
+    end
+    if self.recalled_deployment_retired == true then
+        return Result.ok(
+            false,
+            "helicopter_recalled_deployment_retired",
+            "helicopter_tick"
+        )
+    end
+    self:retain_stale_native_getoff_lifetime(
+        self.dismount_reason or "dismount_unconfirmed"
+    )
+    if self.dismount_stale_retained == true then
+        return Result.ok(
+            false,
+            "helicopter_dismount_stale_lifetime_retained",
+            "helicopter_tick"
+        )
     end
     self.tick_serial = (self.tick_serial or 0) + 1
     if self.root.performance_metrics_enabled == true then
         self.root.helicopter.tick_count = self.root.helicopter.tick_count + 1
     end
+    self:retire_stale_partner_preparation(
+        "partner_preparation_stale_on_tick"
+    )
     if not self:needs_tick_driver() then
         return self:suspend_tick_driver("absent_without_zoe")
     end
     local now = self:clock_now()
+    if self:update_teleport_guard(now) then
+        if not self:needs_tick_driver() then
+            return self:suspend_tick_driver("native_sync_teleport")
+        end
+        if self.tick_driver == "legacy_one_shot" then
+            return self:schedule_tick(CONFIG.tick_ms)
+        end
+        return TICK_COMPLETE_RESULT
+    end
     local sampled_state = self.state
     local ride_active = nil
     if sampled_state == HelicopterService.STATES.BOARDING
@@ -15000,9 +20267,14 @@ function HelicopterService:tick()
         local deployed = self:is_zoe_available_for_session(ride_active)
         local context_due = now >= (self.next_context_check_at or 0.0)
             or self.context_actor_generation ~= self.root.actor_generation
-            or not self:is_valid(self.partner_component)
-            or self.partner_component_deployment_active ~= deployed
-        if context_due then
+            or self.context_deployment_serial ~= self.root.deployment_serial
+            or (self:is_valid(self.partner_component)
+                and self.partner_component_deployment_active ~= deployed)
+        -- The lifecycle action is the only path allowed to reflect or attach
+        -- the partner component during the post-summon settle window. Party
+        -- observation and the ordinary tick can arrive first, so neither may
+        -- bypass that deployment-scoped fence.
+        if context_due and self.partner_prepare_pending ~= true then
             self:ensure_partner_component(context)
             self.next_context_check_at = now + CONFIG.context_check_seconds
         end
@@ -15020,6 +20292,14 @@ function HelicopterService:tick()
             elseif self.state == HelicopterService.STATES.RETURNING then
                 -- GetOff legitimately clears the holder's active slot while
                 -- the detached proxy completes its timed return animation.
+            elseif self.state == HelicopterService.STATES.DESTROYED
+                and self:is_destroyed_visual_transaction_current(
+                    self.destroyed_visual_transaction
+                )
+                and self:is_valid(self.controller_actor)
+            then
+                -- HP0 owns a bounded 750 ms terminal window. A cleared holder
+                -- is expected after GetOff and is not recall authority.
             elseif self.state ~= HelicopterService.STATES.ABSENT then
                 self:force_teardown("zoe_recalled")
             else
@@ -15031,12 +20311,21 @@ function HelicopterService:tick()
     then
         -- The Zoe observation can disappear immediately after native GetOff;
         -- retain only the proxy until update_return reaches its 2.5 s limit.
+    elseif self.state == HelicopterService.STATES.DESTROYED
+        and self:is_destroyed_visual_transaction_current(
+            self.destroyed_visual_transaction
+        )
+        and self:is_valid(self.controller_actor)
+    then
+        -- The exact destroyed transaction owns the proxy until its due time.
     elseif self.state == HelicopterService.STATES.MOUNTED
         and self.context_actor_generation == self.root.actor_generation
+        and self.context_deployment_serial == self.root.deployment_serial
     then
         -- The mounted branch below owns the bounded Ride-loss check.
     elseif ride_active == true
         and self.context_actor_generation == self.root.actor_generation
+        and self.context_deployment_serial == self.root.deployment_serial
     then
         self.root.helicopter.partner_skill_ready =
             self.partner_component_verified == true
@@ -15046,7 +20335,21 @@ function HelicopterService:tick()
     else
         self:destroy_session_partner_component()
     end
+    -- Health owns the terminal decision when it is due in the same tick as a
+    -- queued native partner request.  Only sample after exact mounted objects
+    -- and native Ride have been proven current.
+    local mounted_alive = true
+    if self.state == HelicopterService.STATES.MOUNTED
+        and ride_active == true
+        and self:is_valid(self.player)
+        and self:is_valid(self.zoe)
+        and self:is_valid(self.controller_actor)
+        and self:is_valid(self.helicopter_actor)
+    then
+        mounted_alive = self:check_mounted_health(now)
+    end
     self:dispatch_pending_native_partner_request(ride_active)
+    self:update_partner_summon_hold_fallback(now, ride_active)
     if self.state == HelicopterService.STATES.APPROACHING then
         self:update_approach(now)
     elseif self.state == HelicopterService.STATES.BOARDING then
@@ -15134,31 +20437,7 @@ function HelicopterService:tick()
             -- Diagnostics keep their 1 Hz cadence, but the production OFF
             -- profile does not enter the census function at all.
             self:maybe_emit_mounted_interact_census(now)
-            local alive = true
-            if now >= (self.next_health_check_at or 0.0) then
-                self.next_health_check_at = now + CONFIG.health_check_seconds
-                local player_parameter = self:cached_parameter(
-                    self.player,
-                    "player_parameter"
-                )
-                local player_hp = self:read_hp_raw(player_parameter)
-                local zoe_parameter = self:cached_parameter(
-                    self.zoe,
-                    "zoe_parameter"
-                )
-                -- Read-only liveness check. Incoming damage is reduced once by
-                -- either the native bridge or the reflected fallback selected
-                -- at mount time; this loop never grants HP or immortality.
-                local zoe_hp = self:read_hp_raw(zoe_parameter)
-                if type(player_hp) == "number" and player_hp <= 0 then
-                    alive = false
-                    self:force_teardown("player_dead")
-                elseif type(zoe_hp) == "number" and zoe_hp <= 0 then
-                    alive = false
-                    self:on_zoe_zero_hp()
-                end
-            end
-            if alive and #self.pending_machinegun_shots > 0 then
+            if mounted_alive and #self.pending_machinegun_shots > 0 then
                 -- The camera ray is needed only for an actual bonus-rocket
                 -- trial. One fresh sample owns the whole queued batch.
                 self.view_snapshot = nil
@@ -15170,6 +20449,8 @@ function HelicopterService:tick()
         self:update_dismount(now)
     elseif self.state == HelicopterService.STATES.RETURNING then
         self:update_return(now)
+    elseif self.state == HelicopterService.STATES.DESTROYED then
+        self:update_destroyed_visual(now)
     end
     if type(self.resummon_request) == "table" then
         local resummon = self:try_dispatch_resummon()
@@ -15191,7 +20472,11 @@ function HelicopterService:tick()
 end
 
 function HelicopterService:needs_tick_driver()
-    if not self.active or self.root.map_loading == true then
+    if not self.active or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
+        or self.dismount_stale_retained == true
+        or self:has_stale_native_getoff_transaction()
+    then
         return false
     end
     if self.user_enabled ~= true then
@@ -15259,23 +20544,75 @@ function HelicopterService:wake_tick_driver(reason)
     return scheduled
 end
 
+function HelicopterService:dispatch_tick()
+    if not self.active or self.root.active ~= true
+        or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
+    then
+        return TICK_INACTIVE_RESULT
+    end
+    local retirement_serial = self.recall_retirement_serial or 0
+    local dispatched, result = pcall(self.tick, self)
+    if dispatched and type(result) == "table" and result.ok == true then
+        self.tick_exception_streak = 0
+        return result
+    end
+    self.tick_exception_streak = (self.tick_exception_streak or 0) + 1
+    -- Preserve the confirmation/flight driver after a transient Lua exception.
+    -- Log persistent faults without producing ten identical lines per second.
+    if self.tick_exception_streak <= 2
+        or self.tick_exception_streak % 100 == 0
+    then
+        self.logger:emit("ERROR", "helicopter_tick_failed", {
+            error = dispatched and type(result) == "table"
+                and result.code or tostring(result),
+            consecutive_failures = self.tick_exception_streak,
+            state = self.state,
+        })
+    end
+    -- The loop already owns its next tick. A legacy one-shot needs an explicit
+    -- retry, and only while the same current deployment still owns the service.
+    if self.tick_driver == "legacy_one_shot" and self.active
+        and self.root.active == true and self.root.map_loading ~= true
+        and (self.recall_retirement_serial or 0) == retirement_serial
+        and self.recalled_deployment_retired ~= true
+    then
+        return self:schedule_tick(CONFIG.tick_ms)
+    end
+    return TICK_COMPLETE_RESULT
+end
+
 function HelicopterService:schedule_tick(delay_ms)
-    if not self.active or self.root.map_loading == true then
+    if not self.active or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
+    then
         return Result.ok(false, "tick_not_scheduled", "helicopter_schedule")
     end
+    local retirement_serial = self.recall_retirement_serial or 0
     local token = self.root:make_runtime_token(self.root:next_action_id())
     return self.actions:schedule_unique(
         TICK_KEY,
         delay_ms,
         token,
         function()
-            return self:tick()
+            if self.recall_retirement_serial ~= retirement_serial
+                or self.recalled_deployment_retired == true
+            then
+                return Result.ok(
+                    false,
+                    "helicopter_tick_deployment_retired",
+                    "helicopter_tick"
+                )
+            end
+            return self:dispatch_tick()
         end
     )
 end
 
 function HelicopterService:schedule_tick_driver()
-    if not self.active or self.root.map_loading == true then
+    if not self.active or self.root.map_loading == true
+        or self.recalled_deployment_retired == true
+    then
         return Result.ok(false, "tick_not_scheduled", "helicopter_schedule")
     end
     if not self:needs_tick_driver() then
@@ -15283,13 +20620,34 @@ function HelicopterService:schedule_tick_driver()
         self.root.helicopter.tick_driver = self.tick_driver
         return Result.ok(false, "helicopter_tick_dormant", "helicopter_schedule")
     end
+    -- A temporary native-loop failure may already have queued a fallback
+    -- one-shot. schedule_loop() coalesces any live entry at this key, so its
+    -- success cannot prove that the existing owner is a loop. Keep the actual
+    -- owner's mode or its next tick would skip the one-shot rearm and stop.
+    local pending = type(self.actions.entries) == "table"
+        and self.actions.entries[TICK_KEY] or nil
+    if type(pending) == "table" and pending.looping ~= true then
+        self.tick_driver = "legacy_one_shot"
+        self.root.helicopter.tick_driver = self.tick_driver
+        return Result.ok(false, "helicopter_tick_once_pending", "helicopter_schedule")
+    end
+    local retirement_serial = self.recall_retirement_serial or 0
     local token = self.root:make_runtime_token(self.root:next_action_id())
     local loop = self.actions:schedule_loop(
         TICK_KEY,
         CONFIG.tick_ms,
         token,
         function()
-            return self:tick()
+            if self.recall_retirement_serial ~= retirement_serial
+                or self.recalled_deployment_retired == true
+            then
+                return Result.ok(
+                    false,
+                    "helicopter_tick_loop_deployment_retired",
+                    "helicopter_tick"
+                )
+            end
+            return self:dispatch_tick()
         end
     )
     if loop.ok then
@@ -15317,6 +20675,13 @@ function HelicopterService:observe(context)
     if not self.active then
         return Result.ok(false, "service_inactive", "helicopter_observe")
     end
+    if self.recalled_deployment_retired == true then
+        return Result.ok(
+            false,
+            "helicopter_recalled_deployment_retired",
+            "helicopter_observe"
+        )
+    end
     if self.user_enabled ~= true then
         return Result.ok(
             false,
@@ -15324,7 +20689,23 @@ function HelicopterService:observe(context)
             "helicopter_observe"
         )
     end
+    self:retire_stale_partner_preparation(
+        "partner_preparation_stale_on_observe"
+    )
     if type(context) == "table" and self:is_valid(context.zoe_actor) then
+        if self.partner_prepare_pending == true then
+            local scheduled = self:schedule_partner_preparation(
+                "zoe_context_observed_while_settling"
+            )
+            if scheduled.ok then
+                return Result.ok(
+                    false,
+                    "partner_preparation_pending",
+                    "helicopter_observe"
+                )
+            end
+            return scheduled
+        end
         self:wake_tick_driver("zoe_context_observed")
         local deployed = self:is_zoe_available_for_session()
         local prepared = self:ensure_partner_component(context)
@@ -15335,6 +20716,11 @@ function HelicopterService:observe(context)
         elseif not deployed
             and self.state ~= HelicopterService.STATES.ABSENT
             and self.state ~= HelicopterService.STATES.RETURNING
+            and not (self.state == HelicopterService.STATES.DESTROYED
+                and self:is_destroyed_visual_transaction_current(
+                    self.destroyed_visual_transaction
+                )
+                and self:is_valid(self.controller_actor))
         then
             self:force_teardown("zoe_not_deployed")
         end
@@ -15349,8 +20735,21 @@ function HelicopterService:observe(context)
             "helicopter_observe"
         )
     end
+    if self.state == HelicopterService.STATES.DESTROYED
+        and self:is_destroyed_visual_transaction_current(
+            self.destroyed_visual_transaction
+        )
+        and self:is_valid(self.controller_actor)
+    then
+        return Result.ok(
+            true,
+            "helicopter_destroyed_visual_in_progress",
+            "helicopter_observe"
+        )
+    end
     if self.state == HelicopterService.STATES.MOUNTED
         and self.context_actor_generation == self.root.actor_generation
+        and self.context_deployment_serial == self.root.deployment_serial
         and not self:native_ride_loss_confirmed(self:clock_now())
     then
         return Result.ok(
@@ -15361,6 +20760,7 @@ function HelicopterService:observe(context)
     end
     if self:is_native_ride_active()
         and self.context_actor_generation == self.root.actor_generation
+        and self.context_deployment_serial == self.root.deployment_serial
     then
         return Result.ok(
             true,
@@ -15382,6 +20782,12 @@ function HelicopterService:start()
     if self.active then
         return Result.ok(false, "already_started", "helicopter_start")
     end
+    -- LoadMapPost reuses this service object. A retirement latch authorizes
+    -- idempotence only inside its old LoadMapPre epoch and must never make a
+    -- normal teardown in the new world look complete.
+    self.map_session_references_retired = false
+    self.map_session_retirement_epoch = nil
+    self.passenger_restore_eligible_tick = nil
     self.active = true
     -- Runtime acquisition refuses to publish a replacement root unless the
     -- previous service teardown succeeds. Do not scan the global object array
@@ -15399,8 +20805,113 @@ function HelicopterService:start()
 end
 
 function HelicopterService:clear(reason)
+    -- LoadMapPre must sever every old-world UObject edge before any ordinary
+    -- clear callback (notably landing-assist AI restoration) can run. The
+    -- helper is authorized only by the exact synchronous retirement epoch.
+    local map_references_retired =
+        self:retire_map_loading_session_references(reason)
+    self:release_mounted_sp_lease(self.mounted_session)
+    if not map_references_retired and self:is_native_getoff_retry_fenced() then
+        -- Keep the current service alive so its next tick can confirm GetOff.
+        -- A reset/hot-reload retry may clear it afterwards; no retained UObject
+        -- lease is touched twice in the native dispatch tick.
+        return Result.err(
+            "helicopter_dismount_confirmation_pending",
+            "GetOff must cross its service-tick confirmation fence",
+            "helicopter_clear",
+            {}
+        )
+    end
+
+    -- Ordinary reset/reload is a two-phase retirement.  Native GetOff may
+    -- dispatch exactly once and still require a later service tick to prove
+    -- that PalRiderComponent released its marker (UNKNOWN and the first
+    -- OFF_COMPAT sample are pending too).  Start or advance that transaction
+    -- while this service and its stable tick are still alive; committing any
+    -- cancellation before confirmation would strand the retained Ride
+    -- wrappers forever.  Exact synchronous LoadMapPre is the sole exception:
+    -- the retiring UWorld already discarded those wrappers above.
+    local teardown_completed = true
+    if not map_references_retired then
+        teardown_completed = self:force_teardown(
+            reason or "helicopter_clear"
+        )
+        if teardown_completed ~= true then
+            return Result.err(
+                "helicopter_dismount_confirmation_pending",
+                "GetOff confirmation still owns the active service tick",
+                "helicopter_clear",
+                {}
+            )
+        end
+        if self.proxy_cleanup_pending == true then
+            -- finish_session may have crossed K2_DestroyActor's one-way
+            -- boundary.  A wrapper-free scalar FENCE can be retired by this
+            -- terminal owner without pretending that a normal tick observed
+            -- success; every other phase must keep the service alive.
+            self:retire_proxy_cleanup_for_clear(
+                reason or "helicopter_clear"
+            )
+        end
+        if self.proxy_cleanup_pending == true
+            or self.proxy_cleanup_blocked == true
+        then
+            return Result.err(
+                "helicopter_proxy_cleanup_unconfirmed",
+                "the helicopter proxy cleanup owner is not safely retireable",
+                "helicopter_clear",
+                {}
+            )
+        end
+    end
+
     self.active = false
+    local pending_recall_cleanup = self.recall_survivor_cleanup
+    if type(pending_recall_cleanup) == "table" then
+        -- Stopping the only bounded recovery worker cannot silently discard an
+        -- unverified proxy. Persist a scalar terminal latch for every exact
+        -- UWorld recorded by the cleanup before canceling its callback.
+        self:latch_recall_recovery_fault(
+            "recovery_aborted_by_clear",
+            pending_recall_cleanup
+        )
+    end
+    local map_restore_context = self.map_icon_local_restore_context
+    if type(map_restore_context) == "table" then
+        map_restore_context.retired = true
+        map_restore_context.widget = nil
+    end
+    self.map_icon_local_restore_context = nil
+    self.helicopter_body_material = nil
+    self.recall_survivor_cleanup = nil
+    self.actions:cancel(
+        "zsf_map_icon_local_restore",
+        reason or "helicopter_clear"
+    )
+    self.actions:cancel(
+        RECALL_SURVIVOR_RECOVERY_KEY,
+        reason or "helicopter_clear"
+    )
     self.resummon_request = nil
+    self.partner_lifecycle_serial = (self.partner_lifecycle_serial or 0) + 1
+    self.partner_prepare_pending = false
+    self.partner_prepare_scheduled_serial = nil
+    self.root.helicopter.partner_component_prepare_pending = false
+    self.partner_predeploy_epoch_key = nil
+    self.partner_component_add_mutation_key = nil
+    self.partner_component_add_attempted_keys = {}
+    self.partner_predeploy_success_key = nil
+    self.partner_predeploy_attempts = 0
+    self.partner_component_add_attempted = false
+    self.partner_predeploy_ready = false
+    self.partner_predeploy_component_address = nil
+    self.partner_predeploy_runtime_generation = nil
+    self.partner_predeploy_actor_generation = nil
+    self.partner_predeploy_actor_address = nil
+    self.partner_predeploy_primary_handle = nil
+    self.root.helicopter.partner_component_predeploy_attempts = 0
+    self.root.helicopter.partner_component_predeployed = false
+    self.actions:cancel(PARTNER_PREPARE_KEY, reason or "helicopter_clear")
     local landing_assist = self.landing_assist_active
     if type(landing_assist) == "table" then
         if type(landing_assist.restore_ai) == "function" then
@@ -15411,45 +20922,28 @@ function HelicopterService:clear(reason)
         self.landing_assist_serial = (self.landing_assist_serial or 0) + 1
     end
     self:clear_post_dismount_reboard_lease(reason or "helicopter_clear")
-    self:restore_mounted_ai_action_component_tick(reason or "helicopter_clear")
-    self:restore_mounted_zoe_mesh_tick(reason or "helicopter_clear")
-    self:restore_mounted_partner_component_tick(reason or "helicopter_clear")
     self.actions:cancel(TICK_KEY, reason or "helicopter_clear")
     self.tick_driver = "stopped"
     self.root.helicopter.tick_driver = self.tick_driver
     self.actions:cancel(DESTROY_FINISH_KEY, reason or "helicopter_clear")
-    local teardown_completed = self:force_teardown(
-        reason or "helicopter_clear"
-    )
-    if teardown_completed ~= true then
-        return Result.err(
-            "helicopter_dismount_unconfirmed",
-            "mounted references were retained for a later teardown retry",
-            "helicopter_clear",
-            {}
-        )
-    end
-    if self.proxy_cleanup_pending == true
-        and self.proxy_cleanup_actor == nil
-    then
-        -- Teardown has already crossed the one-way destroy boundary. With no
-        -- callback or wrapper retained, the pure next-tick fence may be
-        -- released synchronously before this root is retired.
-        self:complete_proxy_cleanup()
-    elseif self.proxy_cleanup_pending == true then
-        self:update_proxy_cleanup(self:clock_now())
-    end
-    if self.proxy_cleanup_pending == true
-        or self.proxy_cleanup_blocked == true
-    then
-        return Result.err(
-            "helicopter_proxy_cleanup_unconfirmed",
-            "the retired helicopter proxy remains valid but is hidden and inert",
-            "helicopter_clear",
-            {}
+    if map_references_retired then
+        -- Preserve the teardown metric/idempotence path without touching an
+        -- old-world UObject: force_teardown immediately re-enters the exact
+        -- scalar retirement helper and returns.
+        teardown_completed = self:force_teardown(
+            reason or "helicopter_clear"
         )
     end
     self:restore_mounted_camera_framing()
+    -- Cancellation cannot revoke a callback already copied by the dispatcher.
+    -- Poison its exact context first; the synchronous best-effort restore below
+    -- still owns the snapshot field, while an escaped callback retains none.
+    self:retire_character_visual_restore_context(
+        PLAYER_VISUAL_RESTORE_KEY
+    )
+    self:retire_character_visual_restore_context(
+        ZOE_VISUAL_RESTORE_KEY
+    )
     self.actions:cancel(PLAYER_VISUAL_RESTORE_KEY, reason or "helicopter_clear")
     self.actions:cancel(ZOE_VISUAL_RESTORE_KEY, reason or "helicopter_clear")
     self:restore_expected_character_visual(
@@ -15467,6 +20961,9 @@ function HelicopterService:clear(reason)
     self.visual_restore_blocked = false
     self:destroy_session_partner_component()
     self.partner_interaction_latched = false
+    self.partner_hold_armed = false
+    self.partner_hold_consumed = false
+    self.partner_hold_cycle_active = false
     self.pending_native_partner_request = nil
     self.root.helicopter.native_partner_request_pending = false
     self.mounted_interact_cycle = nil
@@ -15483,6 +20980,10 @@ function HelicopterService:clear(reason)
     self.player = nil
     self.player_controller = nil
     self.player_interact_component = nil
+    self.player_interact_sphere = nil
+    self.player_interact_sphere_address = nil
+    self.player_interact_sphere_tag = nil
+    self.player_interact_sphere_owner_address = nil
     self.zoe_interact_component = nil
     self.zoe_interact_component_created = false
     self.zoe = nil
@@ -15505,6 +21006,18 @@ function HelicopterService:clear(reason)
     self.proxy_class = nil
     self.proxy_class_generation = nil
     self.proxy_preload_attempt_generation = nil
+    self.proxy_recovery_tag = nil
+    self.root.helicopter.proxy_recovery_tag = nil
+    self.proxy_world_address = nil
+    self.proxy_player_address = nil
+    self.proxy_runtime_generation = nil
+    self.proxy_actor_generation = nil
+    self.proxy_deployment_serial = nil
+    self.root.helicopter.proxy_world_address = nil
+    self.root.helicopter.proxy_player_address = nil
+    self.root.helicopter.proxy_runtime_generation = nil
+    self.root.helicopter.proxy_actor_generation = nil
+    self.root.helicopter.proxy_deployment_serial = nil
     self.proxy_spawn_in_progress_token = nil
     self.proxy_cleanup_release_tick = 0
     self.helicopter_skeletal_mesh = nil
@@ -15529,7 +21042,9 @@ function HelicopterService:clear(reason)
     self.mounted_session = nil
     self.ride_target_override_lease = nil
     self.native_ride_lost_since = nil
+    self.native_getoff_transaction = nil
     self.dismount_contained = false
+    self.dismount_stale_retained = false
     self.next_context_check_at = 0.0
     self.next_health_check_at = 0.0
     self.next_ride_target_observe_at = 0.0
@@ -15539,6 +21054,7 @@ function HelicopterService:clear(reason)
     self.next_mounted_control_observe_at = 0.0
     self.mounted_control_signature = nil
     self.context_actor_generation = nil
+    self.context_deployment_serial = nil
     self.root.helicopter.partner_skill_ready = false
     return Result.ok(
         true,

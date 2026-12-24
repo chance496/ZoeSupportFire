@@ -1,14 +1,1 @@
-{
-  "DT_PalHumanParameter_Common": {
-    "GrassBoss": {
-      "OverridePartnerSkillNameTextID": "PARTNERSKILL_ZoeSupportFire",
-      "OverridePartnerSkillDescTextID": "PAL_FIRST_SPAWN_DESC_ZoeSupportFire"
-    }
-  },
-  "DT_PalHumanParameter": {
-    "GrassBoss": {
-      "OverridePartnerSkillNameTextID": "PARTNERSKILL_ZoeSupportFire",
-      "OverridePartnerSkillDescTextID": "PAL_FIRST_SPAWN_DESC_ZoeSupportFire"
-    }
-  }
-}
+{}

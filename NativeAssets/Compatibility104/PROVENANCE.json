@@ -1,0 +1,37 @@
+{
+  "game_version": "1.0.4.102642",
+  "steam_buildid": "25094871",
+  "mapping_sha256": "e0d3c93bcfd608388f0d85da1268c017bf09e9768662187893eef96e6fca2fbd",
+  "native_pak_sha256": "ba01b0103557399e0f90f0a5b40944b682095c3738247d259ecadd901060492b",
+  "previous_native_pak_sha256": "1faada4a76c32c90a8474790bc10bd76648ea628192dcaab87a6db6fc921b443",
+  "logic_pak_sha256": "cf3b25e354c4ba3d0a2746f752c84ba2b69f5488efa88d523f3256a13dc4225d",
+  "previous_logic_pak_sha256": "67fe37839298de9557270dd7e541218992d15691afac37d9bde05475566da827",
+  "logic_files_verified": 198,
+  "changed_logic_files": 1,
+  "projectile_migration": {
+    "asset": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade_NPC.uexp",
+    "byte_offset": 1017,
+    "previous_byte": "09",
+    "current_byte": "0A",
+    "reason": "PalProjectileMovementComponent added SphereHomingRelicEffectCurve; inherited unversioned property indices moved by one in 1.0.4.",
+    "new_uexp_sha256": "c6377b557f39e949c208130385845e4a1e48274edf48eb5ab5a03368412fe2fc",
+    "evidence": "projectile104-production-update.json",
+    "validation": "Current mapping parses all three projectile component exports. NPC InitialSpeed=1500, MaxSpeed=1500 and bRotationFollowsVelocity=false are preserved. The old Logic PAK fails the same gate with RawExport. All 198 final Logic files match staged payload; 197 are unchanged. Live game verification is tracked separately by the release report."
+  },
+  "native_files_verified": 16,
+  "changed_native_files": 10,
+  "changed_source_assets": [
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\L10N\\ko\\Pal\\DataTable\\Text\\DT_PalFirstActivatedInfoText.uasset",
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\L10N\\ko\\Pal\\DataTable\\Text\\DT_PalFirstActivatedInfoText.uexp",
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\L10N\\ko\\Pal\\DataTable\\Text\\DT_SkillNameText_Common.uasset",
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\L10N\\ko\\Pal\\DataTable\\Text\\DT_SkillNameText_Common.uexp",
+    "NativeAssets\\ZoeHelicopterHumanParameter\\Pal\\Content\\Pal\\DataTable\\Character\\DT_PalHumanParameter.uasset",
+    "NativeAssets\\ZoeHelicopterHumanParameter\\Pal\\Content\\Pal\\DataTable\\Character\\DT_PalHumanParameter.uexp",
+    "NativeAssets\\ZoeHelicopterHumanParameter\\Pal\\Content\\Pal\\DataTable\\Character\\DT_PalHumanParameter_Common.uasset",
+    "NativeAssets\\ZoeHelicopterHumanParameter\\Pal\\Content\\Pal\\DataTable\\Character\\DT_PalHumanParameter_Common.uexp",
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\Pal\\DataTable\\Text\\DT_SkillNameText_Common.uasset",
+    "NativeAssets\\ZoeHelicopterLocalization\\Pal\\Content\\Pal\\DataTable\\Text\\DT_SkillNameText_Common.uexp"
+  ],
+  "audit_root": "E:\\SteamLibrary\\steamapps\\common\\Palworld\\Mods\\ModSources\\ZoeSupportFire\\Build\\Compatibility104AssetAudit-20260907-195719",
+  "validation": "All 16 re-extracted native files match staged payload; 10 changed files, 6 preserved byte-for-byte. All 5 refreshed tables roundtrip with only intended Zoe changes relative to stock."
+}

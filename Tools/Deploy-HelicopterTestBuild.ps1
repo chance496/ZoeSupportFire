@@ -3,14 +3,18 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StageRoot,
     [string]$GameRoot = 'E:\SteamLibrary\steamapps\common\Palworld',
-    # 스테이지 main.lua 는 log_level="OFF" 로 출하된다. 진단 세션은 이
-    # 스위치로 배포 직후 모든 설치본을 원자적으로 재기록한다(수동
-    # 재활성 단계의 근본 대체).
+    # 스테이지 main.lua 는 운영 WARN 레벨로 출하된다. 진단 세션은 이
+    # 스위치로 배포 직후 모든 설치본의 현재 허용 레벨을 원자적으로
+    # 재기록한다(수동 재활성 단계의 근본 대체).
     [ValidateSet('', 'ERROR', 'WARN', 'INFO', 'DEBUG')]
-    [string]$LogLevel = ''
+    [string]$LogLevel = '',
+    # Local, clean-start A/B only. Stock roster UFunction is left unhooked;
+    # existing 500ms observation preserves party UI and bounded snapshots.
+    [switch]$GliderIsolation
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'UE4SSLoadOrder.ps1')
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $StageRoot = [IO.Path]::GetFullPath($StageRoot)
 if (-not (Test-Path -LiteralPath $StageRoot -PathType Container)) {
@@ -19,6 +23,45 @@ if (-not (Test-Path -LiteralPath $StageRoot -PathType Container)) {
 if (Get-Process 'Palworld-Win64-Shipping', 'Palworld' -ErrorAction SilentlyContinue) {
     throw 'Palworld is running; exact-file deployment was refused.'
 }
+$stageInfo = Get-Content -LiteralPath (Join-Path $StageRoot 'Info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$sourceInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'Info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($stageInfo.PackageName -ne 'ZoeSupportFire' -or
+    $stageInfo.MinRevision -ne 102642 -or
+    $stageInfo.MinRevision -ne $sourceInfo.MinRevision -or
+    $stageInfo.Version -ne $sourceInfo.Version) {
+    throw 'Stage metadata is stale or does not match the audited Palworld 1.0.4.102642 source release.'
+}
+if ($GliderIsolation -and $LogLevel -notin @('INFO', 'DEBUG')) {
+    throw 'GliderIsolation requires INFO or DEBUG for its bounded diagnostic evidence.'
+}
+
+# Reject an old A/B entrypoint before touching activation or installed files.
+# Diagnostics, when requested, are enabled only after this production check.
+$stageMainText = Get-Content -LiteralPath (Join-Path $StageRoot 'Scripts\main.lua') -Raw -Encoding UTF8
+foreach ($entrypointOption in @(
+    'diagnostics_enabled\s*=\s*false',
+    'glider_probe_enabled\s*=\s*false',
+    'party_roster_hook_enabled\s*=\s*false',
+    'party_watchdog_profile\s*=\s*"CONTROL"',
+    'log_level\s*=\s*"WARN"'
+)) {
+    if ([regex]::Matches($stageMainText,
+        ('(?m)^\s*' + $entrypointOption + ',\s*$')).Count -ne 1) {
+        throw "Deployment stage violates the slot-safe production contract: $entrypointOption"
+    }
+}
+
+# Reject a stale ordinal-bound DLL before changing activation, backups, or any
+# installed payload. Export reordering is supported; missing ABI names fail
+# closed and require a bridge rebuild.
+$nativeContractCheck =
+    Join-Path $PSScriptRoot 'Test-NativeBridgeUE4SSContract.ps1'
+$stageBridgeDll = Join-Path $StageRoot 'dlls\main.dll'
+$ue4ssDll = Join-Path $GameRoot 'Mods\NativeMods\UE4SS\UE4SS.dll'
+& $nativeContractCheck `
+    -BridgeSource (Join-Path $projectRoot 'NativeBridge\zoe_damage_bridge.cpp') `
+    -BridgeDll $stageBridgeDll `
+    -UE4SSDll $ue4ssDll
 
 $ue4ssModsRoot = Join-Path $GameRoot 'Mods\NativeMods\UE4SS\Mods'
 $ue4ssModsFile = Join-Path $ue4ssModsRoot 'mods.txt'
@@ -102,18 +145,9 @@ Write-Output (
 
 $modsFileBackup = Join-Path $backupRoot 'UE4SS-mods.txt.before'
 Copy-Item -LiteralPath $ue4ssModsFile -Destination $modsFileBackup -Force
-$modsFileLines = @(
-    Get-Content -LiteralPath $ue4ssModsFile |
-        Where-Object {
-            $_ -notmatch '^\s*BPML_GenericFunctions\s*:' -and
-            $_ -notmatch '^\s*BPModLoaderMod\s*:' -and
-            $_ -notmatch '^\s*ZoeSupportFire\s*:'
-        }
-)
-$updatedModLines = [System.Collections.Generic.List[string]]::new()
-foreach ($line in $modsFileLines) { $updatedModLines.Add($line) }
-foreach ($entry in $requiredLoaderEntries) { $updatedModLines.Add($entry) }
-$updatedModLines.Add('ZoeSupportFire : 1')
+$updatedModLines = @(Get-ZoeUE4SSLoadOrder -Lines @(
+    Get-Content -LiteralPath $ue4ssModsFile
+))
 [IO.File]::WriteAllLines(
     $ue4ssModsFile,
     $updatedModLines,
@@ -152,6 +186,47 @@ $installRoots = @(
         Root = Join-Path $GameRoot 'Mods\NativeMods\UE4SS\Mods\ZoeSupportFire'
     }
 )
+$gameRootFull = [IO.Path]::GetFullPath($GameRoot)
+$steamAppsRoot = Split-Path -Parent (Split-Path -Parent $gameRootFull)
+$workshopAppRoot = [IO.Path]::GetFullPath(
+    (Join-Path $steamAppsRoot 'workshop\content\1623730')
+)
+$workshopContentRoot = [IO.Path]::GetFullPath(
+    (Join-Path $workshopAppRoot '3774098973')
+)
+$allowedWorkshopPrefix = $workshopAppRoot.TrimEnd('\') + '\'
+if (-not $workshopContentRoot.StartsWith(
+    $allowedWorkshopPrefix,
+    [StringComparison]::OrdinalIgnoreCase
+)) {
+    throw "Unsafe Workshop content root: $workshopContentRoot"
+}
+if ((Test-Path -LiteralPath $workshopContentRoot -PathType Container) -and
+    @(Get-ChildItem -LiteralPath $workshopContentRoot -Recurse -File -Force).Count -gt 0) {
+    # Steam can leave empty directory trees after an unsubscribe. Those have
+    # no installable payload and are not a subscribed source to overwrite.
+    # A subscribed package is reinstalled into NativeMods immediately before
+    # UE4SS starts. Include that exact local Workshop source in the reversible
+    # deployment or the game silently replaces the diagnostic candidate.
+    $workshopMarker = Join-Path $workshopContentRoot '.workshop.json'
+    if (-not (Test-Path -LiteralPath $workshopMarker -PathType Leaf)) {
+        throw "Subscribed Workshop marker is missing: $workshopMarker"
+    }
+    $workshopMetadata =
+        Get-Content -Raw -Encoding UTF8 -LiteralPath $workshopMarker |
+            ConvertFrom-Json
+    if ([string]$workshopMetadata.publishedfileid -ne '3774098973') {
+        throw "Unexpected Workshop source identity: $workshopContentRoot"
+    }
+    $installRoots += [pscustomobject]@{
+        Name = 'WorkshopSource'
+        Root = $workshopContentRoot
+    }
+    Write-Output (
+        "HELICOPTER_DEPLOY PASS workshop_source=included " +
+        "path=$workshopContentRoot"
+    )
+}
 $stageScriptsRoot = Join-Path $StageRoot 'Scripts'
 if (-not (Test-Path -LiteralPath $stageScriptsRoot -PathType Container)) {
     throw "Validated release Scripts directory is missing: $stageScriptsRoot"
@@ -167,6 +242,9 @@ foreach ($requiredRuntime in @(
     'Scripts\zsf\combat\missile_salvo.lua',
     'Scripts\zsf\combat\shot_observer.lua',
     'Scripts\zsf\voice\director.lua',
+    'Scripts\zsf\lifecycle_dispatcher.lua',
+    'Scripts\zsf\glider_probe.lua',
+    'Scripts\zsf\party_recovery.lua',
     'Scripts\zsf\runtime.lua'
 )) {
     if ($runtimeRelatives -notcontains $requiredRuntime) {
@@ -177,8 +255,10 @@ if ($runtimeRelatives -contains 'Scripts\zsf\motorcycle\service.lua') {
     throw 'Standalone split release still contains the motorcycle service'
 }
 foreach ($requiredRootFile in @(
+    '.workshop.json',
     'Info.json',
     'enabled.txt',
+    'thumbnail.png',
     'dlls\main.dll'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $StageRoot $requiredRootFile) -PathType Leaf)) {
@@ -252,9 +332,73 @@ foreach ($install in $installRoots) {
 }
 Write-Output "HELICOPTER_DEPLOY CLEAN stale_scripts=$staleScriptCount"
 
+# Keep the staged DLL and per-install PalSchema payload exact as well. These
+# directories previously accumulated timestamped DLL backups and retired schema
+# files even though the active global PalSchema mirror was already clean. Move
+# only files outside the validated allowlist into this deployment's backup.
+$staleInstallPayloadCount = 0
+$installPayloadPolicies = @(
+    [pscustomobject]@{
+        Directory = 'dlls'
+        Expected = @('dlls\main.dll')
+    },
+    [pscustomobject]@{
+        Directory = 'PalSchema'
+        Expected = @($palSchemaRelatives)
+    }
+)
+foreach ($install in $installRoots) {
+    $installRootFull = [IO.Path]::GetFullPath($install.Root).TrimEnd('\')
+    foreach ($policy in $installPayloadPolicies) {
+        $payloadRoot = Join-Path $installRootFull $policy.Directory
+        if (-not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
+            continue
+        }
+        $allowedPayloadRoot =
+            [IO.Path]::GetFullPath($payloadRoot).TrimEnd('\') + '\'
+        foreach ($installedFile in @(
+                Get-ChildItem -LiteralPath $payloadRoot -Recurse -File |
+                    Sort-Object FullName
+            )) {
+            $installedPath = [IO.Path]::GetFullPath($installedFile.FullName)
+            if (-not $installedPath.StartsWith(
+                $allowedPayloadRoot,
+                [StringComparison]::OrdinalIgnoreCase
+            )) {
+                throw "Unsafe installed payload path: $installedPath"
+            }
+            $relative = $installedPath.Substring($installRootFull.Length + 1)
+            if (@($policy.Expected) -contains $relative) {
+                continue
+            }
+            $staleBackup = Join-Path $backupRoot (
+                'stale-install-payload\' + $install.Name + '\' + $relative
+            )
+            $staleBackupDirectory = Split-Path -Parent $staleBackup
+            New-Item `
+                -ItemType Directory `
+                -Path $staleBackupDirectory `
+                -Force |
+                Out-Null
+            Move-Item -LiteralPath $installedPath -Destination $staleBackup
+            $staleInstallPayloadCount++
+            Write-Output (
+                "HELICOPTER_DEPLOY CLEAN name=$($install.Name) " +
+                "relative=$relative backup=$staleBackup"
+            )
+        }
+    }
+}
+Write-Output (
+    "HELICOPTER_DEPLOY CLEAN stale_install_payload=" +
+    $staleInstallPayloadCount
+)
+
 $deploymentRelatives = @(
+    '.workshop.json',
     'Info.json',
     'enabled.txt',
+    'thumbnail.png',
     'dlls\main.dll'
 ) + @($runtimeRelatives) + @($palSchemaRelatives) + @(
     'LogicMods\ZoeSupportFire.pak',
@@ -352,13 +496,22 @@ foreach ($mapping in $mappings) {
         }
     }
 
+    $expectedHash =
+        (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $backup = Join-Path $backupRoot ($mapping.Name + '.before')
     if (Test-Path -LiteralPath $target -PathType Leaf) {
+        $currentHash =
+            (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+        if ($currentHash -eq $expectedHash) {
+            Write-Output (
+                "HELICOPTER_DEPLOY PASS name=$($mapping.Name) " +
+                "sha256=$currentHash unchanged=true path=$target"
+            )
+            continue
+        }
         Copy-Item -LiteralPath $target -Destination $backup -Force
     }
 
-    $expectedHash =
-        (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $temporary = $target + '.zsf-stage-' + [Guid]::NewGuid().ToString('N')
     Copy-Item -LiteralPath $source -Destination $temporary
     $temporaryHash =
@@ -390,25 +543,113 @@ foreach ($mapping in $mappings) {
     Write-Output "HELICOPTER_DEPLOY PASS name=$($mapping.Name) sha256=$actualHash path=$target"
 }
 
+# The release stage is an exact allowlist. Refuse to report a successful local
+# deployment if any install root still has a missing or extra payload file.
+$expectedInstallRelatives = @($deploymentRelatives | Sort-Object -Unique)
+foreach ($install in $installRoots) {
+    $installRootFull = [IO.Path]::GetFullPath($install.Root).TrimEnd('\')
+    $actualInstallRelatives = @(
+        Get-ChildItem -LiteralPath $installRootFull -Recurse -File |
+            ForEach-Object {
+                [IO.Path]::GetFullPath($_.FullName).Substring(
+                    $installRootFull.Length + 1
+                )
+            } |
+            Sort-Object -Unique
+    )
+    $installDifference = @(
+        Compare-Object `
+            -ReferenceObject $expectedInstallRelatives `
+            -DifferenceObject $actualInstallRelatives
+    )
+    if ($installDifference.Count -ne 0) {
+        $details = @(
+            $installDifference |
+                ForEach-Object {
+                    "$($_.SideIndicator)$($_.InputObject)"
+                }
+        )
+        throw (
+            "Installed payload differs from release stage: " +
+            "name=$($install.Name) details=$($details -join ',')"
+        )
+    }
+    Write-Output (
+        "HELICOPTER_DEPLOY PASS exact_file_set " +
+        "name=$($install.Name) files=$($actualInstallRelatives.Count)"
+    )
+}
+
 if ($LogLevel -ne '') {
     $mainLuaTargets = @(
-        $mappings |
-            Where-Object { $_.Target -like '*\Scripts\main.lua' } |
-            ForEach-Object { [IO.Path]::GetFullPath($_.Target) }
+        $installRoots |
+            ForEach-Object {
+                [IO.Path]::GetFullPath(
+                    (Join-Path $_.Root 'Scripts\main.lua')
+                )
+            }
     )
-    if ($mainLuaTargets.Count -eq 0) {
-        throw 'LogLevel was requested but no deployed main.lua was found.'
+    $uniqueMainLuaTargets = @($mainLuaTargets | Sort-Object -Unique)
+    if ($mainLuaTargets.Count -ne $installRoots.Count -or
+        $uniqueMainLuaTargets.Count -ne $installRoots.Count) {
+        throw 'LogLevel target enumeration did not cover every install root.'
     }
     foreach ($mainLua in $mainLuaTargets) {
+        if (-not (Test-Path -LiteralPath $mainLua -PathType Leaf)) {
+            throw "Deployed main.lua is missing: $mainLua"
+        }
         $content = [IO.File]::ReadAllText($mainLua)
-        $updated = $content -replace 'log_level = "OFF"',
+        $updated = $content -replace
+            'log_level = "(?:OFF|ERROR|WARN|INFO|DEBUG)"',
             ('log_level = "' + $LogLevel + '"')
         if ($updated -eq $content -and
             $content -notmatch ('log_level = "' + $LogLevel + '"')) {
             throw "log_level line was not found in: $mainLua"
         }
         [IO.File]::WriteAllText($mainLua, $updated)
+        $verified = [IO.File]::ReadAllText($mainLua)
+        $levelMatches = @(
+            [regex]::Matches(
+                $verified,
+                'log_level = "(?<level>OFF|ERROR|WARN|INFO|DEBUG)"'
+            )
+        )
+        if ($levelMatches.Count -ne 1 -or
+            $levelMatches[0].Groups['level'].Value -ne $LogLevel) {
+            throw "log_level verification failed in: $mainLua"
+        }
         Write-Output "HELICOPTER_DEPLOY log_level=$LogLevel path=$mainLua"
+    }
+}
+
+if ($GliderIsolation) {
+    foreach ($install in $installRoots) {
+        $mainLua = Join-Path $install.Root 'Scripts\main.lua'
+        $content = [IO.File]::ReadAllText($mainLua)
+        $changes = [ordered]@{
+            'glider_probe_enabled = false' = 'glider_probe_enabled = true'
+            'party_roster_hook_enabled = true' = 'party_roster_hook_enabled = false'
+            'party_watchdog_profile = "IDLE_AFTER_INITIAL_RECOVERY"' =
+                'party_watchdog_profile = "CONTROL"'
+        }
+        foreach ($before in $changes.Keys) {
+            $after = $changes[$before]
+            $beforeCount = [regex]::Matches($content, [regex]::Escape($before)).Count
+            $afterCount = [regex]::Matches($content, [regex]::Escape($after)).Count
+            if ($beforeCount -eq 1 -and $afterCount -eq 0) {
+                $content = $content.Replace($before, $after)
+            } elseif ($beforeCount -ne 0 -or $afterCount -ne 1) {
+                throw "Glider isolation option is not unique: $before in $mainLua"
+            }
+        }
+        [IO.File]::WriteAllText($mainLua, $content)
+        $verified = [IO.File]::ReadAllText($mainLua)
+        foreach ($after in $changes.Values) {
+            if ([regex]::Matches($verified, [regex]::Escape($after)).Count -ne 1) {
+                throw "Glider isolation readback failed: $after in $mainLua"
+            }
+        }
+        Write-Output "HELICOPTER_DEPLOY glider_isolation=true roster_hook=false observer_ms=500 probe=bounded path=$mainLua"
     }
 }
 

@@ -1,15 +1,1 @@
-{
-  "DT_PartnerSkill": {
-    "ZoeSupportFire": {
-      "DevName": "ZoeSupportFire",
-      "EffectTime": 0.0,
-      "CoolDownTime": 0.0,
-      "ExecCost": 0.0,
-      "IdleCost": 0.0,
-      "CanThrowPal": true,
-      "CanChangeWeapon": true,
-      "IsToggleKey": true,
-      "TriggerType": "EPalPartnerSkillTriggerType::PlayerTrigger"
-    }
-  }
-}
+{}

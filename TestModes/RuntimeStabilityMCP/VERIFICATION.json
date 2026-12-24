@@ -1,0 +1,73 @@
+{
+  "Timestamp": "2026-09-06T13:35:04.1973905+09:00",
+  "ExternalFilesChanged": false,
+  "LiveGameControlled": false,
+  "OriginalFilesVerifiedUnchanged": 14,
+  "InputSafety": {
+    "PowerShellParse": true,
+    "ExactExecutableOwner": true,
+    "SimultaneousKeys": true,
+    "SimultaneousMouse": true,
+    "FocusLossReleases": true,
+    "NativeExceptionReleases": true,
+    "InvalidInputNoDispatch": true,
+    "HeldCaptureBeforeRelease": true,
+    "MixedKeyMouse": true,
+    "MixedFocusLossReleases": true,
+    "JumpGlide": {
+      "FixedPressCount": 2,
+      "SpaceHoldMs": 80,
+      "BetweenPressGapMs": 350,
+      "ObservationMs": 250,
+      "InputDeadlineMs": 2000,
+      "OptionalForwardOnly": true,
+      "AllKeysReleasedBeforeCapture": true,
+      "FocusLossReleases": true,
+      "NativeFailureReleases": true,
+      "WrongExecutableNoInput": true,
+      "MockTestPassed": true,
+      "LiveInputSentByAuthor": false
+    },
+    "RelativeLook": {
+      "MaximumAbsoluteDeltaPerAxis": 400,
+      "NonzeroRequired": true,
+      "ExactProcessAndForeground": true,
+      "Win32SendInputRelativeOnly": true,
+      "InputABIValidated": true,
+      "NativeInvalidParametersRejectedBeforeDispatch": true,
+      "MockScopeTestsPassed": true,
+      "LiveInputSentByAuthor": false
+    }
+  },
+  "Protocol": {
+    "StrictTypeScript": true,
+    "Transpile": true,
+    "ValidKeyExtensions": 4,
+    "InvalidRequestsRejectedWithoutDispatch": 16,
+    "ArbitraryUFunctionRejected": true
+  },
+  "Adapter": {
+    "OriginalSmoke": true,
+    "MountedFallback": true,
+    "WrongRiderRejected": true,
+    "WrongWorldRejected": true,
+    "RemoteRejected": true,
+    "UnknownLocalityRejected": true,
+    "OrdinaryControllerPreserved": true,
+    "ReadOnlyGliderSnapshot": true,
+    "RequiresSpawnedZoe": false,
+    "CallsMutatingGliderSelector": false,
+    "OwnedRoster": {
+      "LocalControllerRequired": true,
+      "PalPlayerStateClassRequired": true,
+      "ExactReverseOwnerRequired": true,
+      "MaximumSlotsPerRequest": 64,
+      "ScalarContainerCount": true,
+      "Pagination": true,
+      "EmptySlotNoHandleQuery": true,
+      "OversizedCountExplicitError": true,
+      "MutationCalls": 0
+    }
+  },
+  "LiveVerification": "Parent owns game session and candidate installation; mocked checks do not prove gameplay."
+}

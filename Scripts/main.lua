@@ -9,10 +9,19 @@ DeferredBootstrap.start({
     dodge_applicability_fallback_enabled = false,
     dodge_counter_enabled = true,
     helicopter_enabled = true,
-    log_level = "OFF",
-    party_watchdog_profile = "IDLE_AFTER_INITIAL_RECOVERY",
+    -- Local opt-in, bounded read-only party/glider snapshots; never a repair.
+    glider_probe_enabled = false,
+    -- Production keeps only actionable safety signals. INFO/DEBUG remain
+    -- filtered so ordinary combat and lifecycle callbacks do not build their
+    -- diagnostic context, while WARN/ERROR can still explain fail-closed
+    -- recovery after a user report.
+    log_level = "WARN",
+    -- Keep the stock party-slot function unwrapped. The existing 500ms
+    -- observer preserves Zoe UI preparation without the glider regression.
+    party_watchdog_profile = "CONTROL",
+    party_roster_hook_enabled = false,
     -- CP0 성능 계측. 측정할 때만 true 로 바꾸고, 측정이 끝나면 false 로
-    -- 되돌린다. true 여도 log_level 은 그대로 OFF 로 두면 된다.
+    -- 되돌린다. true 여도 production log_level 은 WARN 그대로 둔다.
     -- 보고는 ZSFPERF| 로 시작하는 줄로 UE4SS 콘솔에 출력된다.
     performance_profiler_enabled = false,
     -- 스코프별 할당량(KB)까지 재려면 true. 측정 비용이 늘어나므로

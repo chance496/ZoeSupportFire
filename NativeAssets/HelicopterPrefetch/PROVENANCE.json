@@ -1,0 +1,64 @@
+{
+  "created_local_date": "2026-09-05",
+  "authoring_tool": "unreal_mcp (native Streamable HTTP, 0.6.0)",
+  "source_blueprint": "/Game/Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup",
+  "engine": "Unreal Engine 5.1.1",
+  "base_variant": "V-B-priority-2-per-100ms",
+  "base_editor_source_sha256": "958C2C4673AD35C6A53917D39BB6391571BD9BD5F9F0E5C7C29F1F2DA098F146",
+  "editor_source_sha256": "B557E2E5C871B2E9FBF868770A18879DD0E49B6B617EE9FF39430B1470B4C7D5",
+  "cooked_sha256": {
+    "uasset": "F8821FBC3C3791E38B8CD520B79C378AD6E80AF88A2C22BA5478E2549C4F4D08",
+    "uexp": "8CA51794EBF9BAA1160C27D7BFB63AC9EC0E559565CF5D5E292567B838839ADD"
+  },
+  "compile": {
+    "compiled": true,
+    "saved": true
+  },
+  "cook": {
+    "commandlet_exit_code": 0,
+    "errors": 0,
+    "warnings": 47,
+    "packages_cooked": 1,
+    "package": "/Game/Mods/ZoeSupportFire/System/BP_ZSFAssetWarmup",
+    "mode": "CookSinglePackageNoRefs",
+    "asset_registry_exclusion": "/Game/Pal/Model/Other/AttackHelicopter",
+    "exclusion_scope": "commandlet-only -ini override; no project config or stock asset edits",
+    "log": "Build/FullOptimization-20260905/prefetch-cook-03.log"
+  },
+  "source_verification": {
+    "base_event_nodes": 321,
+    "final_event_nodes": 337,
+    "existing_nodes_preserved": 321,
+    "existing_connections_removed": 0,
+    "previously_empty_tail_appended": 1,
+    "completion_functions_unchanged": true,
+    "core_assets": 10,
+    "voice_assets": 45,
+    "prefetch_assets": 6,
+    "voice_delay_nodes": 23,
+    "prefetch_delay_nodes": 3,
+    "delay_seconds": 0.1,
+    "tick_nodes": 0,
+    "entry": "after the final voice batch is requested (voice_requested_count=45); independent of core_ready/voice_ready"
+  },
+  "cooked_verification": {
+    "load_asset_calls": 61,
+    "delay_calls": 26,
+    "add_integer_calls": 4,
+    "equal_integer_calls": 2,
+    "is_valid_calls": 10
+  },
+  "prefetch_paths": [
+    "/Game/Mods/ZoeSupportFire/Helicopter/BP_ZSFHelicopterVisualProxy.BP_ZSFHelicopterVisualProxy_C",
+    "/Game/Mods/ZoeSupportFire/Helicopter/Weapons/BP_ZSFMountedMinigunComponent.BP_ZSFMountedMinigunComponent_C",
+    "/Game/Pal/Model/Other/AttackHelicopter/SK_AttackHelicopter.SK_AttackHelicopter",
+    "/Game/Pal/Model/Other/AttackHelicopter/AS_AttackHelicopter.AS_AttackHelicopter",
+    "/Game/Mods/ZoeSupportFire/Helicopter/Textures/T_ZoeAttackHelicopter_B_pink.T_ZoeAttackHelicopter_B_pink",
+    "/Game/Pal/Blueprint/Character/Machine/CombatHeli/TestMesh/CombatHeli_HeliMG.CombatHeli_HeliMG"
+  ],
+  "semantics": "Six optional async attempts retain results on the existing world-owned actor; no readiness gate or busy poll. helicopter_prefetch_finished means attempts completed, not all six assets valid. The live Lua load path keeps validated synchronous fallback. World teardown destroys the owner.",
+  "evidence": [
+    "Build/FullOptimization-20260905/PINNED_BLUEPRINT_MCP.json",
+    "Build/FullOptimization-20260905/FINAL_BLUEPRINT_MCP.json"
+  ]
+}

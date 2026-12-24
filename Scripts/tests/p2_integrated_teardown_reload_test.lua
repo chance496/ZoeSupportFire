@@ -36,9 +36,11 @@ for cycle = 1, reloads do
     assert_equal(root.hooks:count("hook"), 4, "steady integrated hook count")
     assert_equal(root.missile_salvo.action_id, nil,
         "missile salvo starts idle on every reload")
-    -- 관찰 루프 + 근접 억제 감시견(0.7.5, 150ms 상시)의 둘이 정상이다.
-    assert_equal(mock:count(mock.delayed), 2,
-        "observer plus melee suppressor timer count")
+    -- 소환 전에는 파티 관찰 루프만 존재한다. 근접 억제 감시견은
+    -- 확인된 소환 lifetime 안에서만 시작되어야 하며, 회수된 조이
+    -- UObject를 150ms마다 다시 만지는 상시 사슬을 만들면 안 된다.
+    assert_equal(mock:count(mock.delayed), 1,
+        "observer-only timer count before deployment")
 end
 
 assert_true(root:teardown("integrated_reload_final").ok, "final teardown")

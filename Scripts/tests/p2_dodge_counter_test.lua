@@ -60,6 +60,7 @@ local function bind_enemy_target(root, mock)
     root.combat.selected_target_address = tostring(target:GetAddress())
     root.combat.target_runtime_generation = root.runtime_generation
     root.combat.target_actor_generation = root.actor_generation
+    root.combat.target_deployment_serial = root.deployment_serial
 end
 
 local function activate_applicability_fallback(root, mock)
@@ -125,6 +126,25 @@ local started = Bootstrap.start({
 })
 assert_true(started.ok, "dodge startup")
 local root = started.value
+-- Timer-free warmup dormancy is fail-open just like a reported warmup failure.
+-- Force the following branch to prove the grenade gate was released without
+-- requiring a real damage action record.
+local saved_asset_warmup = root.asset_warmup
+root.asset_warmup = {}
+root.asset_warmup.core_ready = false
+root.asset_warmup.warmup_failed = false
+root.asset_warmup.discovery_dormant = true
+local saved_core_asset_failure = root.dodge_counter_service.core_asset_failure
+root.dodge_counter_service.core_asset_failure = { code = "test_core_unavailable" }
+local dormant_grenade = root.dodge_counter_service:schedule_counter_grenade(
+    {},
+    1,
+    0.0
+)
+assert_equal(dormant_grenade.code, "dodge_grenade_service_blocked",
+    "warmup dormancy releases the grenade readiness gate")
+root.dodge_counter_service.core_asset_failure = saved_core_asset_failure
+root.asset_warmup = saved_asset_warmup
 -- 이 테스트는 회피 파이프라인 격리가 목적이다. 통합 흐름에서 자동
 -- 살보가 무장되면 보호 창이 회피를 양보시키므로(설계 동작 - 살보
 -- 테스트가 검증), 여기서는 창을 닫아 회피 자체를 검증한다.
@@ -1160,6 +1180,52 @@ assert_equal(post_dodge_transition_wakes, 1,
 native_root.is_transition_active = original_is_transition_active
 native_root.schedule_service_observation =
     original_schedule_service_observation
+
+-- The native bridge and applicability post-hook are process-scoped, so an
+-- in-flight damage callback may reach Lua after recall retired the actor.  A
+-- poison wrapper proves both entry points consult only scalar lifetime state
+-- before returning and never call IsValid/GetAddress/unwrap on that wrapper.
+local retired_serial = native_root:advance_deployment_serial(
+    false,
+    "late_damage_poison_recall"
+)
+assert_true(native_root.dodge_counter_service:on_zoe_lifecycle_changing({
+    active = false,
+    deployment_serial = retired_serial,
+    is_zoe = true,
+    lifecycle_serial = retired_serial,
+    reason = "late_damage_poison_recall",
+}).ok, "native damage recall fence")
+local retired_wrapper_reads = 0
+local retired_wrapper = setmetatable({}, {
+    __index = function(_, member)
+        retired_wrapper_reads = retired_wrapper_reads + 1
+        error("retired damage wrapper read: " .. tostring(member))
+    end,
+})
+assert_equal(native_decision_callback(
+    retired_wrapper,
+    retired_wrapper,
+    0,
+    0,
+    false,
+    60009
+), false, "late native damage is preserved after recall")
+local applicability_ok, applicability_result = pcall(
+    native_root.dodge_counter_service.on_applicability_result,
+    native_root.dodge_counter_service,
+    nil,
+    retired_wrapper,
+    retired_wrapper,
+    retired_wrapper,
+    retired_wrapper
+)
+assert_true(applicability_ok,
+    "late applicability callback is a controlled recall no-op")
+assert_equal(applicability_result, nil,
+    "late applicability callback preserves vanilla damage")
+assert_equal(retired_wrapper_reads, 0,
+    "late damage callbacks never dereference recalled wrappers")
 assert_true(native_root:teardown("native_bridge_test").ok,
     "native bridge teardown")
 assert_equal(rawget(_G, native_callback_name), previous_native_callback,
@@ -1229,6 +1295,69 @@ assert_equal(cold_root:status().native_bridge_ready, true,
     "late native bridge becomes ready")
 assert_equal(cold_root:status().applicability_fallback_active, false,
     "fallback and native ownership never overlap after handoff")
+
+-- UNKNOWN/recall retirement may not even call IsValid on the collision
+-- component wrapper.  Preserve an address/value lease, then restore through a
+-- newly confirmed component only while its value is still our Ignore override.
+local collision_service = cold_root.dodge_counter_service
+local fresh_component = cold_mock.objects.zoe_primitives[1]
+local component_address = tostring(fresh_component:GetAddress())
+local poison_reads = 0
+local poison_component = setmetatable({}, {
+    __index = function(_, member)
+        poison_reads = poison_reads + 1
+        error("retired collision component read: " .. tostring(member))
+    end,
+})
+fresh_component.collision_response = 0
+collision_service.bullet_collision_snapshot = {
+    actor_address = tostring(cold_root.zoe.actor_address),
+    components = {
+        {
+            address = component_address,
+            component = poison_component,
+            response = 2,
+        },
+    },
+}
+assert_true(collision_service:on_context_quarantined({
+    reason = "test_collision_unknown",
+}).ok, "collision context quarantine")
+assert_equal(poison_reads, 0,
+    "collision quarantine is scalar-only")
+assert_equal(
+    collision_service.bullet_collision_dirty_lease.components[1].component,
+    nil,
+    "dirty collision lease retains no component wrapper"
+)
+assert_true(collision_service:authorize_context(
+    cold_root.observation_context
+).ok, "fresh collision context authorization")
+assert_equal(fresh_component.collision_response, 2,
+    "same component still holding our override is restored")
+assert_equal(collision_service.bullet_collision_dirty_lease, nil,
+    "collision dirty lease is single-use")
+
+fresh_component.collision_response = 0
+collision_service.bullet_collision_snapshot = {
+    actor_address = tostring(cold_root.zoe.actor_address),
+    components = {
+        {
+            address = component_address,
+            component = poison_component,
+            response = 2,
+        },
+    },
+}
+collision_service:on_context_quarantined({
+    reason = "test_collision_external_change",
+})
+fresh_component.collision_response = 1
+collision_service:authorize_context(cold_root.observation_context)
+assert_equal(fresh_component.collision_response, 1,
+    "component reuse with an externally changed value is not overwritten")
+assert_equal(poison_reads, 0,
+    "collision reuse repair never touches the retired wrapper")
 assert_true(cold_root:teardown("unwarmed_core_test").ok,
     "unwarmed-core teardown")
 rawset(_G, native_ready_latch_name, nil)

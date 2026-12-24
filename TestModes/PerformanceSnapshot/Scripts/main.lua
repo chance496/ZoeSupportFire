@@ -2,8 +2,8 @@ local DeferredBootstrap = require("zsf.deferred_bootstrap")
 local PerformanceSnapshot = require("zsf_test.performance_snapshot")
 
 -- This entry point is copied only into the local performance-test profile.
--- Production keeps Scripts/main.lua, diagnostics_enabled=false and log_level=OFF.
--- F8 emits a snapshot. F9 is an explicit test-only 1.2-second mounted
+-- Production keeps Scripts/main.lua, diagnostics_enabled=false and log_level=WARN.
+-- Unoccupied F8 emits a snapshot; unoccupied F7 is a test-only 1.2-second mounted
 -- WeaponUse hold and must stay outside shipping-parity timing windows.
 local probe = PerformanceSnapshot.prepare(_G)
 
@@ -26,10 +26,12 @@ DeferredBootstrap.start({
     dodge_applicability_fallback_enabled = false,
     dodge_counter_enabled = true,
     helicopter_enabled = true,
-    log_level = "OFF",
-    party_watchdog_profile = "IDLE_AFTER_INITIAL_RECOVERY",
+    glider_probe_enabled = false,
+    log_level = "WARN",
+    party_watchdog_profile = "CONTROL",
+    party_roster_hook_enabled = false,
     -- CP0 성능 계측. 측정할 때만 true 로 바꾸고, 측정이 끝나면 false 로
-    -- 되돌린다. true 여도 log_level 은 그대로 OFF 로 두면 된다.
+    -- 되돌린다. log_level 은 현재 production 과 동일하게 유지한다.
     -- 보고는 ZSFPERF| 로 시작하는 줄로 UE4SS 콘솔에 출력된다.
     performance_profiler_enabled = false,
     -- 스코프별 할당량(KB)까지 재려면 true. 측정 비용이 늘어나므로

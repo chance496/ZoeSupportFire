@@ -1,5 +1,6 @@
 local DodgePolicy = require("zsf.combat.dodge_policy")
 local Result = require("zsf.result")
+local UnrealParam = require("zsf.unreal_param")
 
 local DodgeCounter = {}
 DodgeCounter.__index = DodgeCounter
@@ -32,6 +33,7 @@ local NATIVE_POPUP_EVENT_CALLBACK = "ZSF_NativeDamagePopupEvent"
 -- 한다. 콜백이 없으면 게이트는 무동작이다.
 local ACTION_GATE_ENABLED = true
 local NATIVE_ACTION_GATE_CONTEXT_CALLBACK = "ZSF_NativeActionGateContextV2"
+local NATIVE_MOUNTED_SP_VALIDATE_CALLBACK = "ZSF_NativeMountedSPValidateV1"
 -- The native DLL lives for the process, while world transitions restart the Lua
 -- services.  Keep its readiness proof outside world-scoped state so a map load
 -- cannot install the global fallback alongside an already-active native bridge.
@@ -154,6 +156,8 @@ local function vector_components(value)
         end
     )
 end
+
+local unwrap = UnrealParam.unwrap
 
 local function unwrap_boolean(ue, value, operation)
     if type(value) == "boolean" then
@@ -337,10 +341,14 @@ function DodgeCounter.new(root, ue, logger, hooks, actions, options)
         bullet_class = nil,
         bullet_creator = nil,
         bullet_collision_snapshot = nil,
+        bullet_collision_dirty_lease = nil,
         combat = settings.combat,
         core_asset_failure = nil,
         clock = settings.clock or os.clock,
         decision_cache = {},
+        deployment_serial = tonumber(root.deployment_serial),
+        last_recall_serial = nil,
+        recall_retired = false,
         hooks = hooks,
         logger = logger,
         applicability_observation_counts = {},
@@ -460,6 +468,8 @@ function DodgeCounter:install_native_bridge_callback()
         rawget(_G, NATIVE_POPUP_EVENT_CALLBACK)
     self.previous_native_action_gate_context_callback =
         rawget(_G, NATIVE_ACTION_GATE_CONTEXT_CALLBACK)
+    self.previous_native_mounted_sp_validate_callback =
+        rawget(_G, NATIVE_MOUNTED_SP_VALIDATE_CALLBACK)
     self.native_route_callback = function(defender_address)
         return self:native_damage_route_v2(defender_address)
     end
@@ -598,6 +608,19 @@ function DodgeCounter:install_native_bridge_callback()
             class_c or 0,
             class_d or 0
     end
+    self.native_mounted_sp_validate_callback = function(parameter_address, lease_id)
+        local helicopter = self.root.helicopter_service
+        if self.root.active ~= true or type(helicopter) ~= "table"
+            or type(helicopter.validate_mounted_sp_lease) ~= "function"
+        then
+            return false
+        end
+        local ok, allowed = pcall(helicopter.validate_mounted_sp_lease,
+            helicopter, parameter_address, lease_id)
+        return ok and allowed == true
+    end
+    rawset(_G, NATIVE_MOUNTED_SP_VALIDATE_CALLBACK,
+        self.native_mounted_sp_validate_callback)
     rawset(_G, NATIVE_ROUTE_CALLBACK, self.native_route_callback)
     rawset(_G, NATIVE_DECISION_CALLBACK, self.native_bridge_callback)
     -- 게이트가 비활성이면 콜백을 전역에 등록하지 않는다. 브리지는 콜백을
@@ -651,12 +674,21 @@ function DodgeCounter:remove_native_bridge_callback()
         and self.native_route_callback == nil
         and self.native_bridge_ready_callback == nil
         and self.native_popup_event_callback == nil
+        and self.native_mounted_sp_validate_callback == nil
     then
         return Result.ok(
             false,
             "native_dodge_bridge_callback_not_installed",
             "dodge_native_bridge_remove"
         )
+    end
+    local helicopter = self.root.helicopter_service
+    if self.native_mounted_sp_validate_callback ~= nil
+        and type(helicopter) == "table"
+        and type(helicopter.release_mounted_sp_lease) == "function"
+    then
+        pcall(helicopter.release_mounted_sp_lease,
+            helicopter, helicopter.mounted_session)
     end
     if rawget(_G, NATIVE_ROUTE_CALLBACK) == self.native_route_callback then
         rawset(
@@ -699,16 +731,24 @@ function DodgeCounter:remove_native_bridge_callback()
             self.previous_native_action_gate_context_callback
         )
     end
+    if rawget(_G, NATIVE_MOUNTED_SP_VALIDATE_CALLBACK)
+        == self.native_mounted_sp_validate_callback
+    then
+        rawset(_G, NATIVE_MOUNTED_SP_VALIDATE_CALLBACK,
+            self.previous_native_mounted_sp_validate_callback)
+    end
     self.native_bridge_callback = nil
     self.native_route_callback = nil
     self.native_bridge_ready_callback = nil
     self.native_popup_event_callback = nil
     self.native_action_gate_context_callback = nil
+    self.native_mounted_sp_validate_callback = nil
     self.previous_native_bridge_callback = nil
     self.previous_native_route_callback = nil
     self.previous_native_bridge_ready_callback = nil
     self.previous_native_popup_event_callback = nil
     self.previous_native_action_gate_context_callback = nil
+    self.previous_native_mounted_sp_validate_callback = nil
     return Result.ok(
         true,
         "native_dodge_bridge_callback_removed",
@@ -803,7 +843,7 @@ function DodgeCounter:start()
         )
         self.logger:emit("WARN", "dodge_applicability_fallback_disabled", {
             path = APPLICABILITY_HOOK.path,
-            reason = "shipping_build_signature_mismatch",
+            reason = "native_bridge_not_ready",
         })
     end
     if not fallback.ok then
@@ -856,6 +896,8 @@ function DodgeCounter:resolve_counter_target(operation)
         or combat.selected_target_address == nil
         or combat.target_runtime_generation ~= self.root.runtime_generation
         or combat.target_actor_generation ~= self.root.actor_generation
+        or combat.target_deployment_serial
+            ~= self.root.deployment_serial
     then
         return Result.err(
             "VALIDATED_ENEMY_TARGET_UNAVAILABLE",
@@ -914,7 +956,7 @@ function DodgeCounter:build_safety_context(operation)
         )
     end
     return Result.ok({
-        active_party_pal_address = zoe_address.value,
+        active_party_pal_address = context.active_party_pal_address,
         trainer = context.trainer,
         trainer_address = trainer_address.value,
         zoe_address = zoe_address.value,
@@ -1231,6 +1273,17 @@ function DodgeCounter:collect_owned_primitive_components(actor, primitive_class)
 end
 
 function DodgeCounter:ignore_owned_bullet_collision(actor, actor_address)
+    if self.bullet_collision_dirty_lease ~= nil
+        or type(self.root.zoe) ~= "table"
+        or self.root.zoe.context_authorized == false
+        or self.root.zoe.context_quarantined == true
+    then
+        return Result.err(
+            "bullet_collision_context_quarantined",
+            "a confirmed fresh Zoe context is required",
+            "dodge_bullet_collision_ignore"
+        )
+    end
     if self.bullet_collision_snapshot ~= nil then
         return Result.err(
             "bullet_collision_snapshot_busy",
@@ -1341,27 +1394,45 @@ function DodgeCounter:restore_owned_bullet_collision(reason)
         )
     end
     local results = {}
+    local relinquished = 0
     for _, entry in ipairs(snapshot.components or {}) do
         if self.ue:is_valid(entry.component).ok then
-            local restored = self.ue:method(
-                entry.component,
-                "SetCollisionResponseToChannel",
-                nil,
-                BULLET_COLLISION_CHANNEL,
-                entry.response
-            )
-            local verified = self.ue:method(
+            local current = self.ue:method(
                 entry.component,
                 "GetCollisionResponseToChannel",
                 function(value)
-                    return type(value) == "number"
-                            and value == entry.response,
-                        "Bullet collision response was not restored"
+                    return type(value) == "number",
+                        "collision response must be numeric"
                 end,
                 BULLET_COLLISION_CHANNEL
             )
-            results[#results + 1] = restored
-            results[#results + 1] = verified
+            if not current.ok then
+                results[#results + 1] = current
+            elseif current.value ~= COLLISION_RESPONSE_IGNORE then
+                -- An intervening change supersedes this snapshot. Do not
+                -- restore over another mod's collision response.
+                relinquished = relinquished + 1
+            else
+                local restored = self.ue:method(
+                    entry.component,
+                    "SetCollisionResponseToChannel",
+                    nil,
+                    BULLET_COLLISION_CHANNEL,
+                    entry.response
+                )
+                local verified = self.ue:method(
+                    entry.component,
+                    "GetCollisionResponseToChannel",
+                    function(value)
+                        return type(value) == "number"
+                                and value == entry.response,
+                            "Bullet collision response was not restored"
+                    end,
+                    BULLET_COLLISION_CHANNEL
+                )
+                results[#results + 1] = restored
+                results[#results + 1] = verified
+            end
         end
     end
     local combined = Result.combine(
@@ -1373,10 +1444,120 @@ function DodgeCounter:restore_owned_bullet_collision(reason)
             actor_address = snapshot.actor_address,
             channel = "ECC_GameTraceChannel2",
             component_count = #(snapshot.components or {}),
+            relinquished = relinquished,
             reason = reason or "unspecified",
             restored = combined.ok == true,
         })
     return combined
+end
+
+-- Recall/UNKNOWN may run at the UObject destruction edge.  Convert the live
+-- snapshot to plain addresses and numbers only; never validate or restore a
+-- component here.  A confirmed fresh context owns the one safe repair attempt.
+function DodgeCounter:capture_bullet_collision_dirty_lease(reason)
+    local snapshot = self.bullet_collision_snapshot
+    self.bullet_collision_snapshot = nil
+    if type(snapshot) ~= "table"
+        or self.bullet_collision_dirty_lease ~= nil
+    then
+        return false
+    end
+    local lease = {
+        actor_address = snapshot.actor_address,
+        deployment_serial = tonumber(self.root.deployment_serial),
+        reason = reason or "owner_context_retired",
+        response_override = COLLISION_RESPONSE_IGNORE,
+        components = {},
+    }
+    for _, entry in ipairs(snapshot.components or {}) do
+        if entry.address ~= nil and type(entry.response) == "number" then
+            lease.components[#lease.components + 1] = {
+                address = tostring(entry.address),
+                response = entry.response,
+            }
+        end
+    end
+    if #lease.components > 0 then
+        self.bullet_collision_dirty_lease = lease
+        return true
+    end
+    return false
+end
+
+function DodgeCounter:authorize_context(context)
+    local lease = self.bullet_collision_dirty_lease
+    self.deployment_serial = tonumber(self.root.deployment_serial)
+    self.recall_retired = false
+    if type(lease) ~= "table" then
+        return Result.ok(false, "bullet_collision_lease_absent",
+            "dodge_context_authorize")
+    end
+    -- The lease is single-use.  Leaving it around would indefinitely block
+    -- dodge work if a component was legitimately replaced while Zoe was away.
+    self.bullet_collision_dirty_lease = nil
+    local actor_address = type(self.root.zoe) == "table"
+        and self.root.zoe.actor_address or nil
+    if type(context) ~= "table" or context.zoe_actor == nil
+        or tostring(actor_address) ~= tostring(lease.actor_address)
+    then
+        return Result.ok(false, "bullet_collision_actor_changed",
+            "dodge_context_authorize")
+    end
+    local class = self:get_primitive_component_class()
+    if not class.ok then
+        return Result.ok(false, "bullet_collision_class_unavailable",
+            "dodge_context_authorize")
+    end
+    local components = self:collect_owned_primitive_components(
+        context.zoe_actor,
+        class.value
+    )
+    if not components.ok then
+        return Result.ok(false, "bullet_collision_components_unavailable",
+            "dodge_context_authorize")
+    end
+    local current_by_address = {}
+    for _, candidate in ipairs(components.value) do
+        current_by_address[tostring(candidate.address)] = candidate.component
+    end
+    local results = {}
+    local restored = 0
+    for _, entry in ipairs(lease.components or {}) do
+        local component = current_by_address[tostring(entry.address)]
+        if component ~= nil then
+            local current = self.ue:method(
+                component,
+                "GetCollisionResponseToChannel",
+                function(value)
+                    return type(value) == "number",
+                        "collision response must be numeric"
+                end,
+                BULLET_COLLISION_CHANNEL
+            )
+            if current.ok and current.value == lease.response_override then
+                local changed = self.ue:method(
+                    component,
+                    "SetCollisionResponseToChannel",
+                    nil,
+                    BULLET_COLLISION_CHANNEL,
+                    entry.response
+                )
+                results[#results + 1] = changed
+                if changed.ok then
+                    restored = restored + 1
+                end
+            end
+        end
+    end
+    self.logger:emit("INFO", "dodge_dirty_collision_lease_resolved", {
+        component_count = #(lease.components or {}),
+        restored = restored,
+    })
+    if #results == 0 then
+        return Result.ok(false, "bullet_collision_lease_not_owned",
+            "dodge_context_authorize")
+    end
+    return Result.combine("dodge_context_authorize", results)
 end
 
 function DodgeCounter:verify_roll_instance(
@@ -1549,9 +1730,10 @@ function DodgeCounter:prepare_roll_slot(component)
     )
 end
 
--- 구르기 즉사 시 IsIgnoreDamageRolling 의 고아 true 를 수리한다.
--- 헬기 탑승 리스나 살보 보호 창이 살아 있으면 그쪽이 주인이므로 손대지
--- 않는다. 읽은 값은 항상 로그에 남겨 가설 검증에 쓴다(세션당 예산 6회).
+-- 구르기 즉사 시 반응 플래그를 진단한다(세션당 예산 6회).
+-- 선행 true 는 스톡 액션이나 다른 모드가 소유할 수 있다. 현재 리스가
+-- 없다는 사실만으로 고아라고 단정하지 않는다. 우리 값의 복구는
+-- 소유 기록을 가진 헬기/살보의 release 및 dirty lease 경로가 맡는다.
 function DodgeCounter:repair_orphaned_rolling_flag(actor)
     self.rolling_flag_probes = (self.rolling_flag_probes or 0) + 1
     if self.rolling_flag_probes > 6 then
@@ -1563,7 +1745,6 @@ function DodgeCounter:repair_orphaned_rolling_flag(actor)
     local salvo = self.root.missile_salvo_service
     local salvo_owns = salvo ~= nil and salvo.protection ~= nil
     local flag_value = "unreadable"
-    local repaired = false
     pcall(function()
         local controller = unwrap(actor:GetController())
         if controller == nil then
@@ -1585,17 +1766,12 @@ function DodgeCounter:repair_orphaned_rolling_flag(actor)
         end
         local current = unwrap(ai_read.value.IsIgnoreDamageRolling)
         flag_value = tostring(current)
-        if current == true and not heli_owns and not salvo_owns then
-            ai_read.value.IsIgnoreDamageRolling = false
-            repaired =
-                unwrap(ai_read.value.IsIgnoreDamageRolling) == false
-        end
     end)
     self.logger:emit("WARN", "dodge_rolling_flag_probe", {
         flag = flag_value,
         heli_lease = heli_owns,
         probe = self.rolling_flag_probes,
-        repaired = repaired,
+        repaired = false,
         salvo_window = salvo_owns,
     })
 end
@@ -1655,11 +1831,9 @@ function DodgeCounter:begin_roll(actor, attacker, sample)
         )
         -- 2026-08-20 실게임: 헬기·살보 리스가 모두 해제된 상태에서도
         -- 구르기가 즉사(rolling_action_not_observed x23)했다. 유력
-        -- 원인은 IsIgnoreDamageRolling 의 잔존 true(한 번 샌 값은 이후
-        -- 획득이 "외부 소유"로 오인해 영원히 복원되지 않는다). 실패
-        -- 순간 플래그를 읽어, 어느 리스도 잡고 있지 않은 true 면 즉시
-        -- false 로 수리하고 증거를 남긴다. false 로 읽히면 이 가설이
-        -- 반증되므로 그 값 자체가 다음 단서다.
+        -- 원인 후보였던 IsIgnoreDamageRolling 을 읽어 증거만 남긴다.
+        -- 실패 자체는 값 소유권의 증거가 아니므로 타모드/스톡 값을
+        -- 강제로 해제하지 않는다.
         self:repair_orphaned_rolling_flag(actor)
         return Result.err(
             "rolling_action_not_observed",
@@ -3028,6 +3202,17 @@ function DodgeCounter:spawn_grenade(
 end
 
 function DodgeCounter:detonate_grenade(record, flight, attempt, trigger)
+    if type(record) ~= "table"
+        or (record.deployment_serial ~= nil
+            and record.deployment_serial
+                ~= tonumber(self.root.deployment_serial))
+    then
+        return Result.ok(
+            false,
+            "stale_grenade_deployment_noop",
+            "dodge_grenade_detonation"
+        )
+    end
     if self.grenade_flights[flight.address] ~= flight then
         return Result.ok(
             false,
@@ -3331,6 +3516,7 @@ function DodgeCounter:schedule_grenade_observations(
     local token = {
         action_id = record.action_id,
         actor_generation = record.token.actor_generation,
+        deployment_serial = record.token.deployment_serial,
         runtime_generation = record.token.runtime_generation,
     }
     if flight.launch_verified ~= true then
@@ -3442,6 +3628,7 @@ function DodgeCounter:schedule_counter_grenade(record, attempt, sample)
     if self.root.asset_warmup ~= nil
         and self.root.asset_warmup.core_ready ~= true
         and self.root.asset_warmup.warmup_failed ~= true
+        and self.root.asset_warmup.discovery_dormant ~= true
     then
         self.root.dodge_counter.grenade_core_block_skips =
             (self.root.dodge_counter.grenade_core_block_skips or 0) + 1
@@ -3479,6 +3666,9 @@ function DodgeCounter:schedule_counter_grenade(record, attempt, sample)
         self.pending_grenade_keys[key] = nil
         if self.record ~= record
             or self.root.dodge_counter.action_id ~= record.action_id
+            or (record.deployment_serial ~= nil
+                and record.deployment_serial
+                    ~= tonumber(self.root.deployment_serial))
             or record.actor_address ~= tostring(self.root.zoe.actor_address)
         then
             return Result.ok(false, "stale_dodge_grenade_noop",
@@ -3905,8 +4095,22 @@ function DodgeCounter:reject_hit_during_active_roll(
     if record.actor_address ~= receiver_address
         or record.runtime_generation ~= self.root.runtime_generation
         or record.actor_generation ~= self.root.actor_generation
+        or (record.deployment_serial ~= nil
+            and record.deployment_serial
+                ~= tonumber(self.root.deployment_serial))
         or record.action_id ~= state.action_id
     then
+        if record.deployment_serial ~= nil
+            and record.deployment_serial
+                ~= tonumber(self.root.deployment_serial)
+        then
+            self:on_zoe_recalled({
+                active = false,
+                deployment_serial = tonumber(self.root.deployment_serial),
+                reason = "stale_deployment",
+            })
+            return nil
+        end
         self:finish("CANCELLED", "DODGE_ACTION_BUSY_STALE")
         return nil
     end
@@ -3972,6 +4176,7 @@ function DodgeCounter:start_selected_dodge(
         actor = receiver,
         actor_address = receiver_address,
         actor_generation = self.root.actor_generation,
+        deployment_serial = tonumber(self.root.deployment_serial),
         attacker = source.actor,
         attacker_address = source.address,
         causer_address = source.causer_address,
@@ -3988,10 +4193,12 @@ function DodgeCounter:start_selected_dodge(
         token = {
             action_id = action_id,
             actor_generation = self.root.actor_generation,
+            deployment_serial = tonumber(self.root.deployment_serial),
             runtime_generation = self.root.runtime_generation,
         },
     }
     self.record = record
+    self.recall_retired = false
     state.action_id = action_id
     state.owner = "DODGE_COUNTER"
     state.owner_count = 1
@@ -4318,6 +4525,25 @@ end
 
 function DodgeCounter:native_damage_route_v2(defender_address)
     local state = self.root.dodge_counter
+    local heli = self.root.helicopter_service
+    local values = self.root.user_config and self.root.user_config.values or {}
+    -- Scalar session identity only: never dereference a retired player here.
+    if state.active == true and self.root.active == true
+        and state.applicability_fallback_active ~= true
+        and self.root.zoe and self.root.zoe.deployment_active == true
+        and self.root.zoe.context_authorized ~= false
+        and self.root.zoe.context_quarantined ~= true
+        and heli and heli.active == true and heli.state == "MOUNTED"
+        and heli.mounted_damage_mode == "native_bridge"
+        and heli.mounted_session and heli.mounted_session.player_address
+        and tostring(defender_address) == tostring(heli.mounted_session.player_address)
+    then
+        local reduction = tonumber(values.helicopter_player_damage_reduction) or 0
+        if reduction > 0 then
+            return 2000 + math.floor(100 * (1 - math.min(1, reduction)) + 0.5)
+        end
+        return NATIVE_DAMAGE_ROUTES.FOREIGN
+    end
     local metrics_enabled = self.root.performance_metrics_enabled == true
     if metrics_enabled then
         state.native_bridge_route_callbacks =
@@ -4328,6 +4554,8 @@ function DodgeCounter:native_damage_route_v2(defender_address)
         or self.root.active ~= true
         or self.root.zoe == nil
         or self.root.zoe.deployment_active ~= true
+        or self.root.zoe.context_authorized == false
+        or self.root.zoe.context_quarantined == true
         or self.root.zoe.actor_address == nil
         or tostring(defender_address) ~= tostring(self.root.zoe.actor_address)
     then
@@ -4355,7 +4583,9 @@ function DodgeCounter:native_damage_route_v2(defender_address)
             helicopter_state.reduced_damage_hits =
                 (helicopter_state.reduced_damage_hits or 0) + 1
         end
-        return NATIVE_DAMAGE_ROUTES.MOUNTED_ZOE
+        local reduction = tonumber(values.helicopter_zoe_damage_reduction) or 0.5
+        if reduction == 0.5 then return NATIVE_DAMAGE_ROUTES.MOUNTED_ZOE end
+        return 1000 + math.floor(100 * (1 - math.max(0, math.min(1, reduction))) + 0.5)
     end
 
     if metrics_enabled then
@@ -4378,6 +4608,24 @@ function DodgeCounter:on_native_damage(
         return false
     end
     state.native_bridge_callbacks = state.native_bridge_callbacks + 1
+    -- The process-wide native bridge outlives any one Zoe deployment.  A
+    -- damage callback can therefore arrive after OnChangeOtomoActive retired
+    -- the actor but before the native caller drops its wrapper.  Fence that
+    -- case using Lua scalars before even asking UE4SS whether receiver is
+    -- valid; IsValid itself can dereference a freed UObject pointer.
+    if self.root.active ~= true
+        or self.recall_retired == true
+        or type(self.root.zoe) ~= "table"
+        or self.root.zoe.deployment_active ~= true
+        or self.root.zoe.context_authorized == false
+        or self.root.zoe.context_quarantined == true
+        or self.root.zoe.actor_address == nil
+    then
+        state.native_bridge_filtered_callbacks =
+            state.native_bridge_filtered_callbacks + 1
+        state.last_reason = "ZOE_DEPLOYMENT_RETIRED"
+        return false
+    end
     if self.root.performance_metrics_enabled == true then
         state.native_bridge_full_lua_decisions =
             state.native_bridge_full_lua_decisions + 1
@@ -4409,6 +4657,8 @@ function DodgeCounter:on_native_damage(
     if not receiver_address.ok
         or self.root.zoe == nil
         or self.root.zoe.deployment_active ~= true
+        or self.root.zoe.context_authorized == false
+        or self.root.zoe.context_quarantined == true
         or self.root.zoe.actor_address == nil
         or tostring(receiver_address.value)
             ~= tostring(self.root.zoe.actor_address)
@@ -4507,6 +4757,22 @@ function DodgeCounter:on_applicability_result(
         return nil
     end
     state.applicability_callbacks = state.applicability_callbacks + 1
+    -- This post-hook can be delivered for a damage operation that overlapped
+    -- recall.  Do not unwrap its return/receiver/component parameters once the
+    -- scalar deployment fence says Zoe has been retired.
+    if self.root.active ~= true
+        or self.recall_retired == true
+        or type(self.root.zoe) ~= "table"
+        or self.root.zoe.deployment_active ~= true
+        or self.root.zoe.context_authorized == false
+        or self.root.zoe.context_quarantined == true
+        or self.root.zoe.actor_address == nil
+    then
+        state.applicability_pass_through =
+            state.applicability_pass_through + 1
+        state.last_reason = "ZOE_DEPLOYMENT_RETIRED"
+        return nil
+    end
     local original = unwrap_boolean(
         self.ue,
         return_param,
@@ -4666,36 +4932,242 @@ function DodgeCounter:on_applicability_result(
     return nil
 end
 
-function DodgeCounter:clear(reason)
+-- Recall is a destruction boundary, not a normal dodge terminal.  By the
+-- lifecycle after-listener, actor/action/component/projectile wrappers may be
+-- dangling even if a Lua IsValid call appears catchable.  Advance/cancel by
+-- scalar ownership and abandon every owner-attached reference without calling
+-- CancelAction, collision restoration, IsValid or any projectile method.
+function DodgeCounter:on_zoe_recalled(event)
+    local reason = type(event) == "table" and event.reason or nil
+    local deployment_serial = type(event) == "table"
+        and (tonumber(event.deployment_serial)
+            or tonumber(event.lifecycle_serial))
+        or nil
+    self.deployment_serial = deployment_serial
+        or tonumber(self.root.deployment_serial)
+    if self.recall_retired == true
+        and (self.deployment_serial == nil
+            or self.deployment_serial == self.last_recall_serial)
+    then
+        return Result.ok(
+            false,
+            "dodge_counter_recall_already_retired",
+            "dodge_counter_recall"
+        )
+    end
+    self.recall_retired = true
+    self.last_recall_serial = self.deployment_serial
+
+    local record = self.record
+    local record_was_active = record ~= nil
+    -- Retire raw references first so even a re-entrant native bridge observes
+    -- the service as dormant before registry cancellation begins.
+    self:capture_bullet_collision_dirty_lease(
+        reason or "zoe_recalled"
+    )
+    self.record = nil
+    self.pending_start_context = nil
+    self.last_start_result = nil
+    self.pending_grenade_keys = {}
+    self.grenade_flights = {}
+    self.grenade_blueprint_events = {}
+    self.decision_cache = {}
+
+    -- Deployment advance already detached every stale actor-token user
+    -- callback without entering UE4SS.  Native cancellation inside the
+    -- lifecycle pre-hook would re-enter delayed-action bookkeeping at the
+    -- exact destruction boundary this path is intended to keep minimal.
+
+    local state = self.root.dodge_counter
+    state.action_id = nil
+    state.owner = nil
+    state.owner_count = 0
+    state.state = DodgeCounter.STATES.DORMANT
+    state.last_grenade_address = nil
+    if record_was_active then
+        state.last_terminal = "CANCELLED"
+        state.last_reason = reason or "zoe_recalled"
+    end
+    return Result.ok(
+        record_was_active,
+        "dodge_counter_recalled",
+        "dodge_counter_recall"
+    )
+end
+
+function DodgeCounter:on_context_quarantined(event)
+    local reason = type(event) == "table" and event.reason
+        or "party_probe_unknown"
+    local record_was_active = self.record ~= nil
+    self:capture_bullet_collision_dirty_lease(reason)
+    self.record = nil
+    self.pending_start_context = nil
+    self.last_start_result = nil
+    self.pending_grenade_keys = {}
+    self.grenade_flights = {}
+    self.grenade_blueprint_events = {}
+    self.decision_cache = {}
+    local state = self.root.dodge_counter
+    state.action_id = nil
+    state.owner = nil
+    state.owner_count = 0
+    state.state = DodgeCounter.STATES.DORMANT
+    state.last_grenade_address = nil
+    if record_was_active then
+        state.last_terminal = "CANCELLED"
+        state.last_reason = reason
+    end
+    return Result.ok(record_was_active, "dodge_context_quarantined",
+        "dodge_context_quarantine")
+end
+
+-- Scalar-only lifecycle pre-listener.  The recall event intentionally needs
+-- no actor context because the pre-hook owns raw-reference retirement.
+function DodgeCounter:on_zoe_lifecycle_changing(event)
+    if type(event) ~= "table" or event.is_zoe ~= true
+        or type(event.active) ~= "boolean"
+    then
+        return Result.ok(
+            false,
+            "dodge_counter_lifecycle_change_ignored",
+            "dodge_counter_lifecycle_change"
+        )
+    end
+    self.deployment_serial = tonumber(event.deployment_serial)
+        or tonumber(event.lifecycle_serial)
+        or tonumber(self.root.deployment_serial)
+    if event.active == true then
+        self.recall_retired = false
+        return Result.ok(
+            false,
+            "dodge_counter_deployment_advanced",
+            "dodge_counter_lifecycle_change"
+        )
+    end
+    return self:on_zoe_recalled(event)
+end
+
+function DodgeCounter:clear(reason, options)
+    local operation = reason or "dodge_clear"
+    local discard_uobjects = type(options) == "table"
+        and options.discard_uobjects == true
+    local record_was_active = self.record ~= nil
+    local pending_grenade_action_keys = {}
+    local grenade_observation_action_ids = {}
+
+    if discard_uobjects then
+        for key in pairs(self.pending_grenade_keys or {}) do
+            pending_grenade_action_keys[#pending_grenade_action_keys + 1] = key
+        end
+        local seen_action_ids = {}
+        for _, flight in pairs(self.grenade_flights or {}) do
+            local action_id = type(flight) == "table"
+                and rawget(flight, "action_id") or nil
+            if action_id ~= nil and seen_action_ids[tostring(action_id)] ~= true
+            then
+                seen_action_ids[tostring(action_id)] = true
+                grenade_observation_action_ids[
+                    #grenade_observation_action_ids + 1
+                ] = tostring(action_id)
+            end
+        end
+    end
+
+    -- Map/reset/teardown callers cross a world-lifetime boundary.  Cached
+    -- wrappers may already dangle there, so retire them before even cancelling
+    -- registry entries; the ordinary one-argument clear keeps the live-actor
+    -- restoration contract used by action terminals and helicopter quiesce.
+    if discard_uobjects then
+        self.bullet_collision_snapshot = nil
+        self.bullet_collision_dirty_lease = nil
+        self.record = nil
+        self.pending_start_context = nil
+        self.last_start_result = nil
+        self.pending_grenade_keys = {}
+        self.grenade_flights = {}
+        self.grenade_blueprint_events = {}
+        self.decision_cache = {}
+        self.bullet_class = nil
+        self.bullet_creator = nil
+        self.grenade_explosion_class = nil
+        self.grenade_material = nil
+        self.grenade_mesh = nil
+        self.grenade_weapon = nil
+        self.gameplay_statics = nil
+        self.primitive_component_class = nil
+        self.deployment_serial = tonumber(self.root.deployment_serial)
+        self.last_recall_serial = self.deployment_serial
+        self.recall_retired = true
+
+        local state = self.root.dodge_counter
+        state.action_id = nil
+        state.owner = nil
+        state.owner_count = 0
+        state.state = DodgeCounter.STATES.DORMANT
+        state.last_grenade_address = nil
+        if record_was_active then
+            state.last_terminal = "CANCELLED"
+            state.last_reason = operation
+        end
+    end
+
     local results = {}
     results[#results + 1] = self.actions:cancel(
         NATIVE_BRIDGE_FALLBACK_KEY,
-        reason or "dodge_clear"
+        operation
     )
     results[#results + 1] = self:remove_native_bridge_callback()
-    results[#results + 1] = self:restore_owned_bullet_collision(
-        reason or "dodge_clear"
-    )
-    results[#results + 1] = self:cancel_grenade_observations(
-        reason or "dodge_clear"
-    )
-    if self.record ~= nil then
-        results[#results + 1] = self:cancel_roll(
-            self.record,
-            reason or "dodge_clear"
-        )
-        results[#results + 1] = self:finish(
-            "CANCELLED",
-            reason or "dodge_clear"
-        )
-    else
+    if discard_uobjects then
         results[#results + 1] = self.actions:cancel(
             DODGE_WINDOW_KEY,
-            reason or "dodge_clear"
+            operation
         )
-        results[#results + 1] = self:cancel_pending_grenades(
-            reason or "dodge_clear"
+        for _, key in ipairs(pending_grenade_action_keys) do
+            results[#results + 1] = self.actions:cancel(key, operation)
+        end
+        for _, action_id in ipairs(grenade_observation_action_ids) do
+            results[#results + 1] = self.actions:cancel(
+                GRENADE_DETONATION_KEY_PREFIX .. action_id,
+                operation
+            )
+            results[#results + 1] = self.actions:cancel(
+                GRENADE_SAFETY_KEY_PREFIX .. action_id,
+                operation
+            )
+            if self.grenade_diagnostics ~= nil then
+                results[#results + 1] = self.grenade_diagnostics:cancel_actions(
+                    self,
+                    action_id,
+                    operation
+                )
+            end
+        end
+    else
+        results[#results + 1] = self:restore_owned_bullet_collision(
+            operation
         )
+        self.bullet_collision_dirty_lease = nil
+        results[#results + 1] = self:cancel_grenade_observations(
+            operation
+        )
+        if self.record ~= nil then
+            results[#results + 1] = self:cancel_roll(
+                self.record,
+                operation
+            )
+            results[#results + 1] = self:finish(
+                "CANCELLED",
+                operation
+            )
+        else
+            results[#results + 1] = self.actions:cancel(
+                DODGE_WINDOW_KEY,
+                operation
+            )
+            results[#results + 1] = self:cancel_pending_grenades(
+                operation
+            )
+        end
     end
     self.bullet_class = nil
     self.bullet_creator = nil
@@ -4707,7 +5179,7 @@ function DodgeCounter:clear(reason)
     if self.grenade_diagnostics ~= nil then
         results[#results + 1] = self.grenade_diagnostics:clear(
             self,
-            reason or "dodge_clear"
+            operation
         )
     end
     self.grenade_begin_play_hook_active = false
@@ -4723,7 +5195,7 @@ function DodgeCounter:clear(reason)
     self.root.dodge_counter.applicability_fallback_active = false
     results[#results + 1] = self.hooks:unregister(
         APPLICABILITY_HOOK.key,
-        reason or "dodge_clear"
+        operation
     )
     return Result.combine("dodge_counter_clear", results)
 end

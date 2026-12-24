@@ -63,6 +63,7 @@ end
 local function boundary_probe_signature(root, payload)
     return table.concat({
         tostring(root.runtime_generation),
+        tostring(root.deployment_serial),
         tostring(#(payload.candidates or {})),
         canonical_route_matrix(payload.route_observations),
     }, "|")
@@ -116,6 +117,7 @@ function CombatObserver:merge_native_candidate(payload)
     end
     if cached.runtime_generation ~= self.root.runtime_generation
         or cached.actor_generation ~= self.root.actor_generation
+        or cached.deployment_serial ~= self.root.deployment_serial
         or tostring(payload.zoe_address)
             ~= tostring(cached.zoe_address)
     then
@@ -165,6 +167,7 @@ function CombatObserver:validate_cached_native_target(context)
     end
     if cached.runtime_generation ~= self.root.runtime_generation
         or cached.actor_generation ~= self.root.actor_generation
+        or cached.deployment_serial ~= self.root.deployment_serial
     then
         self:clear_native_candidate("native_target_generation_changed")
         return Result.ok(false, "native_target_generation_changed",
@@ -195,7 +198,7 @@ function CombatObserver:validate_cached_native_target(context)
 
     cached.target = target
     local evaluated = self:evaluate_candidate(cached, {
-        active_party_pal_address = tostring(zoe_address.value),
+        active_party_pal_address = context.active_party_pal_address,
         trainer = context.trainer,
         trainer_address = tostring(trainer_address.value),
         zoe_address = tostring(zoe_address.value),
@@ -259,6 +262,7 @@ function CombatObserver:accept_native_target(value, route, context)
     if cached ~= nil
         and cached.runtime_generation == self.root.runtime_generation
         and cached.actor_generation == self.root.actor_generation
+        and cached.deployment_serial == self.root.deployment_serial
         and tostring(cached.zoe_address) == tostring(zoe_address.value)
         and tostring(cached.target_address) == target_address
         and tostring(self.root.combat.selected_target_address)
@@ -284,6 +288,7 @@ function CombatObserver:accept_native_target(value, route, context)
         },
         canonical_route = tostring(route),
         canonical_source = "zoe_native_action",
+        deployment_serial = self.root.deployment_serial,
         route = tostring(route),
         runtime_generation = self.root.runtime_generation,
         source = "zoe_native_action",
@@ -294,7 +299,7 @@ function CombatObserver:accept_native_target(value, route, context)
     }
     self.native_candidate = candidate
     local payload = {
-        active_party_pal_address = tostring(zoe_address.value),
+        active_party_pal_address = identity_context.active_party_pal_address,
         candidates = { candidate },
         trainer = identity_context.trainer,
         trainer_address = tostring(trainer_address.value),

@@ -4,6 +4,10 @@ local AsyncRegistry = require("zsf.async_registry")
 local Capabilities = require("zsf.capabilities")
 local CombatObserver = require("zsf.combat.observer")
 local DodgeCounter = require("zsf.combat.dodge_counter")
+local GliderProbe = require("zsf.glider_probe")
+local PartyRecovery = require("zsf.party_recovery")
+local PartnerIcon = require("zsf.partner_icon")
+local PartnerData = require("zsf.partner_data")
 local HookRegistry = require("zsf.hook_registry")
 local HelicopterService = require("zsf.helicopter.service")
 local Logger = require("zsf.logger")
@@ -30,6 +34,16 @@ local OBSERVATION_KEY = "zoe_party_observer"
 
 local function default_sink(line)
     print(line)
+end
+
+-- Workshop builds omit the developer console modules. Diagnostics must never
+-- abort an already-started runtime when those optional files are unavailable.
+local function run_optional_diagnostic(logger, event, callback)
+    local dispatched = Result.call(event, callback)
+    local result = dispatched.ok and dispatched.value or dispatched
+    if type(result) == "table" and result.ok == false then
+        logger:result("WARN", event, result)
+    end
 end
 
 function Bootstrap.start(options)
@@ -65,6 +79,7 @@ function Bootstrap.start(options)
     logger:set_context_provider(function()
         return {
             actor_generation = root.actor_generation,
+            deployment_serial = root.deployment_serial,
             runtime_generation = root.runtime_generation,
         }
     end)
@@ -73,6 +88,13 @@ function Bootstrap.start(options)
     local hooks = HookRegistry.new(root, api, logger)
     local actions = AsyncRegistry.new(root, api, logger)
     local ue = UE.new(api)
+    local partner_icon = PartnerIcon.new(root, ue, logger, hooks, actions)
+    root.party_roster_hook_enabled = settings.party_roster_hook_enabled ~= false
+    root.glider_probe_enabled = settings.glider_probe_enabled == true
+    root.party_recovery = PartyRecovery.new(root, ue, logger)
+    if root.glider_probe_enabled then
+        root.glider_probe = GliderProbe.new(root, ue, logger)
+    end
     local observer = ZoeObserver.new(root, ue, logger)
     local helicopter = HelicopterService.new(
         root,
@@ -153,14 +175,18 @@ function Bootstrap.start(options)
     )
     lifecycle:add_listener(
         "native_target",
-        nil,
+        function(event)
+            return native_target:on_zoe_lifecycle_changing(event)
+        end,
         function(event)
             return native_target:on_zoe_lifecycle_event(event)
         end
     )
     lifecycle:add_listener(
         "voice",
-        nil,
+        function(event)
+            return voice:on_zoe_lifecycle_changing(event)
+        end,
         function(event)
             return voice:on_zoe_lifecycle_event(event)
         end
@@ -168,6 +194,11 @@ function Bootstrap.start(options)
     root:bind({
         actions = actions,
         asset_warmup = asset_warmup,
+        partner_icon = partner_icon,
+        partner_data = PartnerData.new({ ue = ue, api = api, logger = logger }),
+        partner_world_ready = function()
+            return ue:find_first("PalPlayerCharacter").ok == true
+        end,
         combat_action_interval_ms = COMBAT_ACTION_INTERVAL_MS,
         target_probe_interval_ms = TARGET_PROBE_INTERVAL_MS,
         party_recovery_interval_ms = PARTY_RECOVERY_INTERVAL_MS,
@@ -197,6 +228,12 @@ function Bootstrap.start(options)
     if not started.ok then
         root:teardown("service_start_failed")
         return started
+    end
+    local warmup = root:wake_asset_warmup("lua_startup")
+    if not warmup.ok then
+        logger:result("WARN", "asset_warmup_wake_failed", warmup, {
+            reason = "lua_startup",
+        })
     end
     -- 사용자 설정(0.9.2): 기본값 적용 엔진. 값의 출처는 Mod Options
     -- 메뉴 하나이며, 프레임워크가 없으면 기본값으로만 동작한다.
@@ -229,11 +266,10 @@ function Bootstrap.start(options)
             mod_options_started)
     end
     if settings.diagnostics_enabled ~= false then
-        local Commands = require("zsf.commands")
-        local commands = Commands.install(root, api, hooks, logger)
-        if not commands.ok then
-            logger:result("ERROR", "diagnostic_command_install_failed", commands)
-        end
+        run_optional_diagnostic(logger, "diagnostic_command_install_failed", function()
+            local Commands = require("zsf.commands")
+            return Commands.install(root, api, hooks, logger)
+        end)
     end
     local scheduled = Result.ok(false, "observer_disabled", "bootstrap")
     if root.capabilities.mandatory_ready == true then
@@ -253,13 +289,16 @@ function Bootstrap.start(options)
     end
 
     if settings.diagnostics_enabled ~= false then
-        local Diagnostics = require("zsf.diagnostics")
-        Diagnostics.log_status(root, logger, "startup")
+        run_optional_diagnostic(logger, "diagnostic_status_unavailable", function()
+            local Diagnostics = require("zsf.diagnostics")
+            return Diagnostics.log_status(root, logger, "startup")
+        end)
     end
     logger:emit("INFO", "runtime_started", {
         combat_control_enabled = root.features.combat_control_enabled,
         firing_enabled = root.features.firing_enabled,
         gameplay_scope = root.features.gameplay_scope,
+        glider_probe_enabled = root.glider_probe_enabled,
         helicopter_enabled = root.features.helicopter_enabled,
         movement_control_enabled = root.features.movement_control_enabled,
         mounting_enabled = root.features.mounting_enabled,
@@ -272,6 +311,7 @@ function Bootstrap.start(options)
         shot_observer_enabled = root.features.shot_observer_enabled,
         weapon_fire_enabled = root.features.weapon_fire_enabled,
         party_watchdog_profile = root.party_watchdog_profile,
+        party_roster_hook_enabled = root.party_roster_hook_enabled,
     })
     return Result.ok(root, "runtime_started", "bootstrap")
 end

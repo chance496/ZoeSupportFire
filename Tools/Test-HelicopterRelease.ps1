@@ -4,21 +4,34 @@ param(
     [string]$UnrealPak = 'E:\Epic Games\UE_5.1\Engine\Binaries\Win64\UnrealPak.exe',
     [string]$LuaInterpreter,
     [string]$LogicPak,
+    [string]$NativePak,
     [switch]$SourceOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$PartnerIconAssetPath = 'Mods/ZoeSupportFire/UI/T_ZSFPartnerIcon'
 $failures = [System.Collections.Generic.List[string]]::new()
 if ([string]::IsNullOrWhiteSpace($LogicPak)) {
     $sourceLogicPak = Join-Path $projectRoot 'LogicMods\ZoeSupportFire.pak'
 } else {
     $sourceLogicPak = [IO.Path]::GetFullPath($LogicPak)
 }
-$sourceNativePak = Join-Path $projectRoot 'Paks\ZoeSupportFire_Native_P.pak'
+if ([string]::IsNullOrWhiteSpace($NativePak)) {
+    $sourceNativePak = Join-Path $projectRoot 'Paks\ZoeSupportFire_Native_P.pak'
+} else {
+    $sourceNativePak = [IO.Path]::GetFullPath($NativePak)
+}
 $mainLuaPath = Join-Path $projectRoot 'Scripts\main.lua'
 $bootstrapPath = Join-Path $projectRoot 'Scripts\zsf\bootstrap.lua'
+$deferredBootstrapPath = Join-Path $projectRoot `
+    'Scripts\zsf\deferred_bootstrap.lua'
 $runtimePath = Join-Path $projectRoot 'Scripts\zsf\runtime.lua'
+$partnerDataPath = Join-Path $projectRoot 'Scripts\zsf\partner_data.lua'
+$lifecycleDispatcherPath = Join-Path $projectRoot `
+    'Scripts\zsf\lifecycle_dispatcher.lua'
+$assetWarmupLuaPath = Join-Path $projectRoot `
+    'Scripts\zsf\asset_warmup.lua'
 $userConfigPath = Join-Path $projectRoot 'Scripts\zsf\user_config.lua'
 $modOptionsBridgePath = Join-Path $projectRoot `
     'Scripts\zsf\mod_options_bridge.lua'
@@ -29,11 +42,11 @@ $missileSalvoPath = Join-Path $projectRoot `
 $voiceCatalogPath = Join-Path $projectRoot 'Scripts\zsf\voice\catalog.lua'
 $voiceDirectorPath = Join-Path $projectRoot 'Scripts\zsf\voice\director.lua'
 $assetWarmupSourcePath = Join-Path $projectRoot `
-    'NativeAssets\VoiceWarmupAB\Staggered\EditorSource\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
+    'NativeAssets\HelicopterPrefetch\EditorSource\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
 $assetWarmupCookedUasset = Join-Path $projectRoot `
-    'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
+    'NativeAssets\HelicopterPrefetch\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uasset'
 $assetWarmupCookedUexp = Join-Path $projectRoot `
-    'NativeAssets\VoiceWarmupAB\Staggered\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uexp'
+    'NativeAssets\HelicopterPrefetch\Pal\Content\Mods\ZoeSupportFire\System\BP_ZSFAssetWarmup.uexp'
 $mountedMinigunUasset = Join-Path $projectRoot `
     'NativeAssets\ZoeMountedMinigunComponent\PakRoot\Pal\Content\Mods\ZoeSupportFire\Helicopter\Weapons\BP_ZSFMountedMinigunComponent.uasset'
 $mountedMinigunUexp = Join-Path $projectRoot `
@@ -68,17 +81,17 @@ $missileSalvoPakEntries = @(
 )
 $uassetWriter = Join-Path $projectRoot `
     'Tools\UAssetWriter\bin\Release\net8.0\UAssetWriter.exe'
-$uassetMappings = Join-Path $GameRoot `
-    'Mods\Tools\UAssetGUI\Mappings.usmap'
+$uassetMappings = & (Join-Path $PSScriptRoot 'Get-AssetValidationMapping.ps1') `
+    -SourcePath (Join-Path $GameRoot 'Mods\Tools\UAssetGUI\Mappings.usmap')
+# The migrated grenade uses the current native property layout. Keep this
+# separate from the established mapping used for the older custom BPs below.
+& (Join-Path $PSScriptRoot 'Test-Palworld104Projectile.ps1') `
+    -LogicPak $sourceLogicPak -GameRoot $GameRoot | Write-Verbose
 $voiceWarmupProvenancePath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\PROVENANCE.json'
 $voiceWarmupIntrospectionPath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\INTROSPECTION.json'
 $luaSource = Join-Path $projectRoot 'Scripts\zsf\helicopter\service.lua'
-$motorcycleLuaPath = Join-Path $projectRoot `
-    'Scripts\zsf\motorcycle\service.lua'
-$motorcycleEvidencePath = Join-Path $projectRoot `
-    'Tools\Read-MotorcycleEvidence.ps1'
 $asyncRegistryPath = Join-Path $projectRoot 'Scripts\zsf\async_registry.lua'
 $apiPath = Join-Path $projectRoot 'Scripts\zsf\api.lua'
 $palSchemaPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill.json'
@@ -86,6 +99,7 @@ $partnerParameterPath = Join-Path $projectRoot `
     'PalSchema\raw\partner_skill_parameter.json'
 $partnerTextPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill_text.json'
 $humanParameterPath = Join-Path $projectRoot 'PalSchema\raw\human_parameter.json'
+$partnerIconSchemaPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill_icon.json'
 $retiredMachineGunItemPath = Join-Path $projectRoot `
     'PalSchema\items\zoe_helicopter_machine_gun.json'
 $retiredZoeRideClassPath = Join-Path $projectRoot `
@@ -107,6 +121,13 @@ function Add-Failure {
     param([string]$Message)
     $failures.Add($Message)
     Write-Output "HELICOPTER_RELEASE FAIL $Message"
+}
+
+try {
+    & (Join-Path $PSScriptRoot 'Test-PakCompatibility.ps1') `
+        -LogicPak $sourceLogicPak -NativePak $sourceNativePak -UnrealPak $UnrealPak
+} catch {
+    Add-Failure "pak_compatibility_gate $($_.Exception.Message)"
 }
 
 function Get-UAssetImport {
@@ -179,7 +200,11 @@ foreach ($required in @(
     $sourceNativePak,
     $mainLuaPath,
     $bootstrapPath,
+    $deferredBootstrapPath,
     $runtimePath,
+    $partnerDataPath,
+    $lifecycleDispatcherPath,
+    $assetWarmupLuaPath,
     $userConfigPath,
     $modOptionsBridgePath,
     $shotObserverPath,
@@ -196,8 +221,6 @@ foreach ($required in @(
     $voiceWarmupProvenancePath,
     $voiceWarmupIntrospectionPath,
     $luaSource,
-    $motorcycleLuaPath,
-    $motorcycleEvidencePath,
     $asyncRegistryPath,
     $apiPath,
     $palSchemaPath,
@@ -483,13 +506,7 @@ foreach ($entry in @(
     'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.ubulk',
     'Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Textures/T_ZoePinkFragGrenade_D.uexp',
     'Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uasset',
-    'Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uexp',
-    'Pal/DataTable/Item/DT_ItemDataTable.uasset',
-    'Pal/DataTable/Item/DT_ItemDataTable.uexp',
-    'Pal/DataTable/Item/DT_ItemDataTable_Common.uasset',
-    'Pal/DataTable/Item/DT_ItemDataTable_Common.uexp',
-    'PalEditor/DataTable/DT_ItemActorClassDataTable.uasset',
-    'PalEditor/DataTable/DT_ItemActorClassDataTable.uexp'
+    'Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uexp'
 )) {
     $expectedLogicEntries.Add($entry)
 }
@@ -532,23 +549,14 @@ foreach ($lineId in $voiceLineIds) {
         Add-Failure "asset_warmup_voice_reference_missing id=$warmupId"
     }
 }
-$voiceWarmupProvenance = Get-Content -LiteralPath $voiceWarmupProvenancePath `
-    -Raw -Encoding UTF8 | ConvertFrom-Json
 $voiceWarmupIntrospection = Get-Content `
     -LiteralPath $voiceWarmupIntrospectionPath -Raw -Encoding UTF8 |
     ConvertFrom-Json
-$staggeredVariant =
-    $voiceWarmupProvenance.variants.'V-B-priority-2-per-100ms'
-$warmupSourceHash = (Get-FileHash -LiteralPath $assetWarmupSourcePath `
-    -Algorithm SHA256).Hash
-$warmupCookedUassetHash = (Get-FileHash -LiteralPath $assetWarmupCookedUasset `
-    -Algorithm SHA256).Hash
-$warmupCookedUexpHash = (Get-FileHash -LiteralPath $assetWarmupCookedUexp `
-    -Algorithm SHA256).Hash
-if ($warmupSourceHash -ne $staggeredVariant.editor_source_sha256 `
-    -or $warmupCookedUassetHash -ne $staggeredVariant.cooked_sha256.uasset `
-    -or $warmupCookedUexpHash -ne $staggeredVariant.cooked_sha256.uexp) {
-    Add-Failure 'asset_warmup_not_pinned_staggered_vb'
+try {
+    & (Join-Path $PSScriptRoot 'Test-HelicopterPrefetch.ps1') `
+        -LogicPak $sourceLogicPak -UnrealPak $UnrealPak | Write-Verbose
+} catch {
+    Add-Failure "asset_warmup_prefetch_contract_failed $_"
 }
 if ($voiceWarmupIntrospection.catalog.total_assets -ne 55 `
     -or $voiceWarmupIntrospection.staggered.delay_nodes -ne 23 `
@@ -591,49 +599,12 @@ foreach ($forbidden in @(
 }
 
 $nativeList = Get-PakListText $sourceNativePak
-if ($nativeList -notmatch 'Display: 16 files') {
-    Add-Failure 'native_pak_file_count_not_sixteen'
+if ($nativeList -notmatch '(?m)^LogPakFile: Display: 2 files \(') {
+    Add-Failure 'native_pak_file_count_not_two'
 }
-foreach ($requiredEntry in @(
-    'T_icon_skill_pal_SphereSaving.uasset',
-    'T_icon_skill_pal_SphereSaving.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uexp',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp'
-)) {
-    if ($nativeList -notmatch [regex]::Escape($requiredEntry)) {
-        Add-Failure "native_required_entry_missing entry=$requiredEntry"
-    }
-}
-$expectedNativeEntries = @(
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uasset',
-    'Pal/Blueprint/Character/NPC/ShooterAnimeBP/BP_NPC_GrassBoss_ShooterAnime_None.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'L10N/ko/Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter.uexp',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uasset',
-    'Pal/DataTable/Character/DT_PalHumanParameter_Common.uexp',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uasset',
-    'Pal/DataTable/Text/DT_PalFirstActivatedInfoText.uexp',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uasset',
-    'Pal/DataTable/Text/DT_SkillNameText_Common.uexp',
-    'Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uasset',
-    'Pal/Texture/UI/InGame/SkillIcon/T_icon_skill_pal_SphereSaving.uexp'
-)
+$expectedNativeEntries = @(foreach ($extension in @('uasset', 'uexp')) {
+    "$PartnerIconAssetPath.$extension"
+})
 Assert-ExactPakEntries `
     -Label 'native_pak_allowlist' `
     -Expected $expectedNativeEntries `
@@ -652,99 +623,51 @@ foreach ($forbidden in @(
     }
 }
 
-$partnerSkill = Get-Content -Raw -Encoding UTF8 $palSchemaPath | ConvertFrom-Json
-$row = $partnerSkill.DT_PartnerSkill.ZoeSupportFire
-if ($null -eq $row -or $row.DevName -ne 'ZoeSupportFire') {
-    Add-Failure 'palschema_partner_row_mismatch expected=ZoeSupportFire'
+# PalSchema creates runtime weapon objects directly. Their AttackValue field
+# differs from the retired stock DataTable's PhysicalAttackValue column.
+foreach ($itemContract in @(
+    @{
+        File = 'zoe_multi_guided_missile_launcher.json'
+        Id = 'ZoeMultiGuidedMissileLauncher_NPC'
+        Attack = 1600; Magazine = 8
+        Actor = '/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC.BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC'
+    },
+    @{
+        File = 'zoe_assault_rifle.json'
+        Id = 'ZoeAssaultRifle_NPC'
+        Attack = 280; Magazine = 15
+        Actor = '/Game/Pal/Blueprint/Weapon/NPCWeapon/BP_AssaultRifle_NPC_GrassBoss.BP_AssaultRifle_NPC_GrassBoss'
+    }
+)) {
+    $itemDefinition = Get-Content -Raw -Encoding UTF8 (
+        Join-Path $projectRoot ('PalSchema\items\' + $itemContract.File)
+    ) | ConvertFrom-Json
+    $itemRow = $itemDefinition.($itemContract.Id)
+    if ($null -eq $itemRow -or $itemRow.Type -ne 'Weapon' -or
+        $itemRow.AttackValue -ne $itemContract.Attack -or
+        $itemRow.MagazineSize -ne $itemContract.Magazine -or
+        $itemRow.actorClass -cne $itemContract.Actor) {
+        Add-Failure "palschema_weapon_registration_mismatch item=$($itemContract.Id)"
+    }
+    if ($itemContract.Id -eq 'ZoeMultiGuidedMissileLauncher_NPC' -and
+        $itemRow.bLegalInGame -ne $false) {
+        Add-Failure 'palschema_launcher_npc_legal_flag_mismatch'
+    }
 }
+# Former raw and translation files remain as empty update stubs. The scoped
+# Lua text getters and post-world partner data registration have behavioral
+# tests below; neither may depend on startup PalSchema table registration.
 if (Test-Path -LiteralPath $retiredMachineGunItemPath -PathType Leaf) {
     Add-Failure 'retired_palschema_helicopter_machinegun_item_present'
 }
-$partnerParameter = Get-Content -Raw -Encoding UTF8 $partnerParameterPath |
-    ConvertFrom-Json
-$activeSkill = $partnerParameter.DT_PartnerSkillParameter.ZoeSupportFire.ActiveSkill
-if ($null -eq $activeSkill -or
-    $activeSkill.SkillName -ne 'Unknown' -or
-    $activeSkill.WazaID -ne 'EPalWazaID::None') {
-    Add-Failure 'palschema_helicopter_unrelated_active_skill_present'
-}
-$partnerText = Get-Content -Raw -Encoding UTF8 $partnerTextPath | ConvertFrom-Json
-$humanParameter = Get-Content -Raw -Encoding UTF8 $humanParameterPath |
-    ConvertFrom-Json
 if (Test-Path -LiteralPath $retiredZoeRideClassPath -PathType Leaf) {
     Add-Failure 'retired_palschema_zoe_ride_redirect_present'
 }
-$expectedPartnerNameTextId = 'PARTNERSKILL_ZoeSupportFire'
-$expectedPartnerDescTextId = 'PAL_FIRST_SPAWN_DESC_ZoeSupportFire'
-foreach ($tableName in @('DT_PalHumanParameter_Common', 'DT_PalHumanParameter')) {
-    $humanRow = $humanParameter.$tableName.GrassBoss
-    if ($null -eq $humanRow -or
-        $humanRow.OverridePartnerSkillNameTextID -ne $expectedPartnerNameTextId -or
-        $humanRow.OverridePartnerSkillDescTextID -ne $expectedPartnerDescTextId) {
-        Add-Failure "human_parameter_partner_text_id_mismatch table=$tableName"
-    }
-}
-$globalText = Get-Content -Raw -Encoding UTF8 $globalTextPath | ConvertFrom-Json
-$koreanText = Get-Content -Raw -Encoding UTF8 $koreanTextPath | ConvertFrom-Json
-$expectedKoreanRide = -join @(
-    [char]0xD5EC, [char]0xAE30, ' ', [char]0xD0D1, [char]0xC2B9
-)
-$expectedKoreanAim = -join @(
-    [char]0xAE30, [char]0xAD00, [char]0xCD1D, ' ', [char]0xC0AC, [char]0xACA9
-)
-# 0.8.13: 설명문이 두 문장 장문으로 바뀌어 코드포인트 전체 고정 대신
-# 접두(발동하면) + 개행 포함 + 파일 간 상호 일치로 고정한다. 한국어
-# 정본은 translations\ko 파일이고 raw 의 비-Common 행이 그와 같아야 한다.
-$expectedKoreanDescPrefix = -join @(
-    [char]0xBC1C, [char]0xB3D9, [char]0xD558, [char]0xBA74
-)
-$koreanDesc = [string]$koreanText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire
-$expectedEnglishDesc = -join @(
-    'When activated, Zoe calls in an armed helicopter and boards it with ',
-    'you, letting you use its weapons.', "`n",
-    'In combat she fires a multi-guided missile launcher, occasionally ',
-    'dodge-rolls when hit, and counterattacks with a grenade.'
-)
-if ([string]::IsNullOrWhiteSpace($koreanDesc) -or
-    -not $koreanDesc.StartsWith($expectedKoreanDescPrefix) -or
-    -not $koreanDesc.Contains("`n")) {
-    Add-Failure 'korean_helicopter_desc_shape_mismatch'
-}
-if ($partnerText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        'Helicopter Ride' -or
-    $partnerText.DT_SkillNameText.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        $expectedKoreanRide -or
-    $partnerText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun.TextData -ne
-        'Machine Gun Fire' -or
-    $partnerText.DT_SkillNameText.ACTION_SKILL_ZoeHelicopterMachineGun.TextData -ne
-        $expectedKoreanAim -or
-    $partnerText.DT_PalFirstActivatedInfoText_Common.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
-        $expectedEnglishDesc -or
-    $partnerText.DT_PalFirstActivatedInfoText_Common.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        $expectedEnglishDesc -or
-    $partnerText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire.TextData -ne
-        $koreanDesc -or
-    $partnerText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire.TextData -ne
-        $koreanDesc) {
-    Add-Failure 'raw_helicopter_ui_text_mismatch'
-}
-if ($globalText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
-        'Helicopter Ride' -or
-    $globalText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
-        'Machine Gun Fire' -or
-    $globalText.DT_PalFirstActivatedInfoText.PAL_FIRST_SPAWN_DESC_ZoeSupportFire -ne
-        $expectedEnglishDesc -or
-    $globalText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire -ne
-        $expectedEnglishDesc) {
-    Add-Failure 'global_helicopter_ui_text_mismatch'
-}
-if ($koreanText.DT_SkillNameText_Common.PARTNERSKILL_ZoeSupportFire -ne
-        $expectedKoreanRide -or
-    $koreanText.DT_SkillNameText_Common.ACTION_SKILL_ZoeHelicopterMachineGun -ne
-        $expectedKoreanAim -or
-    $koreanText.DT_PalFirstActivatedInfoText.PARTNERSKILL_ZoeSupportFire -ne
-        $koreanDesc) {
-    Add-Failure 'korean_helicopter_ui_text_mismatch'
+try {
+    & (Join-Path $PSScriptRoot 'Test-PartnerTextRoute.ps1') `
+        -PalSchemaRoot (Join-Path $projectRoot 'PalSchema')
+} catch {
+    Add-Failure "partner_text_route_invalid error=$($_.Exception.Message)"
 }
 $luaText = Get-Content -Raw -Encoding UTF8 $luaSource
 foreach ($requiredMachineGunToken in @(
@@ -871,12 +794,16 @@ foreach ($forbiddenMachineGunPattern in @(
         Add-Failure "mounted_machinegun_dynamic_ammo_path_present pattern=$forbiddenMachineGunPattern"
     }
 }
-$motorcycleLuaText = Get-Content -Raw -Encoding UTF8 $motorcycleLuaPath
 $asyncRegistryText = Get-Content -Raw -Encoding UTF8 $asyncRegistryPath
 $apiText = Get-Content -Raw -Encoding UTF8 $apiPath
 $mainLuaText = Get-Content -Raw -Encoding UTF8 $mainLuaPath
 $bootstrapText = Get-Content -Raw -Encoding UTF8 $bootstrapPath
+$deferredBootstrapText = Get-Content -Raw -Encoding UTF8 `
+    $deferredBootstrapPath
 $runtimeText = Get-Content -Raw -Encoding UTF8 $runtimePath
+$lifecycleDispatcherText = Get-Content -Raw -Encoding UTF8 `
+    $lifecycleDispatcherPath
+$assetWarmupLuaText = Get-Content -Raw -Encoding UTF8 $assetWarmupLuaPath
 $userConfigText = Get-Content -Raw -Encoding UTF8 $userConfigPath
 $modOptionsBridgeText = Get-Content -Raw -Encoding UTF8 $modOptionsBridgePath
 $shotObserverText = Get-Content -Raw -Encoding UTF8 $shotObserverPath
@@ -885,6 +812,93 @@ $voiceCatalogText = Get-Content -Raw -Encoding UTF8 $voiceCatalogPath
 $voiceDirectorText = Get-Content -Raw -Encoding UTF8 $voiceDirectorPath
 $voiceProductionText = $voiceCatalogText + "`n" + $voiceDirectorText +
     "`n" + $bootstrapText + "`n" + $runtimeText
+
+foreach ($requiredWarmupToken in @(
+    'local PLAYABLE_WORLD_CLASS_NAME = "PalGameStateInGame"',
+    'local START_KEY = "zsf_asset_warmup_start"',
+    'local START_RETRY_INTERVAL_MS = 250',
+    'local START_FAST_RETRY_LIMIT = 20',
+    'local START_FALLBACK_INTERVAL_MS = 1000',
+    'local START_FALLBACK_RETRY_LIMIT = 120',
+    'local START_PRE_WORLD_INTERVAL_MS = 5000',
+    'local START_PRE_WORLD_RETRY_LIMIT = 24',
+    'function AssetWarmup:wake(reason)',
+    'function AssetWarmup:attempt_start(expected_world_generation)',
+    'function AssetWarmup:enter_discovery_dormant()',
+    '"asset_warmup_world_discovery_dormant"',
+    'return self:schedule_start(0, reason or "unspecified")',
+    'expected_world_generation ~= self.world_generation'
+)) {
+    if ($assetWarmupLuaText -notmatch [regex]::Escape($requiredWarmupToken)) {
+        Add-Failure "asset_warmup_lifecycle_contract_missing token=$requiredWarmupToken"
+    }
+}
+foreach ($requiredRuntimeWarmupToken in @(
+    'function root:wake_asset_warmup(reason)',
+    '"asset_warmup_wake_dispatch"',
+    '"asset_warmup_wake_exception"',
+    'self.asset_warmup.discovery_dormant ~= true',
+    'local warmup = self:wake_asset_warmup(reason or "world_resume")',
+    'local warmup = root:wake_asset_warmup("lua_startup")'
+)) {
+    if (($runtimeText + "`n" + $bootstrapText) -notmatch
+        [regex]::Escape($requiredRuntimeWarmupToken)) {
+        Add-Failure "asset_warmup_runtime_contract_missing token=$requiredRuntimeWarmupToken"
+    }
+}
+foreach ($requiredMapRetirementToken in @(
+    'map_retirement_active = false',
+    'map_retirement_epoch = nil',
+    'function root:with_map_retirement(callback)',
+    'self.map_retirement_epoch = self.map_transition_serial',
+    'return self:clear_world_services("load_map_pre")'
+)) {
+    if ($runtimeText -notmatch [regex]::Escape($requiredMapRetirementToken)) {
+        Add-Failure "map_retirement_contract_missing token=$requiredMapRetirementToken"
+    }
+}
+foreach ($requiredPartyRosterRecoveryToken in @(
+    '/Script/Pal.PalOtomoHolderComponentBase:OnUpdateSlot',
+    'local LIFECYCLE_RECOVERY_SCAN_BUDGET = 2',
+    'local ROSTER_RECOVERY_SCAN_BUDGET = 3',
+    'function LifecycleDispatcher:on_roster_after()',
+    'self:wake_recovery(ROSTER_ROUTE, ROSTER_RECOVERY_SCAN_BUDGET)',
+    'return self.registered == true and self.roster_registered == true'
+)) {
+    if ($lifecycleDispatcherText -notmatch
+        [regex]::Escape($requiredPartyRosterRecoveryToken)) {
+        Add-Failure "party_roster_recovery_contract_missing token=$requiredPartyRosterRecoveryToken"
+    }
+}
+foreach ($requiredPartyRosterThrottleToken in @(
+    'function root:wake_party_roster_recovery(reason, scan_budget)',
+    '"party_roster_wake_coalesced"',
+    'party_last_scan_at',
+    'party_observation_in_progress'
+)) {
+    if ($runtimeText -notmatch
+        [regex]::Escape($requiredPartyRosterThrottleToken)) {
+        Add-Failure "party_roster_throttle_contract_missing token=$requiredPartyRosterThrottleToken"
+    }
+}
+foreach ($requiredDeferredBootstrapToken in @(
+    'local DEFAULT_DELAY_MS = 100',
+    'environment.ExecuteInGameThreadWithDelay',
+    'environment.RegisterLoadMapPostHook'
+)) {
+    if ($deferredBootstrapText -notmatch
+        [regex]::Escape($requiredDeferredBootstrapToken)) {
+        Add-Failure "deferred_bootstrap_contract_missing token=$requiredDeferredBootstrapToken"
+    }
+}
+foreach ($retiredWarmupCoupling in @(
+    'warmup_context',
+    'asset_warmup_service:observe('
+)) {
+    if ($runtimeText -match [regex]::Escape($retiredWarmupCoupling)) {
+        Add-Failure "asset_warmup_party_coupling_present token=$retiredWarmupCoupling"
+    }
+}
 if ($voiceCatalogText -notmatch (
     '(?m)^Catalog\.expected_line_count\s*=\s*' +
     [regex]::Escape([string]$voiceLineIds.Count) + '\s*$'
@@ -946,8 +960,20 @@ foreach ($releaseSharedSource in @(
         [pscustomobject]@{ Path = $shotObserverPath; Text = $shotObserverText }
     )) {
     if ($releaseSharedSource.Text -match
-        '(?i)motorcycle|motorbike|bike|moto|오토바이|バイク|摩托车|Мотоцикл') {
+        '(?i)motorcycle|motorbike|bike|moto|\uC624\uD1A0\uBC14\uC774|\u30D0\u30A4\u30AF|\u6469\u6258\u8F66|\u041C\u043E\u0442\u043E\u0446\u0438\u043A\u043B') {
         Add-Failure "release_shared_excluded_feature_marker path=$($releaseSharedSource.Path)"
+    }
+}
+foreach ($entrypointOption in @(
+    'diagnostics_enabled\s*=\s*false',
+    'glider_probe_enabled\s*=\s*false',
+    'party_roster_hook_enabled\s*=\s*false',
+    'party_watchdog_profile\s*=\s*"CONTROL"',
+    'log_level\s*=\s*"WARN"'
+)) {
+    if ([regex]::Matches($mainLuaText,
+        ('(?m)^\s*' + $entrypointOption + ',\s*$')).Count -ne 1) {
+        Add-Failure "slot_safe_production_option_invalid option=$entrypointOption"
     }
 }
 if ($mainLuaText -match
@@ -960,125 +986,6 @@ if ($mainLuaText -notmatch
 }
 $productionRuntimeText = $mainLuaText + "`n" + $bootstrapText + "`n" +
     $runtimeText + "`n" + $missileSalvoText
-foreach ($requiredMotorcycleToken in @(
-    '/Script/Pal.PalGliderComponent:CanGliding',
-    '/Script/Pal.PalGliderComponent:StartGliding',
-    '/Game/Pal/Blueprint/Component/Glider/BP_GliderComponent.BP_GliderComponent_C:OnStartGliding',
-    '/Script/Pal.PalJetpackGliderComponent',
-    '/Script/Pal.PalPlayerController:OnJump',
-    '/Game/Mods/ZoeSupportFire/Motorcycle/BP_ZSFMotorcycleVisualProxy',
-    'LOW_SPEED_THRESHOLD_CM_S = 50.0',
-    'LOW_SPEED_DISMOUNT_SECONDS = 2.0',
-    'SetNoFallDamageHeightLastJumpedLocation',
-    'IsEquipGlider',
-    'IsEquipJetpackGlider',
-    'current:ToString()',
-    'zsf_motorcycle_deferred_mount',
-    'mount_deferred_dispatch',
-    'mount_stage',
-    'SPACE_KEY_NAME = "SpaceBar"',
-    'IsInputKeyDown',
-    'space_release_observed',
-    'space_dismount_input',
-    'visual_class_lookup_begin',
-    'visual_class_lookup_complete',
-    'ordinary_glider_required',
-    'wingpack_excluded',
-    'player_native_preserved',
-    'RearWheelPivot',
-    'FrontWheelPivot',
-    'FrontSteerPivot',
-    'DriverSeatAnchor',
-    'PassengerSeatAnchor',
-    'MODEL_FORWARD_YAW_DEGREES = -90.0',
-    'VISUAL_ROOT_Z_CM = -86.0',
-    'VISUAL_ROOT_SCALE = 0.75',
-    'WHEEL_RADIUS_CM = 32.80875',
-    'WHEEL_ROLL_SIGN = -1.0',
-    'TURN_RATE_DEGREES_PER_SECOND = 120.0',
-    'TICK_MS = 16',
-    'DRIVE_CONTRACT_REVISION = "character_movement_frame_cadence_v2"',
-    'LEFT_KEY_NAME = "A"',
-    'RIGHT_KEY_NAME = "D"',
-    'ACCELERATE_KEY_NAME = "W"',
-    'BRAKE_KEY_NAME = "S"',
-    'SetIgnoreMoveInput',
-    'A_D_steer_W_boost_S_brake_auto_cruise',
-    'drive_mode = "boost"',
-    'drive_mode = "brake"',
-    'native_move_restored',
-    'K2_SetActorRotation',
-    'self.movement:AddInputVector',
-    'character_movement_add_input_vector',
-    'visual_pooling = true',
-    'tick_driver = "one_shot"',
-    'low_speed_2s',
-    'zsf_motorcycle_player_shot',
-    'weapon_shot',
-    'ZSFMOTO'
-)) {
-    if ($motorcycleLuaText -notmatch [regex]::Escape($requiredMotorcycleToken)) {
-        Add-Failure "lua_motorcycle_contract_missing token=$requiredMotorcycleToken"
-    }
-}
-if ($motorcycleLuaText -match
-    'self\.actions:schedule_loop\(\s*TICK_KEY') {
-    Add-Failure 'lua_motorcycle_unsafe_self_cancellable_native_loop_present'
-}
-if ($motorcycleLuaText -match 'GetKeyboardMoveValue\s*\(') {
-    Add-Failure 'lua_motorcycle_rotated_keyboard_axis_path_present'
-}
-if ($motorcycleLuaText -match
-    'apply\("Set(?:DriveMove|OrientToVelocity)Flag",\s*enabled\s*==\s*true\)') {
-    Add-Failure 'lua_motorcycle_native_forward_remap_flag_present'
-}
-if ($motorcycleLuaText -match 'self\.player:AddMovementInput') {
-    Add-Failure 'lua_motorcycle_controller_ignored_input_route_present'
-}
-$motorcycleEvidenceText = Get-Content -Raw -Encoding UTF8 `
-    $motorcycleEvidencePath
-foreach ($requiredEvidenceToken in @(
-    'visual_components',
-    'stock_glider_suppressed',
-    'ordinary_glider_gate',
-    'mounted_from_ordinary_glider',
-    'direction_contract',
-    'control_ownership_contract',
-    'seat_anchors_ready',
-    'steering_rotation_observed',
-    'physical_steering_input_observed',
-    'boost_input_observed',
-    'brake_input_observed',
-    'powered_motion_observed',
-    'drive_continuity_observed',
-    'visual_height_contract',
-    'lifecycle_safety_contract',
-    'pooled_dismount_observed',
-    'ordinary_glider_boundary',
-    'mount_deferred_from_hook',
-    'MOTORCYCLE_EVIDENCE PIPELINE',
-    'wheel_motion_observed',
-    'weapon_shot_observed',
-    'space_controller_poll_observed',
-    'airborne_space_dismount_guard',
-    'low_speed_dismount_observed',
-    'native_move_restored_on_dismount'
-)) {
-    if ($motorcycleEvidenceText -notmatch
-        [regex]::Escape($requiredEvidenceToken)) {
-        Add-Failure "motorcycle_evidence_contract_missing token=$requiredEvidenceToken"
-    }
-}
-$evidenceTokens = $null
-$evidenceParseErrors = $null
-[void][Management.Automation.Language.Parser]::ParseFile(
-    $motorcycleEvidencePath,
-    [ref]$evidenceTokens,
-    [ref]$evidenceParseErrors
-)
-if ($evidenceParseErrors.Count -ne 0) {
-    Add-Failure "motorcycle_evidence_parser_invalid errors=$($evidenceParseErrors.Count)"
-}
 foreach ($retiredMissileToken in @(
     'zsf.combat.missile_action',
     'missile_action_service',
@@ -1288,12 +1195,21 @@ foreach ($requiredInputGuard in @(
     'try_prepare_mounted_combat_context',
     'native_ride_preserved = true',
     'rider_marker_state',
+    'dismount_rider_observation',
     'dismount_rider_state',
-    'returned == true or riding_after == false',
+    'native_getoff_transaction',
+    'confirmation_eligible_tick = tick + 1',
+    'transaction.stock_state == "UNAVAILABLE"',
+    'map_session_retirement_epoch',
     'contain_unconfirmed_dismount',
     'visual_restore_retry_limit = 20',
     'character_visual_matches',
+    'proxy_cleanup_identity',
+    'proxy_cleanup_transaction',
+    'complete_proxy_cleanup(expected_id)',
     'update_proxy_cleanup',
+    'DESTROY_DISPATCH_AMBIGUOUS',
+    'retire_proxy_cleanup_for_clear',
     'proxy_cleanup_release_tick',
     'retire_proxy_actors',
     'quiesce_proxy_actor',
@@ -1313,6 +1229,9 @@ foreach ($requiredInputGuard in @(
     'self.ride_marker_created = true',
     'capture_native_ride_target_override',
     'clear_native_ride_target_override',
+    'is_map_loading_retirement',
+    'helicopter_ride_target_override_retired',
+    'helicopter_zoe_ai_action_tick_retired',
     'helicopter_transient_ride_marker_ready',
     'helicopter_ride_marker_create_failed',
     'current ~= snapshot.disabled_written',
@@ -1332,6 +1251,37 @@ foreach ($requiredInputGuard in @(
 )) {
     if ($luaText -notmatch [regex]::Escape($requiredInputGuard)) {
         Add-Failure "lua_partner_input_recovery_guard_missing token=$requiredInputGuard"
+    }
+}
+if ($luaText -match [regex]::Escape(
+        'returned == true or riding_after == false')) {
+    Add-Failure 'lua_getoff_return_value_used_as_completion_proof'
+}
+$postDismountProbeStart = $luaText.IndexOf(
+    'function HelicopterService:schedule_post_dismount_probe_chain(reason)'
+)
+$postDismountProbeEnd = $luaText.IndexOf(
+    'function HelicopterService:force_teardown(reason)',
+    $postDismountProbeStart + 1
+)
+if ($postDismountProbeStart -lt 0 -or $postDismountProbeEnd -lt 0) {
+    Add-Failure 'lua_post_dismount_probe_boundary_missing'
+} else {
+    $postDismountProbeText = $luaText.Substring(
+        $postDismountProbeStart,
+        $postDismountProbeEnd - $postDismountProbeStart
+    )
+    if ($postDismountProbeText -match [regex]::Escape('K2_DestroyActor')) {
+        Add-Failure 'lua_post_dismount_probe_direct_destroy_present'
+    }
+    foreach ($requiredProbeFence in @(
+        'probe_superseded_identity',
+        'movement_base_actor_observed'
+    )) {
+        if ($postDismountProbeText -notmatch [regex]::Escape(
+                $requiredProbeFence)) {
+            Add-Failure "lua_post_dismount_probe_fence_missing token=$requiredProbeFence"
+        }
     }
 }
 if ($asyncRegistryText -notmatch [regex]::Escape(
@@ -1499,11 +1449,36 @@ foreach ($forbiddenPoseProbeToken in @(
 # 액션 강제 종료, AI 틱 정지(정지는 salvo_stillness 소유)는 계속 금지.
 foreach ($forbiddenMissileSalvoToken in @(
     'TerminateCurrentActionByClass',
-    'SetComponentTickEnabled'
+    'SetComponentTickEnabled(false)'
 )) {
     if ($missileSalvoText -match [regex]::Escape($forbiddenMissileSalvoToken)) {
         Add-Failure "lua_missile_salvo_weapon_mutation_present token=$forbiddenMissileSalvoToken"
     }
+}
+# UNKNOWN/recall dirty-lease recovery may re-enable the exact ActionsComp only
+# when the same component address is still disabled and no helicopter session
+# owns that state.  Keep that one repair call structural and unique; any second
+# tick setter in missile_salvo.lua is an unreviewed AI ownership mutation.
+foreach ($requiredStillnessRepairToken in @(
+    'lease.stillness_owned and not helicopter_owned',
+    '== lease.actions_comp_address',
+    'actions_comp:IsComponentTickEnabled()) == false',
+    'actions_comp:SetComponentTickEnabled(true)'
+)) {
+    if ($missileSalvoText -notmatch
+        [regex]::Escape($requiredStillnessRepairToken)) {
+        Add-Failure (
+            'lua_missile_stillness_dirty_lease_missing token=' +
+            $requiredStillnessRepairToken
+        )
+    }
+}
+$tickSetterCount = [regex]::Matches(
+    $missileSalvoText,
+    'SetComponentTickEnabled\s*\('
+).Count
+if ($tickSetterCount -ne 1) {
+    Add-Failure "lua_missile_tick_setter_count expected=1 actual=$tickSetterCount"
 }
 foreach ($retiredTogglePath in @(
     'self:schedule_tick(1)',
@@ -1533,7 +1508,6 @@ foreach ($retiredTogglePath in @(
     'MOVEMENT_MODE_FALLING',
     'is_owned_mounted_shooter',
     'suspend_zoe_native_combat',
-    'update_partner_hold_adapter',
     'human_partner_guarded_hold',
     'self:key_down("F")',
     'observe_assault_rifle_weapon',
@@ -1614,6 +1588,11 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
     $previousLuaPath = $env:LUA_PATH
     Push-Location $scriptsRoot
     try {
+        $entrypointOutput = @(& $LuaInterpreter 'tests\run.lua' 2>&1)
+        if ($LASTEXITCODE -ne 0 -or
+            ($entrypointOutput -join "`n") -notmatch 'MOCK_TEST_SUMMARY PASS') {
+            Add-Failure "lua_entrypoint_integration_failed output=$($entrypointOutput -join ' | ')"
+        }
         $env:LUA_PATH = '.\?.lua;.\?\init.lua;;'
         $testOutput = @(& $LuaInterpreter 'tests\p3_helicopter_service_test.lua' 2>&1)
         if ($LASTEXITCODE -ne 0 -or
@@ -1627,6 +1606,33 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
             ($finishOutput -join "`n") -notmatch
                 'PASS p3_helicopter_finish_details_test') {
             Add-Failure "lua_helicopter_finish_test_failed output=$($finishOutput -join ' | ')"
+        }
+        foreach ($diagnosticTest in @(
+            'p2_partner_icon_test.lua',
+            'p2_partner_data_test.lua',
+            'p2_partner_data_lifecycle_test.lua',
+            'p3_helicopter_text_route_test.lua',
+            'p3_helicopter_diagnostics_gate_test.lua',
+            'p2_salvo_finish_logging_test.lua',
+            'p3_helicopter_lifetime_recovery_test.lua',
+            'p3_helicopter_shooter_lifetime_test.lua',
+            'p3_helicopter_stamina_test.lua',
+            'p2_failure_recovery_test.lua',
+            'p2_async_cancel_recovery_test.lua',
+            'p2_ue_reflection_lifetime_test.lua',
+            'p2_ue_interop_cost_test.lua',
+            'p3_helicopter_interop_cost_test.lua',
+            'p2_hook_lifetime_test.lua',
+            'p2_stillness_failure_test.lua',
+            'p3_helicopter_mesh_tick_test.lua'
+        )) {
+            $diagnosticOutput = @(
+                & $LuaInterpreter (Join-Path 'tests' $diagnosticTest) 2>&1
+            )
+            if ($LASTEXITCODE -ne 0 -or
+                ($diagnosticOutput -join "`n") -notmatch 'PASS') {
+                Add-Failure "lua_diagnostic_gate_test_failed test=$diagnosticTest output=$($diagnosticOutput -join ' | ')"
+            }
         }
         $userConfigOutput = @(
             & $LuaInterpreter 'tests\p2_user_config_test.lua' 2>&1
@@ -1665,6 +1671,14 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
             Add-Failure "lua_runtime_transaction_test_failed output=$($transactionOutput -join ' | ')"
         }
         $lifecycleDispatcherOutput = @(
+            & $LuaInterpreter 'tests\p2_glider_probe_test.lua' 2>&1
+        )
+        if ($LASTEXITCODE -ne 0 -or
+            ($lifecycleDispatcherOutput -join "`n") -notmatch
+                'PASS p2_glider_probe_test') {
+            Add-Failure "lua_glider_probe_test_failed output=$($lifecycleDispatcherOutput -join ' | ')"
+        }
+        $lifecycleDispatcherOutput = @(
             & $LuaInterpreter 'tests\p2_lifecycle_dispatcher_test.lua' 2>&1
         )
         if ($LASTEXITCODE -ne 0 -or
@@ -1680,13 +1694,21 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
                 'PASS p2_map_lifecycle_test') {
             Add-Failure "lua_map_lifecycle_test_failed output=$($mapLifecycleOutput -join ' | ')"
         }
-        $motorcycleOutput = @(
-            & $LuaInterpreter 'tests\p4_motorcycle_service_test.lua' 2>&1
+        $assetWarmupOutput = @(
+            & $LuaInterpreter 'tests\p2_asset_warmup_test.lua' 2>&1
         )
         if ($LASTEXITCODE -ne 0 -or
-            ($motorcycleOutput -join "`n") -notmatch
-                'P4_MOTORCYCLE_SERVICE_TEST PASS') {
-            Add-Failure "lua_motorcycle_test_failed output=$($motorcycleOutput -join ' | ')"
+            ($assetWarmupOutput -join "`n") -notmatch
+                'PASS p2_asset_warmup_test') {
+            Add-Failure "lua_asset_warmup_test_failed output=$($assetWarmupOutput -join ' | ')"
+        }
+        $deferredBootstrapOutput = @(
+            & $LuaInterpreter 'tests\p2_deferred_bootstrap_test.lua' 2>&1
+        )
+        if ($LASTEXITCODE -ne 0 -or
+            ($deferredBootstrapOutput -join "`n") -notmatch
+                'P2_DEFERRED_BOOTSTRAP_TEST PASS') {
+            Add-Failure "lua_deferred_bootstrap_test_failed output=$($deferredBootstrapOutput -join ' | ')"
         }
     } finally {
         $env:LUA_PATH = $previousLuaPath
@@ -1793,13 +1815,64 @@ if (-not $SourceOnly) {
                 $_.FullName.Substring($sourcePalSchemaRoot.Length + 1)
             }
     )
+    # Official Workshop installation preserves pre-existing local files as
+    # timestamped .bak files. PalSchema only parses .json/.jsonc. Keep those
+    # recovery files intact. Exempt manifest-owned backups matching source,
+    # plus exact retired 0.9.53/0.9.54 payloads under their original paths.
+    # A historical hash never exempts an unowned backup or a different path.
+    $retiredSchemaHashes = @{
+        'raw\human_parameter.json' = '8F82DC8FFCEB0F37E27B841E8C1AD03E8A1F23FC43E8751E22DFFB601DE99ECD'
+        'raw\partner_skill.json' = '3F63574A2E2DF63BE45CFFDC57065F5DD9B1D88B9AD16BD32D286C46981717E9'
+        'raw\partner_skill_parameter.json' = '9078B38719E8BC12E7B1A19A1DAC7B0FEB117234858E48F4DA857D37CE4926B2'
+        'raw\partner_skill_text.json' = '91EF89335F7482F9B55EA5DE1AA743E5F6C42D3F4F5F98DF8EC2319D35226E0B'
+        'translations\en\zoe_support_fire.json' = 'BF7E862F4CD1F0BA936E1E2FD7CCE85F9104859C97E01B5D4DA93368AD8F0AA7'
+        'translations\global\zoe_support_fire.json' = 'BF7E862F4CD1F0BA936E1E2FD7CCE85F9104859C97E01B5D4DA93368AD8F0AA7'
+        'translations\ja\zoe_support_fire.json' = '5936C411083C1ED24351B8038D0DDF8E162A61A2ED4A5A269E798A955EF1008D'
+        'translations\ko\zoe_support_fire.json' = 'FA3CAC7D8D07FF3452C9FC51B3EA171D1599F628F9C3955B61AD3530DB714E32'
+        'translations\ru\zoe_support_fire.json' = 'BD386AF8F1567FF1847AFF4FCCFADB1080AF81670900BCE04D779B91741822B1'
+        'translations\zh-Hans\zoe_support_fire.json' = 'F564C4C08A5549AB4558880E8C1BED92F8172AFA2D9666D8A9C0DD9054C966EB'
+    }
+    $managedSchemaBackups = [Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase
+    )
+    $managedManifestPath = Join-Path $GameRoot `
+        'Mods\ManagedMods\ZoeSupportFire\InstallManifest.json'
+    if (Test-Path -LiteralPath $managedManifestPath -PathType Leaf) {
+        $managedManifest = Get-Content -LiteralPath $managedManifestPath -Raw |
+            ConvertFrom-Json
+        foreach ($backupEntry in @($managedManifest.Backups)) {
+            if (-not $backupEntry.Original -or -not $backupEntry.Backup) { continue }
+            $originalPath = [IO.Path]::GetFullPath((Join-Path $GameRoot $backupEntry.Original))
+            $backupPath = [IO.Path]::GetFullPath((Join-Path $GameRoot $backupEntry.Backup))
+            $schemaPrefix = $activePalSchemaRoot + [IO.Path]::DirectorySeparatorChar
+            if (-not $originalPath.StartsWith($schemaPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                -not $backupPath.StartsWith($schemaPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                [IO.Path]::GetExtension($backupPath) -ne '.bak' -or
+                -not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { continue }
+            $originalRelative = $originalPath.Substring($schemaPrefix.Length)
+            if ($expectedActiveSchemaFiles -notcontains $originalRelative) { continue }
+            $expectedBackup = Join-Path $sourcePalSchemaRoot $originalRelative
+            $backupHash = (Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash
+            $isRetiredSchemaBackup =
+                $retiredSchemaHashes.ContainsKey($originalRelative) -and
+                $backupHash -eq $retiredSchemaHashes[$originalRelative]
+            if ($isRetiredSchemaBackup -or $backupHash -eq
+                (Get-FileHash -LiteralPath $expectedBackup -Algorithm SHA256).Hash) {
+                [void]$managedSchemaBackups.Add($backupPath)
+            }
+        }
+    }
     if (Test-Path -LiteralPath $activePalSchemaRoot -PathType Container) {
         foreach ($activeFile in Get-ChildItem -LiteralPath $activePalSchemaRoot -Recurse -File) {
             $relative = $activeFile.FullName.Substring($activePalSchemaRoot.Length + 1)
-            if ($expectedActiveSchemaFiles -notcontains $relative) {
+            if ($expectedActiveSchemaFiles -notcontains $relative -and
+                -not $managedSchemaBackups.Contains($activeFile.FullName)) {
                 Add-Failure "active_palschema_extra relative=$relative"
             }
         }
+    }
+    if ($managedSchemaBackups.Count -gt 0) {
+        Write-Output "HELICOPTER_RELEASE managed_schema_backups_verified=$($managedSchemaBackups.Count)"
     }
     foreach ($sourceFile in Get-ChildItem -LiteralPath $sourcePalSchemaRoot -Recurse -File) {
         $relative = $sourceFile.FullName.Substring(

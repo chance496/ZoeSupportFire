@@ -152,6 +152,9 @@ foreach ($spec in $tableSpecs) {
     }
     $document = Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8 |
         ConvertFrom-Json
+    if ($null -eq $document.Exports[0].Table) {
+        throw "Cannot decode $($spec.RelativeBase) with mapping '$Mappings'. DumpUSMAP from the current game and pass its path with -Mappings; refusing RawExport fallback."
+    }
     foreach ($entry in $spec.Values.GetEnumerator()) {
         Add-OrUpdateLocalizedRow -Document $document `
             -RowName $entry.Key -Text $entry.Value

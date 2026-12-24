@@ -39,11 +39,9 @@ ModOptionsBridge.SECTION_LABELS = {
     },
 }
 
--- 라벨 맵(0.9.7): 기본 라벨은 영어(사용자 지정 - 전 사용자 영어 통일).
--- 프레임워크 v0.1.15 의 언어 감지 버그(FString 원시 tostring - 항상
--- "en")로 현재는 어떤 로케일 맵도 선택되지 않지만, ko/ja/zh-Hans/ru
--- 맵을 실어 두면 프레임워크가 감지를 고치는 즉시 언어별 표시가
--- 살아난다.
+-- 기본 라벨은 영어이며 ko/ja/zh-Hans/ru 라벨은 프레임워크가 선택한다.
+-- PalModOptions v0.1.16 은 언어 감지를 수정했고 기존 v1 SDK 계약을
+-- 유지하므로 같은 로케일 맵으로 현재 게임 언어를 표시한다.
 local function locale_labels(ko, ja, zh, ru)
     return {
         ko = ko,
@@ -54,7 +52,7 @@ local function locale_labels(ko, ja, zh, ru)
 end
 
 ModOptionsBridge.SECTION_OF_KEY = {
-    helicopter_enabled = "helicopter",
+    helicopter_flight_speed = "helicopter",
     rocket_chance = "combat",
     voice_enabled = "voice",
 }
@@ -76,6 +74,8 @@ end
 
 -- 확률류는 % 표기가 읽기 좋다.
 local PERCENT_KEYS = {
+    helicopter_zoe_damage_reduction = true,
+    helicopter_player_damage_reduction = true,
     rocket_chance = true,
     dodge_chance = true,
 }
@@ -163,9 +163,8 @@ function ModOptionsBridge:build_schema()
             ru = "Настройки мода Зои: вертолёт, залп,"
                 .. " уклонение, граната, голос.",
         },
-        -- v9: 헬리콥터 전체 기능 on/off 항목을 추가했다. 프레임워크가
-        -- 기존 등록 표면을 폐기하고 새 기본값(true)을 채택하도록 세대를
-        -- 올린다.
+        -- v9 유지: 전체 헬리콥터 on/off 항목은 다시 퇴역했다. 기존 설정
+        -- 파일의 미등록 키는 프레임워크가 무시하며 나머지 값은 보존한다.
         version = 9,
         apply_mode = "event",
         options = options,
@@ -181,6 +180,9 @@ function ModOptionsBridge:adopt(values)
 end
 
 function ModOptionsBridge:on_registered(settings, registration_error)
+    -- A bounded SDK startup retry may complete after this runtime is gone.
+    -- Shared tuning modules can already belong to its replacement then.
+    if self.root.active ~= true then return end
     if settings == nil then
         self.logger:emit("INFO", "mod_options_unavailable", {
             reason = tostring(registration_error),
@@ -233,7 +235,7 @@ end
 
 -- 기존 이벤트에서 호출되는 세대 동기화(계약 5절). 스로틀 1초.
 function ModOptionsBridge:sync()
-    if self.active ~= true or self.client == nil then
+    if self.root.active ~= true or self.active ~= true or self.client == nil then
         return false
     end
     local now = nil

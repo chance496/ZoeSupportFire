@@ -359,6 +359,8 @@ run_shape_leg("fourth_shot_timeout", {
     assert_equal(root_n.missile_salvo.shots_fired_total, 3,
         "fourth timeout: a no-shot pull adds no confirmation")
     local active_record = root_n.missile_salvo_service.record
+    assert_equal(mock_n.objects.zoe_movement:IsMoveDisabled(), true,
+        "fourth timeout: movement remains held while a shot is retried")
     assert_equal(root_n.missile_salvo_service:on_burst_shot(
         active_record,
         {},
@@ -416,6 +418,8 @@ run_shape_leg("fourth_shot_timeout", {
     invoke_n("missile_salvo:restore_step")
     assert_true(contains_log("reason=shot_4_confirmation_timeout"),
         "fourth timeout: the finish names the failed confirmation")
+    assert_equal(mock_n.objects.zoe_movement:IsMoveDisabled(), false,
+        "fourth timeout: failed salvo restoration releases movement")
     assert_true(contains_log("restore_route=regenerated"),
         "fourth timeout: the restore regenerates the rifle")
     assert_true(contains_log("ai_actions_restarted=true"),

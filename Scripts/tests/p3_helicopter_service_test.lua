@@ -3,6 +3,13 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 local HelicopterService = require("zsf.helicopter.service")
 local DodgeCounter = require("zsf.combat.dodge_counter")
 local Result = require("zsf.result")
+local RECALL_WORLD_FAULTS_KEY = "__ZSFHelicopterRecallWorldFaults"
+
+local function reset_recall_world_faults()
+    rawset(_G, RECALL_WORLD_FAULTS_KEY, nil)
+end
+
+reset_recall_world_faults()
 
 local function assert_equal(actual, expected, message)
     if actual ~= expected then
@@ -126,6 +133,7 @@ local function new_fixture()
     local root = {
         active = true,
         actor_generation = 1,
+        deployment_serial = 1,
         performance_metrics_enabled = true,
         runtime_generation = 1,
         next_action_sequence = 0,
@@ -139,12 +147,14 @@ local function new_fixture()
         return {
             runtime_generation = self.runtime_generation,
             actor_generation = self.actor_generation,
+            deployment_serial = self.deployment_serial,
             action_id = action_id,
         }
     end
     function root:make_runtime_token(action_id)
         return {
             runtime_generation = self.runtime_generation,
+            deployment_serial = self.deployment_serial,
             action_id = action_id,
         }
     end
@@ -293,6 +303,41 @@ local function new_fixture()
     return service, root, actions, ue, hooks
 end
 
+local function bind_proxy_cleanup_identity(service, root, proxy, token, prefix)
+    prefix = prefix or tostring(token or "cleanup")
+    local world = object(prefix .. "_world")
+    local player = object(prefix .. "_player")
+    token = tostring(token or (prefix .. "_session"))
+    player.GetWorld = function() return world end
+    if proxy.GetWorld == nil then
+        proxy.GetWorld = function() return world end
+    end
+    proxy.SessionToken = token
+    local recovery_tag = "ZSFHelicopterProxy_" .. prefix
+    proxy.Tags = { recovery_tag }
+    proxy.ActorHasTag = function(self, tag)
+        return self.Tags[1] == tag
+    end
+    service.player = player
+    service.controller_actor = proxy
+    service.helicopter_actor = proxy
+    service.session_token = token
+    service.proxy_recovery_tag = recovery_tag
+    service.proxy_world_address = world.address
+    service.proxy_player_address = player.address
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.helicopter.proxy_address = proxy.address
+    root.helicopter.proxy_recovery_tag = recovery_tag
+    root.helicopter.proxy_world_address = world.address
+    root.helicopter.proxy_player_address = player.address
+    root.helicopter.proxy_runtime_generation = root.runtime_generation
+    root.helicopter.proxy_actor_generation = root.actor_generation
+    root.helicopter.proxy_deployment_serial = root.deployment_serial
+    return token, world, player
+end
+
 -- A missing optional livery can never reject an otherwise valid summon.
 do
     local service = new_fixture()
@@ -383,6 +428,13 @@ do
         Y = 2000.0,
         Z = 2500.0,
     })
+    spawned.Tags = {}
+    spawned.ActorHasTag = function(self, tag)
+        for _, owned_tag in ipairs(self.Tags) do
+            if owned_tag == tag then return true end
+        end
+        return false
+    end
     spawned.K2_DestroyActor = function(self) self.valid = false end
     local statics = object("gameplay_statics")
     local observed = {}
@@ -423,6 +475,8 @@ do
     assert_equal(result.value, spawned, "finished proxy is returned")
     assert_equal(spawned.SessionToken, "zsf-heli:1:1:1",
         "SessionToken is bound before FinishSpawning")
+    assert_true(spawned:ActorHasTag(service.proxy_recovery_tag),
+        "the finished proxy retains its session-unique recovery tag")
     assert_equal(observed.world_context, player, "player is the spawn context")
     assert_equal(observed.class, proxy_class, "visual proxy class is spawned")
     assert_equal(observed.owner, controller, "player controller owns the proxy")
@@ -430,6 +484,139 @@ do
         "collisionless proxy always spawns despite overlaps")
     assert_equal(observed.finished_actor, spawned,
         "the deferred actor is finalized exactly once")
+end
+
+-- A normal summon captures only scalar player/world/deployment provenance
+-- after the proxy is fully bound. This hardening is transparent to the
+-- existing approach state and does not require a class-wide recovery scan.
+do
+    local service, root = new_fixture()
+    local player = object("spawn-identity-player")
+    local controller = object("spawn-identity-controller")
+    local world = object("spawn-identity-world")
+    local proxy = object("spawn-identity-proxy")
+    local proxy_class = object("spawn-identity-class")
+    player.GetWorld = function() return world end
+    proxy.GetWorld = function() return world end
+    service.player = player
+    service.player_controller = controller
+    service.is_local_authority = function() return true end
+    service.ensure_proxy_class = function() return proxy_class end
+    service.entry_location = function()
+        return { X = 1.0, Y = 2.0, Z = 3.0 }
+    end
+    service.boarding_location = function()
+        return { X = 4.0, Y = 5.0, Z = 6.0 }
+    end
+    service.proxy_rotation = function()
+        return { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+    end
+    service.spawn_actor = function(self, _, _, _, session_token)
+        self.proxy_recovery_tag = "spawn-identity-tag"
+        proxy.SessionToken = session_token
+        return Result.ok(proxy, "spawned", "test")
+    end
+    service.configure_proxy_actor = function() return true end
+    service.start_propeller_sound = function()
+        return Result.ok(true, "sound_started", "test")
+    end
+    service.ensure_mounted_damage_reaction_hook = function() return true end
+    local summoned = service:spawn_session()
+    assert_true(summoned.ok and summoned.value == true,
+        "normal summon remains successful with scalar recovery identity")
+    assert_equal(service.state, HelicopterService.STATES.APPROACHING,
+        "normal summon still enters approach state")
+    assert_equal(service.helicopter_session_serial, 1,
+        "one successful proxy spawn advances the session lifetime once")
+    assert_equal(root.helicopter.session_serial, 1,
+        "root diagnostics publish the monotonic session lifetime")
+    assert_equal(service.proxy_world_address, world.address,
+        "summon captures the exact shared proxy/player world address")
+    assert_equal(service.proxy_player_address, player.address,
+        "summon captures the exact local player address")
+    assert_equal(service.proxy_runtime_generation, root.runtime_generation,
+        "summon captures runtime generation as a scalar")
+    assert_equal(service.proxy_actor_generation, root.actor_generation,
+        "summon captures actor generation as a scalar")
+    assert_equal(service.proxy_deployment_serial, root.deployment_serial,
+        "summon captures deployment serial as a scalar")
+    assert_equal(root.helicopter.proxy_world_address, world.address,
+        "root diagnostics publish the scalar recovery world")
+end
+
+-- The session interaction sphere is never an anonymous generic component.
+-- Creation must append and verify a session-unique ComponentTag before the
+-- collision volume becomes live, and ordinary teardown remains one-way.
+do
+    local service, _, _, ue = new_fixture()
+    local player = object("tagged-sphere-player")
+    local sphere_class = object("tagged-sphere-class")
+    local sphere = object("tagged-sphere")
+    sphere.ComponentTags = {}
+    sphere.ComponentHasTag = function(self, tag)
+        for _, owned_tag in ipairs(self.ComponentTags) do
+            if owned_tag == tag then return true end
+        end
+        return false
+    end
+    sphere.SetCollisionEnabled = function() end
+    sphere.SetCollisionObjectType = function() end
+    sphere.SetCollisionResponseToAllChannels = function() end
+    sphere.SetCollisionResponseToChannel = function() end
+    sphere.SetGenerateOverlapEvents = function() end
+    sphere.SetSphereRadius = function() end
+    sphere.K2_DetachFromComponent = function() end
+    sphere.K2_DestroyComponent = function(self)
+        self.destroy_calls = (self.destroy_calls or 0) + 1
+        self.valid = false
+    end
+    player.AddComponentByClass = function(_, class)
+        assert_equal(class, sphere_class,
+            "session sphere uses the exact SphereComponent class")
+        return sphere
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.SphereComponent" then
+            return Result.ok(sphere_class, "sphere_class", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    service.player = player
+    service.session_token = "zsf-heli:1:1:tagged"
+    local created = service:create_session_player_interact_sphere()
+    assert_equal(created, sphere,
+        "a verified tagged interaction sphere is accepted")
+    assert_equal(service.player_interact_sphere_tag,
+        "ZSFHelicopterSphere_zsf-heli_1_1_tagged",
+        "sphere recovery tag is a stable scalar derived from the session")
+    assert_true(sphere:ComponentHasTag(
+        service.player_interact_sphere_tag
+    ), "the component retains its unique recovery tag")
+    assert_equal(service.player_interact_sphere_address, sphere.address,
+        "sphere exact address is captured while live")
+    assert_equal(service.player_interact_sphere_owner_address, player.address,
+        "sphere owner identity is captured while live")
+    service:destroy_session_player_interact_sphere()
+    assert_equal(sphere.destroy_calls, 1,
+        "ordinary teardown destroys the exact tagged sphere once")
+    assert_equal(service.player_interact_sphere_tag, nil,
+        "ordinary teardown drops the scalar tag with the wrapper")
+    local record = {
+        address = sphere.address,
+        owner_address = player.address,
+        recovery_tag = "ZSFHelicopterSphere_zsf-heli_1_1_tagged",
+    }
+    player.GetComponentsByTag = function() return {} end
+    assert_true(service:recover_recalled_player_sphere(record, player),
+        "successful exact sphere-tag query with zero results means gone")
+    player.GetComponentsByTag = function()
+        error("injected component tag binding failure")
+    end
+    assert_equal(
+        service:recover_recalled_player_sphere(record, player),
+        false,
+        "failed sphere-tag dispatch remains retryable"
+    )
 end
 
 -- A synchronous re-entrant spawn is rejected by a pure token guard before any
@@ -477,6 +664,243 @@ do
     assert_equal(root.helicopter.proxy_cleanup_successes, 1,
         "fresh-world cleanup completion is observable")
     assert_equal(scans, 0, "empty startup cleanup performs no UObject scan")
+end
+
+-- Ordinary proxy teardown is authorized by the exact published
+-- session/world/proxy identity. A stale caller cannot quiesce an actor merely
+-- because it still has a truthy UObject wrapper, and losing the wrapper while
+-- scalar ownership remains is UNKNOWN rather than an empty successful cleanup.
+do
+    local function cleanup_identity_fixture(prefix)
+        local service, root = new_fixture()
+        local world = object(prefix .. "_world")
+        local player = object(prefix .. "_player")
+        local proxy = object(prefix .. "_proxy")
+        local token = prefix .. "_session"
+        local events = {}
+        player.GetWorld = function() return world end
+        proxy.GetWorld = function() return world end
+        proxy.SessionToken = token
+        proxy.Tags = { "ZSFHelicopterProxy_" .. token }
+        proxy.ActorHasTag = function(self, tag)
+            return self.Tags[1] == tag
+        end
+        proxy.SetActorHiddenInGame = function()
+            events[#events + 1] = "hidden"
+        end
+        proxy.SetActorEnableCollision = function()
+            events[#events + 1] = "collision"
+        end
+        proxy.SetActorTickEnabled = function()
+            events[#events + 1] = "tick"
+        end
+        proxy.K2_DetachFromActor = function()
+            events[#events + 1] = "detach"
+        end
+        proxy.GetAttachParentActor = function() return nil end
+        proxy.K2_DestroyActor = function()
+            events[#events + 1] = "destroy"
+        end
+        service.player = player
+        service.controller_actor = proxy
+        service.helicopter_actor = proxy
+        service.session_token = token
+        service.proxy_recovery_tag = proxy.Tags[1]
+        service.proxy_world_address = world.address
+        service.proxy_player_address = player.address
+        service.proxy_runtime_generation = root.runtime_generation
+        service.proxy_actor_generation = root.actor_generation
+        service.proxy_deployment_serial = root.deployment_serial
+        root.helicopter.proxy_address = proxy.address
+        root.helicopter.proxy_recovery_tag = service.proxy_recovery_tag
+        root.helicopter.proxy_world_address = world.address
+        root.helicopter.proxy_player_address = player.address
+        root.helicopter.proxy_runtime_generation = root.runtime_generation
+        root.helicopter.proxy_actor_generation = root.actor_generation
+        root.helicopter.proxy_deployment_serial = root.deployment_serial
+        return service, root, proxy, token, events
+    end
+
+    local service, _, proxy, token, events =
+        cleanup_identity_fixture("cleanup_wrong_token")
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "wrong_token",
+        token .. "_foreign"
+    ), false, "a foreign session token is rejected")
+    assert_equal(#events, 0,
+        "wrong-token cleanup performs no proxy UObject mutation")
+    assert_equal(service.proxy_cleanup_blocked, true,
+        "lost exact session identity fails closed")
+
+    local poison_service, poison_root = new_fixture()
+    local poison_reads = 0
+    local poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_reads = poison_reads + 1
+            error("scalar rejection read poison member " .. tostring(member))
+        end,
+    })
+    poison_service.session_token = "scalar-owned-session"
+    assert_equal(poison_service:begin_proxy_cleanup(
+        poison,
+        "scalar_wrong_token",
+        "scalar-foreign-session"
+    ), false, "wrong scalar token is rejected")
+    assert_equal(poison_reads, 0,
+        "wrong scalar token rejects before unwrap or validation")
+
+    poison_service, poison_root = new_fixture()
+    poison_reads = 0
+    poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_reads = poison_reads + 1
+            error("generation rejection read poison member "
+                .. tostring(member))
+        end,
+    })
+    poison_service.session_token = "scalar-generation-session"
+    poison_service.proxy_runtime_generation =
+        poison_root.runtime_generation + 1
+    poison_service.proxy_actor_generation = poison_root.actor_generation
+    poison_service.proxy_deployment_serial = poison_root.deployment_serial
+    assert_equal(poison_service:begin_proxy_cleanup(
+        poison,
+        "scalar_wrong_generation",
+        poison_service.session_token
+    ), false, "wrong scalar generation is rejected")
+    assert_equal(poison_reads, 0,
+        "generation mismatch rejects before unwrap or validation")
+
+    service, _, proxy, token, events =
+        cleanup_identity_fixture("cleanup_wrong_actor")
+    local foreign = object("cleanup_wrong_actor_foreign_proxy")
+    foreign.SetActorHiddenInGame = function()
+        events[#events + 1] = "foreign_hidden"
+    end
+    foreign.SetActorEnableCollision = function()
+        events[#events + 1] = "foreign_collision"
+    end
+    foreign.SetActorTickEnabled = function()
+        events[#events + 1] = "foreign_tick"
+    end
+    foreign.K2_DetachFromActor = function()
+        events[#events + 1] = "foreign_detach"
+    end
+    foreign.GetAttachParentActor = function() return nil end
+    foreign.K2_DestroyActor = function()
+        events[#events + 1] = "foreign_destroy"
+    end
+    assert_equal(service:begin_proxy_cleanup(
+        foreign,
+        "wrong_actor",
+        token
+    ), false, "another proxy address is rejected")
+    assert_equal(#events, 0,
+        "wrong-address cleanup performs no proxy UObject mutation")
+    assert_equal(service.controller_actor, proxy,
+        "foreign cleanup cannot replace the exact current proxy alias")
+
+    service, _, proxy, token, events =
+        cleanup_identity_fixture("cleanup_wrong_world")
+    local foreign_world = object("cleanup_foreign_world")
+    proxy.GetWorld = function() return foreign_world end
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "wrong_world",
+        token
+    ), false, "a proxy from another UWorld is rejected")
+    assert_equal(#events, 0,
+        "wrong-world cleanup performs no proxy UObject mutation")
+    assert_equal(service.proxy_cleanup_blocked, true,
+        "wrong-world cleanup fails closed")
+
+    service, _, proxy, token, events =
+        cleanup_identity_fixture("cleanup_wrong_reflected_token")
+    proxy.SessionToken = token .. "_foreign"
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "wrong_reflected_token",
+        token
+    ), false, "a proxy carrying another SessionToken is rejected")
+    assert_equal(#events, 0,
+        "wrong reflected token performs no proxy UObject mutation")
+
+    service, _, proxy, token, events =
+        cleanup_identity_fixture("cleanup_wrong_recovery_tag")
+    proxy.Tags[1] = proxy.Tags[1] .. "_foreign"
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "wrong_recovery_tag",
+        token
+    ), false, "a proxy missing the exact recovery tag is rejected")
+    assert_equal(#events, 0,
+        "wrong recovery tag performs no proxy UObject mutation")
+
+    service, _, _, token, events =
+        cleanup_identity_fixture("cleanup_missing_wrapper")
+    assert_equal(service:begin_proxy_cleanup(
+        nil,
+        "missing_owned_wrapper",
+        token
+    ), false, "owned session without a wrapper is not empty cleanup")
+    assert_equal(#events, 0,
+        "missing-wrapper rejection remains scalar-only")
+    assert_equal(service.proxy_cleanup_blocked, true,
+        "unknown owned proxy lifetime blocks replacement spawn")
+
+    service, root, proxy, token, events =
+        cleanup_identity_fixture("cleanup_exact")
+    service.helicopter_visual = object("cleanup_exact_visual")
+    service.movement = object("cleanup_exact_movement")
+    service.helicopter_body_material = object("cleanup_exact_material")
+    service.stop_propeller_sound = function(self)
+        events[#events + 1] = "audio_stop"
+        assert_equal(self.controller_actor, proxy,
+            "audio is stopped while the exact proxy alias is still live")
+    end
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "exact_cleanup",
+        token
+    ), false, "exact cleanup retains a one-tick scalar fence")
+    local transaction = service.proxy_cleanup_transaction
+    assert_true(type(transaction) == "table",
+        "exact cleanup creates one central transaction")
+    assert_equal(transaction.actor, nil,
+        "destroy dispatch drops the UObject wrapper immediately")
+    assert_equal(transaction.session_token, token,
+        "cleanup fence preserves exact session identity")
+    assert_equal(transaction.proxy_address, proxy.address,
+        "cleanup fence preserves exact proxy identity")
+    assert_equal(transaction.world_address, service.proxy_world_address,
+        "cleanup fence preserves exact world identity")
+    assert_equal(transaction.runtime_generation, root.runtime_generation,
+        "cleanup fence preserves runtime generation")
+    assert_true(type(transaction.id) == "number",
+        "cleanup transaction owns a monotonically increasing id")
+    assert_equal(events[1], "audio_stop",
+        "audio teardown precedes every proxy mutation")
+    assert_equal(events[2], "hidden",
+        "the proxy is hidden after audio teardown")
+    assert_equal(events[3], "collision",
+        "collision is disabled before detach and destroy")
+    assert_equal(events[4], "tick",
+        "Blueprint tick is disabled before detach and destroy")
+    assert_equal(events[5], "detach",
+        "the proxy is detached before destroy")
+    assert_equal(events[#events], "destroy",
+        "destroy is the terminal proxy wrapper operation")
+    assert_equal(service.controller_actor, nil,
+        "the controller alias is severed before destroy returns")
+    assert_equal(service.helicopter_actor, nil,
+        "the helicopter alias is severed before destroy returns")
+    assert_equal(service.helicopter_visual, nil,
+        "the visual alias is severed centrally")
+    assert_equal(service.movement, nil,
+        "the movement alias is severed centrally")
+    assert_equal(service.helicopter_body_material, nil,
+        "the material alias is severed centrally")
 end
 
 -- K2_DestroyActor is a one-way lifetime boundary. The wrapper is hidden,
@@ -536,8 +960,19 @@ do
         class_scans = class_scans + 1
         error("retired proxy wrappers must never be rediscovered")
     end
+    local cleanup_token = bind_proxy_cleanup_identity(
+        service,
+        root,
+        proxy,
+        "test-retire-session",
+        "test-retire"
+    )
 
-    assert_equal(service:begin_proxy_cleanup(proxy, "test_retire"), false,
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "test_retire",
+        cleanup_token
+    ), false,
         "an initially surviving proxy remains under cleanup ownership")
     assert_equal(proxy.hidden, true,
         "a surviving proxy is hidden before destroy verification")
@@ -573,9 +1008,188 @@ do
         "no UObject operation occurs after K2_DestroyActor")
 end
 
--- Only a failed K2_DestroyActor dispatch retains the still-live, already inert
--- wrapper for bounded retry. Once a retry dispatch succeeds, the reference is
--- dropped before the one-tick fence and is never touched again.
+-- Failure to hide or detach is recorded, but a successful DestroyActor call
+-- still crosses the one-way boundary exactly once. The scalar fence may then
+-- release without touching the consumed wrapper.
+do
+    local service, root, _, ue = new_fixture()
+    local proxy = object("quiesce_failure_proxy")
+    local destroy_calls = 0
+    local destroyed = false
+    local post_destroy_accesses = 0
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == proxy and destroyed then
+            post_destroy_accesses = post_destroy_accesses + 1
+            return Result.err("post_destroy_access", "retired", "test")
+        end
+        return original_is_valid(self, value)
+    end
+    proxy.SetActorHiddenInGame = function()
+        error("injected quiesce failure")
+    end
+    proxy.SetActorEnableCollision = function() end
+    proxy.SetActorTickEnabled = function() end
+    proxy.K2_DetachFromActor = function()
+        error("injected detach failure")
+    end
+    proxy.GetAttachParentActor = function()
+        error("injected parent observation failure")
+    end
+    proxy.K2_DestroyActor = function()
+        destroy_calls = destroy_calls + 1
+        destroyed = true
+    end
+    local token = bind_proxy_cleanup_identity(
+        service,
+        root,
+        proxy,
+        "quiesce-failure-session",
+        "quiesce-failure"
+    )
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "quiesce_failure",
+        token
+    ), false, "a successful destroy retains only its scalar fence")
+    local transaction = service.proxy_cleanup_transaction
+    assert_equal(transaction.quiesced, false,
+        "partial quiesce failure remains observable")
+    assert_equal(transaction.destroy_state, "DISPATCHED",
+        "destroy success is tracked independently of quiesce failure")
+    assert_equal(destroy_calls, 1,
+        "quiesce failure cannot duplicate DestroyActor")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:update_proxy_cleanup(100.0, transaction.id),
+        "the exact scalar fence releases on a later service tick")
+    assert_equal(destroy_calls, 1,
+        "fence release performs no second destroy")
+    assert_equal(post_destroy_accesses, 0,
+        "fence release performs no post-destroy UObject access")
+end
+
+-- An active cleanup transaction is immutable. A duplicate caller cannot make
+-- the service inspect another wrapper, and an old transaction id cannot clear
+-- or advance a newer cleanup.
+do
+    local service, root = new_fixture()
+    local proxy_a = object("cleanup_transaction_a")
+    proxy_a.SetActorHiddenInGame = function() end
+    proxy_a.SetActorEnableCollision = function() end
+    proxy_a.SetActorTickEnabled = function() end
+    proxy_a.K2_DetachFromActor = function() end
+    proxy_a.GetAttachParentActor = function() return nil end
+    proxy_a.K2_DestroyActor = function() end
+    local token_a = bind_proxy_cleanup_identity(
+        service,
+        root,
+        proxy_a,
+        "cleanup-transaction-a-session",
+        "cleanup-transaction-a"
+    )
+    assert_equal(service:begin_proxy_cleanup(
+        proxy_a,
+        "transaction_a",
+        token_a
+    ), false, "transaction A enters its scalar fence")
+    local transaction_a = service.proxy_cleanup_transaction
+    assert_equal(service:complete_proxy_cleanup(transaction_a.id), false,
+        "an exact id cannot bypass the same-tick destroy fence")
+    assert_equal(service.proxy_cleanup_transaction, transaction_a,
+        "same-tick completion preserves transaction A")
+    local foreign_accesses = 0
+    local foreign = setmetatable({}, {
+        __index = function()
+            foreign_accesses = foreign_accesses + 1
+            error("duplicate cleanup inspected a foreign wrapper")
+        end,
+    })
+    assert_equal(service:begin_proxy_cleanup(
+        foreign,
+        "duplicate_foreign",
+        "foreign-session"
+    ), false, "a duplicate cleanup is rejected")
+    assert_equal(foreign_accesses, 0,
+        "duplicate rejection is scalar-only")
+    assert_equal(service.proxy_cleanup_transaction, transaction_a,
+        "duplicate rejection cannot overwrite transaction A")
+    local same_wrapper_reads = 0
+    local original_is_valid = service.ue.is_valid
+    service.ue.is_valid = function(self, value)
+        if value == proxy_a then
+            same_wrapper_reads = same_wrapper_reads + 1
+            error("same cleanup re-read its consumed wrapper")
+        end
+        return original_is_valid(self, value)
+    end
+    assert_equal(service:begin_proxy_cleanup(
+        proxy_a,
+        "duplicate_exact",
+        token_a
+    ), false, "an exact duplicate cleanup is idempotently rejected")
+    assert_equal(same_wrapper_reads, 0,
+        "an exact duplicate never revalidates the consumed wrapper")
+    assert_equal(service.proxy_cleanup_transaction, transaction_a,
+        "an exact duplicate preserves transaction A")
+
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:update_proxy_cleanup(200.0, transaction_a.id),
+        "transaction A completes through its exact id")
+
+    local proxy_b = object("cleanup_transaction_b")
+    proxy_b.SetActorHiddenInGame = function() end
+    proxy_b.SetActorEnableCollision = function() end
+    proxy_b.SetActorTickEnabled = function() end
+    proxy_b.K2_DetachFromActor = function() end
+    proxy_b.GetAttachParentActor = function() return nil end
+    proxy_b.K2_DestroyActor = function() end
+    local token_b = bind_proxy_cleanup_identity(
+        service,
+        root,
+        proxy_b,
+        "cleanup-transaction-b-session",
+        "cleanup-transaction-b"
+    )
+    assert_equal(service:begin_proxy_cleanup(
+        proxy_b,
+        "transaction_b",
+        token_b
+    ), false, "transaction B enters its own scalar fence")
+    local transaction_b = service.proxy_cleanup_transaction
+    assert_true(transaction_b.id > transaction_a.id,
+        "cleanup transaction ids are monotonically increasing")
+    local release_tick_b = service.proxy_cleanup_release_tick
+    local attempts_b = service.proxy_cleanup_attempts
+    local successes_before_stale =
+        root.helicopter.proxy_cleanup_successes
+    local failures_before_stale =
+        root.helicopter.proxy_cleanup_failures
+    assert_equal(service:complete_proxy_cleanup(transaction_a.id), false,
+        "a stale completion id cannot clear transaction B")
+    assert_equal(service:update_proxy_cleanup(300.0, transaction_a.id), false,
+        "a stale update id cannot advance transaction B")
+    assert_equal(service.proxy_cleanup_transaction, transaction_b,
+        "transaction B remains exactly owned after stale callbacks")
+    assert_equal(service.proxy_cleanup_pending, true,
+        "transaction B retains its fence after stale callbacks")
+    assert_equal(service.proxy_cleanup_release_tick, release_tick_b,
+        "stale callbacks preserve transaction B's release tick")
+    assert_equal(service.proxy_cleanup_attempts, attempts_b,
+        "stale callbacks preserve transaction B's attempt count")
+    assert_equal(root.helicopter.proxy_cleanup_successes,
+        successes_before_stale,
+        "stale callbacks cannot publish cleanup success")
+    assert_equal(root.helicopter.proxy_cleanup_failures,
+        failures_before_stale,
+        "stale callbacks cannot publish cleanup failure")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:update_proxy_cleanup(400.0, transaction_b.id),
+        "transaction B still completes through its exact id")
+end
+
+-- A K2_DestroyActor exception is ambiguous: native destruction may already
+-- have started before the Lua binding reports failure. Consume the wrapper at
+-- that one-way boundary, fail closed, and never retry or inspect it again.
 do
     local service, root, _, ue = new_fixture()
     local now = 30.0
@@ -599,31 +1213,95 @@ do
     end
     proxy.K2_DestroyActor = function()
         destroy_calls = destroy_calls + 1
-        if destroy_calls == 1 then
-            error("injected dispatch failure")
-        end
         destroy_dispatched = true
+        error("injected post-dispatch binding failure")
     end
+    local cleanup_token = bind_proxy_cleanup_identity(
+        service,
+        root,
+        proxy,
+        "ambiguous-destroy-session",
+        "ambiguous-destroy"
+    )
 
-    assert_equal(service:begin_proxy_cleanup(proxy, "retry_test"), false,
-        "a failed destroy dispatch retains bounded cleanup ownership")
-    assert_equal(service.proxy_cleanup_actor, proxy,
-        "only the pre-boundary wrapper is retained for retry")
+    assert_equal(service:begin_proxy_cleanup(
+        proxy,
+        "ambiguous_destroy_test",
+        cleanup_token
+    ), false, "an ambiguous destroy dispatch fails closed")
+    local transaction = service.proxy_cleanup_transaction
+    assert_true(type(transaction) == "table",
+        "the ambiguous boundary retains scalar transaction ownership")
+    assert_equal(transaction.phase, "DESTROY_DISPATCH_AMBIGUOUS",
+        "an exception after invocation records terminal ambiguity")
+    assert_equal(transaction.actor, nil,
+        "the ambiguous boundary retains no UObject wrapper")
+    assert_equal(service.proxy_cleanup_actor, nil,
+        "the service also drops its retry alias immediately")
+    assert_equal(service.proxy_cleanup_pending, false,
+        "ambiguous destruction cannot enter a retry loop")
+    assert_equal(service.proxy_cleanup_blocked, true,
+        "replacement spawn stays blocked after ambiguous destruction")
+    local successes_before_terminal_complete =
+        root.helicopter.proxy_cleanup_successes
+    assert_equal(service:complete_proxy_cleanup(transaction.id), false,
+        "even the exact id cannot clear an ambiguous terminal state")
+    assert_equal(service.proxy_cleanup_transaction, transaction,
+        "ambiguous scalar ownership remains latched")
+    assert_equal(root.helicopter.proxy_cleanup_successes,
+        successes_before_terminal_complete,
+        "terminal completion cannot publish a false success")
     now = 30.11
     assert_equal(service:update_proxy_cleanup(now), false,
-        "a successful retry starts the pure next-tick fence")
-    assert_equal(service.proxy_cleanup_actor, nil,
-        "the wrapper is dropped immediately after successful dispatch")
+        "an ambiguous terminal transaction cannot be completed by polling")
     service.tick_serial = service.tick_serial + 1
     now = 30.22
-    assert_true(service:update_proxy_cleanup(now),
-        "the successful retry releases cleanup on the next tick")
-    assert_equal(destroy_calls, 2,
-        "only the failed dispatch and one successful retry occur")
+    assert_equal(service:update_proxy_cleanup(now, transaction.id), false,
+        "even an exact later tick cannot retry ambiguous destruction")
+    assert_equal(destroy_calls, 1,
+        "the ambiguous DestroyActor invocation occurs exactly once")
     assert_equal(post_destroy_accesses, 0,
-        "the successful retry wrapper is never accessed again")
-    assert_equal(root.helicopter.proxy_cleanup_failures, 0,
-        "a recovered dispatch does not enter the hard-stop state")
+        "the ambiguous wrapper is never accessed after invocation")
+    assert_equal(root.helicopter.proxy_cleanup_failures, 1,
+        "ambiguous destruction increments the hard-stop metric once")
+end
+
+-- Dismount containment owns the same exact session transaction as ordinary
+-- finish_session cleanup. It must forward the scalar token instead of asking
+-- the central cleanup path to infer ownership from a wrapper alone.
+do
+    local service = new_fixture()
+    local proxy = object("contained_dismount_proxy")
+    local session_token = "contained-dismount-session"
+    local captured_actor, captured_reason, captured_token = nil, nil, nil
+    service.controller_actor = proxy
+    service.session_token = session_token
+    service.restore_mounted_ai_action_component_tick = function() end
+    service.restore_mounted_zoe_mesh_tick = function() end
+    service.restore_mounted_partner_component_tick = function() end
+    service.clear_pending_machinegun_shots = function() end
+    service.restore_mounted_sp_session = function() end
+    service.restore_mounted_aim_speed_override = function() end
+    service.clear_mounted_combat_context = function() end
+    service.restore_mounted_camera_framing = function() end
+    service.restore_zoe_camera_collision = function() end
+    service.clear_native_ride_target_override = function() return true end
+    service.restore_zoe_shooter = function() end
+    service.begin_proxy_cleanup = function(_, actor, reason, token)
+        captured_actor = actor
+        captured_reason = reason
+        captured_token = token
+        return false
+    end
+    assert_true(service:contain_unconfirmed_dismount(
+        "contained_dismount"
+    ), "dismount containment completes its user-facing release")
+    assert_equal(captured_actor, proxy,
+        "containment forwards the exact controller proxy")
+    assert_equal(captured_reason, "contained_dismount",
+        "containment forwards its terminal reason")
+    assert_equal(captured_token, session_token,
+        "containment forwards the exact session token")
 end
 
 -- A truthy but invalid generated-class wrapper is discarded. One forced
@@ -720,19 +1398,19 @@ do
     assert_equal(proxy.FlightMode, 1, "proxy begins in approach mode")
 end
 
--- The synchronous deploy pre-hook attaches exactly one custom component and
--- only sets its PalSchema row name. Vanilla activation owns the rest.
+-- Native lifecycle pre-hooks are scalar-only. Component enumeration,
+-- AddComponentByClass, SetName and snapshots run in one settled deployment-
+-- serial-guarded action after vanilla activation has returned.
 do
     local service, root, actions = new_fixture()
+    root.deployment_serial = 1
     local zoe = object("zoe")
-    zoe.GetFullName = function()
-        return "BP_NPC_GrassBoss_C /Game/Test.zoe"
-    end
+    zoe.HasAuthority = function() return true end
     local player = object("player")
+    player.HasAuthority = function() return true end
     local controller = object("player_controller")
+    controller.IsLocalController = function() return true end
     player.GetController = function() return controller end
-    local holder = object("holder")
-    holder.TryGetOwnerControlledCharacter = function() return player end
     local component = object("partner_component")
     component.valid = false
     component.SetName = function(self, name)
@@ -796,22 +1474,58 @@ do
     }
     root.observation_context = context
     root.observer = {
-        accept_lifecycle_context = function(_, observed, active)
-            root.zoe.deployment_active = active
-            return Result.ok(observed, "accepted", "test")
+        accept_lifecycle_context = function() error(
+            "helicopter lifecycle listener must not re-accept context")
         end,
     }
+    service.ensure_partner_coop_request_hook = function() end
     service.active = true
-    service:on_otomo_active_changing(holder, zoe, true)
+    local poison_reads = 0
+    local poison_actor = setmetatable({}, {
+        __index = function()
+            poison_reads = poison_reads + 1
+            error("native pre-hook dereferenced actor")
+        end,
+    })
+    service:on_otomo_active_changing({
+        active = true,
+        actor = poison_actor,
+        context = { zoe_actor = poison_actor },
+        holder = poison_actor,
+        is_zoe = true,
+    })
+    assert_equal(poison_reads, 0,
+        "native pre-hook never dereferences lifecycle UObjects")
+    assert_equal(component.name, nil,
+        "native pre-hook never names or creates a component")
+    assert_equal(actions.entries.zsf_helicopter_partner_prepare, nil,
+        "native pre-hook never schedules work from inside ProcessEvent")
+
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local prepare = actions.entries.zsf_helicopter_partner_prepare
+    assert_true(type(prepare) == "table",
+        "the post-hook schedules settled partner preparation")
+    assert_equal(prepare.delay_ms, 100,
+        "partner preparation crosses a bounded settle delay")
+    assert_equal(component.name, nil,
+        "component reflection remains deferred until the action executes")
+    service:tick()
+    assert_equal(component.name, nil,
+        "the ordinary tick cannot bypass the summon settle fence")
+    local observed_while_settling = service:observe(context)
+    assert_equal(observed_while_settling.code,
+        "partner_preparation_pending",
+        "party observation reports the deployment-scoped settle fence")
+    assert_equal(component.name, nil,
+        "party observation cannot reflect the component while settling")
+    prepare.callback()
     assert_equal(component.name, "ZoeSupportFire", "partner skill row name")
     assert_equal(service.partner_component_created, true,
         "the custom live-instance component is tracked")
     assert_equal(actions.entries.zsf_helicopter_ui_refresh_first, nil,
         "normal deployment never schedules a HUD refresh")
-    service:on_otomo_active_changed(holder, zoe, true)
-    service:observe_partner_after_vanilla_activation(zoe, true)
     assert_equal(root.helicopter.partner_skill_ready, true,
-        "native active envelope does not block summon readiness")
+        "settled native active envelope publishes summon readiness")
     service.state = HelicopterService.STATES.APPROACHING
     component.bIsRunning = true
     component.bIsExecuting = true
@@ -857,6 +1571,4412 @@ do
         "return cleanup is idempotent")
     assert_equal(#component.toggle_events, 2,
         "repeat cleanup does not publish a duplicate toggle event")
+end
+
+-- A settled recalled Zoe receives the exact partner component before vanilla
+-- activation. The component stays actor-owned, while every Lua UObject wrapper
+-- acquired by the prime pass is released immediately. Vanilla can therefore
+-- discover it on the first summon without putting reflection back in the
+-- native lifecycle pre-hook.
+do
+    local service, root, actions, ue = new_fixture()
+    local custom_path = "/Game/Mods/ZoeSupportFire/Helicopter/"
+        .. "BP_ZoePartnerSkillParameterComponent."
+        .. "BP_ZoePartnerSkillParameterComponent_C"
+    local component_class = object("predeploy_partner_component_class")
+    local component = object("predeploy_partner_component")
+    local zoe = object("predeploy_zoe")
+    local player = object("predeploy_player")
+    local controller = object("predeploy_controller")
+    local components = {}
+    local add_calls = 0
+    local set_name_calls = 0
+    local toggle_events = 0
+
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    player.GetController = function() return controller end
+    zoe.K2_GetComponentsByClass = function() return components end
+    zoe.GetComponentByClass = function() return components[1] end
+    zoe.AddComponentByClass = function()
+        add_calls = add_calls + 1
+        components[1] = component
+        return component
+    end
+    component.SetName = function(self, value)
+        set_name_calls = set_name_calls + 1
+        self.name = value
+    end
+    component.GetSkillName = function(self) return self.name or "None" end
+    component.IsExistActiveSkill = function() return true end
+    component.IsPlayerTrigger = function() return true end
+    component.IsToggleKey = function() return true end
+    component.CanExec = function() return true end
+    component.CanExecCoopSkill = function() return true end
+    component.IsRestrictedByItems = function() return true end
+    component.IsRunning = function() return false end
+    component.CallOnToggleExecute_ToAll = function()
+        toggle_events = toggle_events + 1
+    end
+    component.bIsRunning = false
+    component.bIsExecuting = false
+    component.bIsOverheat = false
+    ue.static_find = function(_, path)
+        if path == custom_path then
+            return Result.ok(component_class, "found", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+
+    root.zoe = {
+        actor_address = zoe.address,
+        context_authorized = false,
+        context_quarantine_applied_id = 0,
+        context_quarantine_id = 0,
+        context_quarantined = false,
+        deployment_active = false,
+        deployment_baseline_committed = true,
+        primary_handle = "predeploy_handle",
+        state = "PARTY_ZOE_RECALLED",
+    }
+    local context = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = zoe,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    service.active = true
+    service.user_enabled = true
+    service.recalled_deployment_retired = true
+    service.ensure_partner_coop_request_hook = function() end
+
+    service.recall_survivor_cleanup = { attempts = 0 }
+    local retirement_pending =
+        service:prepare_partner_component_before_deploy(context)
+    assert_equal(retirement_pending.code,
+        "partner_predeployment_retirement_pending",
+        "predeployment waits for recalled survivor retirement")
+    assert_equal(add_calls, 0,
+        "retirement-pending predeployment performs no mutation")
+    service.recall_survivor_cleanup = nil
+    local primed = service:prepare_partner_component_before_deploy(context)
+    assert_true(primed.ok and primed.value == true,
+        "settled recalled Zoe is primed before first activation")
+    assert_equal(add_calls, 1,
+        "predeployment attaches the exact component once")
+    assert_equal(#components, 1,
+        "the actor owns exactly one custom component")
+    assert_equal(component.name, "ZoeSupportFire",
+        "predeployment links the PalSchema row before vanilla activation")
+    assert_equal(set_name_calls, 1,
+        "predeployment performs one minimal name write")
+    assert_equal(toggle_events, 0,
+        "predeployment publishes no toggle or HUD event")
+    assert_equal(service.partner_component, nil,
+        "predeployment retains no component wrapper")
+    assert_equal(service.partner_component_class, nil,
+        "predeployment retains no class wrapper")
+    assert_equal(service.component_class_cache[custom_path], nil,
+        "predeployment clears the exact class cache")
+    assert_equal(service.zoe, nil,
+        "predeployment retains no Zoe wrapper")
+    assert_equal(service.player, nil,
+        "predeployment retains no player wrapper")
+    assert_equal(service.player_controller, nil,
+        "predeployment retains no controller wrapper")
+    assert_equal(root.helicopter.partner_component_prepared, false,
+        "predeployment does not publish active readiness")
+    assert_equal(root.helicopter.partner_skill_ready, false,
+        "predeployment cannot start helicopter behavior while recalled")
+
+    local poison_reads = 0
+    local poison_actor = setmetatable({}, {
+        __index = function()
+            poison_reads = poison_reads + 1
+            error("successful predeployment latch touched a UObject")
+        end,
+    })
+    local current = service:prepare_partner_component_before_deploy({
+        controller = controller,
+        trainer = player,
+        zoe_actor = poison_actor,
+        zoe_primary_handle = root.zoe.primary_handle,
+    })
+    assert_equal(current.code, "partner_predeployment_current",
+        "a successful actor-lifetime latch skips later recalled scans")
+    assert_equal(poison_reads, 0,
+        "the successful latch performs no later UObject reads")
+    assert_equal(add_calls, 1,
+        "the successful latch never creates a duplicate")
+
+    local restricted = true
+    service:on_partner_restriction_query(component, {
+        set = function(_, value) restricted = value end,
+    })
+    assert_equal(restricted, false,
+        "the scalar verified-address bridge keeps first UI unlocked")
+    root.zoe.primary_handle = "foreign_handle"
+    local foreign_identity_restricted = true
+    service:on_partner_restriction_query(component, {
+        set = function(_, value) foreign_identity_restricted = value end,
+    })
+    assert_equal(foreign_identity_restricted, true,
+        "a mismatched actor lifetime keeps the stock restriction")
+    root.zoe.primary_handle = "predeploy_handle"
+
+    -- The component is already actor-owned when vanilla begins activation.
+    assert_equal(#components, 1,
+        "vanilla activation sees the custom component on its first pass")
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.state = "PARTY_ZOE_DEPLOYED"
+    root.zoe.deployment_active = true
+    root.zoe.context_authorized = true
+    root.observation_context = context
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    local vanilla_body_restricted = true
+    service:on_partner_restriction_query(component, {
+        set = function(_, value) vanilla_body_restricted = value end,
+    })
+    assert_equal(vanilla_body_restricted, false,
+        "the scalar bridge unlocks UI inside vanilla's activation body")
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local prepare = actions.entries.zsf_helicopter_partner_prepare
+    assert_true(type(prepare) == "table",
+        "vanilla activation still owns the settled 100 ms verification")
+    local prepared = prepare.callback()
+    assert_true(prepared.ok and prepared.value == component,
+        "settled activation reacquires the actor-owned component")
+    assert_equal(add_calls, 1,
+        "settled activation reuses rather than duplicates the prime")
+    assert_equal(service.partner_component, component,
+        "active service reacquires its component only after activation")
+    assert_equal(root.helicopter.partner_skill_ready, true,
+        "settled activation publishes normal helicopter readiness")
+end
+
+-- AddComponentByClass is an ambiguous mutation boundary. Even if its return is
+-- lost and no component can be verified, the same recalled epoch may only
+-- enumerate again; it can never issue a second Add.
+do
+    local service, root, _, ue = new_fixture()
+    local custom_path = "/Game/Mods/ZoeSupportFire/Helicopter/"
+        .. "BP_ZoePartnerSkillParameterComponent."
+        .. "BP_ZoePartnerSkillParameterComponent_C"
+    local component_class = object("ambiguous_partner_component_class")
+    local zoe = object("ambiguous_predeploy_zoe")
+    local player = object("ambiguous_predeploy_player")
+    local controller = object("ambiguous_predeploy_controller")
+    local add_calls = 0
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    zoe.K2_GetComponentsByClass = function() return {} end
+    zoe.GetComponentByClass = function() return nil end
+    zoe.AddComponentByClass = function()
+        add_calls = add_calls + 1
+        return nil
+    end
+    ue.static_find = function(_, path)
+        if path == custom_path then
+            return Result.ok(component_class, "found", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    root.zoe = {
+        actor_address = zoe.address,
+        context_quarantine_applied_id = 0,
+        context_quarantine_id = 0,
+        context_quarantined = false,
+        deployment_active = false,
+        deployment_baseline_committed = true,
+        primary_handle = "ambiguous_handle",
+        state = "PARTY_ZOE_RECALLED",
+    }
+    local context = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = zoe,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    service.active = true
+    service.user_enabled = true
+    service.recalled_deployment_retired = true
+    local first = service:prepare_partner_component_before_deploy(context)
+    local second = service:prepare_partner_component_before_deploy(context)
+    local third = service:prepare_partner_component_before_deploy(context)
+    assert_true(first.ok and second.ok and third.ok,
+        "ambiguous creation fails open for party observation")
+    assert_equal(third.code, "partner_predeployment_attempts_exhausted",
+        "ambiguous creation closes after a bounded retry budget")
+    assert_equal(add_calls, 1,
+        "ambiguous creation never dispatches a second AddComponentByClass")
+    assert_equal(service.partner_component, nil,
+        "ambiguous creation retains no component wrapper")
+    assert_equal(service.partner_component_class, nil,
+        "ambiguous creation retains no class wrapper")
+
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.state = "PARTY_ZOE_DEPLOYED"
+    root.zoe.deployment_active = true
+    root.zoe.context_authorized = true
+    root.observation_context = context
+    service.recalled_deployment_retired = false
+    service.ensure_partner_coop_request_hook = function() end
+    local active_fallback = service:ensure_partner_component(context)
+    assert_equal(active_fallback.code,
+        "partner_component_predeployment_creation_unverified",
+        "active fallback preserves the ambiguous predeployment fence")
+    assert_equal(add_calls, 1,
+        "active preparation cannot duplicate an ambiguous recalled Add")
+
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.state = "PARTY_ZOE_RECALLED"
+    root.zoe.deployment_active = false
+    root.zoe.context_authorized = false
+    service.recalled_deployment_retired = true
+    local next_recall = service:prepare_partner_component_before_deploy(context)
+    assert_true(next_recall.ok,
+        "the next recall epoch remains a controlled retry")
+    assert_equal(add_calls, 1,
+        "deployment serial churn cannot reopen the actor-lifetime Add fence")
+    root.actor_generation = root.actor_generation + 1
+    local after_unknown =
+        service:prepare_partner_component_before_deploy(context)
+    assert_true(after_unknown.ok,
+        "a fresh scan after UNKNOWN remains a controlled retry")
+    assert_equal(add_calls, 1,
+        "UNKNOWN wrapper-generation churn cannot reopen the mutation fence")
+end
+
+-- A native AddComponentByClass return can be lost even though the component
+-- becomes enumerable on a later party scan. Re-enumeration may recover that
+-- exact component, but the mutation boundary still stays one-shot.
+do
+    local service, root = new_fixture()
+    local component_class = object("delayed_partner_component_class")
+    local component = object("delayed_partner_component")
+    local zoe = object("delayed_component_zoe")
+    local player = object("delayed_component_player")
+    local controller = object("delayed_component_controller")
+    local add_calls = 0
+    local visible = false
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    zoe.AddComponentByClass = function()
+        add_calls = add_calls + 1
+        return nil
+    end
+    component.SetName = function(self, name) self.name = name end
+    component.GetSkillName = function(self) return self.name or "None" end
+    service.resolve_partner_component_class = function()
+        return component_class
+    end
+    service.get_zoe_partner_components = function()
+        return visible and { component } or {}
+    end
+    root.zoe = {
+        actor_address = zoe.address,
+        context_quarantine_applied_id = 0,
+        context_quarantine_id = 0,
+        context_quarantined = false,
+        deployment_active = false,
+        deployment_baseline_committed = true,
+        primary_handle = "delayed_component_handle",
+        state = "PARTY_ZOE_RECALLED",
+    }
+    local context = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = zoe,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    service.active = true
+    service.user_enabled = true
+    service.recalled_deployment_retired = true
+
+    local first = service:prepare_partner_component_before_deploy(context)
+    assert_equal(first.code, "partner_predeployment_retry_pending",
+        "lost Add return keeps the recalled observer retryable")
+    assert_equal(add_calls, 1,
+        "lost Add return crosses the native mutation boundary once")
+    visible = true
+    local recovered = service:prepare_partner_component_before_deploy(context)
+    assert_true(recovered.ok and recovered.value == true,
+        "later exact enumeration recovers the actor-owned component")
+    assert_equal(recovered.code, "partner_component_predeployed",
+        "delayed visibility reaches normal predeployment readiness")
+    assert_equal(add_calls, 1,
+        "delayed enumeration never repeats AddComponentByClass")
+    assert_equal(component.name, "ZoeSupportFire",
+        "delayed component is linked before vanilla activation")
+end
+
+-- The Add fence remembers every actor address seen in the current runtime.
+-- An active fallback on A, an intervening actor B, and A being rediscovered
+-- during recall must not turn a lost return into a second Add on A.
+do
+    local service, root = new_fixture()
+    local component_class = object("address_history_component_class")
+    local actor_a = object("address_history_zoe_a")
+    local actor_b = object("address_history_zoe_b")
+    local player = object("address_history_player")
+    local controller = object("address_history_controller")
+    local add_calls = { a = 0, b = 0 }
+    actor_a.HasAuthority = function() return true end
+    actor_b.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    actor_a.AddComponentByClass = function()
+        add_calls.a = add_calls.a + 1
+        return nil
+    end
+    actor_b.AddComponentByClass = function()
+        add_calls.b = add_calls.b + 1
+        return nil
+    end
+    service.resolve_partner_component_class = function()
+        return component_class
+    end
+    service.get_zoe_partner_components = function()
+        return {}
+    end
+    service.active = true
+    service.user_enabled = true
+
+    root.zoe = {
+        actor_address = actor_a.address,
+        context_quarantine_applied_id = 0,
+        context_quarantine_id = 0,
+        context_quarantined = false,
+        deployment_active = true,
+        deployment_baseline_committed = true,
+        primary_handle = "address_history_handle_a",
+        state = "PARTY_ZOE_DEPLOYED",
+    }
+    local context_a = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = actor_a,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    local _, first_reason = service:ensure_single_zoe_partner_component(
+        actor_a,
+        context_a
+    )
+    assert_equal(first_reason, "component_create_failed",
+        "active A records an ambiguous native Add")
+    assert_equal(add_calls.a, 1,
+        "active fallback dispatches one Add for actor A")
+
+    root.zoe.actor_address = actor_b.address
+    root.zoe.primary_handle = "address_history_handle_b"
+    local context_b = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = actor_b,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    service:ensure_single_zoe_partner_component(actor_b, context_b)
+    assert_equal(add_calls.b, 1,
+        "a distinct actor address has its own one-shot Add fence")
+
+    root.zoe.actor_address = actor_a.address
+    root.zoe.primary_handle = "address_history_handle_a"
+    root.zoe.state = "PARTY_ZOE_RECALLED"
+    root.zoe.deployment_active = false
+    service.recalled_deployment_retired = true
+    local retry = service:prepare_partner_component_before_deploy(context_a)
+    assert_true(retry.ok,
+        "A rediscovery remains a controlled recalled observation")
+    assert_equal(add_calls.a, 1,
+        "A-B-A address history cannot reopen actor A's Add fence")
+    assert_equal(add_calls.b, 1,
+        "A rediscovery cannot disturb actor B's Add fence")
+end
+
+-- Keep the ProcessEvent pre-hook and recall release path structurally free of
+-- reflection even if a future refactor uses benign test doubles that would not
+-- expose the regression dynamically.
+do
+    local source = assert(io.open(
+        "zsf/helicopter/service.lua",
+        "rb"
+    )):read("*a")
+    local pre_start = assert(source:find(
+        "function HelicopterService:on_otomo_active_changing(",
+        1,
+        true
+    ))
+    local pre_finish = assert(source:find(
+        "function HelicopterService:on_zoe_lifecycle_changing",
+        pre_start,
+        true
+    ))
+    local pre_hook = source:sub(pre_start, pre_finish - 1)
+        :gsub("%-%-[^\r\n]*", "")
+    for _, forbidden in ipairs({
+        ":is_valid(",
+        ":address(",
+        ":cancel(",
+        ":schedule(",
+        ":ensure_partner_component(",
+        ":get_components(",
+        ":get_zoe_partner_component(",
+        ":schedule_partner_preparation(",
+        "AddComponentByClass",
+        "GetAddress",
+        "IsValid",
+        "SetName",
+        "logger",
+        "pcall",
+        "snapshot",
+    }) do
+        assert_equal(pre_hook:find(forbidden, 1, true), nil,
+            "native lifecycle pre-hook forbids " .. forbidden)
+    end
+    assert_true(pre_hook:find(
+        "self:record_partner_lifecycle_intent(active)",
+        1,
+        true
+    ) ~= nil, "native lifecycle pre-hook records scalar intent only")
+
+    local prime_start = assert(source:find(
+        "function HelicopterService:prepare_partner_component_before_deploy(",
+        1,
+        true
+    ))
+    local prime_finish = assert(source:find(
+        "function HelicopterService:is_current_partner_component_fast",
+        prime_start,
+        true
+    ))
+    local prime_body = source:sub(prime_start, prime_finish - 1)
+        :gsub("%-%-[^\r\n]*", "")
+    for _, forbidden in ipairs({
+        ":ensure_partner_component(",
+        ":ensure_partner_coop_request_hook(",
+        ":schedule(",
+        "CallOnToggleExecute_ToAll",
+        "OnActivatedAsPartner",
+        "refresh_partner_skill_ui",
+    }) do
+        assert_equal(prime_body:find(forbidden, 1, true), nil,
+            "recalled predeployment forbids " .. forbidden)
+    end
+    assert_true(prime_body:find(
+        ":ensure_single_zoe_partner_component(",
+        1,
+        true
+    ) ~= nil, "recalled predeployment uses exact idempotent creation")
+    assert_true(prime_body:find('"SetName"', 1, true) ~= nil
+        and prime_body:find('"GetSkillName"', 1, true) ~= nil,
+        "recalled predeployment performs name-only verification")
+    assert_true(prime_body:find(
+        ":release_partner_predeployment_references(",
+        1,
+        true
+    ) ~= nil, "recalled predeployment has one wrapper-release epilogue")
+
+    local release_start = assert(source:find(
+        "function HelicopterService:release_partner_component_references",
+        1,
+        true
+    ))
+    local release_finish = assert(source:find(
+        "function HelicopterService:destroy_session_partner_component",
+        release_start,
+        true
+    ))
+    local release_body = source:sub(release_start, release_finish - 1)
+        :gsub("%-%-[^\r\n]*", "")
+    for _, forbidden in ipairs({
+        ":is_valid(",
+        ":address(",
+        "GetAddress",
+        "IsValid",
+        "K2_DestroyComponent",
+    }) do
+        assert_equal(release_body:find(forbidden, 1, true), nil,
+            "recall reference release forbids " .. forbidden)
+    end
+
+    local retire_start = assert(source:find(
+        "function HelicopterService:retire_recalled_deployment(",
+        1,
+        true
+    ))
+    local retire_finish = assert(source:find(
+        "function HelicopterService:cancel_recalled_deployment_actions",
+        retire_start,
+        true
+    ))
+    local retire_body = source:sub(retire_start, retire_finish - 1)
+        :gsub("%-%-[^\r\n]*", "")
+    for _, forbidden in ipairs({
+        ":is_valid(",
+        ":address(",
+        ":cancel(",
+        ":schedule(",
+        "GetAddress",
+        "IsValid",
+        "logger",
+        "pcall",
+        "reflected_call",
+        "unwrap(",
+    }) do
+        assert_equal(retire_body:find(forbidden, 1, true), nil,
+            "pure recall retirement forbids " .. forbidden)
+    end
+
+    local proxy_recovery_start = assert(source:find(
+        "function HelicopterService:recover_recalled_proxy(",
+        1,
+        true
+    ))
+    local proxy_recovery_finish = assert(source:find(
+        "function HelicopterService:recover_recalled_survivors",
+        proxy_recovery_start,
+        true
+    ))
+    local proxy_recovery = source:sub(
+        proxy_recovery_start,
+        proxy_recovery_finish - 1
+    )
+    assert_equal(proxy_recovery:find(
+        "GetAllActorsOfClass",
+        1,
+        true
+    ), nil, "recall proxy recovery never exposes the class-wide population")
+    assert_true(proxy_recovery:find(
+        "GetAllActorsWithTag",
+        1,
+        true
+    ) ~= nil, "recall proxy recovery filters the exact tag in UWorld")
+    assert_true(proxy_recovery:find(
+        "reflected_value_text(session_token)",
+        1,
+        true
+    ) ~= nil, "proxy SessionToken uses reflected FString text")
+    assert_equal(proxy_recovery:find(
+        "K2_DestroyActor",
+        1,
+        true
+    ), nil, "recall proxy recovery cannot bypass the one-way destroy boundary")
+    assert_true(proxy_recovery:find(
+        "self:destroy_actor(actor)",
+        1,
+        true
+    ) ~= nil, "recall proxy recovery uses the central one-way destroy boundary")
+
+    local player_recovery_start = assert(source:find(
+        "function HelicopterService:fresh_local_player_for_recall_recovery",
+        1,
+        true
+    ))
+    local player_recovery_finish = assert(source:find(
+        "function HelicopterService:recover_recalled_player_sphere",
+        player_recovery_start,
+        true
+    ))
+    local player_recovery = source:sub(
+        player_recovery_start,
+        player_recovery_finish - 1
+    )
+    assert_true(player_recovery:find(
+        "GetPlayerCharacter(seed, 0)",
+        1,
+        true
+    ) ~= nil, "fresh recovery resolves only local player index zero")
+    assert_equal(player_recovery:find(
+        "find_all",
+        1,
+        true
+    ), nil, "fresh recovery never enumerates the global player array")
+end
+
+-- A recall retires a scheduled deployment without dereferencing its event or
+-- cached component. Even a poison wrapper cannot be reached by the retired
+-- callback, and sanitized after-events with no actor/holder remain valid.
+do
+    local service, root, actions, ue = new_fixture()
+    root.deployment_serial = 9
+    service.active = true
+    local ensure_calls = 0
+    service.ensure_partner_component = function()
+        ensure_calls = ensure_calls + 1
+        return Result.ok(true, "unexpected_prepare", "test")
+    end
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local retired_callback =
+        actions.entries.zsf_helicopter_partner_prepare.callback
+
+    local stale_component = object("poison_recalled_partner")
+    service.partner_component = stale_component
+    service.mounted_partner_component_tick_snapshot = {
+        component = stale_component,
+    }
+    local validity_calls = 0
+    local address_calls = 0
+    local original_is_valid = ue.is_valid
+    local original_address = ue.address
+    ue.is_valid = function(self, value)
+        if value == stale_component then
+            validity_calls = validity_calls + 1
+            error("recalled component IsValid access")
+        end
+        return original_is_valid(self, value)
+    end
+    ue.address = function(self, value)
+        if value == stale_component then
+            address_calls = address_calls + 1
+            error("recalled component GetAddress access")
+        end
+        return original_address(self, value)
+    end
+
+    root.deployment_serial = 10
+    root.zoe.deployment_active = false
+    service:on_otomo_active_changing({
+        active = false,
+        actor = stale_component,
+        is_zoe = true,
+    })
+    service:on_otomo_active_changed({ active = false, is_zoe = true })
+    retired_callback()
+    assert_equal(validity_calls, 0,
+        "recall cleanup never calls IsValid on a cached component")
+    assert_equal(address_calls, 0,
+        "recall cleanup never calls GetAddress on a cached component")
+    assert_equal(ensure_calls, 0,
+        "the prior deployment callback cannot prepare after recall")
+    assert_equal(service.partner_component, nil,
+        "recall severs the cached component reference before teardown")
+    assert_equal(service.mounted_partner_component_tick_snapshot, nil,
+        "recall severs component leases before teardown")
+end
+
+-- Native Ride's inactive holder edge is ownership bookkeeping, not a Zoe
+-- deployment boundary. Even if a scalar ownership event reaches every service
+-- listener, BOARDING keeps its exact context, session and component leases.
+-- The same unmarked false edge outside the narrow call latch remains a recall.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.BOARDING
+    local zoe = object("boarding_lifecycle_zoe")
+    local component = object("boarding_lifecycle_partner")
+    local component_snapshot = { component = component, enabled = true }
+    local context = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        zoe_actor = zoe,
+    }
+    local session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "boarding-owner-session",
+        phase = HelicopterService.STATES.BOARDING,
+        runtime_generation = root.runtime_generation,
+        serial = 1,
+        token = "boarding-owner-session:mount:1",
+        zoe_address = zoe.address,
+    }
+    local pending_request = { requested_tick = 7 }
+    local controller_actor = object("boarding_lifecycle_proxy")
+    local visual_snapshot = { actor = zoe, mesh = object("boarding_zoe_mesh") }
+    local landing_assist = {
+        zoe = zoe,
+        ai_component = object("boarding_ai_component"),
+        restore_ai = function() error("ownership edge restored AI") end,
+    }
+    root.observation_context = context
+    root.zoe.actor_address = zoe.address
+    service.zoe = zoe
+    service.session_token = "boarding-owner-session"
+    service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
+    service.mounted_session = session
+    service.pending_boarding = { marker = object("boarding-pending-marker") }
+    service.partner_component = component
+    service.partner_component_created = true
+    service.partner_component_verified = true
+    service.partner_component_deployment_active = true
+    service.mounted_partner_component_tick_snapshot = component_snapshot
+    service.pending_native_partner_request = pending_request
+    service.controller_actor = controller_actor
+    service.zoe_visual_restore_snapshot = visual_snapshot
+    service.landing_assist_active = landing_assist
+    service.partner_prepare_pending = true
+    service.partner_prepare_scheduled_serial = 11
+    service.partner_toggle_ui_active = true
+    root.helicopter.native_partner_request_pending = true
+    root.helicopter.partner_component_prepare_pending = true
+    root.helicopter.partner_component_prepared = true
+    root.helicopter.partner_skill_ready = true
+    local lifecycle_serial = service.partner_lifecycle_serial
+
+    service.mounted_session = nil
+    assert_equal(service:is_native_ride_boarding_session_current(), false,
+        "BOARDING state alone never suppresses a real party scan")
+    service.mounted_session = session
+    assert_true(service:is_native_ride_boarding_session_current(),
+        "an accepted scalar-current BOARDING session defers the holder scan")
+
+    local call_ok, call_value =
+        service:call_with_native_ride_lifecycle_transition(function()
+            assert_true(service:is_native_ride_lifecycle_transition(),
+                "the scalar latch is visible only inside native Ride")
+            local live_event = { active = false, is_zoe = true }
+            service:on_otomo_active_changing(live_event)
+            service:on_otomo_active_changed(live_event)
+            service:observe_partner_after_vanilla_activation(live_event)
+            assert_equal(service.partner_component, component,
+                "a live Ride edge preserves the partner wrapper")
+            assert_equal(service.mounted_session, session,
+                "a live Ride edge preserves the pending mount session")
+            assert_equal(root.observation_context, context,
+                "a live Ride edge preserves the current Zoe context")
+            return "ride_returned"
+        end)
+    assert_true(call_ok, "the protected native Ride call succeeds")
+    assert_equal(call_value, "ride_returned",
+        "the protected call preserves its return value")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "the Ride latch clears immediately after the native call")
+
+    local ownership_event = {
+        active = false,
+        is_zoe = true,
+        ownership_transition = true,
+    }
+    service:on_otomo_active_changing(ownership_event)
+    service:on_otomo_active_changed(ownership_event)
+    service:observe_partner_after_vanilla_activation(ownership_event)
+    assert_equal(service.partner_component, component,
+        "a paired scalar after-event preserves the component")
+    assert_equal(service.mounted_partner_component_tick_snapshot,
+        component_snapshot, "a paired after-event preserves component leases")
+    assert_equal(service.pending_native_partner_request, pending_request,
+        "a paired after-event preserves the pending native request")
+    assert_equal(service.partner_prepare_scheduled_serial, 11,
+        "a paired after-event does not retire summon preparation")
+    assert_equal(service.mounted_session, session,
+        "a paired after-event preserves mounted session identity")
+    assert_equal(service.context_deployment_serial, root.deployment_serial,
+        "a paired after-event preserves the deployment-scoped context")
+    assert_equal(service.controller_actor, controller_actor,
+        "ownership bookkeeping preserves the live proxy")
+    assert_equal(service.zoe_visual_restore_snapshot, visual_snapshot,
+        "ownership bookkeeping preserves Zoe's visual restore lease")
+    assert_equal(service.landing_assist_active, landing_assist,
+        "ownership bookkeeping preserves the live landing-assist lease")
+    assert_equal(service.partner_lifecycle_serial, lifecycle_serial,
+        "ownership bookkeeping does not publish a deployment lifecycle")
+    assert_equal(root.helicopter.partner_skill_ready, true,
+        "ownership bookkeeping does not hide the partner UI")
+    assert_true(service:is_native_ride_boarding_session_current(),
+        "ownership bookkeeping keeps the BOARDING session current")
+
+    local failed = service:call_with_native_ride_lifecycle_transition(function()
+        error("synthetic native dispatch failure")
+    end)
+    assert_equal(failed, false, "the protected call reports native failure")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "native failure cannot leak the scalar latch into a real recall")
+
+    local outer_ok = service:call_with_native_ride_lifecycle_transition(function()
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "an outer native transition owns the scalar latch")
+        local inner_ok = service:call_with_native_ride_lifecycle_transition(
+            function()
+                assert_true(service:is_native_ride_lifecycle_transition(),
+                    "a nested native transition keeps the latch active")
+            end
+        )
+        assert_true(inner_ok, "the nested native transition completes")
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "the inner scope cannot clear its outer latch")
+    end)
+    assert_true(outer_ok, "the outer native transition completes")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "the outermost native transition releases the latch")
+
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = false
+    root.observation_context = nil
+    assert_equal(service:is_native_ride_boarding_session_current(), false,
+        "an actual recall serial mismatch releases the runtime scan gate")
+    local recall_event = { active = false, is_zoe = true }
+    service:on_otomo_active_changing(recall_event)
+    service:on_otomo_active_changed(recall_event)
+    service:observe_partner_after_vanilla_activation(recall_event)
+    assert_equal(service.partner_component, nil,
+        "an unlatched BOARDING false edge still drops the component")
+    assert_equal(service.mounted_partner_component_tick_snapshot, nil,
+        "a real recall still drops actor-owned component leases")
+    assert_equal(service.pending_native_partner_request, nil,
+        "a real recall retires pending native component work")
+    assert_equal(service.controller_actor, nil,
+        "a real recall drops the proxy without reflecting it")
+    assert_equal(service.zoe_visual_restore_snapshot, nil,
+        "a real recall drops Zoe-owned visual restore wrappers")
+    assert_equal(service.landing_assist_active, nil,
+        "a real recall retires landing-assist ownership")
+    assert_equal(landing_assist.zoe, nil,
+        "the retired landing callback no longer retains Zoe")
+    assert_equal(landing_assist.ai_component, nil,
+        "the retired landing callback no longer retains AI components")
+    assert_equal(service.partner_prepare_pending, false,
+        "a real recall retires settled preparation")
+    assert_equal(root.helicopter.partner_skill_ready, false,
+        "a real recall immediately hides the partner UI")
+    assert_equal(service.partner_lifecycle_serial, lifecycle_serial + 1,
+        "a real recall still advances the service lifecycle intent")
+end
+
+-- Runtime may suppress one holder scan only for exact scalar continuity. A
+-- native Ride session covers BOARDING/MOUNTED; native GetOff covers only the
+-- unbound RETURNING lease and the same lease once bound to a reboard approach.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
+    service.session_token = "party-observation-owner"
+    root.zoe.actor_address = "party-observation-zoe"
+    local session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = service.session_token,
+        phase = HelicopterService.STATES.BOARDING,
+        runtime_generation = root.runtime_generation,
+        serial = 1,
+        token = "party-observation-owner:mount:1",
+        zoe_address = root.zoe.actor_address,
+    }
+    service.mounted_session = session
+    service.pending_boarding = { marker = object("party-observation-marker") }
+    service.state = HelicopterService.STATES.BOARDING
+    assert_true(service:is_native_ride_party_observation_current(),
+        "exact BOARDING identity suppresses the queued holder scan")
+    service.pending_boarding = nil
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "BOARDING without its pending confirmation never hides recall")
+    service.pending_boarding = { marker = object("party-observation-marker-2") }
+    service.state = HelicopterService.STATES.MOUNTED
+    session.phase = HelicopterService.STATES.MOUNTED
+    service.pending_boarding = nil
+    root.helicopter.mount_count = session.serial
+    assert_true(service:is_native_ride_party_observation_current(),
+        "exact MOUNTED identity suppresses the queued holder scan")
+    session.token = "wrong-mount-token"
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "a malformed mount token never hides recall")
+    session.token = "party-observation-owner:mount:1"
+    session.serial = 2
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "a stale mount serial never hides recall")
+    session.serial = 1
+    local tostring_calls = 0
+    local tostring_poison = setmetatable({}, {
+        __tostring = function()
+            tostring_calls = tostring_calls + 1
+            error("scalar getter invoked a poison __tostring")
+        end,
+    })
+    session.owner_session_token = tostring_poison
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "non-scalar owner tokens fail closed")
+    assert_equal(tostring_calls, 0,
+        "party getter validates scalar types before token formatting")
+    session.owner_session_token = service.session_token
+    service.user_enabled = false
+    assert_true(service:is_native_ride_party_observation_current(),
+        "an accepted native session remains current while the option turns off")
+    service.user_enabled = true
+    root.map_loading = true
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "map suspension never suppresses party observation")
+    root.map_loading = false
+
+    service.user_enabled = false
+    root.deployment_serial = root.deployment_serial + 1
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "an actual recall serial mismatch opens the holder scan even while off")
+    service.user_enabled = true
+    root.deployment_serial = session.deployment_serial
+    service.context_deployment_serial = root.deployment_serial
+
+    service.mounted_session = nil
+    service.state = HelicopterService.STATES.RETURNING
+    service.post_dismount_reboard_lease = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        runtime_generation = root.runtime_generation,
+        session_token = nil,
+        source_session_token = service.session_token,
+        zoe_address = root.zoe.actor_address,
+    }
+    assert_true(service:is_native_ride_party_observation_current(),
+        "exact unbound GetOff lease covers RETURNING")
+    service.user_enabled = false
+    assert_true(service:is_native_ride_party_observation_current(),
+        "GetOff continuity remains current while disable teardown settles")
+    service.user_enabled = true
+    service.post_dismount_reboard_lease.source_session_token = "wrong-source"
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "RETURNING rejects another session's source token")
+    service.post_dismount_reboard_lease.source_session_token =
+        service.session_token
+    service.post_dismount_reboard_lease.session_token = "premature-bind"
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "RETURNING rejects a lease bound outside the reboard approach")
+
+    service.state = HelicopterService.STATES.APPROACHING
+    service.session_token = "party-observation-reboard"
+    service.post_dismount_reboard_lease.session_token = service.session_token
+    assert_true(service:is_native_ride_party_observation_current(),
+        "an exact bound GetOff lease covers the reboard approach")
+    service.post_dismount_reboard_lease.session_token = "wrong-bound-token"
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "APPROACHING rejects another proxy's bound token")
+    service.post_dismount_reboard_lease = nil
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "an initial approach without a GetOff lease never hides recall")
+    service.state = HelicopterService.STATES.DISMOUNTING
+    assert_equal(service:is_native_ride_party_observation_current(), false,
+        "broad DISMOUNTING state never hides recall")
+end
+
+-- Every real recall state crosses one pure-Lua lifetime fence before vanilla
+-- can pending-kill Zoe. Poison wrappers prove the pre-hook, direct tick, and
+-- direct observe paths neither validate nor inspect any retired raw reference.
+do
+    local states = {
+        HelicopterService.STATES.APPROACHING,
+        HelicopterService.STATES.BOARDING,
+        HelicopterService.STATES.MOUNTED,
+        HelicopterService.STATES.DISMOUNTING,
+        HelicopterService.STATES.RETURNING,
+        HelicopterService.STATES.DESTROYED,
+    }
+    for _, recalled_state in ipairs(states) do
+        local service, root, actions, ue = new_fixture()
+        service.active = true
+        service.state = recalled_state
+        root.helicopter.active = true
+        root.zoe.actor_address = "poison-recall-zoe"
+        local poison = setmetatable({}, {
+            __index = function()
+                error("retired UObject wrapper was read in " .. recalled_state)
+            end,
+            __newindex = function()
+                error("retired UObject wrapper was written in " .. recalled_state)
+            end,
+        })
+        local direct_fields = {
+            "proxy_class",
+            "controller_actor",
+            "helicopter_actor",
+            "helicopter_visual",
+            "helicopter_skeletal_mesh",
+            "helicopter_animation",
+            "helicopter_body_material",
+            "zoe_helicopter_body_texture",
+            "player",
+            "player_controller",
+            "player_interact_component",
+            "player_interact_sphere",
+            "zoe_interact_component",
+            "zoe",
+            "player_parameter",
+            "zoe_parameter",
+            "static_parameter",
+            "movement",
+            "partner_component",
+            "partner_component_class",
+            "gameplay_statics",
+            "kismet_system",
+            "pal_utility",
+            "pal_master_data_tables",
+            "pal_game_setting",
+            "ak_gameplay_statics",
+            "propeller_event",
+            "propeller_actor",
+            "rider_component",
+            "ride_marker",
+            "mounted_active_skill_slot",
+            "mounted_player_shooter",
+            "mounted_zoe_shooter",
+            "mounted_machinegun_component",
+            "mounted_machinegun_class",
+            "machinegun_static_mesh",
+            "mounted_machinegun_aim_mesh",
+            "mounted_machinegun_sound_actor",
+            "rocket_projectile_class",
+            "rocket_weapon",
+            "bullet_creator",
+            "proxy_cleanup_actor",
+            "last_mounted_interact_dispatch_target",
+        }
+        for _, field in ipairs(direct_fields) do
+            service[field] = poison
+        end
+        local snapshot_fields = {
+            "zoe_camera_collision_snapshot",
+            "zoe_state_snapshot",
+            "zoe_shooter_snapshot",
+            "ride_target_override_lease",
+            "player_visual_snapshot",
+            "player_visual_restore_snapshot",
+            "zoe_visual_snapshot",
+            "zoe_visual_restore_snapshot",
+            "mounted_zoe_mesh_tick_snapshot",
+            "mounted_partner_component_tick_snapshot",
+            "mounted_ai_action_component_tick_snapshot",
+            "mounted_damage_reaction_lease",
+            "zoe_movement_snapshot",
+            "ride_aim_speed_rate_snapshot",
+            "view_snapshot",
+        }
+        for _, field in ipairs(snapshot_fields) do
+            service[field] = {
+                actor = poison,
+                ai_component = poison,
+                capsule = poison,
+                component = poison,
+                controller = poison,
+                mesh = poison,
+                parameter = poison,
+            }
+        end
+        service.mounted_camera_booms = { poison }
+        service.mounted_player_shoot_leases = { { object = poison } }
+        service.mounted_zoe_shoot_leases = { { object = poison } }
+        service.pending_machinegun_shots = { { weapon = poison } }
+        service.pending_boarding = {
+            marker = poison,
+            static_parameter = poison,
+        }
+        service.mounted_session = {
+            phase = recalled_state,
+            ride_target_override_lease = { parameter = poison },
+            sp_snapshot = { parameter = poison },
+        }
+        service.pending_native_partner_request = { actor = poison }
+        service.resummon_request = { actor = poison }
+        service.post_dismount_reboard_lease = { actor = poison }
+        service.native_getoff_transaction = {
+            actor_generation = root.actor_generation,
+            deployment_serial = root.deployment_serial,
+            runtime_generation = root.runtime_generation,
+            retired_wrapper = poison,
+            session_token = "poison-recall-session",
+        }
+        local fire_context = { component = poison, retired = false }
+        local map_context = { widget = poison, retired = false }
+        local landing_assist = {
+            ai_component = poison,
+            restore_ai = function() error("retired assist restored AI") end,
+            zoe = poison,
+        }
+        service.mounted_machinegun_fire_callback_context = fire_context
+        service.map_icon_local_restore_context = map_context
+        service.landing_assist_active = landing_assist
+        root.observation_context = { zoe_actor = poison }
+
+        local forbidden_calls = 0
+        local function forbidden_call()
+            forbidden_calls = forbidden_calls + 1
+            error("recall pre-hook crossed a native/log/action boundary")
+        end
+        ue.is_valid = forbidden_call
+        ue.address = forbidden_call
+        service.logger.emit = forbidden_call
+        service.logger.result = forbidden_call
+        actions.cancel = forbidden_call
+        actions.schedule = forbidden_call
+        actions.schedule_unique = forbidden_call
+        actions.schedule_loop = forbidden_call
+
+        root.deployment_serial = root.deployment_serial + 1
+        root.zoe.deployment_active = false
+        service:on_otomo_active_changing({
+            active = false,
+            is_zoe = true,
+            sanitized = true,
+        })
+        assert_equal(forbidden_calls, 0,
+            "recall pre-hook stays pure in " .. recalled_state)
+        assert_equal(service.state, HelicopterService.STATES.ABSENT,
+            "recall immediately retires " .. recalled_state)
+        for _, field in ipairs(direct_fields) do
+            assert_equal(service[field], nil,
+                "recall drops " .. field .. " in " .. recalled_state)
+        end
+        for _, field in ipairs(snapshot_fields) do
+            assert_equal(service[field], nil,
+                "recall drops " .. field .. " in " .. recalled_state)
+        end
+        assert_equal(service.mounted_session, nil,
+            "recall drops mounted session in " .. recalled_state)
+        assert_equal(service.pending_boarding, nil,
+            "recall drops boarding snapshot in " .. recalled_state)
+        assert_equal(service.controller_actor, nil,
+            "recall drops controller proxy in " .. recalled_state)
+        assert_equal(service.zoe_visual_restore_snapshot, nil,
+            "recall drops Zoe visual lease in " .. recalled_state)
+        assert_equal(service.player_visual_restore_snapshot, nil,
+            "recall drops player visual lease in " .. recalled_state)
+        assert_equal(service.post_dismount_reboard_lease, nil,
+            "recall drops GetOff lease in " .. recalled_state)
+        assert_equal(service.native_getoff_transaction, nil,
+            "recall drops pending GetOff transaction in " .. recalled_state)
+        assert_equal(service.pending_native_partner_request, nil,
+            "recall drops component requests in " .. recalled_state)
+        assert_equal(#service.pending_machinegun_shots, 0,
+            "recall drops queued shots in " .. recalled_state)
+        assert_equal(#service.mounted_player_shoot_leases, 0,
+            "recall drops player shoot leases in " .. recalled_state)
+        assert_equal(#service.mounted_zoe_shoot_leases, 0,
+            "recall drops Zoe shoot leases in " .. recalled_state)
+        assert_equal(#service.mounted_camera_booms, 0,
+            "recall drops camera component leases in " .. recalled_state)
+        assert_equal(service.proxy_cleanup_actor, nil,
+            "recall drops proxy cleanup wrappers in " .. recalled_state)
+        assert_equal(fire_context.component, nil,
+            "recall poisons copied fire callbacks in " .. recalled_state)
+        assert_equal(map_context.widget, nil,
+            "recall poisons copied map callbacks in " .. recalled_state)
+        assert_equal(landing_assist.zoe, nil,
+            "recall poisons copied landing callbacks in " .. recalled_state)
+        assert_equal(landing_assist.ai_component, nil,
+            "recall drops landing AI wrappers in " .. recalled_state)
+        assert_equal(landing_assist.restore_ai, nil,
+            "recall drops landing restore closure in " .. recalled_state)
+        assert_equal(root.helicopter.active, false,
+            "recall publishes ABSENT ownership in " .. recalled_state)
+
+        assert_true(service:tick().ok,
+            "retired tick no-ops in " .. recalled_state)
+        assert_true(service:observe({ zoe_actor = poison }).ok,
+            "retired observe no-ops in " .. recalled_state)
+        assert_equal(forbidden_calls, 0,
+            "retired tick/observe never reach poison in " .. recalled_state)
+    end
+end
+
+-- Recall can race the one-tick central destroy fence after finish_session has
+-- already cleared the public proxy aliases. The pure pre-hook inherits the
+-- transaction's scalar identity and moves it into absence verification; it
+-- never retains or rediscovers the consumed UObject wrapper.
+do
+    local service, root = new_fixture()
+    local transaction = {
+        actor = nil,
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        destroy_boundary_state = "DISPATCHED",
+        destroy_dispatches = 1,
+        destroy_state = "DISPATCHED",
+        id = 41,
+        identity_verified = true,
+        phase = "FENCE",
+        player_address = "recall-fenced-player",
+        proxy_address = "recall-fenced-proxy",
+        recovery_tag = "ZSFHelicopterProxy_recall_fenced",
+        runtime_generation = root.runtime_generation,
+        session_token = "recall-fenced-session",
+        world_address = "recall-fenced-world",
+    }
+    service.proxy_cleanup_transaction = transaction
+    service.proxy_cleanup_pending = true
+    service.proxy_cleanup_release_tick = 99
+    service.state = HelicopterService.STATES.ABSENT
+    root.helicopter.proxy_address = nil
+    root.helicopter.proxy_recovery_tag = nil
+    assert_true(service:retire_recalled_deployment(
+        "recall_during_proxy_fence"
+    ), "recall retires a central destroy fence")
+    assert_equal(service.proxy_cleanup_transaction, nil,
+        "recall drops the old central transaction table")
+    assert_equal(service.proxy_cleanup_pending, false,
+        "recall drops the old central fence")
+    local cleanup = service.recall_survivor_cleanup
+    assert_true(type(cleanup) == "table",
+        "recall retains scalar survivor cleanup authority")
+    assert_equal(#cleanup.proxy_records, 1,
+        "the central transaction contributes one exact proxy record")
+    local record = cleanup.proxy_records[1]
+    assert_equal(record.address, transaction.proxy_address,
+        "recall inherits the exact proxy address")
+    assert_equal(record.session_token, transaction.session_token,
+        "recall inherits the exact proxy session")
+    assert_equal(record.world_address, transaction.world_address,
+        "recall inherits the exact UWorld")
+    assert_equal(record.phase, "VERIFY_ABSENT",
+        "an already-dispatched destroy is never redispatched after recall")
+    assert_equal(record.destroy_dispatches, 1,
+        "recall preserves the one destroy invocation")
+    assert_equal(record.destroy_identity_verified, true,
+        "recall preserves the central actor-identity proof")
+    assert_equal(record.query_contract_verified, false,
+        "actor identity alone cannot prove an empty out-array binding")
+    assert_equal(record.verified_identity_key, nil,
+        "an initially empty tag query remains UNKNOWN")
+end
+
+-- Three visible scalar fields are not the complete proxy identity. If an old
+-- survivor record and a central transaction share address/tag/session but
+-- disagree on world/player/generations, recall must not merge their proofs.
+do
+    local service, root = new_fixture()
+    local shared_address = "recall-conflict-proxy"
+    local shared_tag = "ZSFHelicopterProxy_recall_conflict"
+    local shared_token = "recall-conflict-session"
+    service.recall_survivor_cleanup = {
+        proxy_records = {
+            {
+                address = shared_address,
+                actor_generation = root.actor_generation,
+                deployment_serial = root.deployment_serial,
+                destroy_dispatches = 0,
+                phase = "DISCOVER",
+                player_address = "recall-conflict-player-a",
+                query_contract_verified = false,
+                recovery_tag = shared_tag,
+                runtime_generation = root.runtime_generation,
+                session_token = shared_token,
+                world_address = "recall-conflict-world-a",
+            },
+        },
+        recovery_world_address = "recall-conflict-world-a",
+    }
+    service.proxy_cleanup_transaction = {
+        actor = nil,
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        destroy_dispatches = 1,
+        destroy_state = "DISPATCHED",
+        id = 42,
+        identity_verified = true,
+        phase = "FENCE",
+        player_address = "recall-conflict-player-b",
+        proxy_address = shared_address,
+        recovery_tag = shared_tag,
+        runtime_generation = root.runtime_generation,
+        session_token = shared_token,
+        world_address = "recall-conflict-world-b",
+    }
+    service.proxy_cleanup_pending = true
+    assert_true(service:retire_recalled_deployment(
+        "recall_proxy_identity_conflict"
+    ), "recall retires conflicting scalar ownership")
+    local cleanup = service.recall_survivor_cleanup
+    assert_equal(cleanup.proxy_identity_missing, true,
+        "full proxy identity conflict fails closed")
+    assert_equal(#cleanup.proxy_records, 1,
+        "conflicting scalar records are never combined")
+    assert_equal(cleanup.proxy_records[1].world_address,
+        "recall-conflict-world-a",
+        "the old record's world proof is not overwritten")
+    assert_equal(cleanup.proxy_records[1].player_address,
+        "recall-conflict-player-a",
+        "the old record's player proof is not overwritten")
+    assert_equal(cleanup.proxy_records[1].phase, "DISCOVER",
+        "a conflicting destroy proof is not grafted onto the old record")
+end
+
+-- A central destroy transaction did not exercise GetAllActorsWithTag, so its
+-- first empty out-array remains UNKNOWN. If a later exact-tag query is
+-- non-empty, that proves the binding contract without inspecting the
+-- pending-kill element; only a subsequent empty query verifies absence.
+do
+    local service, root, _, ue = new_fixture()
+    local player = object("central-fence-recovery-player")
+    local statics = object("central-fence-recovery-statics")
+    local poison_reads = 0
+    local pending_kill = setmetatable({}, {
+        __index = function(_, member)
+            poison_reads = poison_reads + 1
+            error("pending-kill proxy read " .. tostring(member))
+        end,
+    })
+    local mode = "present"
+    statics.GetAllActorsWithTag = function(_, _, _, output)
+        if mode == "present" then
+            output[1] = pending_kill
+        end
+    end
+    ue.static_find = function()
+        return Result.ok(statics, "central_fence_statics", "test")
+    end
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == pending_kill then
+            poison_reads = poison_reads + 1
+            error("pending-kill proxy was validated")
+        end
+        return original_is_valid(self, value)
+    end
+    local record = {
+        address = "central-fence-recovery-proxy",
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        destroy_boundary_state = "DISPATCHED",
+        destroy_dispatches = 1,
+        destroy_identity_verified = true,
+        phase = "VERIFY_ABSENT",
+        player_address = player.address,
+        query_contract_verified = false,
+        recovery_tag = "ZSFHelicopterProxy_central_fence_recovery",
+        runtime_generation = root.runtime_generation,
+        session_token = "central-fence-recovery-session",
+        world_address = "central-fence-recovery-world",
+    }
+    local evidence = {
+        player_address = player.address,
+        world_address = record.world_address,
+    }
+    assert_equal(service:recover_recalled_proxy(
+        record,
+        player,
+        evidence
+    ), false, "a present pending-kill result remains under verification")
+    assert_equal(poison_reads, 0,
+        "post-destroy tag results are never inspected")
+    assert_equal(record.query_contract_verified, true,
+        "a non-empty tag result proves the out-array binding")
+    assert_true(type(record.verified_identity_key) == "string",
+        "the proven query is bound to the full scalar identity")
+    mode = "empty"
+    assert_true(service:recover_recalled_proxy(
+        record,
+        player,
+        evidence
+    ), "a later empty exact-tag query verifies absence")
+    assert_equal(record.last_query_state, "ABSENT_VERIFIED",
+        "central fence recovery reaches an explicit terminal state")
+    assert_equal(poison_reads, 0,
+        "absence verification never revisits the pending-kill wrapper")
+end
+
+-- Recall survivor repair reacquires only current-world objects. The pre-hook
+-- retains scalar intent/address/token, then the deferred after path restores
+-- the local player and destroys the exact live proxy without ever consulting
+-- Zoe or any copied session wrapper.
+do
+    local service, root, actions, ue, hooks = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    root.helicopter.active = true
+    root.helicopter.proxy_address = "fresh-recall-proxy"
+    root.helicopter.proxy_recovery_tag =
+        "ZSFHelicopterProxy_fresh-recall-session"
+    local poison_reads = 0
+    local poison = setmetatable({}, {
+        __index = function()
+            poison_reads = poison_reads + 1
+            error("recall recovery read a retired Zoe wrapper")
+        end,
+        __newindex = function()
+            poison_reads = poison_reads + 1
+            error("recall recovery wrote a retired Zoe wrapper")
+        end,
+    })
+    service.zoe = poison
+    service.zoe_parameter = poison
+    service.controller_actor = poison
+    service.helicopter_actor = poison
+    service.player_interact_sphere = poison
+    service.player_interact_sphere_address = "fresh-recall-sphere"
+    service.player_interact_sphere_tag =
+        "ZSFHelicopterSphere_fresh-recall-session"
+    service.player_interact_sphere_owner_address = "fresh-recall-player"
+    service.player_visual_snapshot = { actor = poison, mesh = poison }
+    service.zoe_visual_restore_snapshot = { actor = poison, mesh = poison }
+    service.mounted_session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "fresh-recall-session",
+        player_address = "fresh-recall-player",
+        runtime_generation = root.runtime_generation,
+        sp_snapshot = { parameter = poison },
+        token = "fresh-recall-session:mount:1",
+    }
+    service.session_token = "fresh-recall-session"
+    service.proxy_recovery_tag =
+        root.helicopter.proxy_recovery_tag
+    service.proxy_world_address = "fresh-recall-world"
+    service.proxy_player_address = "fresh-recall-player"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    service.player_attached = true
+    service.player_visual_owned = true
+    service.mounted_player_shoot_blocked = true
+    service.mounted_camera_framing_active = true
+    service.mounted_damage_reaction_hook_installed = true
+
+    local player = object("fresh-recall-player")
+    local controller = object("fresh-recall-controller")
+    local mesh = object("fresh-recall-player-mesh")
+    local shooter = object("fresh-recall-player-shooter")
+    local boom = object("fresh-recall-player-boom")
+    local proxy = object("fresh-recall-proxy")
+    local sphere = object("fresh-recall-sphere")
+    local sphere_class = object("fresh-recall-sphere-class")
+    local statics = object("fresh-recall-gameplay-statics")
+    local world = object("fresh-recall-world")
+    local remote_player = object("fresh-recall-remote-player")
+    local remote_controller = object("fresh-recall-remote-controller")
+    local detached = 0
+    local actor_visible = 0
+    local character_visible = 0
+    local hand_visible = 0
+    local shoot_releases = 0
+    local camera_releases = 0
+    local proxy_destroys = 0
+    local sphere_destroys = 0
+    local hook_releases = 0
+    local foreign_proxy_reads = 0
+    local foreign_sphere_reads = 0
+    local foreign_proxy = setmetatable({}, {
+        __index = function()
+            foreign_proxy_reads = foreign_proxy_reads + 1
+            error("unrelated pending-kill proxy was touched")
+        end,
+    })
+    local foreign_sphere = setmetatable({}, {
+        __index = function()
+            foreign_sphere_reads = foreign_sphere_reads + 1
+            error("foreign untagged sphere was touched")
+        end,
+    })
+    player.HasAuthority = function() return true end
+    player.GetWorld = function() return world end
+    player.GetController = function() return controller end
+    player.K2_DetachFromActor = function()
+        detached = detached + 1
+        return true
+    end
+    player.SetActorHiddenInGame = function(_, hidden)
+        if hidden == false then actor_visible = actor_visible + 1 end
+    end
+    player.SetVisibleCharacterMesh = function(_, visible)
+        if visible == true then character_visible = character_visible + 1 end
+    end
+    player.SetVisibleHandAttachMesh = function(_, visible)
+        if visible == true then hand_visible = hand_visible + 1 end
+    end
+    player.GetMesh = function() return mesh end
+    mesh.SetHiddenInGame = function() end
+    mesh.SetVisibility = function() end
+    controller.IsLocalController = function() return true end
+    controller.GetViewTarget = function() return player end
+    remote_player.HasAuthority = function() return true end
+    remote_player.GetWorld = function() return world end
+    remote_player.GetController = function() return remote_controller end
+    remote_controller.IsLocalController = function() return false end
+    shooter.SetDisableShootFlag = function(_, flag, blocked)
+        assert_equal(flag, "ZSFHelicopterMounted",
+            "fresh recovery releases only the helicopter shoot flag")
+        assert_equal(blocked, false,
+            "fresh recovery removes the player shoot block")
+        shoot_releases = shoot_releases + 1
+    end
+    boom.UnregisterAdditionalOffset = function(_, flag)
+        assert_equal(flag, "ZSFHelicopter",
+            "fresh recovery removes only the helicopter camera offset")
+        camera_releases = camera_releases + 1
+    end
+    boom.ResetCameraInterp = function() end
+    proxy.SessionToken = {
+        get = function()
+            return {
+                ToString = function()
+                    return "fresh-recall-session"
+                end,
+            }
+        end,
+    }
+    proxy.Tags = { service.proxy_recovery_tag }
+    proxy.ActorHasTag = function(self, tag)
+        return self.Tags[1] == tag
+    end
+    proxy.SetActorHiddenInGame = function() end
+    proxy.SetActorEnableCollision = function() end
+    proxy.SetActorTickEnabled = function() end
+    proxy.K2_DetachFromActor = function() end
+    proxy.K2_DestroyActor = function(self)
+        proxy_destroys = proxy_destroys + 1
+        self.destroyed = true
+        self.valid = false
+    end
+    sphere.ComponentTags = { service.player_interact_sphere_tag }
+    sphere.ComponentHasTag = function(self, tag)
+        return self.ComponentTags[1] == tag
+    end
+    sphere.K2_DetachFromComponent = function() end
+    sphere.K2_DestroyComponent = function(self)
+        sphere_destroys = sphere_destroys + 1
+        self.destroyed = true
+        self.valid = false
+    end
+    player.GetComponentsByTag = function(_, class, tag)
+        assert_equal(class, sphere_class,
+            "sphere recovery queries only SphereComponent")
+        assert_equal(tag, service.recall_survivor_cleanup
+            and service.recall_survivor_cleanup.sphere_records[1].recovery_tag,
+            "sphere recovery uses the exact session tag")
+        return {
+            ForEach = function(_, callback)
+                callback(0, { get = function() return sphere end })
+            end,
+        }
+    end
+    statics.GetPlayerCharacter = function(_, world, index)
+        assert_equal(world, remote_player,
+            "the first remote player is used only as a world context")
+        assert_equal(index, 0,
+            "fresh recovery asks the engine for local player index zero")
+        return player
+    end
+    statics.GetAllActorsWithTag = function(_, world, tag, output)
+        assert_equal(world, player,
+            "proxy recovery uses the selected local player as world context")
+        assert_equal(tag, root.helicopter.proxy_recovery_tag
+                or "ZSFHelicopterProxy_fresh-recall-session",
+            "proxy recovery asks the world for only its unique tag")
+        -- foreign_proxy models an unrelated pending-kill class peer. The
+        -- engine-side tag filter never exposes it to Lua.
+        assert_true(foreign_proxy ~= proxy,
+            "foreign proxy remains outside the tag result")
+        if proxy_destroys == 0 then
+            output[1] = proxy
+        end
+    end
+    ue.find_first = function(_, class_name)
+        assert_equal(class_name, "PalPlayerCharacter",
+            "recall recovery performs one fresh local-player query")
+        return Result.ok(remote_player, "fresh_player_seed", "test")
+    end
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == poison then
+            poison_reads = poison_reads + 1
+            error("retired Zoe was validated")
+        end
+        if value == foreign_proxy then
+            foreign_proxy_reads = foreign_proxy_reads + 1
+            error("foreign proxy was validated")
+        end
+        if value == foreign_sphere then
+            foreign_sphere_reads = foreign_sphere_reads + 1
+            error("foreign sphere was validated")
+        end
+        if value == proxy and proxy.destroyed == true then
+            error("proxy was validated after K2_DestroyActor")
+        end
+        if value == sphere and sphere.destroyed == true then
+            error("sphere was validated after K2_DestroyComponent")
+        end
+        return original_is_valid(self, value)
+    end
+    local original_address = ue.address
+    ue.address = function(self, value)
+        if value == poison then
+            poison_reads = poison_reads + 1
+            error("retired Zoe address was read")
+        end
+        if value == foreign_proxy then
+            foreign_proxy_reads = foreign_proxy_reads + 1
+            error("foreign proxy address was read")
+        end
+        if value == foreign_sphere then
+            foreign_sphere_reads = foreign_sphere_reads + 1
+            error("foreign sphere address was read")
+        end
+        if value == proxy and proxy.destroyed == true then
+            error("proxy address was read after K2_DestroyActor")
+        end
+        if value == sphere and sphere.destroyed == true then
+            error("sphere address was read after K2_DestroyComponent")
+        end
+        return original_address(self, value)
+    end
+    service.get_components = function(_, actor, class_path)
+        if actor ~= player then return {} end
+        if class_path:find("PalShooterSpringArmComponent", 1, true) then
+            return { boom }
+        end
+        if class_path:find("PalShooterComponent", 1, true) then
+            return { shooter }
+        end
+        return {}
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "fresh_statics", "test")
+        end
+        if path == "/Script/Engine.SphereComponent" then
+            return Result.ok(sphere_class, "fresh_sphere_class", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    hooks.unregister = function(_, key)
+        assert_equal(key, "zsf_helicopter_ai_damage_reaction",
+            "recall releases the mounted-only reaction hook")
+        hook_releases = hook_releases + 1
+        return Result.ok(true, "removed", "test")
+    end
+
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = false
+    local event = { active = false, is_zoe = true, sanitized = true }
+    service:on_otomo_active_changing(event)
+    assert_equal(poison_reads, 0,
+        "pure pre-hook reads no retired wrapper")
+    assert_equal(service.zoe, nil,
+        "pure pre-hook severs Zoe before recovery")
+    assert_equal(service.controller_actor, nil,
+        "pure pre-hook retains no proxy wrapper")
+    assert_true(type(service.recall_survivor_cleanup) == "table",
+        "pure pre-hook retains scalar survivor intent")
+    local function assert_scalar_tree(value, path)
+        if type(value) ~= "table" then
+            assert_true(type(value) ~= "userdata" and value ~= poison,
+                "survivor intent is scalar-only: " .. path)
+            return
+        end
+        for key, child in pairs(value) do
+            assert_scalar_tree(child, path .. "." .. tostring(key))
+        end
+    end
+    assert_scalar_tree(service.recall_survivor_cleanup, "cleanup")
+
+    service:on_otomo_active_changed(event)
+    assert_true(type(service.recall_survivor_cleanup) == "table",
+        "after listener defers survivor UObject work")
+    local recovery_callback =
+        actions.entries.zsf_helicopter_recall_survivor_recovery.callback
+    assert_true(type(recovery_callback) == "function",
+        "survivor repair is moved to a settled game-thread action")
+    recovery_callback()
+    assert_true(type(service.recall_survivor_cleanup) == "table",
+        "destroy dispatch retains scalar authority for later verification")
+    assert_scalar_tree(service.recall_survivor_cleanup,
+        "cleanup_after_destroy_dispatch")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 0,
+        "DestroyActor dispatch alone is never reported as proxy absence")
+    local verification =
+        actions.entries.zsf_helicopter_recall_survivor_recovery
+    assert_equal(verification.delay_ms, 100,
+        "proxy absence is verified on a later settled callback")
+    verification.callback()
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "verified proxy absence consumes scalar intent")
+    assert_equal(poison_reads, 0,
+        "deferred recovery never touches retired Zoe wrappers")
+    assert_equal(detached, 1,
+        "fresh player is detached from stale Ride ownership")
+    assert_equal(actor_visible, 1,
+        "fresh player actor visibility is restored")
+    assert_equal(character_visible, 1,
+        "fresh player character mesh visibility is restored")
+    assert_equal(hand_visible, 1,
+        "fresh player hand attachments are restored")
+    assert_equal(shoot_releases, 1,
+        "fresh player shooter loses the mod-owned block")
+    assert_equal(camera_releases, 1,
+        "fresh player camera loses the mod-owned offset")
+    assert_equal(proxy_destroys, 1,
+        "exact live proxy is destroyed once")
+    assert_equal(sphere_destroys, 1,
+        "exact tagged player sphere is destroyed once")
+    assert_equal(hook_releases, 1,
+        "mounted reaction hook is released after recall")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 1,
+        "later proxy absence verification is observable")
+    assert_equal(root.helicopter.recall_proxy_absence_verifications, 1,
+        "exact proxy absence is counted once")
+    assert_equal(root.helicopter.recall_player_sphere_recovery_successes, 1,
+        "tagged player sphere recovery is observable")
+    assert_equal(root.helicopter.recall_player_sphere_orphans, 0,
+        "a tagged player sphere is not reported as an orphan")
+    assert_equal(foreign_proxy_reads, 0,
+        "unrelated pending-kill proxy wrappers are never inspected")
+    assert_equal(foreign_sphere_reads, 0,
+        "foreign untagged sphere components are never inspected")
+    assert_equal(actions.entries.zsf_helicopter_tick, nil,
+        "survivor recovery leaves no retired tick action")
+end
+
+-- Empty out arrays are UNKNOWN until this recovery has positively observed the
+-- exact address/tag/reflected-token in the exact fresh player/world contract.
+-- DestroyActor is only a dispatch: a later callback must query zero actors
+-- before absence is published, and the destroyed wrapper is never reused.
+do
+    local service, root, _, ue = new_fixture()
+    local player = object("proxy-identity-player")
+    local statics = object("proxy-identity-statics")
+    local mode = "silent_empty"
+    local destroys = 0
+    local query_calls = 0
+    local foreign_reads = 0
+    local foreign = setmetatable({}, {
+        __index = function()
+            foreign_reads = foreign_reads + 1
+            error("foreign pending-kill proxy was touched")
+        end,
+    })
+    local candidate = object("proxy-identity-address")
+    candidate.Tags = { "proxy-identity-tag" }
+    candidate.ActorHasTag = function(self, tag)
+        return self.Tags[1] == tag
+    end
+    candidate.SetActorHiddenInGame = function() end
+    candidate.SetActorEnableCollision = function() end
+    candidate.SetActorTickEnabled = function() end
+    candidate.K2_DetachFromActor = function() end
+    candidate.K2_DestroyActor = function(self)
+        destroys = destroys + 1
+        self.destroyed = true
+    end
+    local function token_wrapper(text)
+        return {
+            get = function()
+                return { ToString = function() return text end }
+            end,
+        }
+    end
+    candidate.SessionToken = token_wrapper("wrong-token")
+    statics.GetAllActorsWithTag = function(_, world, tag, output)
+        query_calls = query_calls + 1
+        assert_equal(world, player,
+            "exact proxy query uses a live world context")
+        assert_equal(tag, "proxy-identity-tag",
+            "exact proxy query uses the preserved scalar tag")
+        if mode == "failure" then
+            error("injected tag-query binding failure")
+        elseif mode == "wrong_token"
+            or mode == "exact"
+            or mode == "present_after_destroy"
+        then
+            output[1] = candidate
+        end
+        assert_true(foreign ~= candidate,
+            "foreign population stays behind the engine tag filter")
+    end
+    ue.static_find = function(_, path)
+        assert_equal(path, "/Script/Engine.Default__GameplayStatics",
+            "proxy recovery resolves fresh GameplayStatics")
+        return Result.ok(statics, "fresh_statics", "test")
+    end
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == foreign then
+            foreign_reads = foreign_reads + 1
+            error("foreign proxy was validated")
+        end
+        if value == candidate and candidate.destroyed == true then
+            error("exact proxy was validated after destroy")
+        end
+        return original_is_valid(self, value)
+    end
+    local original_address = ue.address
+    ue.address = function(self, value)
+        if value == candidate and candidate.destroyed == true then
+            error("exact proxy address was read after destroy")
+        end
+        return original_address(self, value)
+    end
+    local record = {
+        actor_generation = root.actor_generation,
+        address = candidate.address,
+        deployment_serial = root.deployment_serial,
+        destroy_dispatches = 0,
+        phase = "DISCOVER",
+        player_address = player.address,
+        query_contract_verified = false,
+        recovery_tag = "proxy-identity-tag",
+        runtime_generation = root.runtime_generation,
+        session_token = "proxy-identity-token",
+        world_address = "proxy-identity-world",
+    }
+    local evidence = {
+        player_address = player.address,
+        world_address = "proxy-identity-world",
+    }
+    assert_equal(
+        service:recover_recalled_proxy(record, player, evidence),
+        false,
+        "a silent empty out-array is never initial proof of absence"
+    )
+    assert_equal(record.last_query_state, "EMPTY_UNVERIFIED",
+        "silent empty remains explicitly UNKNOWN")
+    local queries_before_identity_checks = query_calls
+    assert_equal(service:recover_recalled_proxy(record, player, {
+        player_address = "different-player",
+        world_address = evidence.world_address,
+    }), false, "wrong player identity fails before the world query")
+    assert_equal(service:recover_recalled_proxy(record, player, {
+        player_address = evidence.player_address,
+        world_address = "different-world",
+    }), false, "wrong world identity fails before the world query")
+    assert_equal(query_calls, queries_before_identity_checks,
+        "wrong player/world evidence dispatches no tag query")
+    mode = "failure"
+    assert_equal(service:recover_recalled_proxy(record, player, evidence), false,
+        "a failed exact-tag dispatch remains retryable")
+    mode = "wrong_token"
+    assert_equal(service:recover_recalled_proxy(record, player, evidence), false,
+        "a reflected token mismatch never destroys the tagged actor")
+    assert_equal(destroys, 0,
+        "wrong proxy token preserves the candidate")
+    candidate.SessionToken = token_wrapper("proxy-identity-token")
+    local central_destroy_calls = 0
+    local original_destroy_actor = service.destroy_actor
+    service.destroy_actor = function(self, actor)
+        central_destroy_calls = central_destroy_calls + 1
+        return original_destroy_actor(self, actor)
+    end
+    mode = "exact"
+    assert_equal(service:recover_recalled_proxy(record, player, evidence), false,
+        "matching identity only dispatches destroy on this callback")
+    assert_equal(record.phase, "VERIFY_ABSENT",
+        "destroy dispatch enters a scalar absence-verification phase")
+    assert_equal(record.destroy_boundary_state, "DISPATCHED",
+        "the recall record preserves the central boundary state")
+    assert_equal(record.destroy_identity_verified, true,
+        "the recall record preserves exact pre-destroy identity proof")
+    assert_equal(record.destroy_dispatches, 1,
+        "DISPATCHED records one native invocation attempt")
+    assert_equal(destroys, 1,
+        "the exact proxy receives one destroy dispatch")
+    assert_equal(central_destroy_calls, 1,
+        "recall dispatch crosses the central one-way boundary exactly once")
+    mode = "present_after_destroy"
+    assert_equal(service:recover_recalled_proxy(record, player, evidence), false,
+        "a post-destroy non-empty result remains UNKNOWN")
+    assert_equal(record.last_query_state, "PRESENT_AFTER_DESTROY",
+        "post-destroy wrapper presence is recorded without inspection")
+    mode = "silent_empty"
+    assert_true(service:recover_recalled_proxy(record, player, evidence),
+        "a later exact-world empty query verifies post-destroy absence")
+    assert_equal(record.last_query_state, "ABSENT_VERIFIED",
+        "post-destroy verification has an explicit terminal state")
+    assert_equal(foreign_reads, 0,
+        "unrelated pending-kill proxies receive no Lua operation")
+
+    -- Binding ambiguity and an already-gone actor both consume the exact
+    -- wrapper, but telemetry must distinguish one attempted invocation from
+    -- zero. Neither state may redispatch; only a later exact empty query may
+    -- publish absence.
+    for _, boundary_case in ipairs({
+        { state = "AMBIGUOUS", attempted = 1 },
+        { state = "ALREADY_GONE", attempted = 0 },
+    }) do
+        candidate = object("proxy-identity-" .. boundary_case.state)
+        candidate.Tags = { "proxy-identity-tag" }
+        candidate.ActorHasTag = function(self, tag)
+            return self.Tags[1] == tag
+        end
+        candidate.SessionToken = token_wrapper("proxy-identity-token")
+        candidate.SetActorHiddenInGame = function() end
+        candidate.SetActorEnableCollision = function() end
+        candidate.SetActorTickEnabled = function() end
+        candidate.K2_DetachFromActor = function() end
+        candidate.K2_DestroyActor = function()
+            error("recall recovery bypassed the central destroy boundary")
+        end
+        local boundary_calls = 0
+        service.destroy_actor = function(_, actor)
+            boundary_calls = boundary_calls + 1
+            actor.destroyed = true
+            return boundary_case.state, boundary_case.attempted
+        end
+        local boundary_record = {
+            actor_generation = root.actor_generation,
+            address = candidate.address,
+            deployment_serial = root.deployment_serial,
+            destroy_dispatches = 0,
+            phase = "DISCOVER",
+            player_address = player.address,
+            query_contract_verified = false,
+            recovery_tag = "proxy-identity-tag",
+            runtime_generation = root.runtime_generation,
+            session_token = "proxy-identity-token",
+            world_address = "proxy-identity-world",
+        }
+        mode = "exact"
+        assert_equal(service:recover_recalled_proxy(
+            boundary_record,
+            player,
+            evidence
+        ), false, boundary_case.state .. " enters absence verification")
+        assert_equal(boundary_calls, 1,
+            boundary_case.state .. " crosses the boundary once")
+        assert_equal(boundary_record.destroy_boundary_state,
+            boundary_case.state,
+            boundary_case.state .. " remains explicit scalar evidence")
+        assert_equal(boundary_record.destroy_dispatches,
+            boundary_case.attempted,
+            boundary_case.state .. " preserves attempted-dispatch telemetry")
+        mode = "present_after_destroy"
+        assert_equal(service:recover_recalled_proxy(
+            boundary_record,
+            player,
+            evidence
+        ), false, boundary_case.state .. " never inspects a present wrapper")
+        assert_equal(boundary_calls, 1,
+            boundary_case.state .. " is never redispatched")
+        mode = "silent_empty"
+        assert_true(service:recover_recalled_proxy(
+            boundary_record,
+            player,
+            evidence
+        ), boundary_case.state .. " completes only on later exact absence")
+        assert_equal(boundary_record.last_query_state, "ABSENT_VERIFIED",
+            boundary_case.state .. " reaches explicit verified absence")
+        assert_equal(boundary_calls, 1,
+            boundary_case.state .. " stays a single boundary call")
+    end
+end
+
+-- The arbitrary first player is only a seed. If local index zero resolves into
+-- a different world, recovery rejects the pair before any player/proxy
+-- mutation and retains no world wrapper.
+do
+    local service, _, _, ue = new_fixture()
+    local seed = object("wrong-world-seed")
+    local player = object("wrong-world-local-player")
+    local controller = object("wrong-world-controller")
+    local seed_world = object("wrong-world-a")
+    local player_world = object("wrong-world-b")
+    local statics = object("wrong-world-statics")
+    seed.GetWorld = function() return seed_world end
+    player.GetWorld = function() return player_world end
+    player.GetController = function() return controller end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    statics.GetPlayerCharacter = function(_, current_seed, index)
+        assert_equal(current_seed, seed,
+            "wrong-world check uses only the fresh seed")
+        assert_equal(index, 0,
+            "wrong-world check still resolves local player zero")
+        return player
+    end
+    ue.find_first = function()
+        return Result.ok(seed, "wrong_world_seed", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "wrong_world_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    local recovered_player, recovered_controller, evidence =
+        service:fresh_local_player_for_recall_recovery()
+    assert_equal(recovered_player, nil,
+        "cross-world local player evidence fails closed")
+    assert_equal(recovered_controller, nil,
+        "cross-world controller is never authorized")
+    assert_equal(evidence, nil,
+        "cross-world UObject evidence is never retained")
+end
+
+-- Live reproduction: recalling during APPROACHING leaves no mounted player
+-- state to repair, but the exact tagged visual proxy must still be made inert
+-- and destroyed on the first settled recovery action. The pre-hook's cached
+-- wrapper is poison; only the fresh world-query wrapper may be touched.
+do
+    local service, root, actions, ue = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.APPROACHING
+    root.helicopter.active = true
+    root.helicopter.proxy_address = "approach-recall-proxy"
+    root.helicopter.proxy_recovery_tag = "approach-recall-tag"
+    service.session_token = "approach-recall-token"
+    service.proxy_recovery_tag = root.helicopter.proxy_recovery_tag
+    service.proxy_world_address = "approach-recall-world"
+    service.proxy_player_address = "approach-recall-player"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    local retired_reads = 0
+    local retired_proxy = setmetatable({}, {
+        __index = function()
+            retired_reads = retired_reads + 1
+            error("cached approach proxy was touched after recall")
+        end,
+    })
+    service.controller_actor = retired_proxy
+    service.helicopter_actor = retired_proxy
+
+    local player = object("approach-recall-player")
+    local controller = object("approach-recall-controller")
+    local statics = object("approach-recall-statics")
+    local world = object("approach-recall-world")
+    local fresh_proxy = object("approach-recall-proxy")
+    local tick_values = {}
+    local destroy_calls = 0
+    player.HasAuthority = function() return true end
+    player.GetWorld = function() return world end
+    player.GetController = function() return controller end
+    controller.IsLocalController = function() return true end
+    fresh_proxy.Tags = { "approach-recall-tag" }
+    fresh_proxy.ActorHasTag = function(self, tag)
+        return self.Tags[1] == tag
+    end
+    fresh_proxy.SessionToken = {
+        get = function()
+            return {
+                ToString = function() return "approach-recall-token" end,
+            }
+        end,
+    }
+    fresh_proxy.SetActorHiddenInGame = function() end
+    fresh_proxy.SetActorEnableCollision = function() end
+    fresh_proxy.SetActorTickEnabled = function(_, enabled)
+        tick_values[#tick_values + 1] = enabled
+    end
+    fresh_proxy.K2_DetachFromActor = function() end
+    fresh_proxy.K2_DestroyActor = function(self)
+        destroy_calls = destroy_calls + 1
+        self.destroyed = true
+    end
+    statics.GetPlayerCharacter = function(_, seed, index)
+        assert_equal(seed, player,
+            "approach recall player is only a world seed")
+        assert_equal(index, 0,
+            "approach recall resolves local player zero")
+        return player
+    end
+    statics.GetAllActorsWithTag = function(_, world, tag, output)
+        assert_equal(world, player,
+            "approach proxy query uses a fresh local world context")
+        assert_equal(tag, "approach-recall-tag",
+            "approach proxy query preserves the exact scalar tag")
+        if destroy_calls == 0 then
+            output[1] = fresh_proxy
+        end
+    end
+    ue.find_first = function()
+        return Result.ok(player, "fresh_player_seed", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "fresh_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == retired_proxy then
+            retired_reads = retired_reads + 1
+            error("retired approach proxy was validated")
+        end
+        if value == fresh_proxy and fresh_proxy.destroyed == true then
+            error("fresh approach proxy was validated after destroy")
+        end
+        return original_is_valid(self, value)
+    end
+
+    root.deployment_serial = root.deployment_serial + 1
+    local event = { active = false, is_zoe = true, sanitized = true }
+    service:on_otomo_active_changing(event)
+    assert_equal(retired_reads, 0,
+        "approach recall pre-hook only copies scalar proxy identity")
+    service:on_otomo_active_changed(event)
+    actions.entries.zsf_helicopter_recall_survivor_recovery.callback()
+    assert_equal(retired_reads, 0,
+        "settled approach recovery never reuses the cached wrapper")
+    assert_equal(tick_values[1], false,
+        "surviving approach proxy tick is disabled before destroy")
+    assert_equal(destroy_calls, 1,
+        "approach recall destroys the exact fresh proxy once")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 0,
+        "approach destroy dispatch is not absence proof")
+    actions.entries.zsf_helicopter_recall_survivor_recovery.callback()
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 1,
+        "later empty query publishes one approach proxy success")
+    assert_equal(root.helicopter.recall_survivor_recovery_attempts, 2,
+        "approach proxy uses discovery and later verification callbacks")
+end
+
+-- Player restoration authority is cross-bound to the exact helicopter
+-- session. A stale but internally consistent mounted_session is poison and
+-- cannot authorize detach/visibility/shoot/camera mutations after recall.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player_attached = true
+    service.player_visual_owned = true
+    service.session_token = "current-helicopter-session"
+    service.mounted_session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "stale-helicopter-session",
+        player_address = "stale-session-player",
+        runtime_generation = root.runtime_generation,
+        token = "stale-helicopter-session:mount:1",
+    }
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    assert_equal(service.recall_survivor_cleanup.player_identity_conflict, true,
+        "wrong-session mounted identity is retired fail-closed")
+    assert_equal(
+        service.recall_survivor_cleanup.expected_player_session_token,
+        nil,
+        "wrong-session identity never becomes player mutation authority"
+    )
+end
+
+-- Fresh-player discovery keeps only scalar session/deployment identity across
+-- a bounded two-second backoff. The exact local pawn may appear on the final
+-- ordinary attempt without any recalled UObject being retained meanwhile.
+do
+    local service, root, actions, ue = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player_attached = true
+    service.player_visual_owned = true
+    local player = object("retry-recall-player")
+    local controller = object("retry-recall-controller")
+    local mesh = object("retry-recall-player-mesh")
+    local statics = object("retry-recall-gameplay-statics")
+    local world = object("retry-recall-world")
+    local discoveries = 0
+    local visible_restores = 0
+    service.mounted_session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "retry-recall-session",
+        player_address = player.address,
+        runtime_generation = root.runtime_generation,
+        token = "retry-recall-session:mount:1",
+    }
+    service.session_token = "retry-recall-session"
+    player.HasAuthority = function() return true end
+    player.GetWorld = function() return world end
+    player.GetController = function() return controller end
+    player.K2_DetachFromActor = function() return true end
+    player.SetActorHiddenInGame = function(_, hidden)
+        if hidden == false then visible_restores = visible_restores + 1 end
+    end
+    player.SetVisibleCharacterMesh = function() end
+    player.SetVisibleHandAttachMesh = function() end
+    player.GetMesh = function() return mesh end
+    mesh.SetHiddenInGame = function() end
+    mesh.SetVisibility = function() end
+    controller.IsLocalController = function() return true end
+    statics.GetPlayerCharacter = function(_, seed, index)
+        assert_equal(seed, player,
+            "settled player seed supplies only world context")
+        assert_equal(index, 0,
+            "settled recovery selects local player index zero")
+        return player
+    end
+    ue.find_first = function()
+        discoveries = discoveries + 1
+        if discoveries < 7 then
+            return Result.err("settling", "player unavailable", "test")
+        end
+        return Result.ok(player, "fresh_player", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "fresh_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+
+    root.deployment_serial = root.deployment_serial + 1
+    local event = { active = false, is_zoe = true, sanitized = true }
+    service:on_otomo_active_changing(event)
+    service:on_otomo_active_changed(event)
+    local expected_delays = { 0, 100, 200, 300, 400, 500, 500 }
+    local elapsed_ms = 0
+    for attempt = 1, #expected_delays do
+        local entry = actions.entries.zsf_helicopter_recall_survivor_recovery
+        assert_true(type(entry) == "table",
+            "bounded survivor retry " .. attempt .. " remains scheduled")
+        assert_equal(entry.delay_ms, expected_delays[attempt],
+            "bounded retry uses the expected backoff at attempt " .. attempt)
+        elapsed_ms = elapsed_ms + entry.delay_ms
+        actions.entries.zsf_helicopter_recall_survivor_recovery = nil
+        entry.callback()
+        if attempt < #expected_delays then
+            assert_true(type(service.recall_survivor_cleanup) == "table",
+                "transient miss preserves scalar cleanup authority")
+        end
+    end
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "successful bounded retry consumes cleanup authority")
+    assert_equal(discoveries, 7,
+        "survivor recovery uses the full bounded discovery window")
+    assert_equal(elapsed_ms, 2000,
+        "fresh-player recovery spans approximately two seconds")
+    assert_equal(visible_restores, 1,
+        "settled fresh player is restored exactly once")
+    assert_equal(root.helicopter.recall_survivor_recovery_successes, 1,
+        "successful retry publishes one terminal success")
+    assert_equal(root.helicopter.recall_survivor_recovery_failures, 0,
+        "transient misses do not publish terminal failures")
+end
+
+-- A respawn between recall pre and deferred repair changes the local pawn
+-- address. The new pawn is valid and local, but it never inherits mutations
+-- owned by the recalled mounted_session.
+do
+    local service, root, actions, ue = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player_attached = true
+    service.player_visual_owned = true
+    service.mounted_player_shoot_blocked = true
+    service.mounted_camera_framing_active = true
+    service.mounted_session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "recalled-session",
+        player_address = "recalled-player-address",
+        runtime_generation = root.runtime_generation,
+        token = "recalled-session:mount:1",
+    }
+    service.session_token = "recalled-session"
+    local fresh_player = object("respawned-player-address")
+    local fresh_controller = object("respawned-player-controller")
+    local statics = object("respawned-player-statics")
+    local world = object("respawned-player-world")
+    local player_mutations = 0
+    fresh_player.HasAuthority = function() return true end
+    fresh_player.GetWorld = function() return world end
+    fresh_player.GetController = function() return fresh_controller end
+    fresh_player.K2_DetachFromActor = function()
+        player_mutations = player_mutations + 1
+    end
+    fresh_player.SetActorHiddenInGame = function()
+        player_mutations = player_mutations + 1
+    end
+    fresh_player.SetVisibleCharacterMesh = function()
+        player_mutations = player_mutations + 1
+    end
+    fresh_player.SetVisibleHandAttachMesh = function()
+        player_mutations = player_mutations + 1
+    end
+    fresh_controller.IsLocalController = function() return true end
+    statics.GetPlayerCharacter = function(_, seed, index)
+        assert_equal(seed, fresh_player,
+            "respawned pawn seed is world context only")
+        assert_equal(index, 0,
+            "respawn guard resolves local player index zero")
+        return fresh_player
+    end
+    ue.find_first = function()
+        return Result.ok(fresh_player, "fresh_respawned_player", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "fresh_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    service.get_components = function()
+        player_mutations = player_mutations + 1
+        return {}
+    end
+
+    root.deployment_serial = root.deployment_serial + 1
+    local event = { active = false, is_zoe = true, sanitized = true }
+    service:on_otomo_active_changing(event)
+    service:on_otomo_active_changed(event)
+    local expected_delays = { 0, 100, 200, 300, 400, 500, 500 }
+    for attempt, delay_ms in ipairs(expected_delays) do
+        local entry = actions.entries.zsf_helicopter_recall_survivor_recovery
+        assert_true(type(entry) == "table",
+            "identity mismatch remains bounded by a scheduled retry")
+        assert_equal(entry.delay_ms, delay_ms,
+            "identity mismatch follows bounded backoff attempt " .. attempt)
+        actions.entries.zsf_helicopter_recall_survivor_recovery = nil
+        entry.callback()
+    end
+    assert_equal(player_mutations, 0,
+        "a replacement local pawn receives no recalled-session mutation")
+    assert_equal(root.helicopter.recall_player_identity_mismatches, 1,
+        "the exact player mismatch is reported once")
+    assert_equal(root.helicopter.recall_survivor_recovery_failures, 1,
+        "identity mismatch terminates as a fail-closed recovery")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "bounded identity mismatch cleanup terminates after two seconds")
+    assert_equal(service.recall_recovery_fault_latched, true,
+        "retry exhaustion latches the helicopter service for this world")
+    assert_equal(root.helicopter.recall_recovery_fault_latched, true,
+        "retry exhaustion publishes the world fault latch")
+    assert_equal(root.helicopter.recall_recovery_fault_reason,
+        "player_identity_unknown",
+        "wrong-pawn exhaustion records the strict fault reason")
+    assert_equal(root.helicopter.recall_recovery_fault_latches, 1,
+        "the world fault is latched exactly once")
+    assert_equal(service:latch_recall_recovery_fault(
+        "duplicate",
+        nil
+    ), false, "an existing world fault cannot be counted twice")
+    assert_equal(root.helicopter.recall_recovery_fault_latches, 1,
+        "duplicate latch attempts preserve the original count")
+    local blocked_spawn = service:spawn_session()
+    assert_equal(blocked_spawn.code,
+        "helicopter_recall_recovery_fault_latched",
+        "a faulted world rejects summons before any spawn lookup")
+    reset_recall_world_faults()
+end
+
+-- A GameplayStatics binding that returns normally but silently leaves the out
+-- array empty never proves absence. With no prior exact address/tag/token
+-- observation it remains UNKNOWN for the complete bounded window, then
+-- fault-latches this world's helicopter instead of publishing a false success.
+do
+    local service, root, actions, ue = new_fixture()
+    local player = object("silent-empty-player")
+    local controller = object("silent-empty-controller")
+    local world = object("silent-empty-world")
+    local statics = object("silent-empty-statics")
+    local query_calls = 0
+    player.HasAuthority = function() return true end
+    player.GetController = function() return controller end
+    player.GetWorld = function() return world end
+    controller.IsLocalController = function() return true end
+    statics.GetPlayerCharacter = function(_, seed, index)
+        assert_equal(seed, player,
+            "silent-empty seed supplies only current world context")
+        assert_equal(index, 0,
+            "silent-empty recovery selects local player zero")
+        return player
+    end
+    statics.GetAllActorsWithTag = function(_, current_player, tag, output)
+        query_calls = query_calls + 1
+        assert_equal(current_player, player,
+            "silent-empty query uses the fresh exact local player")
+        assert_equal(tag, "silent-empty-tag",
+            "silent-empty query keeps the exact session tag")
+        assert_equal(#output, 0,
+            "injected binding leaves its out array silently untouched")
+        return nil
+    end
+    ue.find_first = function()
+        return Result.ok(player, "silent_empty_seed", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "silent_empty_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    service.recall_retirement_serial = 1
+    service.recall_survivor_cleanup = {
+        actor_generation = root.actor_generation,
+        attempts = 0,
+        deployment_serial = root.deployment_serial,
+        proxy_cleanup_needed = true,
+        proxy_identity_missing = false,
+        proxy_records = {
+            {
+                actor_generation = root.actor_generation,
+                address = "silent-empty-proxy",
+                deployment_serial = root.deployment_serial,
+                destroy_dispatches = 0,
+                phase = "DISCOVER",
+                player_address = player.address,
+                query_contract_verified = false,
+                recovery_tag = "silent-empty-tag",
+                runtime_generation = root.runtime_generation,
+                session_token = "silent-empty-session",
+                world_address = world.address,
+            },
+        },
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+        sphere_records = {},
+    }
+    service:schedule_recalled_survivor_recovery(0)
+    local expected_delays = { 0, 100, 200, 300, 400, 500, 500 }
+    for attempt, delay_ms in ipairs(expected_delays) do
+        local entry = actions.entries.zsf_helicopter_recall_survivor_recovery
+        assert_true(type(entry) == "table",
+            "silent-empty UNKNOWN schedules attempt " .. attempt)
+        assert_equal(entry.delay_ms, delay_ms,
+            "silent-empty UNKNOWN follows the bounded backoff")
+        actions.entries.zsf_helicopter_recall_survivor_recovery = nil
+        entry.callback()
+    end
+    assert_equal(query_calls, 7,
+        "silent-empty contract remains UNKNOWN for every bounded query")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 0,
+        "silent-empty out arrays never publish proxy success")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "silent-empty exhaustion retires scalar cleanup authority")
+    assert_equal(root.helicopter.recall_recovery_fault_latched, true,
+        "silent-empty exhaustion fault-latches the world")
+    assert_equal(root.helicopter.recall_recovery_fault_reason,
+        "proxy_absence_unknown",
+        "silent-empty exhaustion reports unknown proxy absence")
+
+    local unidentified = new_fixture()
+    local unidentified_spawn = unidentified:spawn_session()
+    assert_equal(unidentified_spawn.code,
+        "helicopter_recall_recovery_fault_latched",
+        "unknown current world cannot bypass a persisted terminal fault")
+    assert_equal(unidentified.recall_recovery_fault_latched, false,
+        "missing world evidence is a retryable gate, not a broad world latch")
+
+    local reloaded, reloaded_root, _, reloaded_ue = new_fixture()
+    local reloaded_player = object("silent-empty-reloaded-player")
+    local reloaded_controller = object("silent-empty-reloaded-controller")
+    local reloaded_statics = object("silent-empty-reloaded-statics")
+    local current_world = object("silent-empty-world")
+    reloaded_player.HasAuthority = function() return true end
+    reloaded_player.GetController = function() return reloaded_controller end
+    reloaded_player.GetWorld = function() return current_world end
+    reloaded_controller.IsLocalController = function() return true end
+    reloaded_statics.GetPlayerCharacter = function(_, seed, index)
+        assert_equal(seed, reloaded_player,
+            "world-fault reload uses a fresh seed")
+        assert_equal(index, 0,
+            "world-fault reload resolves local player zero")
+        return reloaded_player
+    end
+    reloaded_ue.find_first = function()
+        return Result.ok(reloaded_player, "world_fault_seed", "test")
+    end
+    reloaded_ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(reloaded_statics, "world_fault_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    reloaded.player = reloaded_player
+    local blocked_after_reload = reloaded:spawn_session()
+    assert_equal(blocked_after_reload.code,
+        "helicopter_recall_recovery_fault_latched",
+        "same-world service recreation cannot forget terminal UNKNOWN")
+    assert_equal(reloaded_root.helicopter
+            .recall_recovery_fault_world_address,
+        "silent-empty-world",
+        "the recreated service publishes the exact faulted world")
+
+    current_world = object("silent-empty-next-world")
+    local remains_latched, next_world_address =
+        reloaded:sync_recall_recovery_world_fault()
+    assert_equal(remains_latched, false,
+        "only verified fresh evidence for a different clean world releases the latch")
+    assert_equal(next_world_address, "silent-empty-next-world",
+        "world transition release records the fresh exact world")
+    assert_equal(reloaded_root.helicopter.recall_recovery_fault_latched, false,
+        "the old world's fault is not broadened onto a verified new world")
+    assert_equal(rawget(_G, RECALL_WORLD_FAULTS_KEY)["silent-empty-world"],
+        nil,
+        "verified world transition retires the old scalar fault entry")
+    reset_recall_world_faults()
+end
+
+-- A scheduler can return ok=true/value=false when it did not actually retain
+-- the callback. That result is terminal fail-closed, not a successful retry.
+do
+    local service, root, actions = new_fixture()
+    service.recall_retirement_serial = 1
+    service.recall_survivor_cleanup = {
+        attempts = 0,
+        recovery_world_address = "schedule-failure-world",
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+    }
+    actions.schedule = function()
+        return Result.ok(false, "not_registered", "test")
+    end
+    local scheduled = service:schedule_recalled_survivor_recovery(0)
+    assert_equal(scheduled.value, false,
+        "injected scheduler reports that no callback was retained")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "missing callback cannot strand scalar cleanup authority")
+    assert_equal(root.helicopter.recall_recovery_fault_latched, true,
+        "missing callback immediately latches the exact world")
+    assert_equal(root.helicopter.recall_recovery_fault_reason,
+        "recovery_schedule_failed",
+        "scheduler false-success has an explicit terminal reason")
+    reset_recall_world_faults()
+end
+
+-- Clear/reload cannot erase an in-flight UNKNOWN. Once the only worker is
+-- stopped, the preserved scalar world identity becomes a terminal world latch.
+do
+    local service, root = new_fixture()
+    service.recall_retirement_serial = 1
+    service.recall_survivor_cleanup = {
+        attempts = 1,
+        recovery_world_address = "clear-pending-recall-world",
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+    }
+    service.force_teardown = function() return true end
+    local cleared = service:clear("test_clear_pending_recall")
+    assert_true(cleared.ok,
+        "ordinary service clear still completes after scalar fault persistence")
+    assert_equal(service.recall_recovery_fault_latched, true,
+        "clear preserves the terminal latch on the retiring service")
+    assert_equal(root.helicopter.recall_recovery_fault_reason,
+        "recovery_aborted_by_clear",
+        "clear reports why bounded verification was abandoned")
+    assert_equal(root.helicopter.recall_recovery_fault_world_address,
+        "clear-pending-recall-world",
+        "clear preserves only the exact scalar world identity")
+    reset_recall_world_faults()
+end
+
+-- Exact LoadMapPre is stronger than a pending same-world recall recovery. The
+-- old UWorld owns survivor destruction, so clear must cancel the worker without
+-- latching UNKNOWN; even a callback copied before cancellation scalar-no-ops.
+do
+    local service, root, actions = new_fixture()
+    local poison_accesses = 0
+    local poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_accesses = poison_accesses + 1
+            error("map-retired recall record read: " .. tostring(member))
+        end,
+        __newindex = function(_, member)
+            poison_accesses = poison_accesses + 1
+            error("map-retired recall record write: " .. tostring(member))
+        end,
+    })
+    service.recall_retirement_serial = 7
+    service.recall_survivor_cleanup = {
+        attempts = 1,
+        detach_player = true,
+        expected_player_address = "map-retiring-player",
+        expected_player_mount_token = "map-retiring-mount",
+        expected_player_session_token = "map-retiring-session",
+        player_snapshot = poison,
+        proxy_cleanup_needed = true,
+        proxy_records = {
+            {
+                address = "map-retiring-proxy-discover",
+                phase = "DISCOVER",
+                recovery_tag = "map-retiring-tag-discover",
+                session_token = "map-retiring-session-discover",
+                world_address = "map-retiring-recall-world",
+            },
+            {
+                address = "map-retiring-proxy-verify",
+                destroy_dispatches = 1,
+                phase = "VERIFY_ABSENT",
+                recovery_tag = "map-retiring-tag-verify",
+                session_token = "map-retiring-session-verify",
+                verify_after_attempt = 1,
+                world_address = "map-retiring-recall-world",
+            },
+        },
+        release_player_shoot_flag = true,
+        recovery_world_address = "map-retiring-recall-world",
+        restore_camera_offset = true,
+        restore_player_visibility = true,
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+        sphere_cleanup_needed = true,
+        sphere_records = {
+            {
+                address = "map-retiring-sphere",
+                owner_address = "map-retiring-player",
+                recovery_tag = "map-retiring-sphere-tag",
+                wrapper = poison,
+            },
+        },
+    }
+    service.recall_action_retirement_pending = true
+    assert_true(service:schedule_recalled_survivor_recovery(0).ok,
+        "pending recall recovery is registered before LoadMapPre")
+    local copied_callback = actions.entries
+        .zsf_helicopter_recall_survivor_recovery.callback
+    local recovery_calls = 0
+    service.recover_recalled_survivors = function()
+        recovery_calls = recovery_calls + 1
+        error("map-retired recall recovery executed")
+    end
+    service.force_teardown = function() return true end
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 41
+    root.map_retirement_active = true
+    root.map_retirement_epoch = 41
+
+    local cleared = service:clear("recall_then_load_map_pre")
+    assert_true(cleared.ok,
+        "exact LoadMapPre clears a pending recall recovery")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "map retirement discards the obsolete scalar recovery intent")
+    assert_equal(service.recall_action_retirement_pending, false,
+        "map retirement closes the recall action-retirement phase")
+    assert_equal(service.recall_retirement_serial, 8,
+        "map retirement invalidates callbacks exactly once")
+    assert_true(service:retire_map_loading_session_references(
+        "recall_then_load_map_pre_repeat"
+    ), "same exact map epoch is idempotent")
+    assert_equal(service.recall_retirement_serial, 8,
+        "same exact map epoch cannot invalidate the serial twice")
+    assert_equal(service.recall_recovery_fault_latched, false,
+        "expected map destruction does not latch an UNKNOWN recovery fault")
+    assert_equal(root.helicopter.recall_recovery_fault_reason, nil,
+        "expected map destruction publishes no aborted-recovery reason")
+    root.map_loading = false
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    root.map_transition_serial = 42
+    service.recall_retirement_serial = 9
+    local cleanup_b = {
+        attempts = 0,
+        proxy_records = { { address = "new-cleanup-proxy" } },
+        recovery_world_address = "new-cleanup-world",
+        retirement_serial = 9,
+        runtime_generation = root.runtime_generation,
+    }
+    service.recall_survivor_cleanup = cleanup_b
+    local stale = copied_callback()
+    assert_true(stale.ok and stale.value == false,
+        "copied old-world recovery callback scalar-no-ops")
+    assert_equal(stale.code,
+        "recall_survivor_recovery_deployment_retired",
+        "copied callback reports retirement before recovery access")
+    assert_equal(recovery_calls, 0,
+        "copied callback never enters survivor recovery")
+    assert_equal(service.recall_survivor_cleanup, cleanup_b,
+        "old callback preserves the newer recall cleanup identity")
+    assert_equal(cleanup_b.attempts, 0,
+        "old callback never advances the newer cleanup attempts")
+    assert_equal(cleanup_b.proxy_records[1].address, "new-cleanup-proxy",
+        "old callback never mutates the newer proxy record")
+    assert_equal(poison_accesses, 0,
+        "map retirement and escaped callback never traverse cleanup wrappers")
+    reset_recall_world_faults()
+end
+
+-- LoadMapPre retires only the now-obsolete pending worker. A terminal fault
+-- proven earlier remains process/world scoped until fresh new-world evidence
+-- releases it; map clear must neither erase it nor add a second aborted world.
+do
+    local service, root = new_fixture()
+    assert_true(service:latch_recall_recovery_fault(
+        "preexisting_terminal_unknown",
+        {
+            attempts = 4,
+            recovery_world_address = "preexisting-fault-world",
+            runtime_generation = root.runtime_generation,
+        }
+    ), "preexisting terminal fault is installed")
+    local latches_before = root.helicopter.recall_recovery_fault_latches
+    service.recall_retirement_serial = 12
+    service.recall_survivor_cleanup = {
+        attempts = 1,
+        recovery_world_address = "map-retiring-worker-world",
+        retirement_serial = 12,
+        runtime_generation = root.runtime_generation,
+    }
+    service.recall_action_retirement_pending = true
+    service.force_teardown = function() return true end
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 43
+    root.map_retirement_active = true
+    root.map_retirement_epoch = 43
+
+    local cleared = service:clear("map_preserves_terminal_fault")
+    assert_true(cleared.ok, "exact map clear completes with an old fault")
+    assert_equal(service.recall_recovery_fault_latched, true,
+        "exact map clear preserves the existing terminal latch")
+    assert_equal(service.recall_recovery_fault_reason,
+        "preexisting_terminal_unknown",
+        "exact map clear preserves the original terminal reason")
+    assert_equal(service.recall_recovery_fault_world_address,
+        "preexisting-fault-world",
+        "exact map clear preserves the original fault world")
+    assert_equal(root.helicopter.recall_recovery_fault_latches,
+        latches_before, "exact map clear creates no additional fault latch")
+    local faults = rawget(_G, RECALL_WORLD_FAULTS_KEY)
+    assert_true(type(faults["preexisting-fault-world"]) == "table",
+        "the proven old-world fault remains persisted")
+    assert_equal(faults["map-retiring-worker-world"], nil,
+        "map destruction does not persist recovery_aborted_by_clear")
+    reset_recall_world_faults()
+end
+
+-- Native recall pre can be followed immediately by LoadMapPre before the
+-- matching native after hook is delivered. Map clear must supersede the scalar
+-- recall worker, and that late after hook must return at the inactive gate
+-- without re-scheduling recovery or touching any retired runtime surface.
+do
+    local service, root, actions, ue = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.RETURNING
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = false
+    local recall_event = {
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    }
+    service:on_otomo_active_changing(recall_event)
+    assert_true(type(service.recall_survivor_cleanup) == "table",
+        "recall pre publishes scalar survivor cleanup")
+    assert_equal(service.recall_action_retirement_pending, true,
+        "recall pre leaves action cancellation for the safe boundary")
+    local recall_serial = service.recall_retirement_serial
+
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 44
+    root.map_retirement_active = true
+    root.map_retirement_epoch = 44
+    local cleared = service:clear("recall_pre_then_load_map_pre")
+    assert_true(cleared.ok,
+        "LoadMapPre supersedes recall-pre cleanup")
+    assert_equal(service.recall_retirement_serial, recall_serial + 1,
+        "LoadMapPre invalidates the recall-pre callback generation")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "LoadMapPre discards recall-pre scalar cleanup")
+    assert_equal(actions.entries
+            .zsf_helicopter_recall_survivor_recovery,
+        nil, "LoadMapPre leaves no recovery action registered")
+    assert_equal(service.recall_recovery_fault_latched, false,
+        "expected combined retirement creates no UNKNOWN fault")
+
+    ue.is_valid = function()
+        error("late native after touched a retired UObject")
+    end
+    actions.schedule = function()
+        error("late native after re-scheduled retired recovery")
+    end
+    actions.cancel = function()
+        error("late native after mutated the retired action registry")
+    end
+    service:on_otomo_active_changed(recall_event)
+    assert_equal(actions.entries
+            .zsf_helicopter_recall_survivor_recovery,
+        nil, "late native after remains a scalar no-op")
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "late native after cannot revive recall cleanup")
+    reset_recall_world_faults()
+end
+
+-- A sticky map_loading flag without the exact synchronous epoch has no
+-- authority to discard an unverified recall cleanup.
+do
+    local service, root = new_fixture()
+    local cleanup = {
+        attempts = 0,
+        recovery_world_address = "not-exact-map-world",
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+    }
+    service.recall_survivor_cleanup = cleanup
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 42
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    assert_equal(service:retire_map_loading_session_references(
+        "sticky_map_loading_only"
+    ), false, "map_loading alone cannot claim LoadMapPre authority")
+    assert_equal(service.recall_survivor_cleanup, cleanup,
+        "non-exact map state preserves unverified cleanup")
+    service.force_teardown = function() return true end
+    local cleared = service:clear("sticky_map_loading_full_clear")
+    assert_true(cleared.ok,
+        "ordinary full clear still completes after persisting UNKNOWN")
+    assert_equal(service.recall_recovery_fault_latched, true,
+        "non-exact full clear remains fail-closed")
+    assert_equal(root.helicopter.recall_recovery_fault_reason,
+        "recovery_aborted_by_clear",
+        "non-exact full clear retains the ordinary abort reason")
+    assert_equal(root.helicopter.recall_recovery_fault_world_address,
+        "not-exact-map-world",
+        "non-exact full clear preserves the exact uncertain world")
+    reset_recall_world_faults()
+end
+
+-- If current player/world evidence appears only at the final ordinary retry,
+-- exact proxy discovery may dispatch DestroyActor there. It receives one
+-- dedicated later verification callback; the final discovery is never
+-- misclassified as retry exhaustion and no destroyed wrapper is revisited.
+do
+    local service, root, actions, ue = new_fixture()
+    local player = object("late-proxy-player")
+    local controller = object("late-proxy-controller")
+    local world = object("late-proxy-world")
+    local statics = object("late-proxy-statics")
+    local proxy = object("late-proxy")
+    local discoveries = 0
+    local destroys = 0
+    player.HasAuthority = function() return true end
+    player.GetController = function() return controller end
+    player.GetWorld = function() return world end
+    controller.IsLocalController = function() return true end
+    proxy.ActorHasTag = function(_, tag) return tag == "late-proxy-tag" end
+    proxy.SessionToken = {
+        get = function()
+            return { ToString = function() return "late-proxy-session" end }
+        end,
+    }
+    proxy.SetActorHiddenInGame = function() end
+    proxy.SetActorEnableCollision = function() end
+    proxy.SetActorTickEnabled = function() end
+    proxy.K2_DetachFromActor = function() end
+    proxy.K2_DestroyActor = function(self)
+        destroys = destroys + 1
+        self.destroyed = true
+    end
+    statics.GetPlayerCharacter = function() return player end
+    statics.GetAllActorsWithTag = function(_, _, _, output)
+        if destroys == 0 then output[1] = proxy end
+    end
+    ue.find_first = function()
+        discoveries = discoveries + 1
+        if discoveries < 7 then
+            return Result.err("settling", "late player unavailable", "test")
+        end
+        return Result.ok(player, "late_player", "test")
+    end
+    ue.static_find = function(_, path)
+        if path == "/Script/Engine.Default__GameplayStatics" then
+            return Result.ok(statics, "late_statics", "test")
+        end
+        return Result.err("missing", path, "test")
+    end
+    local original_is_valid = ue.is_valid
+    ue.is_valid = function(self, value)
+        if value == proxy and proxy.destroyed == true then
+            error("late destroyed proxy was validated")
+        end
+        return original_is_valid(self, value)
+    end
+    local original_address = ue.address
+    ue.address = function(self, value)
+        if value == proxy and proxy.destroyed == true then
+            error("late destroyed proxy address was read")
+        end
+        return original_address(self, value)
+    end
+    service.recall_retirement_serial = 1
+    service.recall_survivor_cleanup = {
+        actor_generation = root.actor_generation,
+        attempts = 0,
+        deployment_serial = root.deployment_serial,
+        proxy_cleanup_needed = true,
+        proxy_identity_missing = false,
+        proxy_records = {
+            {
+                actor_generation = root.actor_generation,
+                address = proxy.address,
+                deployment_serial = root.deployment_serial,
+                destroy_dispatches = 0,
+                phase = "DISCOVER",
+                player_address = player.address,
+                query_contract_verified = false,
+                recovery_tag = "late-proxy-tag",
+                runtime_generation = root.runtime_generation,
+                session_token = "late-proxy-session",
+                world_address = world.address,
+            },
+        },
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+        sphere_records = {},
+    }
+    service:schedule_recalled_survivor_recovery(0)
+    local expected_delays = { 0, 100, 200, 300, 400, 500, 500 }
+    for _, delay_ms in ipairs(expected_delays) do
+        local entry = actions.entries.zsf_helicopter_recall_survivor_recovery
+        assert_equal(entry.delay_ms, delay_ms,
+            "late proxy discovery follows the ordinary two-second backoff")
+        actions.entries.zsf_helicopter_recall_survivor_recovery = nil
+        entry.callback()
+    end
+    assert_equal(destroys, 1,
+        "final ordinary retry dispatches exact proxy destroy once")
+    assert_equal(root.helicopter.recall_recovery_fault_latched, false,
+        "final exact discovery reserves verification instead of faulting")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 0,
+        "final destroy dispatch is not reported as absence")
+    local verification =
+        actions.entries.zsf_helicopter_recall_survivor_recovery
+    assert_equal(verification.delay_ms, 100,
+        "final discovery reserves one later verification callback")
+    actions.entries.zsf_helicopter_recall_survivor_recovery = nil
+    verification.callback()
+    assert_equal(service.recall_survivor_cleanup, nil,
+        "later empty exact query completes final proxy recovery")
+    assert_equal(root.helicopter.recall_proxy_recovery_successes, 1,
+        "later empty exact query publishes one proxy success")
+    assert_equal(root.helicopter.recall_recovery_fault_latched, false,
+        "verified late proxy removal leaves the world usable")
+end
+
+-- A false/true/false flap before recovery merges scalar survivor intent and
+-- queues both exact proxy identities. No later recall can overwrite the first
+-- orphan's address/token with an already-cleared service field.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.player_attached = true
+    service.mounted_player_shoot_blocked = true
+    service.mounted_session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        owner_session_token = "rapid-flap-session-a",
+        player_address = "rapid-flap-player",
+        runtime_generation = root.runtime_generation,
+        token = "rapid-flap-session-a:mount:1",
+    }
+    service.controller_actor = object("rapid-flap-proxy-a-wrapper")
+    service.session_token = "rapid-flap-session-a"
+    service.proxy_recovery_tag = "rapid-flap-proxy-tag-a"
+    service.proxy_world_address = "rapid-flap-world"
+    service.proxy_player_address = "rapid-flap-player"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.helicopter.proxy_address = "rapid-flap-proxy-a"
+    root.helicopter.proxy_recovery_tag = service.proxy_recovery_tag
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = true
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service.state = HelicopterService.STATES.APPROACHING
+    service.controller_actor = object("rapid-flap-proxy-b-wrapper")
+    service.helicopter_actor = service.controller_actor
+    service.session_token = "rapid-flap-session-b"
+    service.proxy_recovery_tag = "rapid-flap-proxy-tag-b"
+    service.proxy_world_address = "rapid-flap-world"
+    service.proxy_player_address = "rapid-flap-player"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.helicopter.proxy_address = "rapid-flap-proxy-b"
+    root.helicopter.proxy_recovery_tag = service.proxy_recovery_tag
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = false
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+
+    local cleanup = service.recall_survivor_cleanup
+    assert_true(type(cleanup) == "table",
+        "rapid flap preserves scalar survivor cleanup")
+    assert_equal(cleanup.detach_player, true,
+        "rapid flap preserves first Ride detachment intent")
+    assert_equal(cleanup.release_player_shoot_flag, true,
+        "rapid flap preserves first shoot-flag intent")
+    assert_equal(#cleanup.proxy_records, 2,
+        "rapid flap queues both exact proxy identities")
+    assert_equal(cleanup.proxy_records[1].address, "rapid-flap-proxy-a",
+        "first proxy scalar identity survives the flap")
+    assert_equal(cleanup.proxy_records[2].address, "rapid-flap-proxy-b",
+        "second proxy scalar identity is appended")
+    assert_equal(cleanup.proxy_records[1].world_address, "rapid-flap-world",
+        "first proxy preserves exact world provenance")
+    assert_equal(cleanup.proxy_records[1].phase, "DISCOVER",
+        "first proxy preserves its scalar recovery phase")
+    assert_equal(cleanup.proxy_records[2].deployment_serial, 3,
+        "second proxy preserves its own deployment identity")
+    assert_equal(cleanup.expected_player_address, "rapid-flap-player",
+        "rapid flap preserves the exact mounted player identity")
+end
+
+-- Runtime-scoped callbacks can survive a same-world deployment serial change.
+-- Each captures the service-local retirement serial and must return before it
+-- reads snapshots or dispatches teardown/tick work from the recalled actor.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.player_visual_restore_snapshot = {
+        actor = setmetatable({}, {
+            __index = function() error("retired visual actor was read") end,
+        }),
+    }
+    assert_true(service:schedule_character_visual_restore_attempt(
+        "retired_visual_callback",
+        "player_visual_restore_snapshot",
+        "player"
+    ).ok, "visual retry callback is scheduled")
+    local callback = actions.entries.retired_visual_callback.callback
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    service.character_visual_matches = function()
+        error("retired visual callback reached a snapshot")
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "retired visual callback scalar-no-ops")
+end
+
+-- LoadMapPre can cancel a registered visual retry after its callback has
+-- already been copied. If the service is reused and session B publishes a new
+-- snapshot in the same field, callback A must reject on scalar/context identity
+-- before reading or incrementing B's UObject-backed snapshot.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    local old_snapshot = { actor = object("old-map-visual-actor") }
+    service.player_visual_restore_snapshot = old_snapshot
+    assert_true(service:schedule_character_visual_restore_attempt(
+        "old_map_visual_callback",
+        "player_visual_restore_snapshot",
+        "player"
+    ).ok, "old-world visual retry is scheduled")
+    local callback = actions.entries.old_map_visual_callback.callback
+
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 31
+    root.map_retirement_active = true
+    root.map_retirement_epoch = 31
+    assert_true(service:retire_map_loading_session_references(
+        "visual_callback_load_map_pre"
+    ), "exact LoadMapPre retires the old visual context")
+    root.map_loading = false
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    root.map_transition_serial = 32
+    root.actor_generation = root.actor_generation + 1
+    root.deployment_serial = root.deployment_serial + 1
+    service.active = true
+    service.helicopter_session_serial =
+        service.helicopter_session_serial + 1
+    local new_snapshot = { actor = object("new-map-visual-actor") }
+    service.player_visual_restore_snapshot = new_snapshot
+    local visual_reads = 0
+    service.character_visual_matches = function(_, snapshot)
+        if snapshot == new_snapshot then
+            visual_reads = visual_reads + 1
+        end
+        return true
+    end
+    service.restore_expected_character_visual = function(_, snapshot)
+        if snapshot == new_snapshot then
+            visual_reads = visual_reads + 1
+        end
+        return true
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "old-map visual callback scalar-no-ops")
+    assert_equal(visual_reads, 0,
+        "old-map callback never reads or restores session B snapshot")
+    assert_equal(new_snapshot.restore_attempts, nil,
+        "old-map callback never mutates session B retry counter")
+    assert_equal(service.player_visual_restore_snapshot, new_snapshot,
+        "old-map callback preserves session B snapshot ownership")
+end
+
+-- Ordinary service clear can race a dispatcher that already copied a visual
+-- retry. Retire the exact callback context before canceling the registry entry;
+-- clear may restore its snapshot once, but the escaped callback must not touch
+-- it afterwards.
+do
+    local service, _, actions = new_fixture()
+    service.active = true
+    local snapshot = { actor = object("ordinary-clear-visual-actor") }
+    service.player_visual_restore_snapshot = snapshot
+    assert_true(service:schedule_character_visual_restore_attempt(
+        "zsf_helicopter_player_visual_restore",
+        "player_visual_restore_snapshot",
+        "player"
+    ).ok, "ordinary-clear visual retry is scheduled")
+    local copied_callback = actions.entries
+        .zsf_helicopter_player_visual_restore.callback
+    local restore_calls = 0
+    service.restore_expected_character_visual = function(_, candidate)
+        if candidate == snapshot then
+            restore_calls = restore_calls + 1
+        end
+        return true
+    end
+    service.character_visual_matches = function()
+        error("ordinary-clear escaped visual callback read its snapshot")
+    end
+    service.force_teardown = function() return true end
+
+    local cleared = service:clear("ordinary_visual_clear")
+    assert_true(cleared.ok, "ordinary clear completes")
+    assert_equal(restore_calls, 1,
+        "ordinary clear owns exactly one synchronous snapshot restore")
+    assert_equal(service.character_visual_restore_contexts
+            .zsf_helicopter_player_visual_restore,
+        nil, "ordinary clear retires the registered visual context")
+    local stale = copied_callback()
+    assert_true(stale.ok and stale.value == false,
+        "escaped ordinary-clear visual callback scalar-no-ops")
+    assert_equal(restore_calls, 1,
+        "escaped callback performs no second snapshot restore")
+end
+
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.controller_actor = object("destroyed-callback-proxy")
+    service.controller_actor.SetActorHiddenInGame = function() end
+    service.controller_actor.SetActorEnableCollision = function() end
+    service.session_token = "destroyed-callback-session"
+    service.helicopter_session_serial = 1
+    service.proxy_world_address = "destroyed-callback-world"
+    service.proxy_player_address = "destroyed-callback-player"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.zoe.actor_address = "destroyed-callback-zoe"
+    root.helicopter.proxy_address = service.controller_actor.address
+    root.helicopter.proxy_recovery_tag = "destroyed-callback-tag"
+    root.helicopter.proxy_world_address = service.proxy_world_address
+    root.helicopter.proxy_player_address = service.proxy_player_address
+    root.helicopter.proxy_runtime_generation = root.runtime_generation
+    root.helicopter.proxy_actor_generation = root.actor_generation
+    root.helicopter.proxy_deployment_serial = root.deployment_serial
+    service:start_destroyed_visual("callback-retirement-test")
+    local callback = actions.entries.zsf_helicopter_destroy_finish.callback
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    service.finish_session = function()
+        error("retired destroyed callback dispatched teardown")
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "retired destroyed callback scalar-no-ops")
+end
+
+-- The destroy timer has mutation authority over finish_session, so registry
+-- cancellation alone is insufficient. A copied session-A callback must not
+-- finish session B after LoadMapPre, even if B later reaches DESTROYED too.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    local proxy_a = object("destroyed-map-proxy-a")
+    proxy_a.SetActorHiddenInGame = function() end
+    proxy_a.SetActorEnableCollision = function() end
+    service.controller_actor = proxy_a
+    service.session_token = "destroyed-map-session-a"
+    service.helicopter_session_serial = 7
+    service.proxy_world_address = "destroyed-map-world-a"
+    service.proxy_player_address = "destroyed-map-player-a"
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.zoe.actor_address = "destroyed-map-zoe-a"
+    root.helicopter.proxy_address = proxy_a.address
+    root.helicopter.proxy_recovery_tag = "destroyed-map-tag-a"
+    root.helicopter.proxy_world_address = service.proxy_world_address
+    root.helicopter.proxy_player_address = service.proxy_player_address
+    root.helicopter.proxy_runtime_generation = root.runtime_generation
+    root.helicopter.proxy_actor_generation = root.actor_generation
+    root.helicopter.proxy_deployment_serial = root.deployment_serial
+    service:start_destroyed_visual("destroyed-map-session-a")
+    local callback = actions.entries.zsf_helicopter_destroy_finish.callback
+
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 41
+    root.map_retirement_active = true
+    root.map_retirement_epoch = 41
+    assert_true(service:retire_map_loading_session_references(
+        "destroyed_callback_load_map_pre"
+    ), "LoadMapPre retires session A destroy authority")
+
+    root.map_loading = false
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    root.map_transition_serial = 42
+    root.actor_generation = root.actor_generation + 1
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.actor_address = "destroyed-map-zoe-b"
+    service.active = true
+    service.recalled_deployment_retired = false
+    service.state = HelicopterService.STATES.DESTROYED
+    service.helicopter_session_serial = 8
+    service.session_token = "destroyed-map-session-b"
+    local proxy_b = object("destroyed-map-proxy-b")
+    service.controller_actor = proxy_b
+    root.helicopter.proxy_address = proxy_b.address
+    local finish_calls = 0
+    service.finish_session = function()
+        finish_calls = finish_calls + 1
+        return true
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "session A destroy callback scalar-no-ops in session B")
+    assert_equal(finish_calls, 0,
+        "session A callback never dispatches session B teardown")
+    assert_equal(service.state, HelicopterService.STATES.DESTROYED,
+        "session A callback preserves session B state")
+    assert_equal(service.controller_actor, proxy_b,
+        "session A callback preserves session B proxy ownership")
+end
+
+-- DESTROYED is a bounded terminal transaction, not evidence that Zoe was
+-- recalled. Tick/observe may preserve it only while the exact scalar session
+-- and live proxy remain current; the due-time path alone finishes the session.
+do
+    local service, root = new_fixture()
+    service.active = true
+    local proxy = object("destroyed-terminal-proxy")
+    service.controller_actor = proxy
+    service.session_token = "destroyed-terminal-session"
+    service.helicopter_session_serial = 3
+    service.proxy_runtime_generation = root.runtime_generation
+    service.proxy_actor_generation = root.actor_generation
+    service.proxy_deployment_serial = root.deployment_serial
+    root.zoe.actor_address = "destroyed-terminal-zoe"
+    root.zoe.deployment_active = false
+    root.helicopter.proxy_address = proxy.address
+    service.state = HelicopterService.STATES.DESTROYED
+    local now = 100.0
+    service.clock_now = function() return now end
+    service.destroyed_visual_transaction = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        due_at = 100.75,
+        id = 51,
+        map_transition_serial = 0,
+        phase = "WAITING",
+        proxy_address = proxy.address,
+        recall_retirement_serial = service.recall_retirement_serial,
+        retired = false,
+        runtime_generation = root.runtime_generation,
+        session_serial = service.helicopter_session_serial,
+        session_token = service.session_token,
+        zoe_address = root.zoe.actor_address,
+    }
+    service.destroyed_visual_serial = 51
+    service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
+    service.is_native_ride_active = function() return false end
+    local forced = 0
+    service.force_teardown = function()
+        forced = forced + 1
+        return true
+    end
+    local finish_calls = 0
+    service.finish_session = function()
+        finish_calls = finish_calls + 1
+        service.state = HelicopterService.STATES.ABSENT
+        return true
+    end
+
+    for index = 1, 7 do
+        now = 100.0 + index * 0.1
+        assert_true(service:tick().ok,
+            "pre-deadline destroyed tick remains bounded")
+        assert_true(service:observe(nil).ok,
+            "pre-deadline destroyed observe remains bounded")
+    end
+    assert_equal(forced, 0,
+        "DESTROYED is never mistaken for recall before its deadline")
+    assert_equal(finish_calls, 0,
+        "DESTROYED cannot finish before the 750ms owner deadline")
+    now = 100.75
+    assert_true(service:tick().ok,
+        "the exact due tick processes destroyed completion")
+    assert_equal(finish_calls, 1,
+        "the exact destroyed transaction finishes once")
+    assert_equal(service.destroyed_visual_transaction, nil,
+        "completed destroy ownership is retired")
+end
+
+-- HP0 may arrive in the same service tick after an ordinary stop has already
+-- entered its exact GetOff fence. It may promote only the scalar next-state;
+-- it must not call GetOff, UI, or any retained UObject a second time.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.DISMOUNTING
+    service.session_token = "hp0-pending-getoff-session"
+    service.dismount_next_state = HelicopterService.STATES.RETURNING
+    service.dismount_reason = "ordinary_stop"
+    service.tick_serial = 10
+    service.native_getoff_transaction = {
+        actor_generation = root.actor_generation,
+        confirmation_eligible_tick = 11,
+        deployment_serial = root.deployment_serial,
+        runtime_generation = root.runtime_generation,
+        session_token = service.session_token,
+        stock_attempted = true,
+        stock_state = "DISPATCHED",
+    }
+    service.pending_native_partner_request = { stale = false }
+    service.resummon_request = { stale = false }
+    local forbidden_calls = 0
+    service.set_partner_toggle_ui_state = function()
+        forbidden_calls = forbidden_calls + 1
+        error("HP0 promotion touched UI inside the GetOff fence")
+    end
+    service.restore_passengers = function()
+        forbidden_calls = forbidden_calls + 1
+        error("HP0 promotion repeated GetOff")
+    end
+    local zero_before = root.helicopter.zoe_zero_events
+    assert_true(service:on_zoe_zero_hp(),
+        "current pending RETURN is promoted to DESTROYED")
+    assert_equal(service.dismount_next_state,
+        HelicopterService.STATES.DESTROYED,
+        "HP0 outranks ordinary RETURN without replacing GetOff ownership")
+    assert_equal(service.dismount_reason, "zoe_hp_zero",
+        "the promoted terminal reason is explicit")
+    assert_equal(root.helicopter.zoe_zero_events, zero_before + 1,
+        "the accepted scalar promotion counts once")
+    assert_equal(service.pending_native_partner_request, nil,
+        "HP0 consumes the queued ordinary stop request")
+    assert_equal(service.resummon_request, nil,
+        "HP0 cannot carry a queued resummon into destroyed cleanup")
+    assert_equal(forbidden_calls, 0,
+        "HP0 promotion performs no same-tick UObject/native work")
+
+    local return_result = service:begin_return("late_ordinary_return")
+    assert_true(return_result.ok and return_result.value == false,
+        "ordinary return cannot overwrite pending DESTROYED")
+    assert_equal(service.dismount_next_state,
+        HelicopterService.STATES.DESTROYED,
+        "pending DESTROYED remains monotonic")
+    service.dismount_next_state = HelicopterService.STATES.ABSENT
+    service.dismount_reason = "forced_absent"
+    assert_equal(service:on_zoe_zero_hp(), false,
+        "HP0 cannot revive a forced ABSENT teardown")
+    assert_equal(service.dismount_next_state,
+        HelicopterService.STATES.ABSENT,
+        "forced ABSENT remains the highest dismount terminal")
+end
+
+-- Health sampling must precede dispatch of a queued stop in the same mounted
+-- tick. Otherwise the stop changes state to DISMOUNTING and hides HP0 from the
+-- MOUNTED-only health branch.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    local player = object("stop-hp0-player")
+    local zoe = object("stop-hp0-zoe")
+    local proxy = object("stop-hp0-proxy")
+    service.player = player
+    service.zoe = zoe
+    service.controller_actor = proxy
+    service.helicopter_actor = proxy
+    service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
+    service.next_health_check_at = 0
+    service.clock_now = function() return 200 end
+    service.is_native_ride_active = function() return true end
+    service.cached_parameter = function(_, actor)
+        if actor == player then return { hp = 100 } end
+        if actor == zoe then return { hp = 0 } end
+        return nil
+    end
+    service.read_hp_raw = function(_, value)
+        return value and value.hp or nil
+    end
+    service.restore_passengers = function()
+        service.state = HelicopterService.STATES.DISMOUNTING
+        return false
+    end
+    service.set_partner_toggle_ui_state = function() return true end
+    service.pending_native_partner_request = { queued_stop = true }
+    root.helicopter.native_partner_request_pending = true
+    local stop_dispatches = 0
+    service.dispatch_pending_native_partner_request = function()
+        if service.pending_native_partner_request ~= nil then
+            stop_dispatches = stop_dispatches + 1
+            service.state = HelicopterService.STATES.DISMOUNTING
+            service.dismount_next_state = HelicopterService.STATES.RETURNING
+        end
+        return false
+    end
+    service.update_dismount = function() return false end
+    local zero_before = root.helicopter.zoe_zero_events
+    assert_true(service:tick().ok,
+        "the combined stop/HP0 tick remains serviced")
+    assert_equal(root.helicopter.zoe_zero_events, zero_before + 1,
+        "same-tick HP0 is accepted before ordinary stop")
+    assert_equal(stop_dispatches, 0,
+        "the lower-priority queued stop is consumed without dispatch")
+    assert_equal(service.dismount_next_state,
+        HelicopterService.STATES.DESTROYED,
+        "same-tick terminal intent is DESTROYED")
+end
+
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    assert_true(service:schedule_tick(1).ok,
+        "legacy one-shot callback is scheduled")
+    local callback = actions.entries.zsf_helicopter_tick.callback
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    service.tick = function()
+        error("retired one-shot callback dispatched tick")
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "retired one-shot tick scalar-no-ops")
+end
+
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.APPROACHING
+    assert_true(service:schedule_tick_driver().ok,
+        "native tick callback is scheduled")
+    local callback = actions.entries.zsf_helicopter_tick.callback
+    root.deployment_serial = root.deployment_serial + 1
+    service:on_otomo_active_changing({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    service.tick = function()
+        error("retired loop callback dispatched tick")
+    end
+    local result = callback()
+    assert_true(result.ok and result.value == false,
+        "retired native tick loop scalar-no-ops")
+    service:on_otomo_active_changed({
+        active = false,
+        is_zoe = true,
+        sanitized = true,
+    })
+    assert_equal(actions.entries.zsf_helicopter_tick, nil,
+        "recall after-hook cancels the retired native loop")
+    assert_equal(service.tick_driver, "dormant",
+        "recall after-hook leaves the driver restartable")
+end
+
+-- Both stock GetOff and the compatibility fallback own the same narrow scalar
+-- latch. Synchronous false callbacks cannot stale the mounted session, so the
+-- exact session can still grant the one-use post-dismount reboard lease.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.state = HelicopterService.STATES.DISMOUNTING
+    local zoe = object("getoff_lifecycle_zoe")
+    local player = object("getoff_lifecycle_player")
+    local controller = object("getoff_lifecycle_controller")
+    local rider = object("getoff_lifecycle_rider")
+    local marker = object("getoff_lifecycle_marker")
+    local utility = object("getoff_lifecycle_utility")
+    local component = object("getoff_lifecycle_partner")
+    local session = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        phase = HelicopterService.STATES.MOUNTED,
+        runtime_generation = root.runtime_generation,
+        token = "getoff-lifecycle-session",
+        zoe_address = zoe.address,
+    }
+    local mounted = true
+    service.zoe = zoe
+    service.player = player
+    service.player_controller = controller
+    service.rider_component = rider
+    service.ride_marker = marker
+    service.pal_utility = utility
+    service.partner_component = component
+    service.partner_component_verified = true
+    service.mounted_session = session
+    root.zoe.actor_address = zoe.address
+    controller.GetRiderCharacter = function() return player end
+    controller.IsRiding = function() return mounted end
+    rider.GetRideMarker = function() return mounted and marker or nil end
+    rider.IsRiding = function() return mounted end
+
+    local function deliver_synchronous_false()
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "GetOff exposes the scalar latch during its synchronous callback")
+        local event = { active = false, is_zoe = true }
+        service:on_otomo_active_changing(event)
+        service:on_otomo_active_changed(event)
+        service:observe_partner_after_vanilla_activation(event)
+        assert_equal(service.partner_component, component,
+            "GetOff ownership bookkeeping preserves the component")
+        assert_equal(service.mounted_session, session,
+            "GetOff ownership bookkeeping preserves the mounted session")
+    end
+
+    utility.GetOffFromPal = function()
+        deliver_synchronous_false()
+        mounted = false
+        return true
+    end
+    assert_equal(service:native_get_off("lifecycle_stock_getoff"), false,
+        "the stock GetOff path waits for a later confirmation tick")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "the stock GetOff latch clears before confirmation continues")
+    assert_equal(service.mounted_session, session,
+        "stock GetOff keeps the exact mounted session current")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:native_get_off("lifecycle_stock_confirmed"),
+        "the later tick confirms the stock GetOff marker release")
+    assert_true(service:grant_post_dismount_reboard_lease(session),
+        "the preserved stock GetOff session grants a reboard lease")
+    assert_equal(service.post_dismount_reboard_lease.deployment_serial,
+        root.deployment_serial, "the reboard lease keeps the live deployment")
+
+    mounted = true
+    service.pal_utility_default = function() return nil end
+    rider.GetOff = function()
+        deliver_synchronous_false()
+        mounted = false
+        return true
+    end
+    service.tick_serial = service.tick_serial + 1
+    assert_equal(service:native_get_off("lifecycle_fallback_deferred"), false,
+        "an unavailable stock utility defers fallback to a later tick")
+    service.tick_serial = service.tick_serial + 1
+    assert_equal(service:native_get_off("lifecycle_fallback_getoff"), false,
+        "the fallback GetOff dispatch also waits for confirmation")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "the fallback GetOff latch clears after its native call")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:native_get_off("lifecycle_fallback_confirmed"),
+        "the tick after fallback confirms marker release")
+    assert_equal(service.partner_component, component,
+        "fallback GetOff preserves the exact component reference")
+    assert_equal(service.mounted_session, session,
+        "fallback GetOff preserves mounted session identity")
+end
+
+-- A native GetOff return value is not proof that PalRiderComponent has released
+-- its marker. Confirmation must cross a service-tick boundary, an unavailable
+-- stock utility may fall back only on that later tick, and an invalid rider is
+-- UNKNOWN rather than an already-completed dismount.
+do
+    local function getoff_fixture(prefix)
+        local service, root = new_fixture()
+        local player = object(prefix .. "_player")
+        local controller = object(prefix .. "_controller")
+        local rider = object(prefix .. "_rider")
+        local marker = object(prefix .. "_marker")
+        local utility = object(prefix .. "_utility")
+        local mounted = true
+        local stock_calls = 0
+        local fallback_calls = 0
+        service.active = true
+        service.state = HelicopterService.STATES.DISMOUNTING
+        service.player = player
+        service.player_controller = controller
+        service.rider_component = rider
+        service.ride_marker = marker
+        service.pal_utility = utility
+        service.session_token = prefix .. "_session"
+        controller.GetRiderCharacter = function() return player end
+        controller.IsRiding = function() return mounted end
+        rider.GetRideMarker = function() return mounted and marker or nil end
+        rider.IsRiding = function() return mounted end
+        rider.GetOff = function()
+            fallback_calls = fallback_calls + 1
+            mounted = false
+            return true
+        end
+        return service, root, utility, rider, {
+            fallback_calls = function() return fallback_calls end,
+            mounted = function() return mounted end,
+            set_mounted = function(value) mounted = value end,
+            stock_calls = function() return stock_calls end,
+            stock_called = function() stock_calls = stock_calls + 1 end,
+        }
+    end
+
+    local service, _, utility, _, observed =
+        getoff_fixture("getoff_pending_true")
+    service.tick_serial = 10
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        return true
+    end
+    assert_equal(service:native_get_off("stock_true_pending"), false,
+        "stock true remains pending while the exact marker is still active")
+    assert_equal(observed.stock_calls(), 1,
+        "the stock GetOff path is dispatched once")
+    assert_equal(observed.fallback_calls(), 0,
+        "an unconfirmed stock dispatch never falls back in the same tick")
+    assert_equal(service:native_get_off("stock_true_same_tick"), false,
+        "same-tick re-entry cannot confirm or redispatch GetOff")
+    assert_equal(observed.stock_calls(), 1,
+        "same-tick re-entry does not duplicate the stock call")
+    assert_equal(observed.fallback_calls(), 0,
+        "same-tick re-entry still cannot call the low-level fallback")
+    observed.set_mounted(false)
+    service.tick_serial = 11
+    assert_true(service:native_get_off("stock_true_confirmed_next_tick"),
+        "an authoritative null marker confirms GetOff on the next tick")
+
+    service, _, utility, _, observed = getoff_fixture("getoff_error_off")
+    service.tick_serial = 20
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        observed.set_mounted(false)
+        error("synthetic post-dispatch GetOff error")
+    end
+    assert_equal(service:native_get_off("stock_error_after_off"), false,
+        "a throwing stock call is never followed by fallback in the same tick")
+    assert_equal(observed.fallback_calls(), 0,
+        "post-dispatch ambiguity leaves the low-level fallback untouched")
+    service.tick_serial = 21
+    assert_true(service:native_get_off("stock_error_off_confirmed"),
+        "the next tick can confirm that the throwing stock call already got off")
+    assert_equal(observed.fallback_calls(), 0,
+        "confirmed OFF never invokes the fallback")
+
+    service, _, utility, rider, observed = getoff_fixture("getoff_rider_unknown")
+    service.tick_serial = 30
+    rider.valid = false
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        return true
+    end
+    assert_equal(service:native_get_off("invalid_rider_unknown"), false,
+        "an invalid cached rider is UNKNOWN rather than confirmed OFF")
+    assert_equal(service:dismount_rider_state(), nil,
+        "the public rider state preserves UNKNOWN for an invalid wrapper")
+    assert_equal(observed.stock_calls(), 0,
+        "UNKNOWN rider ownership never dispatches stock GetOff")
+    assert_equal(observed.fallback_calls(), 0,
+        "UNKNOWN rider ownership never dispatches fallback GetOff")
+
+    service, _, utility, _, observed = getoff_fixture("getoff_already_off")
+    service.tick_serial = 35
+    observed.set_mounted(false)
+    local already_off_cleanup_calls = 0
+    service.clear_native_ride_target_override = function()
+        already_off_cleanup_calls = already_off_cleanup_calls + 1
+        return true
+    end
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        return true
+    end
+    assert_true(service:native_get_off("already_off"),
+        "an authoritative null marker takes the no-dispatch completion path")
+    assert_equal(observed.stock_calls(), 0,
+        "already-OFF ownership never dispatches stock GetOff")
+    assert_equal(observed.fallback_calls(), 0,
+        "already-OFF ownership never dispatches fallback GetOff")
+    assert_equal(already_off_cleanup_calls, 1,
+        "already-OFF ownership clears the exact target lease once")
+
+    service, _, _, _, observed = getoff_fixture("getoff_fallback_deferred")
+    service.tick_serial = 40
+    service.pal_utility_default = function() return nil end
+    assert_equal(service:native_get_off("stock_unavailable"), false,
+        "an unavailable stock utility defers compatibility fallback")
+    assert_equal(observed.fallback_calls(), 0,
+        "fallback is forbidden in the stock-attempt tick")
+    assert_equal(service:native_get_off("stock_unavailable_same_tick"), false,
+        "same-tick re-entry remains pending")
+    assert_equal(observed.fallback_calls(), 0,
+        "same-tick re-entry cannot dispatch fallback")
+    service.tick_serial = 41
+    assert_equal(service:native_get_off("fallback_dispatched"), false,
+        "fallback dispatch also requires a later confirmation tick")
+    assert_equal(observed.fallback_calls(), 1,
+        "the low-level fallback is dispatched exactly once on the next tick")
+    service.tick_serial = 42
+    assert_true(service:native_get_off("fallback_confirmed"),
+        "the tick after fallback confirms the null marker")
+    assert_equal(observed.fallback_calls(), 1,
+        "fallback confirmation never redispatches the native call")
+
+    service, _, utility, _, observed = getoff_fixture("getoff_target_retry")
+    service.tick_serial = 50
+    local target_cleanup_calls = 0
+    service.clear_native_ride_target_override = function()
+        target_cleanup_calls = target_cleanup_calls + 1
+        return target_cleanup_calls >= 2
+    end
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        observed.set_mounted(false)
+        return true
+    end
+    assert_equal(service:native_get_off("target_retry_dispatch"), false,
+        "stock GetOff completion is not consumed in its dispatch tick")
+    assert_equal(target_cleanup_calls, 0,
+        "target cleanup never runs in the native dispatch tick")
+    service.tick_serial = 51
+    assert_equal(service:native_get_off("target_retry_first_cleanup"), false,
+        "target cleanup may retry after OFF without redispatching GetOff")
+    assert_equal(service:native_get_off("target_retry_same_tick"), false,
+        "same-tick re-entry cannot retry a failed target cleanup")
+    assert_equal(target_cleanup_calls, 1,
+        "failed target cleanup crosses a service-tick retry fence")
+    assert_equal(observed.stock_calls(), 1,
+        "failed target cleanup does not call stock GetOff again")
+    service.tick_serial = 52
+    assert_true(service:native_get_off("target_retry_second_cleanup"),
+        "target cleanup completion finishes the existing GetOff transaction")
+    assert_equal(observed.stock_calls(), 1,
+        "successful target cleanup still preserves one stock call")
+    assert_equal(observed.fallback_calls(), 0,
+        "target cleanup retry never reaches fallback")
+
+    service, root = getoff_fixture("getoff_stale_transaction")
+    service.tick_serial = 60
+    service.native_getoff_transaction = {
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial - 1,
+        runtime_generation = root.runtime_generation,
+        session_token = service.session_token,
+    }
+    local stale_restore_calls = 0
+    service.restore_mounted_ai_action_component_tick = function()
+        stale_restore_calls = stale_restore_calls + 1
+        error("stale GetOff touched an old AI lease")
+    end
+    assert_equal(service:restore_passengers("stale_getoff_restore"), false,
+        "a stale GetOff transaction fails before retained UObject restoration")
+    assert_equal(stale_restore_calls, 0,
+        "stale transaction rejection is scalar-only")
+    local stale_clear = service:clear("stale_getoff_clear")
+    assert_equal(stale_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "ordinary clear cannot consume a stale GetOff transaction")
+    assert_equal(service.active, true,
+        "stale ordinary clear preserves the current recovery owner")
+    assert_equal(stale_restore_calls, 0,
+        "stale ordinary clear also rejects before UObject access")
+
+    local stale_containment_calls = 0
+    service.contain_unconfirmed_dismount = function()
+        stale_containment_calls = stale_containment_calls + 1
+        error("stale lifetime entered UObject containment")
+    end
+    service.dismount_deadline = 1.0
+    service.dismount_reason = "stale_lifetime_timeout"
+    local stale_tick_actor = object("stale_getoff_tick_actor")
+    local stale_tick_uobject_reads = 0
+    local original_stale_is_valid = service.ue.is_valid
+    service.ue.is_valid = function(self, value)
+        if value == stale_tick_actor then
+            stale_tick_uobject_reads = stale_tick_uobject_reads + 1
+            error("stale tick inspected an old observation actor")
+        end
+        return original_stale_is_valid(self, value)
+    end
+    service.root.observation_context = { zoe_actor = stale_tick_actor }
+    assert_equal(service:tick().code,
+        "helicopter_dismount_stale_lifetime_retained",
+        "stale transaction is retained before context observation")
+    assert_equal(stale_tick_uobject_reads, 0,
+        "stale transaction tick performs no UObject context access")
+    assert_equal(service:update_dismount(2.0), false,
+        "stale GetOff timeout enters a scalar terminal state")
+    assert_equal(stale_containment_calls, 0,
+        "stale GetOff timeout never enters UObject containment")
+    assert_equal(service.dismount_stale_retained, true,
+        "stale references remain owned until map or recall retirement")
+    assert_equal(service:needs_tick_driver(), false,
+        "stale terminal state cannot run an unsafe service loop")
+    assert_equal(service:tick().code,
+        "helicopter_dismount_stale_lifetime_retained",
+        "stale terminal ticks are scalar no-ops")
+
+    -- An ordinary clear can itself be the first GetOff owner.  It must start
+    -- that one-way call while the stable service tick is live, then return
+    -- without committing any cancellation until a later tick confirms OFF.
+    service, root, utility, _, observed =
+        getoff_fixture("clear_first_getoff")
+    service.state = HelicopterService.STATES.MOUNTED
+    service.mounted_session = { token = "clear_first_mount" }
+    service.tick_serial = 70
+    utility.GetOffFromPal = function()
+        observed.stock_called()
+        observed.set_mounted(false)
+        return true
+    end
+    local first_clear_tick_cancels = 0
+    local first_clear_cancel = service.actions.cancel
+    function service.actions:cancel(key, reason)
+        if key == "zsf_helicopter_tick" then
+            first_clear_tick_cancels = first_clear_tick_cancels + 1
+        end
+        return first_clear_cancel(self, key, reason)
+    end
+    local first_clear = service:clear("first_getoff_clear")
+    assert_equal(first_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "the first mounted clear enters the GetOff confirmation phase")
+    assert_equal(observed.stock_calls(), 1,
+        "the first mounted clear dispatches stock GetOff exactly once")
+    assert_true(type(service.native_getoff_transaction) == "table",
+        "the first mounted clear retains the exact GetOff transaction")
+    assert_equal(service.state, HelicopterService.STATES.DISMOUNTING,
+        "the first mounted clear publishes only the pending dismount state")
+    assert_equal(service.active, true,
+        "the first mounted clear keeps its recovery owner active")
+    assert_equal(first_clear_tick_cancels, 0,
+        "the first mounted clear preserves the stable confirmation tick")
+    assert_true(service.mounted_session ~= nil,
+        "the first mounted clear retains the mounted identity until OFF")
+    service.tick_serial = 71
+    local first_clear_finish_calls = 0
+    service.finish_session = function(self)
+        first_clear_finish_calls = first_clear_finish_calls + 1
+        self.state = HelicopterService.STATES.ABSENT
+        return true
+    end
+    local confirmed_clear = service:clear("confirmed_getoff_clear")
+    assert_true(confirmed_clear.ok,
+        "the later-tick OFF confirmation permits the clear commit")
+    assert_equal(observed.stock_calls(), 1,
+        "the confirmed retry never redispatches stock GetOff")
+    assert_equal(first_clear_finish_calls, 1,
+        "the confirmed retry finishes the exact session once")
+    assert_equal(service.active, false,
+        "the confirmed retry retires the service only after OFF")
+
+    -- The first eligible post-dispatch observation can still be ACTIVE. That
+    -- is also a retained-wrapper read and must fence a synchronous clear retry
+    -- before any lease restoration is repeated in the same service tick.
+    service, root, _, _, observed =
+        getoff_fixture("clear_active_getoff")
+    service.tick_serial = 75
+    service.mounted_session = { token = "clear_active_mount" }
+    service.native_getoff_transaction = {
+        actor_generation = root.actor_generation,
+        confirmation_eligible_tick = 75,
+        deployment_serial = root.deployment_serial,
+        runtime_generation = root.runtime_generation,
+        session_token = service.session_token,
+        stock_attempted = true,
+        stock_state = "DISPATCHED",
+    }
+    local active_damage_restore_calls = 0
+    service.mounted_damage_reaction_lease = { retained = true }
+    service.restore_mounted_damage_reaction_lease = function(self)
+        active_damage_restore_calls = active_damage_restore_calls + 1
+        if active_damage_restore_calls >= 2 then
+            self.mounted_damage_reaction_lease = nil
+            return true
+        end
+        return false
+    end
+    local active_clear = service:clear("eligible_active_clear")
+    assert_equal(active_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "eligible ACTIVE ownership remains pending after one observation")
+    local active_attempts_after_first = service.dismount_attempts
+    assert_equal(
+        service.native_getoff_transaction.confirmation_eligible_tick,
+        76,
+        "eligible ACTIVE observation fences retained wrappers for this tick"
+    )
+    local repeated_active_clear = service:clear("same_tick_active_clear")
+    assert_equal(repeated_active_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "same-tick ACTIVE retry remains behind the observation fence")
+    assert_equal(active_damage_restore_calls, 1,
+        "same-tick ACTIVE retry never repeats a retained damage restore")
+    assert_equal(service.dismount_attempts, active_attempts_after_first,
+        "same-tick ACTIVE retry never advances the dismount attempt")
+    assert_equal(observed.stock_calls(), 0,
+        "eligible ACTIVE confirmation never redispatches stock GetOff")
+    service.tick_serial = 76
+    observed.set_mounted(false)
+    service.finish_session = function(self)
+        self.state = HelicopterService.STATES.ABSENT
+        return true
+    end
+    assert_true(service:clear("next_tick_active_confirmed").ok,
+        "ACTIVE observation fence permits OFF confirmation next tick")
+    assert_equal(active_damage_restore_calls, 2,
+        "retained restore may advance once on the next service tick")
+
+    -- Reaching an eligible tick is not itself proof of OFF. UNKNOWN and the
+    -- first compatibility false sample both preserve the same active owner.
+    local unknown_rider
+    service, root, _, unknown_rider, observed =
+        getoff_fixture("clear_unknown_getoff")
+    service.tick_serial = 80
+    service.mounted_session = { token = "clear_unknown_mount" }
+    service.native_getoff_transaction = {
+        actor_generation = root.actor_generation,
+        confirmation_eligible_tick = 80,
+        deployment_serial = root.deployment_serial,
+        runtime_generation = root.runtime_generation,
+        session_token = service.session_token,
+        stock_attempted = true,
+        stock_state = "DISPATCHED",
+    }
+    unknown_rider.valid = false
+    local unknown_observation_calls = 0
+    local unknown_observation = service.dismount_rider_observation
+    service.dismount_rider_observation = function(self)
+        unknown_observation_calls = unknown_observation_calls + 1
+        return unknown_observation(self)
+    end
+    local unknown_damage_restore_calls = 0
+    service.mounted_damage_reaction_lease = { retained = true }
+    service.restore_mounted_damage_reaction_lease = function(self)
+        unknown_damage_restore_calls = unknown_damage_restore_calls + 1
+        if unknown_damage_restore_calls >= 2 then
+            self.mounted_damage_reaction_lease = nil
+            return true
+        end
+        return false
+    end
+    local unknown_tick_cancels = 0
+    local unknown_cancel = service.actions.cancel
+    function service.actions:cancel(key, reason)
+        if key == "zsf_helicopter_tick" then
+            unknown_tick_cancels = unknown_tick_cancels + 1
+        end
+        return unknown_cancel(self, key, reason)
+    end
+    local unknown_clear = service:clear("eligible_unknown_clear")
+    assert_equal(unknown_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "eligible UNKNOWN ownership cannot commit ordinary clear")
+    assert_equal(service.active, true,
+        "eligible UNKNOWN keeps the exact service alive")
+    assert_equal(unknown_tick_cancels, 0,
+        "eligible UNKNOWN preserves the confirmation tick")
+    assert_equal(observed.stock_calls(), 0,
+        "eligible UNKNOWN never redispatches stock GetOff")
+    local unknown_attempts_after_first = service.dismount_attempts
+    assert_equal(
+        service.native_getoff_transaction.confirmation_eligible_tick,
+        81,
+        "UNKNOWN observation fences every retained wrapper until another tick"
+    )
+    local repeated_unknown_clear = service:clear("same_tick_unknown_clear")
+    assert_equal(repeated_unknown_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "same-tick UNKNOWN retry remains behind the observation fence")
+    assert_equal(unknown_observation_calls, 1,
+        "same-tick UNKNOWN retry never rereads the Rider wrapper")
+    assert_equal(unknown_damage_restore_calls, 1,
+        "same-tick UNKNOWN retry never repeats a retained damage restore")
+    assert_equal(service.dismount_attempts, unknown_attempts_after_first,
+        "same-tick UNKNOWN retry never advances the dismount attempt")
+    service.tick_serial = 81
+    unknown_rider.valid = true
+    observed.set_mounted(false)
+    service.finish_session = function(self)
+        self.state = HelicopterService.STATES.ABSENT
+        return true
+    end
+    assert_true(service:clear("next_tick_unknown_confirmed").ok,
+        "UNKNOWN observation fence permits authoritative OFF next tick")
+    assert_equal(unknown_observation_calls, 2,
+        "UNKNOWN ownership is observed again only on a later tick")
+    assert_equal(unknown_damage_restore_calls, 2,
+        "UNKNOWN retained restore advances once on the later tick")
+
+    local compat_rider
+    service, root, _, compat_rider, observed =
+        getoff_fixture("clear_compat_getoff")
+    service.tick_serial = 90
+    service.mounted_session = { token = "clear_compat_mount" }
+    service.native_getoff_transaction = {
+        actor_generation = root.actor_generation,
+        confirmation_eligible_tick = 90,
+        deployment_serial = root.deployment_serial,
+        runtime_generation = root.runtime_generation,
+        session_token = service.session_token,
+        stock_attempted = true,
+        stock_state = "DISPATCHED",
+    }
+    observed.set_mounted(false)
+    compat_rider.GetRideMarker = nil
+    local compat_observation_calls = 0
+    local compat_observation = service.dismount_rider_observation
+    service.dismount_rider_observation = function(self)
+        compat_observation_calls = compat_observation_calls + 1
+        return compat_observation(self)
+    end
+    local compat_damage_restore_calls = 0
+    service.mounted_damage_reaction_lease = { retained = true }
+    service.restore_mounted_damage_reaction_lease = function(self)
+        compat_damage_restore_calls = compat_damage_restore_calls + 1
+        if compat_damage_restore_calls >= 2 then
+            self.mounted_damage_reaction_lease = nil
+            return true
+        end
+        return false
+    end
+    local compat_tick_cancels = 0
+    local compat_cancel = service.actions.cancel
+    function service.actions:cancel(key, reason)
+        if key == "zsf_helicopter_tick" then
+            compat_tick_cancels = compat_tick_cancels + 1
+        end
+        return compat_cancel(self, key, reason)
+    end
+    local compat_clear = service:clear("first_compat_off_clear")
+    assert_equal(compat_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "the first OFF_COMPAT sample cannot commit ordinary clear")
+    assert_equal(service.native_getoff_transaction.compatibility_off_samples, 1,
+        "the first OFF_COMPAT sample is retained for a different service tick")
+    assert_equal(service.active, true,
+        "the first OFF_COMPAT sample keeps the exact service alive")
+    assert_equal(compat_tick_cancels, 0,
+        "the first OFF_COMPAT sample preserves the confirmation tick")
+    assert_equal(observed.stock_calls(), 0,
+        "OFF_COMPAT confirmation never redispatches stock GetOff")
+    local compat_attempts_after_first = service.dismount_attempts
+    assert_equal(
+        service.native_getoff_transaction.confirmation_eligible_tick,
+        91,
+        "the first OFF_COMPAT sample fences every wrapper until another tick"
+    )
+    local repeated_compat_clear = service:clear("same_tick_compat_clear")
+    assert_equal(repeated_compat_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "same-tick OFF_COMPAT retry remains behind the observation fence")
+    assert_equal(compat_observation_calls, 1,
+        "same-tick OFF_COMPAT retry never rereads the Rider wrapper")
+    assert_equal(compat_damage_restore_calls, 1,
+        "same-tick OFF_COMPAT retry never repeats a retained damage restore")
+    assert_equal(service.dismount_attempts, compat_attempts_after_first,
+        "same-tick OFF_COMPAT retry never advances the dismount attempt")
+    service.tick_serial = 91
+    service.finish_session = function(self)
+        self.state = HelicopterService.STATES.ABSENT
+        return true
+    end
+    assert_true(service:clear("next_tick_compat_confirmed").ok,
+        "OFF_COMPAT observation fence permits its second later-tick sample")
+    assert_equal(compat_observation_calls, 2,
+        "OFF_COMPAT ownership is observed again only on a later tick")
+    assert_equal(compat_damage_restore_calls, 2,
+        "OFF_COMPAT retained restore advances once on the later tick")
+
+    -- OFF confirmation must retain a scalar-complete GetOff owner until every
+    -- passenger residual is gone. Otherwise a transient ACTIVE on the next
+    -- tick can create and dispatch a second stock GetOff for the same session.
+    local residual_utility
+    service, root, residual_utility, _, observed =
+        getoff_fixture("clear_off_residual")
+    service.tick_serial = 94
+    service.mounted_session = { token = "clear_off_residual_mount" }
+    local residual_observation_calls = 0
+    local residual_observation = service.dismount_rider_observation
+    service.dismount_rider_observation = function(self)
+        residual_observation_calls = residual_observation_calls + 1
+        return residual_observation(self)
+    end
+    residual_utility.GetOffFromPal = function()
+        observed.stock_called()
+        observed.set_mounted(false)
+        return true
+    end
+    service.mounted_damage_reaction_lease = { retained = true }
+    local residual_damage_restore_calls = 0
+    local residual_restore_allowed = false
+    service.restore_mounted_damage_reaction_lease = function(self)
+        if type(self.mounted_damage_reaction_lease) ~= "table" then
+            return true
+        end
+        residual_damage_restore_calls = residual_damage_restore_calls + 1
+        if residual_restore_allowed then
+            self.mounted_damage_reaction_lease = nil
+            return true
+        end
+        return false
+    end
+    local residual_finish_calls = 0
+    service.finish_session = function(self, reason)
+        residual_finish_calls = residual_finish_calls + 1
+        self.state = HelicopterService.STATES.ABSENT
+        self.controller_actor = nil
+        self.helicopter_actor = nil
+        return true
+    end
+    local residual_dispatch = service:clear("off_residual_dispatch")
+    assert_equal(residual_dispatch.code,
+        "helicopter_dismount_confirmation_pending",
+        "the first residual clear dispatches GetOff and remains pending")
+    assert_equal(residual_damage_restore_calls, 1,
+        "the GetOff dispatch tick touches its damage wrapper once")
+    assert_equal(observed.stock_calls(), 1,
+        "the exact session dispatches stock GetOff once")
+    assert_equal(residual_finish_calls, 0,
+        "force teardown cannot finish in the GetOff dispatch tick")
+    assert_true(type(service.native_getoff_transaction) == "table",
+        "the dispatched GetOff transaction remains owned")
+    service.tick_serial = 95
+    local residual_off = service:clear("off_with_residual_clear")
+    assert_equal(residual_off.code,
+        "helicopter_dismount_confirmation_pending",
+        "OFF with a retained damage lease cannot commit clear")
+    assert_equal(residual_damage_restore_calls, 2,
+        "the authoritative OFF tick advances the damage restore once")
+    assert_equal(observed.stock_calls(), 1,
+        "authoritative OFF never redispatches stock GetOff")
+    assert_equal(residual_observation_calls, 2,
+        "dispatch and authoritative OFF each observe Rider exactly once")
+    assert_equal(residual_finish_calls, 0,
+        "force teardown never enters finish with an OFF residual")
+    assert_true(type(service.native_getoff_transaction) == "table"
+            and service.native_getoff_transaction.confirmed_off == true
+            and service.native_getoff_transaction.cleanup_completed == true,
+        "OFF retains a wrapper-free completed GetOff owner")
+    assert_equal(service.passenger_restore_eligible_tick, 96,
+        "the broader passenger restore owner remains fenced to a later tick")
+    -- Pal may transiently republish ACTIVE while its OFF callbacks unwind.
+    -- The completed session must not create and dispatch a second GetOff.
+    observed.set_mounted(true)
+    local repeated_residual_clear = service:clear(
+        "same_tick_off_with_residual_clear"
+    )
+    assert_equal(repeated_residual_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "same-tick residual retry remains fail-closed")
+    assert_equal(residual_damage_restore_calls, 2,
+        "same-tick residual clear never dispatches its wrapper twice")
+    assert_equal(residual_finish_calls, 0,
+        "same-tick residual clear never reaches finish_session")
+    assert_equal(observed.stock_calls(), 1,
+        "transient same-tick ACTIVE cannot dispatch a second stock GetOff")
+    service.tick_serial = 96
+    residual_restore_allowed = true
+    local resolved_residual_clear = service:clear(
+        "next_tick_off_residual_resolved"
+    )
+    assert_true(resolved_residual_clear.ok,
+        "a retained OFF cleanup may resolve and commit on the later tick: "
+            .. tostring(resolved_residual_clear.code))
+    assert_equal(residual_damage_restore_calls, 3,
+        "the retained damage wrapper advances once on the later tick")
+    assert_equal(observed.stock_calls(), 1,
+        "next-tick transient ACTIVE still cannot dispatch a second GetOff")
+    assert_equal(residual_observation_calls, 2,
+        "completed GetOff residual cleanup never rereads Rider or Marker")
+    assert_equal(service.native_getoff_transaction, nil,
+        "the completed GetOff owner retires only after residual cleanup")
+    assert_equal(residual_finish_calls, 1,
+        "finish_session runs once only after every residual is gone")
+end
+
+-- Proxy cleanup is part of the same two-phase clear. Only a wrapper-free FENCE
+-- may be owner-retired; ambiguous/blocked identity remains fail-closed without
+-- stopping the service that owns the diagnostic state.
+do
+    local service, root = new_fixture()
+    service.active = true
+    service.force_teardown = function() return true end
+    service.proxy_cleanup_transaction = {
+        actor = nil,
+        id = 901,
+        phase = "DESTROY_DISPATCH_AMBIGUOUS",
+    }
+    service.proxy_cleanup_pending = false
+    service.proxy_cleanup_blocked = true
+    local blocked_tick_cancels = 0
+    local blocked_cancel = service.actions.cancel
+    function service.actions:cancel(key, reason)
+        if key == "zsf_helicopter_tick" then
+            blocked_tick_cancels = blocked_tick_cancels + 1
+        end
+        return blocked_cancel(self, key, reason)
+    end
+    local blocked = service:clear("blocked_proxy_clear")
+    assert_equal(blocked.code, "helicopter_proxy_cleanup_unconfirmed",
+        "an ambiguous proxy cleanup blocks ordinary clear")
+    assert_equal(service.active, true,
+        "a blocked proxy cleanup preserves its service owner")
+    assert_equal(blocked_tick_cancels, 0,
+        "a blocked proxy cleanup preserves the stable tick")
+    assert_true(service.proxy_cleanup_blocked,
+        "a blocked proxy cleanup is never converted to false success")
+
+    service, root = new_fixture()
+    service.active = true
+    service.force_teardown = function() return true end
+    service.proxy_cleanup_transaction = {
+        actor = nil,
+        id = 902,
+        phase = "FENCE",
+    }
+    service.proxy_cleanup_pending = true
+    service.proxy_cleanup_blocked = false
+    service.proxy_cleanup_actor = nil
+    local normal_successes = root.helicopter.proxy_cleanup_successes
+    local fenced = service:clear("wrapper_free_fence_clear")
+    assert_true(fenced.ok,
+        "a wrapper-free proxy fence can cross terminal owner retirement")
+    assert_equal(service.active, false,
+        "a safely retired proxy fence permits the clear commit")
+    assert_equal(service.proxy_cleanup_transaction, nil,
+        "terminal clear releases the scalar proxy fence")
+    assert_equal(root.helicopter.proxy_cleanup_successes, normal_successes,
+        "owner retirement never fabricates a normal cleanup success")
+end
+
+-- OFF is a hard lifecycle and preparation gate, including direct calls with a
+-- poison context that would fail if any UObject were inspected.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.user_enabled = false
+    root.helicopter.user_enabled = false
+    local poison = setmetatable({}, {
+        __index = function() error("disabled lifecycle touched UObject") end,
+    })
+    local serial = service.partner_lifecycle_serial
+    service:on_otomo_active_changing({
+        active = true,
+        actor = poison,
+        is_zoe = true,
+    })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    service:observe_partner_after_vanilla_activation({
+        active = true,
+        actor = poison,
+        is_zoe = true,
+    })
+    local prepared = service:ensure_partner_component({ zoe_actor = poison })
+    assert_equal(prepared.value, false,
+        "disabled direct preparation is rejected")
+    assert_equal(service.partner_lifecycle_serial, serial,
+        "disabled lifecycle does not publish preparation intent")
+    assert_equal(actions.entries.zsf_helicopter_partner_prepare, nil,
+        "disabled lifecycle schedules no preparation")
+end
+
+-- Safety cleanup remains armed across a rapid new deployment even while the
+-- feature option is OFF. Only the survivor worker crosses the option gate;
+-- partner preparation stays disabled.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.user_enabled = false
+    root.helicopter.user_enabled = false
+    root.deployment_serial = root.deployment_serial + 1
+    service.recall_retirement_serial = 1
+    service.recall_action_retirement_pending = true
+    service.recall_survivor_cleanup = {
+        attempts = 0,
+        retirement_serial = service.recall_retirement_serial,
+        runtime_generation = root.runtime_generation,
+    }
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local recovery =
+        actions.entries.zsf_helicopter_recall_survivor_recovery
+    assert_true(type(recovery) == "table",
+        "disabled rapid deployment re-arms survivor cleanup")
+    assert_equal(recovery.token.deployment_serial, root.deployment_serial,
+        "disabled cleanup uses the new deployment-scoped runtime token")
+    assert_equal(actions.entries.zsf_helicopter_partner_prepare, nil,
+        "disabled rapid deployment still schedules no component work")
+end
+
+-- Component mutation is local-host authority only. A server-authoritative
+-- remote controller and a local non-authoritative client both fail before any
+-- partner-component discovery or creation runs.
+do
+    local service, root = new_fixture()
+    service.active = true
+    local zoe = object("authority_guard_zoe")
+    zoe.HasAuthority = function() return true end
+    local component_queries = 0
+    service.get_zoe_partner_component = function()
+        component_queries = component_queries + 1
+        return nil
+    end
+    service.ensure_single_zoe_partner_component = function()
+        error("unauthorized component creation")
+    end
+
+    local remote_player = object("authority_guard_remote_player")
+    remote_player.HasAuthority = function() return true end
+    local remote_controller = object("authority_guard_remote_controller")
+    remote_controller.IsLocalController = function() return false end
+    local remote = service:ensure_partner_component({
+        controller = remote_controller,
+        trainer = remote_player,
+        zoe_actor = zoe,
+    })
+    assert_equal(remote.value, false,
+        "authoritative remote player is rejected")
+    assert_equal(remote.code, "local_authority_required",
+        "remote mutation rejection is explicit")
+
+    local client_player = object("authority_guard_client_player")
+    client_player.HasAuthority = function() return false end
+    local client_controller = object("authority_guard_client_controller")
+    client_controller.IsLocalController = function() return true end
+    local client = service:ensure_partner_component({
+        controller = client_controller,
+        trainer = client_player,
+        zoe_actor = zoe,
+    })
+    assert_equal(client.value, false,
+        "non-authoritative local client is rejected")
+    assert_equal(component_queries, 0,
+        "authority rejection precedes all component discovery")
+    assert_equal(root.helicopter.partner_component_prepared, false,
+        "unauthorized clients publish no partner readiness")
+end
+
+-- Enabling while Zoe is already deployed uses the settled action; disabling
+-- cancels that action and cannot leave deferred component work armed.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service.user_enabled = false
+    root.helicopter.user_enabled = false
+    root.zoe.deployment_active = true
+    root.observation_context = {
+        zoe_actor = setmetatable({}, {
+            __index = function()
+                error("option callback touched deployed UObject")
+            end,
+        }),
+    }
+    local enabled = service:set_user_enabled(true, "test_enable")
+    assert_true(enabled.ok, "live enable is accepted")
+    assert_true(actions.entries.zsf_helicopter_partner_prepare ~= nil,
+        "live enable schedules settled preparation")
+    local disabled = service:set_user_enabled(false, "test_disable")
+    assert_true(disabled.ok, "live disable is accepted")
+    assert_equal(actions.entries.zsf_helicopter_partner_prepare, nil,
+        "live disable cancels deferred preparation")
+    assert_equal(service.partner_prepare_pending, false,
+        "live disable retires preparation intent")
 end
 
 -- The authored custom component starts with Tick disabled. A mount must never
@@ -998,55 +6118,324 @@ do
         "the active replacement component restores on dismount")
 end
 
--- The native Zoe deploy boundary publishes an already-prepared component in
--- the same callback. Recall hides it without destroying the Zoe-owned object.
+-- The after boundary schedules preparation rather than publishing a cached
+-- component in the same callback. Recall drops Lua ownership but never destroys
+-- the Zoe-owned component.
 do
     local service, root, actions = new_fixture()
     local zoe = object("lifecycle_zoe")
     local component = object("prepared_partner_component")
-    local context = {
-        zoe_actor = zoe,
-        trainer = object("lifecycle_player"),
-        controller = object("lifecycle_controller"),
-    }
-    local lifecycle_calls = 0
-    root.zoe.deployment_active = false
-    root.observation_context = context
-    root.observer = {
-        accept_lifecycle_context = function(_, observed, active)
-            assert_equal(observed, context, "current lifecycle context")
-            lifecycle_calls = lifecycle_calls + 1
-            root.zoe.deployment_active = active
-            return Result.ok(context, "lifecycle_accepted", "test")
-        end,
-    }
     service.active = true
-    service.zoe = zoe
-    service.partner_component = component
-    service.partner_component_verified = true
-    service.partner_component_deployment_active = false
-    root.helicopter.partner_component_prepared = true
-
-    service:on_otomo_active_changed(object("holder"), zoe, true)
-    assert_equal(lifecycle_calls, 1,
-        "deploy state is accepted in the native callback")
+    root.observation_context = { zoe_actor = zoe }
+    service.ensure_partner_component = function(self)
+        self.zoe = zoe
+        self.partner_component = component
+        self.partner_component_verified = true
+        self.partner_component_deployment_active = true
+        root.helicopter.partner_component_prepared = true
+        root.helicopter.partner_skill_ready = true
+        return Result.ok(component, "prepared", "test")
+    end
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    assert_equal(root.helicopter.partner_skill_ready, false,
+        "after callback does not publish readiness synchronously")
+    local lifecycle_prepared =
+        actions.entries.zsf_helicopter_partner_prepare.callback()
+    assert_equal(lifecycle_prepared.code, "prepared",
+        "the current deployment executes its settled preparation")
     assert_equal(root.helicopter.partner_skill_ready, true,
-        "prepared component is published immediately")
-    assert_equal(actions.entries.zsf_helicopter_ui_refresh_first, nil,
-        "vanilla HUD flow is not force-refreshed")
+        "settled action publishes the prepared component")
 
-    service:on_otomo_active_changed(object("holder"), zoe, false)
+    root.deployment_serial = root.deployment_serial + 1
+    root.zoe.deployment_active = false
+    service:on_otomo_active_changing({ active = false, is_zoe = true })
+    service:on_otomo_active_changed({ active = false, is_zoe = true })
     assert_equal(root.helicopter.partner_skill_ready, false,
         "recall immediately hides the partner skill")
-    assert_equal(service.partner_component, component,
-        "recall preserves the prepared component instance")
+    assert_equal(service.partner_component, nil,
+        "recall drops the cached component wrapper")
     assert_equal(component.valid, true,
-        "recall does not destroy the prepared component")
+        "recall leaves component lifetime to its Zoe owner")
+end
+
+-- A non-leading Zoe can be observed after the native lifecycle callback's
+-- 100 ms settle action. Missing context must release the settle fence so the
+-- later party census can prepare the component on its ordinary observe path.
+do
+    local service, root, actions = new_fixture()
+    local zoe = object("late_party_census_zoe")
+    local component = object("late_party_census_component")
+    local prepare_calls = 0
+    service.active = true
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local first = actions.entries.zsf_helicopter_partner_prepare.callback()
+    assert_equal(first.code, "partner_preparation_context_unavailable",
+        "a lifecycle callback reports a party census that is still late")
+    assert_equal(service.partner_prepare_pending, false,
+        "missing context releases the lifecycle settle fence")
+    assert_equal(root.helicopter.partner_component_prepare_pending, false,
+        "missing context also releases the published settle fence")
+
+    root.observation_context = { zoe_actor = zoe }
+    service.ensure_partner_component = function()
+        prepare_calls = prepare_calls + 1
+        return Result.ok(component, "late_context_prepared", "test")
+    end
+    local retried = service:observe(root.observation_context)
+    assert_true(retried.ok and retried.value == component,
+        "the later party census retries component preparation")
+    assert_equal(prepare_calls, 1,
+        "late context performs exactly one ordinary-path retry")
+end
+
+-- A settled lookup can be valid yet not ready, or can fail reflection. Both
+-- outcomes release only their own fence and leave the bounded recovery path
+-- free to retry once the same context becomes usable.
+for _, failure in ipairs({
+    {
+        code = "component_not_ready",
+        result = Result.ok(false, "component_not_ready", "test"),
+    },
+    {
+        code = "component_reflection_failed",
+        result = Result.err(
+            "component_reflection_failed",
+            "injected reflection failure",
+            "test"
+        ),
+    },
+}) do
+    local service, root, actions = new_fixture()
+    local zoe = object(failure.code .. "_zoe")
+    local component = object(failure.code .. "_component")
+    local prepare_calls = 0
+    local context = { zoe_actor = zoe }
+    service.active = true
+    root.observation_context = context
+    service.ensure_partner_component = function()
+        prepare_calls = prepare_calls + 1
+        if prepare_calls == 1 then
+            return failure.result
+        end
+        return Result.ok(component, "component_retry_prepared", "test")
+    end
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local first = actions.entries.zsf_helicopter_partner_prepare.callback()
+    assert_equal(first.code, failure.code,
+        failure.code .. " preserves its original Result")
+    assert_equal(service.partner_prepare_pending, false,
+        failure.code .. " releases the lifecycle settle fence")
+    local retried = service:observe(context)
+    assert_true(retried.ok and retried.value == component,
+        failure.code .. " permits a later recovery")
+    assert_equal(prepare_calls, 2,
+        failure.code .. " produces one bounded retry")
+end
+
+-- A Lua exception inside the settled ensure call is another terminal outcome.
+-- The registry catches it outside the user callback, so the callback itself
+-- must still release its exact owner before returning the normalized Result.
+do
+    local service, root, actions = new_fixture()
+    local zoe = object("component_prepare_throw_zoe")
+    local component = object("component_prepare_throw_component")
+    local context = { zoe_actor = zoe }
+    local prepare_calls = 0
+    service.active = true
+    root.observation_context = context
+    service.ensure_partner_component = function()
+        prepare_calls = prepare_calls + 1
+        if prepare_calls == 1 then
+            error("injected partner preparation throw")
+        end
+        return Result.ok(component, "component_throw_recovered", "test")
+    end
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local failed = actions.entries.zsf_helicopter_partner_prepare.callback()
+    assert_equal(failed.code, "partner_component_prepare_threw",
+        "a thrown ensure call is normalized inside the owner callback")
+    assert_equal(service.partner_prepare_pending, false,
+        "a thrown ensure call releases the lifecycle settle fence")
+    assert_equal(service.partner_prepare_scheduled_serial, nil,
+        "a thrown ensure call clears its scheduled serial")
+    assert_equal(root.helicopter.partner_component_prepare_pending, false,
+        "a thrown ensure call clears the published settle fence")
+    local recovered = service:observe(context)
+    assert_true(recovered.ok and recovered.value == component,
+        "the next observation can recover after a thrown ensure call")
+    assert_equal(prepare_calls, 2,
+        "throw recovery performs exactly one later retry")
+end
+
+-- A class/authority/identity miss before AddComponentByClass is not a
+-- mutation. It receives a bounded retry delay but never consumes the
+-- deployment recovery key; once the class becomes available, exactly one Add
+-- is allowed by the separate actor-lifetime mutation fence.
+do
+    local service, root = new_fixture()
+    local now = 10.0
+    local class_ready = false
+    local class_queries = 0
+    local add_calls = 0
+    local zoe = object("pre_add_retry_zoe")
+    local player = object("pre_add_retry_player")
+    local controller = object("pre_add_retry_controller")
+    local component_class = object("pre_add_retry_component_class")
+    local component = object("pre_add_retry_component")
+    local components = {}
+
+    service.active = true
+    service.clock_now = function() return now end
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    component.SetName = function(self, name) self.skill_name = name end
+    component.GetSkillName = function(self)
+        return self.skill_name or "None"
+    end
+    component.IsExistActiveSkill = function() return false end
+    component.IsPlayerTrigger = function() return true end
+    component.IsToggleKey = function() return true end
+    component.CanExec = function() return true end
+    component.CanExecCoopSkill = function() return true end
+    component.IsRestrictedByItems = function() return false end
+    component.IsRunning = function() return false end
+    component.CallOnToggleExecute_ToAll = function() return true end
+    zoe.AddComponentByClass = function()
+        add_calls = add_calls + 1
+        components = { component }
+        return component
+    end
+    service.resolve_partner_component_class = function()
+        class_queries = class_queries + 1
+        return class_ready and component_class or nil
+    end
+    service.get_zoe_partner_component = function()
+        return components[1]
+    end
+    service.get_zoe_partner_components = function()
+        return components
+    end
+    service.ensure_partner_coop_request_hook = function() return true end
+    service.player_interact_component = object("pre_add_retry_interact")
+    root.zoe.actor_address = zoe.address
+    root.zoe.primary_handle = "pre_add_retry_handle"
+    local context = {
+        actor_generation = root.actor_generation,
+        controller = controller,
+        deployment_serial = root.deployment_serial,
+        trainer = player,
+        zoe_actor = zoe,
+        zoe_primary_handle = root.zoe.primary_handle,
+    }
+    root.observation_context = context
+
+    local first = service:ensure_partner_component(context)
+    assert_equal(first.code, "partner_component_create_failed",
+        "an unavailable class fails before the Add boundary")
+    assert_equal(add_calls, 0,
+        "an unavailable class dispatches no component mutation")
+    assert_equal(service.partner_component_recovery_key, nil,
+        "a pre-mutation miss does not consume the recovery key")
+    local class_queries_after_first = class_queries
+
+    now = 10.25
+    local deferred = service:ensure_partner_component(context)
+    assert_equal(deferred.code, "partner_component_retry_deferred",
+        "pre-mutation recovery is rate limited")
+    assert_equal(class_queries, class_queries_after_first,
+        "the retry delay performs no repeated class reflection")
+
+    now = 10.50
+    class_ready = true
+    local recovered = service:ensure_partner_component(context)
+    assert_true(recovered.ok and recovered.value == component,
+        "the same deployment recovers when its class becomes available")
+    assert_equal(add_calls, 1,
+        "the actor-lifetime fence permits exactly one real Add")
+    assert_equal(service.partner_component_recovery_key ~= nil, true,
+        "the successful mutation retains its deployment recovery identity")
+    assert_equal(root.helicopter.partner_component_retry_reason, nil,
+        "successful preparation clears its bounded retry state")
+end
+
+-- Retired callbacks are ownership-scoped. An N callback cannot release the
+-- N+1 lifecycle fence, while the callback that still owns a retired fence must
+-- clean up its own pending state.
+do
+    local service, root, actions = new_fixture()
+    service.active = true
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local retired_callback =
+        actions.entries.zsf_helicopter_partner_prepare.callback
+
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local current_serial = service.partner_lifecycle_serial
+    local current_callback =
+        actions.entries.zsf_helicopter_partner_prepare.callback
+    local retired = retired_callback()
+    assert_equal(retired.code, "partner_preparation_retired",
+        "an old lifecycle callback recognizes retirement")
+    assert_equal(service.partner_prepare_pending, true,
+        "an old callback cannot release the next lifecycle fence")
+    assert_equal(service.partner_prepare_scheduled_serial, current_serial,
+        "an old callback preserves the next scheduled owner")
+
+    service.user_enabled = false
+    local current_retired = current_callback()
+    assert_equal(current_retired.code, "partner_preparation_retired",
+        "the current owner can retire before reflection")
+    assert_equal(service.partner_prepare_pending, false,
+        "the current retired callback releases its own fence")
+    assert_equal(root.helicopter.partner_component_prepare_pending, false,
+        "current-owner retirement releases the published fence")
+end
+
+-- AsyncRegistry rejects stale actor tokens before invoking the user callback.
+-- Tick and observe therefore both retire the orphaned owner independently.
+for _, trigger in ipairs({ "observe", "tick" }) do
+    local service, root, actions = new_fixture()
+    local zoe = object("stale_prepare_" .. trigger .. "_zoe")
+    local component = object("stale_prepare_" .. trigger .. "_component")
+    local context = { zoe_actor = zoe }
+    local prepare_calls = 0
+    service.active = true
+    root.observation_context = context
+    service.ensure_partner_component = function()
+        prepare_calls = prepare_calls + 1
+        return Result.ok(component, "stale_owner_recovered", "test")
+    end
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    assert_true(actions.entries.zsf_helicopter_partner_prepare ~= nil,
+        trigger .. " begins with a scheduled settle owner")
+    root.actor_generation = root.actor_generation + 1
+
+    if trigger == "observe" then
+        service:observe(context)
+    else
+        service:tick()
+    end
+    assert_equal(service.partner_prepare_pending, false,
+        trigger .. " retires a settle owner whose callback was skipped")
+    assert_equal(root.helicopter.partner_component_prepare_pending, false,
+        trigger .. " releases the stale published fence")
+    assert_equal(actions.entries.zsf_helicopter_partner_prepare, nil,
+        trigger .. " cancels the stale registry action")
+    assert_equal(prepare_calls, 1,
+        trigger .. " performs exactly one recovery preparation")
 end
 
 -- Stock GrassBoss has no partner-skill component after removing the crashing
--- whole-Blueprint override. Create one only on the live Zoe instance and tear
--- it down at world/service teardown, not on an ordinary recall.
+-- whole-Blueprint override. Create one only on the live Zoe instance and let
+-- actor ownership retire it; Lua drops references without making a pending-
+-- kill component wrapper during recall/service teardown.
 do
     local service, root, _, ue = new_fixture()
     local zoe = object("zoe_without_partner_component")
@@ -1054,6 +6443,26 @@ do
     local controller = object("controller_for_transient_partner")
     local component_class = object("partner_component_class")
     local component = object("transient_partner_component")
+    local foreign_component = object("foreign_generic_partner_component")
+    local foreign_name_writes = 0
+    local generic_queries = 0
+    local custom_path = "/Game/Mods/ZoeSupportFire/Helicopter/"
+        .. "BP_ZoePartnerSkillParameterComponent."
+        .. "BP_ZoePartnerSkillParameterComponent_C"
+    local destroy_calls = 0
+    service.active = true
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    root.observation_context = {
+        controller = controller,
+        trainer = player,
+        zoe_actor = zoe,
+        zoe_primary_handle = "transient_partner_handle",
+    }
+    root.zoe.actor_address = zoe.address
+    root.zoe.primary_handle =
+        root.observation_context.zoe_primary_handle
     component.SetName = function(self, name) self.name = name end
     component.GetSkillName = function(self) return self.name or "None" end
     component.IsExistActiveSkill = function() return false end
@@ -1063,7 +6472,13 @@ do
     component.CanExecCoopSkill = function() return true end
     component.IsRestrictedByItems = function() return false end
     component.IsRunning = function() return false end
-    component.K2_DestroyComponent = function(self) self.valid = false end
+    component.K2_DestroyComponent = function(self)
+        destroy_calls = destroy_calls + 1
+        self.valid = false
+    end
+    foreign_component.SetName = function()
+        foreign_name_writes = foreign_name_writes + 1
+    end
     zoe.AddComponentByClass = function(_, class, manual, transform, deferred)
         assert_equal(class, component_class, "custom partner component class")
         assert_equal(manual, false, "component attaches automatically")
@@ -1072,24 +6487,91 @@ do
         component.valid = true
         return component
     end
-    service.get_component = function() return nil end
-    service.get_components = function()
-        return component.valid and { component } or {}
+    service.get_component = function(_, _, class_path)
+        if class_path == "/Script/Pal.PalPartnerSkillParameterComponent" then
+            generic_queries = generic_queries + 1
+            return foreign_component
+        end
+        return nil
+    end
+    service.get_components = function(_, _, class_path)
+        if class_path == custom_path then
+            return component.valid and { component } or {}
+        end
+        if class_path == "/Script/Pal.PalPartnerSkillParameterComponent" then
+            return component.valid and { foreign_component, component }
+                or { foreign_component }
+        end
+        return {}
     end
     service.resolve_partner_component_class = function()
         return component_class
     end
     component.valid = false
-    local configured = service:create_session_partner_component(zoe)
+    local configured, ensure_reason =
+        service:ensure_single_zoe_partner_component(
+        zoe,
+        root.observation_context
+    )
     assert_equal(configured, component,
         "custom partner component initializes on the actor")
+    assert_equal(ensure_reason, "component_created",
+        "a generic foreign component does not count as this mod's component")
+    assert_equal(generic_queries, 0,
+        "custom component discovery never queries the generic base class")
+    assert_equal(foreign_name_writes, 0,
+        "foreign partner components are never renamed or hijacked")
     assert_equal(service.partner_component_created, true,
         "transient component ownership is tracked")
     service:destroy_session_partner_component()
-    assert_equal(component.valid, false,
-        "transient partner component is destroyed with deployment")
+    assert_equal(component.valid, true,
+        "actor-owned partner component survives Lua reference release")
+    assert_equal(destroy_calls, 0,
+        "reference release never creates a pending-kill component")
+    assert_equal(service.partner_component, nil,
+        "service drops its component reference before owner teardown")
     assert_equal(root.helicopter.partner_skill_ready, false,
         "destroyed component cannot remain ready")
+end
+
+
+-- Duplicate protection is scoped to this mod's exact custom subclass. Two
+-- exact ZSF components fail closed without creating or renaming either one.
+do
+    local service, root = new_fixture()
+    service.active = true
+    local zoe = object("duplicate_custom_zoe")
+    local player = object("duplicate_custom_player")
+    local controller = object("duplicate_custom_controller")
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
+    local first = object("duplicate_custom_first")
+    local second = object("duplicate_custom_second")
+    local name_writes = 0
+    first.SetName = function() name_writes = name_writes + 1 end
+    second.SetName = function() name_writes = name_writes + 1 end
+    service.get_zoe_partner_components = function()
+        return { first, second }
+    end
+    service.create_session_partner_component = function()
+        error("duplicate custom components must not create a third")
+    end
+    local component, reason = service:ensure_single_zoe_partner_component(
+        zoe,
+        {
+            controller = controller,
+            trainer = player,
+            zoe_actor = zoe,
+        }
+    )
+    assert_equal(component, nil, "duplicate custom components fail closed")
+    assert_equal(reason, "duplicate_detected",
+        "duplicate custom subclass reason is explicit")
+    assert_equal(name_writes, 0,
+        "duplicate handling never mutates either component")
+    assert_equal(root.helicopter.partner_component_prepared, false,
+        "duplicate custom components publish no readiness")
 end
 
 -- Saved/party Zoe actors keep the stock BP_NPC_GrassBoss_C class. A missing
@@ -1188,6 +6670,12 @@ end
 do
     local service, root, actions = new_fixture()
     local zoe = object("zoe_unverified")
+    local player = object("player_unverified")
+    local controller = object("controller_unverified")
+    service.active = true
+    zoe.HasAuthority = function() return true end
+    player.HasAuthority = function() return true end
+    controller.IsLocalController = function() return true end
     local component = object("partner_component_unverified")
     component.SetName = function() end
     component.GetSkillName = function()
@@ -1216,8 +6704,8 @@ do
     end
     local configured = service:ensure_partner_component({
         zoe_actor = zoe,
-        trainer = object("player_unverified"),
-        controller = object("controller_unverified"),
+        trainer = player,
+        controller = controller,
     })
     assert_equal(configured.ok, false,
         "unverified native component fails closed")
@@ -1405,7 +6893,8 @@ end
 -- controller's OnStartCoopRequest event before any timed partner lifecycle.
 -- The hook records only the exact local controller plus current Zoe component,
 -- coalesces a same-frame burst, and dispatches through the existing toggle
--- queue on the next stable service tick. There is no physical-key fallback.
+-- queue on the next stable service tick. A separate exact-Zoe mapped hold
+-- repairs only the missing first summon after a late component recovery.
 do
     local service, root = new_fixture()
     local controller = object("native_request_controller")
@@ -1413,6 +6902,7 @@ do
     local player = object("native_request_player")
     local zoe = object("native_request_zoe")
     local component = object("native_request_partner_component")
+    local glider_component = object("native_request_glider_component")
     local skill_starts = 0
     local skill_stops = 0
     local native_exec_calls = 0
@@ -1423,6 +6913,10 @@ do
     component.Start = function()
         native_start_calls = native_start_calls + 1
     end
+    glider_component.IsGliding = function()
+        return false
+    end
+    player.BP_GliderComponent = glider_component
     service.active = true
     service.player = player
     service.player_controller = controller
@@ -1485,7 +6979,11 @@ do
     assert_equal(root.helicopter.native_partner_request_pending, false,
         "the scalar request is cleared before dispatch")
     assert_equal(skill_starts, 1,
-        "no physical-key fallback can duplicate the native request")
+        "the mapped summon fallback cannot duplicate the native request")
+    service.primary_interact_input_state = function()
+        return false, 0.0
+    end
+    service:update_partner_summon_hold_fallback(0.0, false)
     assert_equal(native_exec_calls, 0,
         "Lua never invokes the downstream native timed lifecycle")
     assert_equal(native_start_calls, 0,
@@ -1514,6 +7012,247 @@ do
         "stale native requests are observable without dispatch")
     assert_equal(skill_starts, 1,
         "a stale request cannot spawn a second helicopter")
+end
+
+-- Reproduce the shipping non-leading ordering: native lifecycle context first
+-- lacks a party handle, the settled lookup reports not-ready, then the slot-2
+-- census arrives. The released fence lets observation prepare Zoe and a fresh
+-- release/hold cycle dispatches without moving her to slot 0.
+do
+    local service, root, actions = new_fixture()
+    local controller = object("late_slot2_controller")
+    local player = object("late_slot2_player")
+    local zoe = object("late_slot2_zoe")
+    local component = object("late_slot2_component")
+    local glider = object("late_slot2_glider")
+    local key_down = false
+    local held_seconds = 0.0
+    local prepared = false
+    local skill_starts = 0
+    local early_context = { zoe_actor = zoe }
+
+    service.active = true
+    service.player = player
+    service.player_controller = controller
+    service.state = HelicopterService.STATES.ABSENT
+    root.observation_context = early_context
+    glider.IsGliding = function() return false end
+    player.BP_GliderComponent = glider
+    service.ensure_partner_component = function(self, context)
+        if context.zoe_primary_handle == nil then
+            return Result.ok(false, "slot2_handle_not_ready", "test")
+        end
+        prepared = true
+        self.zoe = zoe
+        self.partner_component = component
+        self.partner_component_verified = true
+        self.partner_component_deployment_active = true
+        self.context_actor_generation = root.actor_generation
+        self.context_deployment_serial = root.deployment_serial
+        return Result.ok(component, "slot2_component_prepared", "test")
+    end
+    service.partner_ready_for_contextual_input = function()
+        return prepared
+    end
+    service.primary_interact_input_state = function()
+        return key_down, held_seconds
+    end
+    service.is_partner_summon_interaction_active = function()
+        return false, nil
+    end
+    service.on_skill_start = function()
+        skill_starts = skill_starts + 1
+        return Result.ok(true, "late_slot2_started", "test")
+    end
+
+    service:on_otomo_active_changing({ active = true, is_zoe = true })
+    service:on_otomo_active_changed({ active = true, is_zoe = true })
+    local early = actions.entries.zsf_helicopter_partner_prepare.callback()
+    assert_equal(early.code, "slot2_handle_not_ready",
+        "native lifecycle can settle before the slot-2 handle exists")
+    assert_equal(service.partner_prepare_pending, false,
+        "the early slot-2 lookup cannot strand the settle fence")
+
+    root.zoe.primary_handle = "late_slot2_handle"
+    root.zoe.primary_slot = 2
+    local complete_context = {
+        zoe_actor = zoe,
+        zoe_primary_handle = "late_slot2_handle",
+        zoe_party_slot = 2,
+    }
+    root.observation_context = complete_context
+    local observed = service:observe(complete_context)
+    assert_true(observed.ok and observed.value == component,
+        "the complete slot-2 census prepares Zoe without reordering")
+
+    service:update_partner_summon_hold_fallback(0.0, false)
+    assert_equal(service.partner_hold_armed, true,
+        "the prepared slot-2 Zoe arms after a released sample")
+    key_down = true
+    held_seconds = 0.80
+    local started = service:update_partner_summon_hold_fallback(0.80, false)
+    assert_true(started.ok and started.value == true,
+        "a fresh hold dispatches the prepared non-leading Zoe")
+    assert_equal(skill_starts, 1,
+        "the recovered slot-2 lifecycle dispatches exactly once")
+end
+
+-- A non-leading party slot can expose Zoe's component only after deployment,
+-- after the stock UI has already missed OnStartCoopRequest. The stable tick
+-- fallback uses the current Coop/ReloadAndCoop mapping, requires the exact
+-- slot-2 Zoe context, release-arms once, blocks interaction, and coalesces a
+-- late native echo in either ordering.
+do
+    local service, root = new_fixture()
+    local controller = object("slot2_fallback_controller")
+    local player = object("slot2_fallback_player")
+    local zoe = object("slot2_fallback_zoe")
+    local component = object("slot2_fallback_partner_component")
+    local glider_component = object("slot2_fallback_glider_component")
+    local key_down = false
+    local held_seconds = 0.0
+    local ready = true
+    local interacting = false
+    local gliding = false
+    local skill_starts = 0
+
+    service.active = true
+    service.player = player
+    service.player_controller = controller
+    service.zoe = zoe
+    service.partner_component = component
+    service.partner_component_verified = true
+    service.partner_component_deployment_active = true
+    service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
+    service.state = HelicopterService.STATES.ABSENT
+    glider_component.IsGliding = function()
+        return gliding
+    end
+    player.BP_GliderComponent = glider_component
+    root.zoe.primary_handle = "slot2_zoe_handle"
+    root.zoe.primary_slot = 2
+    root.observation_context = {
+        zoe_actor = zoe,
+        zoe_primary_handle = "slot2_zoe_handle",
+        zoe_party_slot = 2,
+    }
+    service.partner_ready_for_contextual_input = function()
+        return ready
+    end
+    service.primary_interact_input_state = function()
+        return key_down, held_seconds
+    end
+    service.is_partner_summon_interaction_active = function()
+        return interacting, interacting and "test_interaction" or nil
+    end
+    service.on_skill_start = function()
+        skill_starts = skill_starts + 1
+        return Result.ok(true, "slot2_fallback_started", "test")
+    end
+
+    service:update_partner_summon_hold_fallback(0.0, false)
+    assert_equal(service.partner_hold_armed, true,
+        "an exact ready slot-2 Zoe arms only after a released sample")
+    key_down = true
+    held_seconds = 0.30
+    assert_equal(service:update_partner_summon_hold_fallback(0.30, false), false,
+        "a short mapped press never summons the helicopter")
+    held_seconds = 0.80
+    local fallback_started =
+        service:update_partner_summon_hold_fallback(0.80, false)
+    assert_true(fallback_started.ok and fallback_started.value == true,
+        "a deliberate mapped hold summons with Zoe in slot 2")
+    assert_equal(skill_starts, 1,
+        "one released mapped cycle dispatches exactly once")
+    service:update_partner_summon_hold_fallback(0.90, false)
+    assert_equal(skill_starts, 1,
+        "continuing the same hold cannot dispatch twice")
+    assert_equal(root.helicopter.partner_hold_fallback_dispatches, 1,
+        "the slot fallback dispatch is observable")
+
+    service:on_native_partner_coop_requested(controller)
+    assert_equal(service.pending_native_partner_request, nil,
+        "a late native echo cannot reverse the fallback summon")
+    assert_equal(root.helicopter.partner_hold_native_coalesces, 1,
+        "fallback-first native coalescing is observable")
+
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(1.0, false)
+    interacting = true
+    key_down = true
+    held_seconds = 0.80
+    service:update_partner_summon_hold_fallback(1.8, false)
+    assert_equal(skill_starts, 1,
+        "an ordinary interaction owns its mapped hold cycle")
+    assert_equal(root.helicopter.partner_hold_interaction_blocks, 1,
+        "interaction-blocked fallback cycles are observable")
+
+    interacting = false
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(2.0, false)
+    key_down = true
+    held_seconds = 0.80
+    service.tick_serial = 20
+    service:on_native_partner_coop_requested(controller)
+    assert_true(type(service.pending_native_partner_request) == "table",
+        "native-first input retains primary ownership of the cycle")
+    service:update_partner_summon_hold_fallback(2.8, false)
+    assert_equal(skill_starts, 1,
+        "the fallback cannot race a pending native request")
+    service.tick_serial = 21
+    local native_started =
+        service:dispatch_pending_native_partner_request(false)
+    assert_true(native_started.ok and native_started.value == true,
+        "the native-first cycle dispatches on its stable tick")
+    service:update_partner_summon_hold_fallback(2.9, false)
+    assert_equal(skill_starts, 2,
+        "native-first plus fallback still dispatches exactly once")
+
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(3.0, false)
+    ready = false
+    key_down = true
+    held_seconds = 1.0
+    service:update_partner_summon_hold_fallback(4.0, false)
+    ready = true
+    service:update_partner_summon_hold_fallback(4.1, false)
+    assert_equal(skill_starts, 2,
+        "a key held before Zoe becomes ready never auto-summons")
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(4.2, false)
+    key_down = true
+    held_seconds = 0.80
+    service:update_partner_summon_hold_fallback(5.0, false)
+    assert_equal(skill_starts, 3,
+        "one fresh release after readiness enables the next summon")
+
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(5.1, false)
+    gliding = true
+    key_down = true
+    held_seconds = 0.80
+    service:update_partner_summon_hold_fallback(5.9, false)
+    assert_equal(skill_starts, 3,
+        "an active Galeclaw or ordinary glide owns the input cycle")
+    assert_equal(root.helicopter.partner_hold_glider_blocks, 1,
+        "glider-blocked summon cycles are observable")
+
+    gliding = false
+    root.observation_context.zoe_primary_handle = "foreign_handle"
+    key_down = false
+    held_seconds = 0.0
+    service:update_partner_summon_hold_fallback(6.0, false)
+    key_down = true
+    held_seconds = 1.0
+    service:update_partner_summon_hold_fallback(7.0, false)
+    assert_equal(skill_starts, 3,
+        "a foreign active Pal context cannot use Zoe's fallback")
 end
 
 -- Shipping input does not deliver a short mounted primary interaction to
@@ -1776,6 +7515,8 @@ do
     local interact_key = { KeyName = "F" }
     local input_mode = "up"
     local held_calls = 0
+    local mapping_refresh_calls = 0
+    local key_available = true
     controller.IsInputKeyDown = function()
         if input_mode == "failed" then
             error("simulated IsInputKeyDown failure")
@@ -1787,8 +7528,15 @@ do
         return input_mode == "down" and 0.25 or 0.75
     end
     service.player_controller = controller
-    service.primary_interact_keys = function()
-        return { interact_key }
+    service.mounted_interact_key_names = { "F" }
+    service.key = function()
+        return key_available and interact_key or nil
+    end
+    service.next_mounted_interact_mapping_refresh_at = 1.0
+    service.refresh_mounted_interact_mapping = function(self, now)
+        mapping_refresh_calls = mapping_refresh_calls + 1
+        self.next_mounted_interact_mapping_refresh_at = now + 1.0
+        return true
     end
 
     local idle_down, idle_held = service:primary_interact_input_state(0.0)
@@ -1817,6 +7565,25 @@ do
         "a failed down-state read retains the hold-duration fallback")
     assert_equal(held_calls, 2,
         "the fallback performs exactly one additional hold-duration read")
+    assert_equal(mapping_refresh_calls, 0,
+        "sub-second input polls bypass the mapping refresh function")
+
+    input_mode = "up"
+    service:primary_interact_input_state(1.0)
+    assert_equal(mapping_refresh_calls, 1,
+        "the exact one-second boundary still refreshes the mapping")
+
+    key_available = false
+    input_mode = "down"
+    local missing_key = service:primary_interact_input_state(1.1)
+    assert_equal(missing_key, false,
+        "a transient key construction failure stays fail-closed")
+    key_available = true
+    local recovered_key = service:primary_interact_input_state(1.2)
+    assert_equal(recovered_key, true,
+        "the next input poll retries and recovers the same mapped key")
+    assert_equal(mapping_refresh_calls, 1,
+        "key reconstruction recovery does not force a mapping query")
 end
 
 -- A mounted combat context aims on first acquisition and whenever the rapid
@@ -1891,7 +7658,10 @@ do
     service.mounted_machinegun_component = component
     service.mounted_machinegun_aim_mesh = aim_mesh
     service.mounted_machinegun_trigger_down = false
-    service.refresh_mounted_machinegun_fire_mapping = function()
+    local mapping_refresh_calls = 0
+    service.refresh_mounted_machinegun_fire_mapping = function(self, now)
+        mapping_refresh_calls = mapping_refresh_calls + 1
+        self.next_mounted_machinegun_fire_mapping_refresh_at = now + 1.0
         return true
     end
     service.mounted_machinegun_fire_input_down = function()
@@ -1910,6 +7680,16 @@ do
         "idle machine-gun input exits without starting a trigger")
     assert_equal(object_validity_calls, 0,
         "idle input skips component and aim-mesh validity reads")
+    assert_equal(mapping_refresh_calls, 1,
+        "the first idle poll resolves the semantic fire mapping")
+    assert_equal(service:update_mounted_machinegun_input(0.9), false,
+        "sub-second idle polls remain released")
+    assert_equal(mapping_refresh_calls, 1,
+        "sub-second idle polls bypass the mapping refresh function")
+    assert_equal(service:update_mounted_machinegun_input(1.0), false,
+        "the mapping boundary remains an idle poll")
+    assert_equal(mapping_refresh_calls, 2,
+        "the exact one-second boundary still refreshes the fire mapping")
 
     local controller = object("machinegun_input_controller")
     local input_calls = 0
@@ -2550,10 +8330,17 @@ do
     service.visual_restore_blocked = false
     service.player_visual_restore_snapshot = { actor = object("resummon_player") }
     service.zoe_visual_restore_snapshot = { actor = zoe }
+    local old_session_token = bind_proxy_cleanup_identity(
+        service,
+        root,
+        old_proxy,
+        "zsf-heli:1:1:old",
+        "resummon-retired"
+    )
     assert_equal(service:begin_proxy_cleanup(
         old_proxy,
         "return_complete",
-        "zsf-heli:1:1:old"
+        old_session_token
     ), false, "the old proxy receives a one-tick destroy fence")
     root.zoe.deployment_active = false
     root.zoe.actor_address = zoe.address
@@ -2565,6 +8352,7 @@ do
         phase = HelicopterService.STATES.MOUNTED,
         runtime_generation = root.runtime_generation,
         actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
         zoe_address = zoe.address,
     }), "a confirmed dismount grants one pure identity lease")
     actions.entries.zsf_helicopter_player_visual_restore = { callback = function() end }
@@ -2649,6 +8437,7 @@ do
         phase = HelicopterService.STATES.MOUNTED,
         runtime_generation = root.runtime_generation,
         actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
         zoe_address = zoe.address,
     })
     service.begin_proxy_cleanup = function()
@@ -2679,6 +8468,8 @@ do
     local component = object("partner_component")
     local foreign = object("foreign_partner_component")
     local restriction_value = true
+    service.active = true
+    service.user_enabled = true
     service.partner_component = component
     service:on_partner_restriction_query(component, {
         set = function(_, value) restriction_value = value end,
@@ -3100,6 +8891,8 @@ do
         return self.BrakingDecelerationFlying
     end
     rider.Ride = function(_, observed_marker, skip_animation)
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "Ride executes inside the scalar lifecycle latch")
         assert_equal(observed_marker, marker, "Ride receives Zoe's marker")
         assert_equal(skip_animation, true, "automatic boarding skips animation")
         ride_calls = ride_calls + 1
@@ -3139,6 +8932,8 @@ do
         return mounted and marker or nil
     end
     rider.GetOff = function(_, skip_animation, no_animation_cancel)
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "fallback GetOff executes inside the scalar lifecycle latch")
         assert_equal(skip_animation, true,
             "fallback GetOff skips the dismount animation")
         assert_equal(no_animation_cancel, false,
@@ -3306,6 +9101,8 @@ do
     service.pal_utility.GetOffFromPal = function(
         _, rider_actor, skip_animation, no_animation_cancel
     )
+        assert_true(service:is_native_ride_lifecycle_transition(),
+            "stock GetOff executes inside the scalar lifecycle latch")
         assert_equal(rider_actor, player,
             "stock GetOffFromPal receives the controller's rider character")
         assert_equal(skip_animation, true,
@@ -3339,6 +9136,8 @@ do
     local previous_bridge_latch = rawget(_G, "ZSF_NativeBridgeReadyLatched")
     rawset(_G, "ZSF_NativeBridgeReadyLatched", true)
     assert_true(service:seat_passengers(), "native Pal ride succeeds")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "Ride releases its lifecycle latch before boarding setup continues")
     assert_equal(service.state, HelicopterService.STATES.BOARDING,
         "native Ride remains BOARDING until the next game-thread sample")
     assert_equal(zoe_ai_action_component.component_tick_enabled, false,
@@ -3483,7 +9282,61 @@ do
     shooter.bIsShooting = true
     local dismount_release_count = shooter_release_count
     local dismount_state_reset_count = shooter_state_reset_count
-    service:restore_passengers("test_dismount")
+    local ai_restore_by_tick = {}
+    local restore_ai_tick_lease = service.restore_mounted_ai_action_component_tick
+    service.restore_mounted_ai_action_component_tick = function(self, reason)
+        local tick = self.tick_serial or 0
+        ai_restore_by_tick[tick] = (ai_restore_by_tick[tick] or 0) + 1
+        assert_equal(ai_restore_by_tick[tick], 1,
+            "a retained AI Tick wrapper is touched at most once per tick")
+        return restore_ai_tick_lease(self, reason)
+    end
+    service.dismount_next_state = HelicopterService.STATES.RETURNING
+    assert_equal(service:restore_passengers("test_dismount"), false,
+        "service-triggered stock GetOff waits for a later tick")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "stock GetOff releases its lifecycle latch before restoration continues")
+    assert_equal(service.post_dismount_reboard_lease, nil,
+        "reboard ownership is not granted before OFF confirmation")
+    assert_equal(service.mounted_session ~= nil, true,
+        "mounted session identity survives until OFF confirmation")
+    assert_equal(service.ride_marker, marker,
+        "the cached marker wrapper survives until OFF confirmation")
+    assert_equal(root.helicopter.dismount_count, 0,
+        "dismount completion is not published in the dispatch tick")
+    assert_equal(service:restore_passengers("same_tick_reentry"), false,
+        "same-tick restoration re-entry stops at the scalar GetOff fence")
+    assert_equal(ai_restore_by_tick[service.tick_serial], 1,
+        "same-tick re-entry performs no second UObject lease restoration")
+    local ui_reentry_calls = 0
+    local set_ui_before_reentry = service.set_partner_toggle_ui_state
+    service.set_partner_toggle_ui_state = function(self, enabled, reason)
+        ui_reentry_calls = ui_reentry_calls + 1
+        return set_ui_before_reentry(self, enabled, reason)
+    end
+    local same_tick_return = service:begin_return("same_tick_return")
+    assert_equal(same_tick_return.code, "helicopter_dismount_pending",
+        "same-tick begin_return stops at the scalar GetOff fence")
+    assert_equal(ui_reentry_calls, 0,
+        "same-tick begin_return never touches the partner UI component")
+    local same_tick_clear = service:clear("same_tick_getoff_clear")
+    assert_equal(same_tick_clear.code,
+        "helicopter_dismount_confirmation_pending",
+        "ordinary clear fails closed inside the GetOff confirmation fence")
+    assert_equal(service.active, true,
+        "failed same-tick clear leaves the current service able to confirm")
+    assert_equal(ai_restore_by_tick[service.tick_serial], 1,
+        "same-tick clear also performs no second UObject restoration")
+    assert_true(service.mounted_session ~= nil,
+        "same-tick clear retains the exact mounted session for confirmation")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:restore_passengers("test_dismount_confirmed"),
+        "the later tick completes passenger restoration after marker release")
+    assert_true(type(service.post_dismount_reboard_lease) == "table",
+        "stock GetOff preserves the session needed for one-use reboarding")
+    assert_equal(service.post_dismount_reboard_lease.deployment_serial,
+        root.deployment_serial,
+        "stock GetOff keeps the reboard lease in the current deployment")
     assert_equal(controller.tick_enabled, true,
         "dismount restores the visual proxy tick for its return phase")
     assert_equal(helicopter_visual.component_tick_enabled, true,
@@ -3672,11 +9525,18 @@ do
         "pre-mount flying braking restores after dismount")
 
     mounted = true
-    service.pal_utility.GetOffFromPal = function()
-        return false
-    end
-    assert_true(service:native_get_off("stock_getoff_failed"),
-        "low-level GetOff remains a validated compatibility fallback")
+    service.pal_utility_default = function() return nil end
+    service.tick_serial = service.tick_serial + 1
+    assert_equal(service:native_get_off("stock_getoff_unavailable"), false,
+        "an unavailable stock utility does not fall back in the same tick")
+    service.tick_serial = service.tick_serial + 1
+    assert_equal(service:native_get_off("fallback_getoff_dispatched"), false,
+        "low-level GetOff waits for a later marker confirmation")
+    assert_equal(service:is_native_ride_lifecycle_transition(), false,
+        "fallback completion cannot leak either GetOff latch")
+    service.tick_serial = service.tick_serial + 1
+    assert_true(service:native_get_off("fallback_getoff_confirmed"),
+        "a later tick validates the compatibility fallback")
     assert_equal(rider.getoff_calls, 1,
         "failed stock GetOff invokes the low-level fallback exactly once")
     assert_equal(root.helicopter.fallback_getoff_calls, 1,
@@ -3756,6 +9616,361 @@ do
         "newer-owner preservation is observable")
 end
 
+-- Only the explicit synchronous LoadMapPre transaction may retire old-world
+-- leases. Actor/deployment counters may already differ after recall or serial
+-- invalidation, so the transaction and runtime generation are the authority.
+do
+    local service, root = new_fixture()
+    local poison_reads = 0
+    local poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_reads = poison_reads + 1
+            error("map-retired UObject read: " .. tostring(member))
+        end,
+        __newindex = function(_, member)
+            poison_reads = poison_reads + 1
+            error("map-retired UObject write: " .. tostring(member))
+        end,
+    })
+    local function retired_snapshot(fields)
+        local snapshot = fields or {}
+        snapshot.actor_generation = root.actor_generation
+        snapshot.deployment_serial = root.deployment_serial
+        snapshot.runtime_generation = root.runtime_generation
+        snapshot.zoe_address = "retired-zoe"
+        return snapshot
+    end
+
+    service.zoe = poison
+    service.mounted_ai_action_component_tick_snapshot = retired_snapshot({
+        component = poison,
+        component_address = "retired-ai-component",
+        controller = poison,
+        controller_address = "retired-ai-controller",
+        enabled = true,
+    })
+    service.mounted_zoe_mesh_tick_snapshot = retired_snapshot({
+        component = poison,
+        component_address = "retired-mesh",
+        enabled = true,
+    })
+    service.mounted_partner_component_tick_snapshot = retired_snapshot({
+        component = poison,
+        component_address = "retired-partner",
+        enabled = true,
+    })
+    service.session_token = "map-retirement-session"
+    local lease = retired_snapshot({
+        parameter = poison,
+        parameter_address = "retired-parameter",
+        session_token = service.session_token,
+    })
+    service.ride_target_override_lease = lease
+    service.mounted_session = {
+        token = "map-retirement-mount",
+        ride_target_override_lease = lease,
+    }
+    lease.mount_token = service.mounted_session.token
+
+    local tick_failures = root.helicopter.ai_action_component_tick_failures
+    local target_failures = root.helicopter.ride_target_override_failures
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 9
+    root.map_retirement_active = true
+    root.map_retirement_epoch = root.map_transition_serial
+    root.actor_generation = root.actor_generation + 1
+    root.deployment_serial = root.deployment_serial + 1
+    assert_true(service:restore_mounted_ai_action_component_tick(
+        "load_map_pre"
+    ), "map retirement releases the AI Tick lease")
+    assert_true(service:restore_mounted_zoe_mesh_tick("load_map_pre"),
+        "map retirement releases the Zoe mesh Tick lease")
+    assert_true(service:restore_mounted_partner_component_tick(
+        "load_map_pre"
+    ), "map retirement releases the partner Tick lease")
+    assert_true(service:observe_native_ride_target_override(nil, true),
+        "map retirement skips the stale target observation")
+    assert_true(service:clear_native_ride_target_override(),
+        "map retirement releases the target lease")
+    assert_equal(poison_reads, 0,
+        "map retirement never dereferences an old-world UObject")
+    assert_equal(service.mounted_ai_action_component_tick_snapshot, nil,
+        "map retirement drops the AI Tick lease")
+    assert_equal(service.mounted_zoe_mesh_tick_snapshot, nil,
+        "map retirement drops the mesh Tick lease")
+    assert_equal(service.mounted_partner_component_tick_snapshot, nil,
+        "map retirement drops the partner Tick lease")
+    assert_equal(service.ride_target_override_lease, nil,
+        "map retirement drops the target lease")
+    assert_equal(service.mounted_session.ride_target_override_lease, nil,
+        "map retirement unlinks the mounted-session target lease")
+    assert_equal(root.helicopter.ai_action_component_tick_failures,
+        tick_failures,
+        "expected map retirement is not an AI Tick restore failure")
+    assert_equal(root.helicopter.ride_target_override_failures,
+        target_failures,
+        "expected map retirement is not a target restore failure")
+    assert_equal(root.helicopter.ride_target_override_retirements, 1,
+        "map-retired target cleanup is observable")
+
+    -- map_loading can remain true after a failed new-world resume. Closing the
+    -- exact pre transaction must restore the ordinary fail-closed behavior.
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    local stale_lease = retired_snapshot({
+        parameter = poison,
+        parameter_address = "stale-parameter",
+        session_token = service.session_token,
+    })
+    stale_lease.actor_generation = root.actor_generation - 1
+    service.ride_target_override_lease = stale_lease
+    assert_equal(service:clear_native_ride_target_override(), false,
+        "ordinary generation mismatch remains fail-closed")
+    assert_equal(service.ride_target_override_lease, stale_lease,
+        "ordinary mismatch is never silently retired")
+    assert_equal(poison_reads, 0,
+        "ordinary mismatch also rejects before UObject access")
+end
+
+-- Exercise the public clear boundary, not only its primitive restore helpers.
+-- An actor/deployment-stale mounted lease must not turn LoadMapPre into a
+-- permanent map-resume block, and no old-world wrapper may be read or written.
+do
+    local service, root = new_fixture()
+    local poison_accesses = 0
+    local poison = setmetatable({}, {
+        __index = function(_, member)
+            poison_accesses = poison_accesses + 1
+            error("full map retirement UObject read: " .. tostring(member))
+        end,
+        __newindex = function(_, member)
+            poison_accesses = poison_accesses + 1
+            error("full map retirement UObject write: " .. tostring(member))
+        end,
+    })
+    local function stale_snapshot(fields)
+        local snapshot = fields or {}
+        snapshot.runtime_generation = root.runtime_generation
+        snapshot.actor_generation = root.actor_generation - 1
+        snapshot.deployment_serial = root.deployment_serial - 1
+        snapshot.zoe_address = "old-world-zoe"
+        return snapshot
+    end
+
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 11
+    root.map_retirement_active = true
+    root.map_retirement_epoch = root.map_transition_serial
+    service.active = true
+    service.state = HelicopterService.STATES.MOUNTED
+    service.session_token = "full-map-retirement-session"
+    service.controller_actor = poison
+    service.zoe = poison
+    service.rider_component = poison
+    service.ride_marker = poison
+    service.player = poison
+    service.player_controller = poison
+    service.pal_utility = poison
+    local retired_landing_restore_calls = 0
+    service.landing_assist_active = {
+        ai_component = poison,
+        restore_ai = function()
+            retired_landing_restore_calls = retired_landing_restore_calls + 1
+            error("old-world landing callback executed")
+        end,
+        zoe = poison,
+    }
+    service.mounted_ai_action_component_tick_snapshot = stale_snapshot({
+        component = poison,
+        component_address = "old-ai-component",
+        controller = poison,
+        controller_address = "old-ai-controller",
+        enabled = true,
+    })
+    service.mounted_zoe_mesh_tick_snapshot = stale_snapshot({
+        component = poison,
+        component_address = "old-mesh",
+        enabled = true,
+    })
+    service.mounted_partner_component_tick_snapshot = stale_snapshot({
+        component = poison,
+        component_address = "old-partner",
+        enabled = true,
+    })
+    local lease = stale_snapshot({
+        parameter = poison,
+        parameter_address = "old-parameter",
+        session_token = service.session_token,
+    })
+    service.ride_target_override_lease = lease
+    service.mounted_session = {
+        token = "full-map-retirement-mount",
+        ride_target_override_lease = lease,
+    }
+    lease.mount_token = service.mounted_session.token
+    service.native_getoff_transaction = stale_snapshot({
+        retired_wrapper = poison,
+        session_token = service.session_token,
+        stock_attempted = true,
+        stock_state = "DISPATCHED",
+    })
+    service.proxy_cleanup_transaction = {
+        actor = poison,
+        id = 77,
+        phase = "FENCE",
+        session_token = service.session_token,
+    }
+    service.proxy_cleanup_serial = 77
+    service.proxy_cleanup_pending = true
+    service.proxy_cleanup_release_tick = 88
+
+    local tick_failures = root.helicopter.ai_action_component_tick_failures
+    local target_failures = root.helicopter.ride_target_override_failures
+    local retirements = root.helicopter.ride_target_override_retirements
+    local cleared = service:clear("load_map_pre")
+    root.map_retirement_active = false
+    root.map_retirement_epoch = nil
+    assert_true(cleared.ok,
+        "full LoadMapPre clear retires stale mounted leases")
+    assert_equal(poison_accesses, 0,
+        "full LoadMapPre clear never touches old-world UObjects")
+    assert_equal(retired_landing_restore_calls, 0,
+        "full LoadMapPre retires landing callbacks before ordinary clear")
+    assert_equal(service.mounted_ai_action_component_tick_snapshot, nil,
+        "full clear drops the stale AI Tick snapshot")
+    assert_equal(service.mounted_zoe_mesh_tick_snapshot, nil,
+        "full clear drops the stale mesh Tick snapshot")
+    assert_equal(service.mounted_partner_component_tick_snapshot, nil,
+        "full clear drops the stale partner Tick snapshot")
+    assert_equal(service.ride_target_override_lease, nil,
+        "full clear drops the stale target lease")
+    assert_equal(service.mounted_session, nil,
+        "full clear releases the stale mounted session")
+    assert_equal(service.native_getoff_transaction, nil,
+        "full clear retires pending GetOff without old-world access")
+    assert_equal(service.proxy_cleanup_transaction, nil,
+        "full clear retires the central proxy transaction without access")
+    assert_equal(service.proxy_cleanup_serial, 77,
+        "map retirement preserves the monotonic cleanup id source")
+    assert_equal(root.helicopter.ai_action_component_tick_failures,
+        tick_failures,
+        "full map retirement is not an AI Tick restore failure")
+    assert_equal(root.helicopter.ride_target_override_failures,
+        target_failures,
+        "full map retirement is not a target restore failure")
+    assert_equal(root.helicopter.ride_target_override_retirements,
+        retirements + 1,
+        "full map retirement is observable exactly once")
+
+    -- Even while map_loading stays true, a closed transaction cannot silently
+    -- discard a later lease from the live new-world service.
+    local post_resume_lease = stale_snapshot({
+        parameter = poison,
+        parameter_address = "post-resume-parameter",
+        session_token = "post-resume-session",
+    })
+    service.session_token = post_resume_lease.session_token
+    service.ride_target_override_lease = post_resume_lease
+    assert_equal(service:clear_native_ride_target_override(), false,
+        "closed map retirement keeps later cleanup fail-closed")
+    assert_equal(service.ride_target_override_lease, post_resume_lease,
+        "closed map retirement retains the unverified later lease")
+    assert_equal(poison_accesses, 0,
+        "closed retirement rejects before later UObject access")
+
+    -- LoadMapPost reuses the service object. The previous epoch cannot
+    -- authorize a normal teardown in the new world.
+    service.install_hooks = function()
+        return Result.ok(true, "hooks_restarted", "test")
+    end
+    service.schedule_tick_driver = function()
+        return Result.ok(true, "tick_restarted", "test")
+    end
+    local restarted = service:start()
+    assert_true(restarted.ok,
+        "LoadMapPost can restart the map-retired service")
+    assert_equal(service.map_session_references_retired, false,
+        "LoadMapPost clears the previous retirement latch")
+    assert_equal(service.map_session_retirement_epoch, nil,
+        "LoadMapPost clears the previous retirement epoch")
+    -- The preceding closed-authority probe intentionally retained a synthetic
+    -- stale lease. Drop that test fixture before modelling an empty new world.
+    service.session_token = nil
+    service.ride_target_override_lease = nil
+    assert_true(service:begin_proxy_cleanup(
+        nil,
+        "post_map_empty_cleanup"
+    ), "the restarted service can create a fresh cleanup transaction")
+    assert_equal(service.proxy_cleanup_serial, 78,
+        "the first new-world cleanup id cannot collide with the retired id")
+    assert_equal(service:retire_map_loading_session_references(
+        "post_map_ordinary_check"
+    ), false, "closed map authority cannot retire new-world references")
+
+    local ordinary_restore_calls = 0
+    local ordinary_finish_calls = 0
+    service.state = HelicopterService.STATES.MOUNTED
+    service.mounted_session = { token = "post-map-normal-session" }
+    service.restore_passengers = function()
+        ordinary_restore_calls = ordinary_restore_calls + 1
+        return true
+    end
+    service.finish_session = function()
+        ordinary_finish_calls = ordinary_finish_calls + 1
+        return true
+    end
+    assert_true(service:force_teardown("post_map_normal_teardown"),
+        "a normal new-world teardown cannot use old map authority")
+    assert_equal(ordinary_restore_calls, 1,
+        "normal teardown still performs the GetOff restoration path")
+    assert_equal(ordinary_finish_calls, 1,
+        "normal teardown still finishes the current session")
+
+    -- A later LoadMapPre owns a different exact epoch and must retire its own
+    -- poison wrappers even though this service handled an earlier map.
+    root.map_loading = true
+    root.map_cleanup_complete = false
+    root.map_transition_serial = 12
+    root.map_retirement_active = true
+    root.map_retirement_epoch = root.map_transition_serial
+    service.state = HelicopterService.STATES.MOUNTED
+    service.session_token = "second-map-retirement-session"
+    service.player = poison
+    service.player_controller = poison
+    service.zoe = poison
+    service.rider_component = poison
+    service.ride_marker = poison
+    service.pal_utility = poison
+    service.mounted_session = { token = "second-map-retirement-mount" }
+    service.native_getoff_transaction = {
+        runtime_generation = root.runtime_generation,
+        actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
+        retired_wrapper = poison,
+        session_token = service.session_token,
+    }
+    local second_landing_restore_calls = 0
+    service.landing_assist_active = {
+        ai_component = poison,
+        restore_ai = function()
+            second_landing_restore_calls = second_landing_restore_calls + 1
+            error("second old-world landing callback executed")
+        end,
+        zoe = poison,
+    }
+    local second_cleared = service:clear("second_load_map_pre")
+    assert_true(second_cleared.ok,
+        "a second LoadMapPre retires the new world's session")
+    assert_equal(service.map_session_retirement_epoch, 12,
+        "the second retirement is owned by its own exact epoch")
+    assert_equal(second_landing_restore_calls, 0,
+        "the second retirement poisons old landing callbacks first")
+    assert_equal(poison_accesses, 0,
+        "repeated map retirement never dereferences either old world")
+end
+
 -- A ready mounted session revalidates both exact lightweight leases at 2 Hz.
 -- The stable context is reused; no party scan or replacement write occurs.
 do
@@ -3767,6 +9982,7 @@ do
     service.controller_actor = object("ready_guard_proxy")
     service.helicopter_actor = object("ready_guard_helicopter")
     service.context_actor_generation = root.actor_generation
+    service.context_deployment_serial = root.deployment_serial
     service.mounted_session = {
         phase = HelicopterService.STATES.MOUNTED,
         combat_context_ready = true,
@@ -4139,6 +10355,7 @@ do
         phase = HelicopterService.STATES.MOUNTED,
         runtime_generation = root.runtime_generation,
         actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
         player_address = service:address(player),
         zoe_address = service:address(zoe),
         rider_address = service:address(rider),
@@ -4220,6 +10437,7 @@ do
         phase = HelicopterService.STATES.MOUNTED,
         runtime_generation = root.runtime_generation,
         actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
         player_address = service:address(player),
         zoe_address = service:address(zoe),
         rider_address = service:address(rider),
@@ -4487,6 +10705,7 @@ do
         end
     end
     service.zoe = zoe
+    root.zoe.actor_address = zoe.address
     service.state = HelicopterService.STATES.ABSENT
     service.movement_component = function(_, actor)
         return (actor == zoe or actor == replacement_zoe) and movement or nil
@@ -4616,10 +10835,343 @@ do
     assert_equal(restore_order[3], "enable_ai",
         "AI resumes only after both stock-Shooter states are quiesced")
 
+    root.zoe.actor_address = replacement_zoe.address
     assert_true(service:begin_post_dismount_landing_assist(
         "already_grounded"), "a grounded dismount is accepted")
     assert_equal(service.landing_assist_active, nil,
         "a ground-only probe never leaves a stale active lease")
+end
+
+-- A copied landing-assist callback may run after the same Zoe has entered a
+-- newer helicopter session. The new mount owns ActionsComp disabled, so the
+-- retired assist must recognize that scalar state before reading any UObject
+-- and must drop its old lease without restoring AI Tick.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local movement = object("landing_assist_new_session_movement")
+    movement.MovementMode = 3
+    local zoe = object("landing_assist_new_session_zoe")
+    local controller = object("landing_assist_new_session_controller")
+    local ai_component = object("landing_assist_new_session_actions")
+    local uobject_reads = 0
+    local enable_calls = 0
+    zoe.K2_GetActorLocation = function()
+        uobject_reads = uobject_reads + 1
+        return { X = 0, Y = 0, Z = 1000 }
+    end
+    zoe.GetMovementBaseActor = function()
+        uobject_reads = uobject_reads + 1
+        return nil
+    end
+    zoe.GetController = function()
+        uobject_reads = uobject_reads + 1
+        return controller
+    end
+    ai_component.tick_enabled = true
+    ai_component.IsComponentTickEnabled = function(self)
+        uobject_reads = uobject_reads + 1
+        return self.tick_enabled
+    end
+    ai_component.SetComponentTickEnabled = function(self, enabled)
+        uobject_reads = uobject_reads + 1
+        self.tick_enabled = enabled
+        if enabled then
+            enable_calls = enable_calls + 1
+        end
+    end
+    service.zoe = zoe
+    root.zoe.actor_address = zoe.address
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function(_, actor)
+        uobject_reads = uobject_reads + 1
+        return actor == zoe and movement or nil
+    end
+    service.zoe_ai_action_component = function()
+        uobject_reads = uobject_reads + 1
+        return ai_component
+    end
+    service.get_component = function() return nil end
+    service.get_components = function() return {} end
+    service.preempt_zoe_character_action = function() return true end
+    service.dispatch_zoe_ai_all_cancel = function()
+        return true, "new_session_test_cancel"
+    end
+
+    assert_true(service:begin_post_dismount_landing_assist(
+        "new_session_scalar_fence"),
+        "the old airborne assist owns its initial AI suppression")
+    assert_equal(ai_component.tick_enabled, false,
+        "the old assist suppresses AI before its first continuation")
+    local callback = nil
+    for _, entry in pairs(actions.entries) do
+        callback = entry.callback
+    end
+    assert_true(type(callback) == "function",
+        "the copied landing callback is available")
+
+    service.state = HelicopterService.STATES.MOUNTED
+    service.mounted_session = { token = "new-mounted-session" }
+    uobject_reads = 0
+    local result = callback()
+    assert_equal(result.code, "assist_superseded",
+        "the newer mounted state retires the old assist")
+    assert_equal(uobject_reads, 0,
+        "the old callback retires before any UObject read")
+    assert_equal(enable_calls, 0,
+        "the old callback never restores AI owned by the new mount")
+    assert_equal(ai_component.tick_enabled, false,
+        "the new mounted session keeps ActionsComp suppressed")
+    assert_equal(service.landing_assist_active, nil,
+        "the stale landing lease is dropped without a restore")
+end
+
+-- State and deployment generations can return to the same scalar values after
+-- a full N+1 session starts and ends. The monotonic successful-spawn serial,
+-- plus the observer's scalar Zoe address, must still retire session N's copied
+-- landing callback before it can inspect the actor or restore AI.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local movement = object("landing_assist_finished_session_movement")
+    movement.MovementMode = 3
+    local zoe = object("landing_assist_finished_session_zoe")
+    local controller = object("landing_assist_finished_session_controller")
+    local ai_component = object("landing_assist_finished_session_actions")
+    local uobject_reads = 0
+    local enable_calls = 0
+    zoe.K2_GetActorLocation = function()
+        uobject_reads = uobject_reads + 1
+        return { X = 0, Y = 0, Z = 1000 }
+    end
+    zoe.GetMovementBaseActor = function()
+        uobject_reads = uobject_reads + 1
+        return nil
+    end
+    zoe.GetController = function()
+        uobject_reads = uobject_reads + 1
+        return controller
+    end
+    ai_component.tick_enabled = true
+    ai_component.IsComponentTickEnabled = function(self)
+        uobject_reads = uobject_reads + 1
+        return self.tick_enabled
+    end
+    ai_component.SetComponentTickEnabled = function(self, enabled)
+        uobject_reads = uobject_reads + 1
+        self.tick_enabled = enabled
+        if enabled then enable_calls = enable_calls + 1 end
+    end
+    service.zoe = zoe
+    root.zoe.actor_address = zoe.address
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function(_, actor)
+        uobject_reads = uobject_reads + 1
+        return actor == zoe and movement or nil
+    end
+    service.zoe_ai_action_component = function()
+        uobject_reads = uobject_reads + 1
+        return ai_component
+    end
+    service.get_component = function() return nil end
+    service.get_components = function() return {} end
+    service.preempt_zoe_character_action = function() return true end
+    service.dispatch_zoe_ai_all_cancel = function()
+        return true, "finished_session_test_cancel"
+    end
+    local function latest_callback()
+        local latest, latest_id = nil, -1
+        for _, entry in pairs(actions.entries) do
+            local action_id = entry.token and entry.token.action_id or -1
+            if action_id > latest_id then
+                latest = entry.callback
+                latest_id = action_id
+            end
+        end
+        return latest
+    end
+
+    assert_true(service:begin_post_dismount_landing_assist(
+        "finished_new_session_serial_fence"),
+        "session N starts an airborne landing assist")
+    local old_callback = latest_callback()
+    assert_true(type(old_callback) == "function",
+        "session N callback is copied before N+1")
+    assert_equal(ai_component.tick_enabled, false,
+        "session N initially owns AI suppression")
+
+    -- Session N+1 begins and ends before the copied N callback is dispatched.
+    service.helicopter_session_serial =
+        service.helicopter_session_serial + 1
+    service.state = HelicopterService.STATES.MOUNTED
+    service.state = HelicopterService.STATES.ABSENT
+    uobject_reads = 0
+    local result = old_callback()
+    assert_equal(result.code, "assist_superseded",
+        "a completed N+1 lifetime still supersedes session N")
+    assert_equal(uobject_reads, 0,
+        "session serial mismatch rejects before every UObject read")
+    assert_equal(enable_calls, 0,
+        "session N never restores N+1's AI lease")
+    assert_equal(ai_component.tick_enabled, false,
+        "the newer lifetime keeps its AI suppression intact")
+
+    -- A changed observer address is an independent scalar lifetime fence even
+    -- if all numeric generations and the session serial appear unchanged.
+    ai_component.tick_enabled = true
+    root.zoe.actor_address = zoe.address
+    assert_true(service:begin_post_dismount_landing_assist(
+        "replacement_address_scalar_fence"),
+        "the current lifetime can start a fresh assist")
+    local address_callback = latest_callback()
+    root.zoe.actor_address = "landing_assist_replacement_address"
+    uobject_reads = 0
+    local address_result = address_callback()
+    assert_equal(address_result.code, "assist_superseded",
+        "a changed scalar Zoe address retires the copied callback")
+    assert_equal(uobject_reads, 0,
+        "address replacement rejects before every UObject read")
+    assert_equal(enable_calls, 0,
+        "address replacement never restores the retired AI component")
+end
+
+-- The diagnostic movement base is never destruction authority. Even when its
+-- class name looks like this mod's proxy, un-stick may mutate only Zoe and her
+-- movement component while preserving the full physics recovery sequence.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local zoe = object("post_dismount_unstick_zoe")
+    local movement = object("post_dismount_unstick_movement")
+    local base = object("post_dismount_unstick_base")
+    local base_class = object("post_dismount_unstick_base_class")
+    local base_destroy_calls = 0
+    local movement_tick_calls = 0
+    local actor_tick_calls = 0
+    local stop_calls = 0
+    local mode_calls = 0
+    local preemptions = 0
+    local unstick_event = nil
+    zoe.CustomTimeDilation = 0.0
+    zoe.K2_GetActorLocation = function()
+        return { X = 0, Y = 0, Z = 1000 }
+    end
+    zoe.GetMovementBaseActor = function()
+        return base
+    end
+    zoe.SetActorTickEnabled = function(_, enabled)
+        assert_equal(enabled, true,
+            "un-stick re-enables Zoe actor tick")
+        actor_tick_calls = actor_tick_calls + 1
+    end
+    movement.MovementMode = 3
+    movement.GravityScale = 0.0
+    movement.Velocity = { X = 0, Y = 0, Z = 0 }
+    movement.IsComponentTickEnabled = function() return false end
+    movement.SetComponentTickEnabled = function(_, enabled)
+        assert_equal(enabled, true,
+            "un-stick re-enables movement tick")
+        movement_tick_calls = movement_tick_calls + 1
+    end
+    movement.StopMovementImmediately = function()
+        stop_calls = stop_calls + 1
+    end
+    movement.SetMovementMode = function(self, mode, custom)
+        assert_equal(mode, 1, "un-stick requests walking mode")
+        assert_equal(custom, 0, "un-stick clears the custom sub-mode")
+        self.MovementMode = mode
+        mode_calls = mode_calls + 1
+    end
+    base_class.GetFullName = function()
+        return "/Game/Mods/ZSF.BP_ZSFHelicopterController_C"
+    end
+    base.GetClass = function() return base_class end
+    base.K2_DestroyActor = function()
+        base_destroy_calls = base_destroy_calls + 1
+    end
+    service.zoe = zoe
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function(_, actor)
+        return actor == zoe and movement or nil
+    end
+    service.zoe_action_component = function() return nil end
+    service.get_component = function() return nil end
+    service.cached_parameter = function() return nil end
+    service.preempt_zoe_character_action = function()
+        preemptions = preemptions + 1
+        return true
+    end
+    service.logger.emit = function(_, _, event, fields)
+        if event == "helicopter_post_dismount_unstick" then
+            unstick_event = fields
+        end
+    end
+    local function latest_callback()
+        local latest, latest_id = nil, -1
+        for _, entry in pairs(actions.entries) do
+            local action_id = entry.token and entry.token.action_id or -1
+            if action_id > latest_id then
+                latest = entry.callback
+                latest_id = action_id
+            end
+        end
+        assert_true(type(latest) == "function",
+            "the post-dismount continuation is scheduled")
+        return latest
+    end
+    service:schedule_post_dismount_probe_chain("unstick_no_destroy")
+    latest_callback()()
+    latest_callback()()
+    assert_equal(base_destroy_calls, 0,
+        "a diagnostic movement base is never destroyed")
+    assert_equal(movement_tick_calls, 1,
+        "un-stick restores movement tick once")
+    assert_equal(actor_tick_calls, 1,
+        "un-stick restores Zoe actor tick once")
+    assert_equal(movement.GravityScale, 1.0,
+        "un-stick restores gravity integration")
+    assert_equal(zoe.CustomTimeDilation, 1.0,
+        "un-stick restores Zoe time dilation")
+    assert_equal(stop_calls, 1,
+        "un-stick clears stale movement once")
+    assert_equal(mode_calls, 1,
+        "un-stick requests walking mode once")
+    assert_equal(preemptions, 1,
+        "un-stick preempts the stale character action once")
+    assert_true(type(unstick_event) == "table",
+        "un-stick remains observable")
+end
+
+-- A delayed probe belongs to the exact Zoe generation captured at schedule
+-- time. Replacing service.zoe while ABSENT must retire the old callback before
+-- it reads or mutates the replacement actor.
+do
+    local service, root, actions = new_fixture()
+    root.actions = actions
+    local old_zoe = object("post_dismount_old_zoe")
+    local replacement_zoe = object("post_dismount_replacement_zoe")
+    local replacement_movement_reads = 0
+    service.zoe = old_zoe
+    service.state = HelicopterService.STATES.ABSENT
+    service.movement_component = function(_, actor)
+        if actor == replacement_zoe then
+            replacement_movement_reads = replacement_movement_reads + 1
+        end
+        return nil
+    end
+    service:schedule_post_dismount_probe_chain("stale_probe_identity")
+    local callback = nil
+    for _, entry in pairs(actions.entries) do
+        callback = entry.callback
+    end
+    assert_true(type(callback) == "function",
+        "the identity-bound probe is scheduled")
+    service.zoe = replacement_zoe
+    local result = callback()
+    assert_equal(result.code, "probe_superseded_identity",
+        "a replacement Zoe retires the old probe")
+    assert_equal(replacement_movement_reads, 0,
+        "the old probe never reads replacement movement")
 end
 
 -- The bounded post-dismount idle guard is deliberately retryable. A live
@@ -5942,6 +12494,47 @@ do
     ), "the proxy destroy boundary dispatches K2_DestroyActor")
     assert_equal(destroy_actor:find("self:is_valid", destroy_dispatch, true),
         nil, "the retired proxy wrapper is never validated after destroy")
+    local recalled_proxy = source:match(
+        "function HelicopterService:recover_recalled_proxy.-\nend\n\nfunction HelicopterService:recover_recalled_survivors"
+    )
+    assert_true(recalled_proxy ~= nil,
+        "the deferred recall proxy boundary is present")
+    assert_true(recalled_proxy:find(
+        "self:destroy_actor(actor)", 1, true
+    ) ~= nil, "recall recovery uses the central one-way destroy boundary")
+    assert_equal(recalled_proxy:find("K2_DestroyActor", 1, true), nil,
+        "recall recovery cannot dispatch a second direct destroy path")
+    local tick_source = source:match(
+        "function HelicopterService:tick%(%).-\nend\n\nfunction HelicopterService:needs_tick_driver"
+    )
+    assert_true(tick_source ~= nil, "the stable helicopter tick is present")
+    local health_order = tick_source:find(
+        "mounted_alive = self:check_mounted_health(now)", 1, true
+    )
+    local request_order = tick_source:find(
+        "self:dispatch_pending_native_partner_request(ride_active)", 1, true
+    )
+    local fallback_order = tick_source:find(
+        "self:update_partner_summon_hold_fallback(now, ride_active)", 1, true
+    )
+    assert_true(health_order ~= nil and request_order ~= nil
+            and fallback_order ~= nil and health_order < request_order
+            and request_order < fallback_order,
+        "due HP0 sampling outranks a same-tick ordinary partner request")
+    local map_retirement = source:match(
+        "function HelicopterService:retire_map_loading_session_references.-\nend\n\nfunction HelicopterService:is_grassboss_actor"
+    )
+    assert_true(map_retirement ~= nil,
+        "the exact LoadMapPre retirement boundary is present")
+    local recall_invalidation = map_retirement:find(
+        "self.recall_retirement_serial =", 1, true
+    )
+    local recall_discard = map_retirement:find(
+        "self.recall_survivor_cleanup = nil", 1, true
+    )
+    assert_true(recall_invalidation ~= nil and recall_discard ~= nil
+            and recall_invalidation < recall_discard,
+        "LoadMapPre invalidates copied recall callbacks before discarding intent")
     for _, forbidden_cleanup_scan in ipairs({
         "function HelicopterService:find_session_actors",
         "function HelicopterService:find_proxy_actors",
@@ -5975,8 +12568,9 @@ do
         "the missing stock marker is created through the reflected component API")
     assert_true(source:find("marker.RidePositionType = 2", 1, true) ~= nil,
         "the transient marker selects the stock BiggerHorseRide pose")
-    assert_true(source:find("marker:SetRidingFlag(false)", 1, true) ~= nil,
-        "transient marker cleanup clears only its own riding flag")
+    -- RideMarker cleanup interoperability is behaviorally covered by
+    -- p3_helicopter_ride_marker_compatibility_test.lua, including cleared Rider
+    -- wrappers, native dismount callbacks, and borrowed component ownership.
     assert_true(source:find("marker:K2_DestroyComponent(marker)", 1, true)
         ~= nil, "transient marker ownership ends at session teardown")
     assert_true(source:find("rider:Ride(marker, true)", 1, true) ~= nil,
@@ -6081,45 +12675,15 @@ do
     assert_true(source:find("create_session_partner_component", 1, true)
         ~= nil, "missing stock partner component is instance-scoped")
     assert_true(source:find("destroy_session_partner_component", 1, true)
-        ~= nil, "transient partner component is explicitly destroyed")
+        ~= nil, "partner component references have one teardown boundary")
 end
 
--- The packaged localization is the user-facing partner-skill contract.
-do
-    local ko = assert(io.open(
-        "../PalSchema/translations/ko/zoe_support_fire.json",
-        "rb"
-    )):read("*a")
-    assert_true(ko:find('"PARTNERSKILL_ZoeSupportFire": "헬기 탑승"', 1, true)
-        ~= nil, "Korean partner-skill name is packaged")
-    assert_true(ko:find(
-        '"PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "발동하면 조이가 무장헬기를 불러',
-        1,
-        true
-    ) ~= nil, "the 0.8.13 Korean partner-skill description is packaged")
-    assert_true(ko:find(
-        '"ACTION_SKILL_ZoeHelicopterMachineGun": "기관총 사격"',
-        1,
-        true
-    ) ~= nil, "Korean mounted machine-gun label is packaged")
-    -- 언어 설정별 번역 파일이 전부 동봉된다(0.8.13).
-    for _, language in ipairs({ "en", "ja", "zh-Hans", "ru" }) do
-        local handle = io.open(
-            "../PalSchema/translations/" .. language .. "/zoe_support_fire.json",
-            "rb"
-        )
-        assert_true(handle ~= nil,
-            "translation file is packaged for " .. language)
-        local body = handle:read("*a")
-        handle:close()
-        assert_true(body:find("PARTNERSKILL_ZoeSupportFire", 1, true) ~= nil,
-            "partner-skill rows exist for " .. language)
-    end
-end
+-- Exercise the actual UI getters in every supported language without tables.
+require("tests.p3_helicopter_text_route_test")
 
--- Partner-skill toggles come only from the stock controller request. The
--- separate mounted short-interact repair resolves PalPlayerInput mappings and
--- never assumes a physical keyboard key.
+-- The stock controller request remains primary. A narrow summon-only fallback
+-- shares the mounted short-interact mapping resolver and never assumes a
+-- physical keyboard key.
 do
     local source = assert(io.open("zsf/helicopter/service.lua", "rb")):read("*a")
     local runtime_source = assert(io.open("zsf/runtime.lua", "rb")):read("*a")
@@ -6136,9 +12700,26 @@ do
     assert_true(source:find("partner_hold_seconds = 0.65", 1, true) ~= nil,
         "short-interact versus partner-hold threshold is explicit")
     assert_true(source:find("OnStartCoopRequest", 1, true) ~= nil,
-        "the stock partner request is the sole helicopter toggle input")
+        "the stock partner request remains the primary helicopter input")
     assert_equal(source:find("update_partner_hold_adapter", 1, true), nil,
-        "the physical-key helicopter toggle fallback is absent")
+        "the obsolete physical-key helicopter adapter stays absent")
+    assert_true(source:find(
+        "update_partner_summon_hold_fallback", 1, true
+    ) ~= nil, "the exact-context mapped summon repair is present")
+    assert_true(source:find(
+        "mapped_partner_summon_hold_fallback", 1, true
+    ) ~= nil, "the mapped fallback has a distinct observable source")
+    assert_true(source:find("IsGliding", 1, true) ~= nil,
+        "summon input fails closed while a stock glide is active")
+    for _, forbidden_glider_mutation in ipairs({
+        "CancelGliding",
+        "SetGliderVisibility",
+        "SetGliderDisbleFlag",
+    }) do
+        assert_equal(source:find(forbidden_glider_mutation, 1, true), nil,
+            "ZSF never mutates stock glider state: "
+                .. forbidden_glider_mutation)
+    end
     assert_equal(source:find('self:key_down("F")', 1, true), nil,
         "mounted interaction never assumes the keyboard F key")
     assert_true(source:find("GetActionMappingByName", 1, true) ~= nil
@@ -6471,7 +13052,7 @@ do
         true
     ) ~= nil, "mounted Zoe damage multiplier is 50 percent")
     assert_true(source:find(
-        "scale_mounted_damage(native_damage)",
+        "scale_mounted_damage(native_damage, percent)",
         1,
         true
     ) ~= nil, "native damage is scaled before stock HP processing")
@@ -6531,12 +13112,12 @@ do
         "the damage entry hot path never constructs a foreign UObject wrapper")
 
     local update_start = assert(source:find(
-        "virtual void on_update()",
+        "void on_update() override",
         1,
         true
     ))
     local update_finish = assert(source:find(
-        "virtual void on_unreal_init()",
+        "using UE4SSLifecycle::on_lua_start;",
         update_start,
         true
     ))
@@ -6556,7 +13137,7 @@ do
         "rb"
     )):read("*a")
     assert_true(service_source:find(
-        "parameter.AdditionalEnemyReceiveDamageRate = 0.50",
+        "tonumber(values.helicopter_zoe_damage_reduction) or 0.5",
         1,
         true
     ) ~= nil, "stock reflected mounted-damage multiplier is required")
@@ -6591,6 +13172,7 @@ do
     }
     service.ensure_partner_component = function(self)
         self.context_actor_generation = root.actor_generation
+        self.context_deployment_serial = root.deployment_serial
         return Result.ok(true, "partner_current", "test")
     end
     assert_true(service:observe(root.observation_context).ok,
@@ -6626,6 +13208,7 @@ do
     service.post_dismount_reboard_lease = {
         runtime_generation = root.runtime_generation,
         actor_generation = root.actor_generation,
+        deployment_serial = root.deployment_serial,
         zoe_address = "tick_zoe",
         session_token = nil,
     }

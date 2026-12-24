@@ -1,10 +1,1 @@
-{
-  "DT_SkillNameText_Common": {
-    "PARTNERSKILL_ZoeSupportFire": "直升机搭乘",
-    "ACTION_SKILL_ZoeHelicopterMachineGun": "机枪扫射"
-  },
-  "DT_PalFirstActivatedInfoText": {
-    "PAL_FIRST_SPAWN_DESC_ZoeSupportFire": "发动后，佐伊会呼叫武装直升机并与你一同搭乘，可使用武装直升机的武器。\n战斗中她会使用多联装导弹发射器射击，受击时偶尔翻滚回避攻击，并以手榴弹反击。",
-    "PARTNERSKILL_ZoeSupportFire": "发动后，佐伊会呼叫武装直升机并与你一同搭乘，可使用武装直升机的武器。\n战斗中她会使用多联装导弹发射器射击，受击时偶尔翻滚回避攻击，并以手榴弹反击。"
-  }
-}
+{}

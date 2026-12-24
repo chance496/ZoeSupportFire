@@ -52,6 +52,7 @@ local started = Bootstrap.start({
 })
 assert_true(started.ok, "runtime starts")
 local root = started.value
+mock.zoe_controller.ActionsComp = mock.zoe_controller:GetAIActionComponent()
 
 local function contains_log(needle)
     for _, line in ipairs(logs) do
@@ -89,6 +90,10 @@ end
 
 local function complete_confirmed_salvo()
     for _ = 1, 3 do
+        assert_equal(mock.zoe_controller:GetAIActionComponent().tick_enabled,
+            true, "native aiming keeps AI evaluation during the salvo")
+        assert_equal(mock.objects.zoe_movement:IsMoveDisabled(), true,
+            "movement stays held between confirmed shots while AI runs")
         assert_true(root.actions.entries[SHOT_TIMEOUT_KEY] == nil,
             "a synchronous confirmation cancels its 450ms timeout")
         invoke_next_pulse()
@@ -180,6 +185,8 @@ assert_equal(mock.missile_pull_requests, 1,
     "the cooked child performs one actual shot per trigger pulse")
 assert_equal(root.missile_salvo.shots_fired_total, 1,
     "the first pulse confirms exactly one actual shot")
+assert_equal(mock.salvo_movement_flags["move:ZSFMissileSalvo"], true,
+    "the first actual shot owns a salvo-only movement hold")
 local first_launcher = mock.shooter_weapon
 local whole_deadline = root.actions.entries[BURST_WATCHDOG_KEY]
 assert_true(whole_deadline ~= nil,
@@ -197,6 +204,10 @@ assert_equal(root.missile_salvo.shots_fired_total, 4,
     "four actual confirmations are required for completion")
 assert_equal(count_log("event=missile_salvo_shot"), 4,
     "every observed shot must be logged")
+assert_equal(count_log("event=missile_salvo_motion"), 4,
+    "motion diagnostics have exactly one sample per actual confirmation")
+assert_true(contains_log("event=missile_salvo_stillness_released_early"),
+    "the acquired AI evaluation lease is released before firing")
 assert_equal(root.missile_salvo.last_terminal, "COMPLETED",
     "salvo completion terminal")
 assert_equal(mock.missile_cooldown_reset_requests, 4,
@@ -223,6 +234,8 @@ assert_equal(mock.weapon_equip_requests, 1,
 local zoe_ai_component = mock.zoe_controller:GetAIActionComponent()
 zoe_ai_component.tick_enabled = false
 invoke(RESTORE_STEP_KEY)
+assert_equal(mock.objects.zoe_movement:IsMoveDisabled(), false,
+    "the completed four-shot salvo restores normal movement")
 assert_equal(zoe_ai_component.tick_enabled, true,
     "the restore's AllCancel must re-enable the orphaned ActionsComp tick")
 assert_true(contains_log("zoe_ai_tick_reenabled"),
@@ -386,6 +399,106 @@ assert_true(mock.change_is_shooting_requests > stale_change_before,
     "stale-generation cleanup calls ChangeIsShooting")
 assert_equal(mock.native_attack_requests, stale_attacks_before,
     "stale-generation cleanup never re-engages the retired actor")
+assert_equal(mock.salvo_movement_flags["move:ZSFMissileSalvo"], false,
+    "stale-generation cleanup releases its own movement hold")
+
+-- A recall/UNKNOWN edge keeps no protection wrapper and performs no native
+-- restore.  The next confirmed context resolves only exact identities whose
+-- values still equal this service's owned overrides.
+local service = root.missile_salvo_service
+local poison_reads = 0
+local poison = setmetatable({}, {
+    __index = function(_, member)
+        poison_reads = poison_reads + 1
+        error("retired missile protection read: " .. tostring(member))
+    end,
+})
+mock.salvo_movement_flags["blow:ZSFMissileSalvo"] = true
+mock.salvo_movement_flags["lean:ZSFMissileSalvo"] = true
+mock.salvo_movement_flags["move:ZSFMissileSalvo"] = true
+mock.salvo_movement_flags["move:ExternalOwner"] = true
+mock.objects.zoe_damage_reaction.DisableLargeDown = true
+mock.objects.ai_damage_reaction.IsIgnoreDamageRolling = true
+mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate = 0.50
+mock.objects.shooter.OverrideWeaponType = 14
+service.protection = {
+    actor_address = tostring(root.zoe.actor_address),
+    flag = poison,
+    movement = poison,
+    movement_address = tostring(mock.objects.zoe_movement:GetAddress()),
+    blow_owned = true,
+    lean_owned = true,
+    move_owned = true,
+    reaction = poison,
+    reaction_address = tostring(
+        mock.objects.zoe_damage_reaction:GetAddress()
+    ),
+    large_down_owned = true,
+    large_down_original = false,
+    ai_reaction = poison,
+    ai_reaction_address = tostring(
+        mock.objects.ai_damage_reaction:GetAddress()
+    ),
+    ignore_rolling_owned = true,
+    ignore_rolling_original = false,
+    parameter = poison,
+    parameter_address = tostring(
+        mock.objects.parameter_component:GetAddress()
+    ),
+    damage_rate_owned = true,
+    damage_rate_original = 1.0,
+    shooter = poison,
+    shooter_address = tostring(mock.objects.shooter:GetAddress()),
+    pose_override_owned = true,
+}
+assert_true(service:on_context_quarantined({
+    reason = "test_missile_unknown",
+}).ok, "missile context quarantine")
+assert_equal(poison_reads, 0,
+    "missile protection quarantine is scalar-only")
+assert_equal(service.protection_dirty_lease.movement, nil,
+    "missile dirty lease retains no movement wrapper")
+assert_true(service:authorize_context(root.observation_context).ok,
+    "fresh missile context authorization")
+assert_equal(mock.salvo_movement_flags["blow:ZSFMissileSalvo"], false,
+    "same movement keyed blow override is released")
+assert_equal(mock.salvo_movement_flags["lean:ZSFMissileSalvo"], false,
+    "same movement keyed lean override is released")
+assert_equal(mock.salvo_movement_flags["move:ZSFMissileSalvo"], false,
+    "same movement keyed move override is released")
+assert_equal(mock.objects.zoe_movement:IsMoveDisabled(), true,
+    "dirty repair preserves another owner's independent movement hold")
+assert_equal(mock.objects.zoe_damage_reaction.DisableLargeDown, false,
+    "same reaction override is restored")
+assert_equal(mock.objects.ai_damage_reaction.IsIgnoreDamageRolling, false,
+    "same AI reaction override is restored")
+assert_equal(
+    mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate,
+    1.0,
+    "same parameter override is restored"
+)
+assert_equal(mock.objects.shooter.OverrideWeaponType, 0,
+    "same shooter pose override is reset")
+assert_equal(service.protection_dirty_lease, nil,
+    "missile dirty lease is single-use")
+
+service.protection_dirty_lease = {
+    actor_address = tostring(root.zoe.actor_address),
+    parameter_address = tostring(
+        mock.objects.parameter_component:GetAddress()
+    ),
+    damage_rate_owned = true,
+    damage_rate_original = 1.0,
+}
+mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate = 0.75
+service:authorize_context(root.observation_context)
+assert_equal(
+    mock.objects.parameter_component.AdditionalEnemyReceiveDamageRate,
+    0.75,
+    "reused parameter with an externally changed value is not overwritten"
+)
+assert_equal(poison_reads, 0,
+    "dirty protection repair never touches retired wrappers")
 
 assert_true(root:teardown("actual_missile_salvo_test").ok,
     "salvo runtime teardown")
