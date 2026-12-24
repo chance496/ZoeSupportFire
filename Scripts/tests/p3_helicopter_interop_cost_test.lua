@@ -84,7 +84,10 @@ assert(packed == 0, 'compact helper allocated argument/result packs: '..packed)
 local asset, loads, finds = nil, 0, 0
 local replacement
 local api = {
-    StaticFindObject=function() finds=finds+1; return asset end,
+    StaticFindObject=function(path)
+        if path:find('AssetRegistry', 1, true) then return nil end
+        finds=finds+1; return asset
+    end,
     LoadAsset=function() loads=loads+1; asset=replacement; return asset end,
 }
 local service = H.new({}, UE.new(api), {emit=function() end}, {}, {})

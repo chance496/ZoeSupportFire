@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('lifecycle_contract', 'hardening_contract', 'promotion_contract', 'glider_contract', 'glider_trace_contract', 'native_game_contract', 'stamina_contract')]
+    [ValidateSet('lifecycle_contract', 'hardening_contract', 'promotion_contract', 'glider_contract', 'glider_trace_contract', 'native_game_contract', 'stamina_contract', 'hook_abi_contract')]
     [string]$Case = 'lifecycle_contract',
     [string]$GameExecutable = 'E:/SteamLibrary/steamapps/common/Palworld/Pal/Binaries/Win64/Palworld-Win64-Shipping.exe'
 )

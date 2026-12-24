@@ -5,11 +5,8 @@ local HookRegistry = require("zsf.hook_registry")
 local Runtime = require("zsf.runtime")
 local Result = require("zsf.result")
 local H = require("zsf.helicopter.service")
-local file = assert(io.open("tests/p3_helicopter_service_test.lua", "rb"))
-local source = file:read("*a"); file:close()
-local boundary = assert(source:find("local function bind_proxy_cleanup_identity", 1, true))
-local fixture, object = assert(load(source:sub(1, boundary - 1)
-    .. "\nreturn new_fixture, object"))()
+local Fixture = require("tests.helicopter_fixture")
+local fixture, object = Fixture.new_fixture, Fixture.object
 
 local function environment()
     local callbacks, logs, next_id = {}, {}, 0

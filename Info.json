@@ -2,9 +2,9 @@
   "ModName": "ZOE Overhaul",
   "PackageName": "ZoeSupportFire",
   "Thumbnail": "thumbnail.png",
-  "Version": "0.9.57",
+  "Version": "0.9.58",
   "DebugMode": false,
-  "MinRevision": 102642,
+  "MinRevision": 106792,
   "Author": "chance",
   "Dependencies": [
     "UE4SSExperimentalPW",

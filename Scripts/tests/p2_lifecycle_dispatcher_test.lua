@@ -617,7 +617,7 @@ assert_true(dispatcher_source:find("self.root:make_actor_token", 1, true)
 assert_equal(read_file("zsf/combat/native_target_observer.lua")
     :find(path, 1, true), nil,
     "combat no longer registers the lifecycle route")
-assert_equal(read_file("zsf/helicopter/service.lua"):find(path, 1, true), nil,
+assert_equal(require("tests.helicopter_source").text:find(path, 1, true), nil,
     "helicopter no longer registers the lifecycle route")
 
 assert_equal(dispatcher:is_registered(), false,

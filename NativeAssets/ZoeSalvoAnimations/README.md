@@ -34,3 +34,9 @@
 `SequenceLength` 를 덤프해 몽타주의 `SequenceLength`·`SegmentLength`·
 `AnimEndTime` 에 동일하게 기입하고, 섹션의 `NextSectionName` 을 자기
 섹션명(`Default`)으로 설정한다(`IsZero` 를 `false` 로 바꿔야 직렬화됨).
+
+## Palworld 1.1 이전
+
+몽타주 7개의 속성 저장을 번호 방식에서 이름 방식으로 바꿨다. 값은 그대로다.
+새로 만든 몽타주도 `UAssetWriter tag-properties`로 변환한 뒤 넣는다. 배경은
+`NativeAssets/Compatibility111/README.md`에 있다.

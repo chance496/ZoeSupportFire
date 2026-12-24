@@ -10,100 +10,75 @@ local function object(address)
     function value:GetAddress() return self.address end
     return value
 end
-local assets, lookups, playing_queries, stops = {}, 0, 0, 0
-local unavailable = false
-local api = { StaticFindObject = function(path)
-    lookups = lookups + 1
-    if unavailable then return nil end
-    assets[path] = assets[path] or object(1000 + lookups)
-    return assets[path]
-end }
+-- The watch over Zoe's hit animation, played with the real timer tokens: two seconds of the same hit are
+-- ended, everything else is left alone, and in a helicopter session it does not touch the game at all.
+local AsyncRegistry = require("zsf.async_registry")
+local Runtime = require("zsf.runtime")
+local reads, stops, animation = 0, 0, "AM_NPC_Female_Idle"
+local logger = { emit = function() end, result = function() end, is_enabled = function() return false end }
+local timers = {}
+local api = {
+    ExecuteInGameThreadWithDelay = function(_delay, callback)
+        timers[#timers + 1] = callback
+        return #timers
+    end,
+    CancelDelayedAction = function(handle) timers[handle] = nil; return true end,
+}
 local ue = UE.new(api)
-local actor, mesh, anim = object(1), object(2), object(3)
-local active_montage = object(4)
-local active_name = "AnimMontage /Mock/AM_NPC_Female_Idle"
-function actor:GetMainMesh() return mesh end
+local zoe, mesh, anim, montage = object(1), object(2), object(3), object(4)
+function zoe:IsValid() reads = reads + 1; return true end
+function zoe:GetMainMesh() return mesh end
 function mesh:GetAnimInstance() return anim end
-function anim:Montage_IsPlaying(_asset)
-    playing_queries = playing_queries + 1
-    return false
+function anim:GetCurrentActiveMontage() return animation and montage or nil end
+function anim:Montage_Stop(blend, what)
+    assert(blend == 0.1 and what == montage, "only the stuck animation is ended")
+    stops = stops + 1
 end
-function anim:GetCurrentActiveMontage() return active_montage end
-function active_montage:GetFullName() return active_name end
-function anim:Montage_Stop() stops = stops + 1 end
-local root = { actor_generation = 1, runtime_generation = 1,
-    deployment_serial = 1, combat = {}, active = true,
-    zoe = { deployment_active = true } }
-local observer = NativeTargetObserver.new(root, ue, { emit = function() end })
+function montage:GetFullName() return "AnimMontage /Mock/" .. animation end
+local root = Runtime.acquire({}, logger)
+root:bind({ actions = AsyncRegistry.new(root, api, logger) })
+root.active = true
+root.zoe = { deployment_active = true }
+root.missile_salvo_actor = zoe
+local menu_questions = 0
+root.mod_options_bridge = { sync = function() menu_questions = menu_questions + 1 end }
+root.helicopter_service = { state = "ABSENT" }
+local observer = NativeTargetObserver.new(root, ue, logger)
 observer.active = true
-local function sample() observer:suppress_melee_montage(actor, false) end
-for _ = 1, 100 do sample() end
-assert(lookups == 2, "unchanged loaded assets were repeatedly looked up")
-assert(playing_queries == 200, "asset caching slowed the actual montage checks")
-assert(stops == 0, "idle animation was stopped")
-
--- Invalidated assets are replaced in the same sample, without waiting for a
--- missing-asset timer. The old invalid asset never reaches Montage_IsPlaying.
-local replace_path, replaced = next(assets)
-replaced.valid = false
-assets[replace_path] = object(9000)
-sample()
-assert(lookups == 3 and playing_queries == 202)
-function replaced:IsValid() error("retired asset touched") end
-sample()
-assert(lookups == 3 and playing_queries == 204)
-
--- Every lifetime fence discards old wrappers before inspecting them.
-for _, field in ipairs({ "actor_generation", "runtime_generation", "deployment_serial" }) do
-    for path, asset in pairs(assets) do
-        function asset:IsValid() error("previous lifetime asset touched") end
-        assets[path] = object(10000 + lookups)
-    end
-    root[field] = root[field] + 1
-    local before = lookups
-    sample()
-    assert(lookups == before + 2)
-end
-observer:clear_melee_montage_assets()
-assert(observer.melee_montage_assets == nil)
-
--- Missing assets do not launch 200 repeated searches. Active-montage
--- suppression still works on every sample, and later loading is discovered.
-unavailable = true
-active_name = "AnimMontage /Mock/AM_NPC_Female_Melee"
-local before_lookup, before_stops = lookups, stops
-for _ = 1, 100 do sample() end
-assert(lookups - before_lookup <= 30, "missing-asset retries were not bounded")
-assert(stops - before_stops == 100, "negative cache disabled the active montage layer")
-unavailable = false
-local before_playing = playing_queries
-for _ = 1, 7 do sample() end
-assert(playing_queries > before_playing, "late-loaded assets were never discovered")
-active_name = "AnimMontage /Mock/AM_NPC_Female_Hit"
-before_stops = stops
-for _ = 1, 14 do sample() end
-assert(stops == before_stops + 1, "stuck-hit recovery policy changed")
-
--- Quarantine and map teardown must retire without asking old assets anything.
-for _, entry in pairs(observer.melee_montage_assets) do
-    if entry.object then
-        function entry.object:IsValid() error("teardown queried asset") end
+local function sample(count)
+    for _ = 1, count do
+        local callback = table.remove(timers)
+        assert(callback ~= nil and #timers == 0, "the watch goes on with one timer")
+        callback()
     end
 end
-assert(observer:clear("map_loading").ok)
-assert(observer.melee_montage_assets == nil)
-
-observer.active = true
-for path in pairs(assets) do assets[path] = object(20000 + lookups) end
-sample()
-for _, entry in pairs(observer.melee_montage_assets) do
-    if entry.object then
-        function entry.object:IsValid() error("recall queried asset") end
-    end
-end
-root.deployment_serial = root.deployment_serial + 1
-assert(observer:retire_recalled_deployment({ deployment_serial = root.deployment_serial }))
-assert(observer.melee_montage_assets == nil, "recall retained asset wrappers")
+observer:start_hit_watch(root.deployment_serial)
+sample(100)
+assert(stops == 0, "an ordinary animation is left alone")
+animation = "AM_NPC_Female_Hit"
+sample(13)
+assert(stops == 0, "an ordinary hit is left alone")
+animation = nil
+sample(1)
+animation = "AM_NPC_Female_Hit"
+sample(13)
+assert(stops == 0, "two hits with a pause between them are no stuck hit")
+sample(1)
+assert(stops == 1, "two seconds of hit animation are ended")
+sample(14)
+assert(stops == 2, "and again, if she gets stuck again")
+sample(10)
+root.helicopter_service.state = "MOUNTED"
+local before = reads
+sample(20)
+assert(reads == before and stops == 2, "in a helicopter session the watch rests")
+root.helicopter_service.state = "ABSENT"
+sample(13)
+assert(stops == 2, "the count starts anew after a ride")
+assert(menu_questions == 100 + 13 + 1 + 13 + 1 + 14 + 10 + 20 + 13, "the option menu is asked at every turn")
+root:advance_deployment_serial(false, "recall")
+sample(1)
+assert(#timers == 0 and reads > 0, "a recall ends the watch")
 
 -- A native null proxy is absence only when its address explicitly equals zero.
 -- Nonzero invalid handles remain unknown; native parameter wrappers still work.
@@ -129,4 +104,4 @@ assert(result.ok and result.value == live, "native parameter wrapper stopped unw
 local empty_param = { get = function() return nil end }
 assert(party:unwrap_optional_object(empty_param, "empty_remote_param").ok)
 
-print("PASS p2_mounted_lookup_cost_test loaded_searches=2/200 montage_checks=200 missing_searches<=30/200 late_load=true same_tick_replacement=true lifetime_fences=3 stuck_hit=true null_gets=0/400 invalid_nonzero_unknown=true")
+print("PASS p2_mounted_lookup_cost_test stuck_hit=2s rests_while_riding=true recall_ends_watch=true null_gets=0/400 invalid_nonzero_unknown=true")

@@ -2,7 +2,7 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 
 -- 사용자 설정(0.9.2) 계약: ① 부팅 시 스키마 기본값이 라이브 표면에
 -- 적용된다(프레임워크 부재 = 기본값 전용), ② Mod Options 브리지가
--- 스키마(10옵션+섹션3·다국어 라벨)를 등록하고, ③ 등록 콜백·세대
+-- 스키마(13옵션+섹션3·다국어 라벨)를 등록하고, ③ 등록 콜백·세대
 -- sync 가 메뉴 값을 클램프해 라이브 채택한다, ④ 스로틀·세대 추적이
 -- 계약(상시 폴링 금지)대로 동작한다.
 local Bootstrap = require("zsf.bootstrap")
@@ -82,8 +82,6 @@ assert_equal(root.features.helicopter_enabled, true,
     "the build-level helicopter feature flag remains enabled")
 assert_equal(root.user_config.values.rocket_chance, 0.10,
     "the existing ten-percent bonus rocket default is preserved")
-assert_equal(root.helicopter_service.user_enabled, true,
-    "the build-level helicopter feature remains enabled")
 assert_equal(root.helicopter_service.active, true,
     "the build-level helicopter service starts")
 
@@ -92,10 +90,12 @@ local schema = stub_client.registered_schema
 assert_true(schema ~= nil, "the bridge must register a schema")
 assert_equal(schema.id, "ZoeSupportFire", "schema id")
 assert_equal(schema.apply_mode, "event", "schema apply mode")
-assert_equal(#schema.options, 15,
-    "12 options plus 3 sections must be published")
-assert_equal(schema.version, 9,
-    "retiring the helicopter toggle must not change the settings generation")
+assert_equal(#schema.options, 16,
+    "13 options plus 3 sections must be published")
+assert_equal(schema.version, 10,
+    "adding the voice volume must raise the settings generation")
+assert_equal(root.voice_director_service.volume, 1,
+    "voice lines keep their full volume by default")
 assert_equal(schema.title, "ZOE Overhaul",
     "the outward-facing brand name must be ZOE Overhaul")
 -- 숫자 항목은 전부 enum 프리셋(타이핑 상자 금지 - 백스페이스가 메뉴를
@@ -153,19 +153,25 @@ stub_client.callback({
     machinegun_damage = "80",
     missile_damage = 2000,
     helicopter_flight_speed = 99999,
+    voice_volume = "0.3",
 })
 assert_true(root.mod_options_bridge.active == true,
     "successful registration must activate the bridge")
 assert_equal(DodgePolicy.CHANCE, 0.5,
     "menu-delivered enum strings must apply live as numbers")
-assert_equal(root.missile_salvo_service.missile_damage_override, 2000,
+assert_equal(root.missile_salvo_service.missile_damage, 2000,
     "menu-delivered missile damage must reach the salvo override")
+assert_equal(root.voice_director_service.volume, 0.3,
+    "the menu volume must reach the voice playback service")
+local volume_option = schema.options[#schema.options]
+assert_equal(volume_option.key, "voice_volume",
+    "the volume follows the voice switch in the Voice section")
+assert_equal(volume_option.choices[3].label, "30%",
+    "the volume is shown as a percentage")
 assert_equal(root.user_config.values.helicopter_flight_speed, 10000,
     "over-range menu values must clamp to the schema maximum")
 assert_equal(root.user_config.values.helicopter_enabled, nil,
     "a persisted retired helicopter toggle must be ignored")
-assert_equal(root.helicopter_service.user_enabled, true,
-    "a retired false toggle must not disable the helicopter service")
 assert_equal(root.helicopter_service.active, true,
     "a retired false toggle must not stop the helicopter service")
 local minigun_option = nil
@@ -178,7 +184,7 @@ assert_true(minigun_option == nil,
     "the ineffective minigun damage option must not be published")
 assert_true(root.user_config.values.machinegun_damage == nil,
     "a persisted legacy minigun value must be ignored")
-assert_equal(#UserConfig.SCHEMA, 12,
+assert_equal(#UserConfig.SCHEMA, 13,
     "the production value schema contains only published settings")
 for _, entry in ipairs(UserConfig.SCHEMA) do
     assert_true(entry.feature == nil,

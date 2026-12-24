@@ -51,9 +51,9 @@ static void write_queue(void* p, void* current, void** entries, std::int32_t cou
     std::memcpy(bytes + kActionQueueDataOffset, &entries, sizeof(entries));
     std::memcpy(bytes + kActionQueueCountOffset, &count, sizeof(count));
 }
-static void __fastcall advance(void* component, void* rdx, void* r8, void* r9) {
+static void __fastcall advance(void* component, float delta_time, void* r8, void* r9) {
     ++promotion_calls;
-    arguments_preserved = rdx == nullptr && r8 == nullptr && r9 == nullptr;
+    arguments_preserved = delta_time == 0.0F && r8 == nullptr && r9 == nullptr;
     nested_rejected = !try_promote_queued_dodge(component, callback_action);
     if (callback == Callback::Throw) throw std::runtime_error("private callback failure");
     if (callback == Callback::InvalidateComponent) {

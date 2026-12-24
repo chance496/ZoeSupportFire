@@ -281,12 +281,7 @@ local function new_root(generation, logger)
         if type(native_target) == "table" then
             native_target.context = nil
             native_target.context_actor_generation = nil
-            native_target.action_class_counts = nil
-            native_target.montage_class_counts = nil
-            native_target.last_observed_montage = nil
-            if type(native_target.clear_melee_montage_assets) == "function" then
-                native_target:clear_melee_montage_assets()
-            end
+            native_target.hit_samples = 0
         end
         local combat_observer = self.combat_observer
         if type(combat_observer) == "table" then
@@ -920,8 +915,8 @@ local function new_root(generation, logger)
             state = self.helicopter.state
         end
         -- Native Ride removes Zoe from the holder's active slot. Keep the voice
-        -- observer alive across that stock transition and its return cleanup.
-        return state == "BOARDING" or state == "MOUNTED" or state == "RETURNING"
+        -- observer alive across that stock transition.
+        return state == "BOARDING" or state == "MOUNTED"
     end
 
     -- Service callbacks get their owner token at execution time. This keeps a
@@ -2706,34 +2701,18 @@ local function new_root(generation, logger)
                 and self.helicopter.propeller_stops or 0,
             helicopter_propeller_failures = self.helicopter
                 and self.helicopter.propeller_failures or 0,
-            helicopter_rocket_trials = self.helicopter
-                and self.helicopter.rocket_trials or 0,
-            helicopter_rocket_shots_queued = self.helicopter
-                and self.helicopter.rocket_shots_queued or 0,
-            helicopter_rocket_pending_shots = self.helicopter
-                and self.helicopter.rocket_pending_shots or 0,
-            helicopter_rocket_queue_drops = self.helicopter
-                and self.helicopter.rocket_queue_drops or 0,
             helicopter_rockets_fired = self.helicopter
                 and self.helicopter.rockets_fired or 0,
-            helicopter_rocket_failures = self.helicopter
-                and self.helicopter.rocket_failures or 0,
             helicopter_boarding_voice_requests = self.helicopter
                 and self.helicopter.boarding_voice_requests or 0,
             helicopter_boarding_voice_deferred = self.helicopter
                 and self.helicopter.boarding_voice_deferred_missing_asset or 0,
-            helicopter_relay_hits = self.helicopter
-                and self.helicopter.relay_hits or 0,
-            helicopter_relay_damage = self.helicopter
-                and self.helicopter.relay_damage or 0,
             helicopter_clearance_rejections = self.helicopter
                 and self.helicopter.clearance_rejections or 0,
             helicopter_blocked_rejections = self.helicopter
                 and self.helicopter.blocked_rejections or 0,
             helicopter_boarding_weapon_waits = self.helicopter
                 and self.helicopter.boarding_weapon_waits or 0,
-            helicopter_boarding_weapon_handoffs = self.helicopter
-                and self.helicopter.boarding_weapon_handoffs or 0,
             helicopter_damage_reaction_hook_installed =
                 self.helicopter_service
                 and self.helicopter_service.mounted_damage_reaction_hook_installed
@@ -2757,18 +2736,8 @@ local function new_root(generation, logger)
                 and self.helicopter.tick_loop_registrations or 0,
             helicopter_tick_wake_count = self.helicopter
                 and self.helicopter.tick_wake_count or 0,
-            helicopter_component_class_cache_hits = self.helicopter
-                and self.helicopter.component_class_cache_hits or 0,
-            helicopter_component_class_cache_misses = self.helicopter
-                and self.helicopter.component_class_cache_misses or 0,
-            helicopter_ai_action_tick_isolated = self.helicopter
-                and self.helicopter.ai_action_component_tick_isolated == true,
-            helicopter_ai_action_tick_suspensions = self.helicopter
-                and self.helicopter.ai_action_component_tick_suspensions or 0,
-            helicopter_ai_action_tick_restores = self.helicopter
-                and self.helicopter.ai_action_component_tick_restores or 0,
-            helicopter_ai_action_tick_failures = self.helicopter
-                and self.helicopter.ai_action_component_tick_failures or 0,
+            helicopter_ai_actions_stopped = self.helicopter_service ~= nil
+                and self.helicopter_service:is_component_stopped("ai_actions"),
             retired_callback_count = self.actions
                 and type(self.actions.retired_count) == "function"
                 and self.actions:retired_count() or 0,

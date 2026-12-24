@@ -75,6 +75,15 @@ end
 local function name(value)
     return param({ ToString = function() return value end })
 end
+-- 1.1 inserted IsSubCoop between the Pal name and the world context. UE4SS
+-- passes parameters by position, so a hook that keeps the 1.0 order writes the
+-- icon into the world context object.
+local world_context = param({ IsValid = function() return true end })
+local function request(callback, id, icon, square)
+    local result = callback(nil, name(id), param(false), world_context, icon, square)
+    assert(world_context.writes == 0, 'the world context parameter was overwritten')
+    return result
+end
 
 do
     local service, root, native, fire, calls, pending = fixture()
@@ -86,12 +95,12 @@ do
     local stock = { owner = 'another mod' }
     local icon, square = param(stock), param(true)
     for _, id in ipairs({ 'Human', 'SheepBall', 'SphereSaving', 'GrassBoss_1', 'NPC_GrassBoss', '' }) do
-        assert(native[1](nil, name(id), nil, icon, square) == nil)
+        assert(request(native[1], id, icon, square) == nil)
         assert(icon.value == stock and square.value == true and icon.writes == 0 and square.writes == 0,
             'foreign character output changed: ' .. id)
     end
     local before = calls.engine
-    for _ = 1, 1000 do native[1](nil, name('GrassBoss'), nil, icon, square) end
+    for _ = 1, 1000 do request(native[1], 'GrassBoss', icon, square) end
     assert(icon.value.soft_path == ICON and square.value == false)
     assert(root.partner_icon.replacements == 1000 and calls.engine == before,
         'render callbacks must not find, load, or convert any asset')
@@ -102,17 +111,17 @@ do
     collectgarbage('collect'); collectgarbage('collect')
     assert(weak[1] == nil, 'soft reference retained after world clear')
     local writes = icon.writes
-    old(nil, name('GrassBoss'), nil, icon, square)
+    request(old, 'GrassBoss', icon, square)
     assert(icon.writes == writes, 'late callback survived clear')
     assert(service:start().ok and fire().ok and #native == 2)
-    old(nil, name('GrassBoss'), nil, icon, square)
+    request(old, 'GrassBoss', icon, square)
     assert(icon.writes == writes, 'old callback revived after restart')
     root.map_loading = true
-    native[2](nil, name('GrassBoss'), nil, icon, square)
+    request(native[2], 'GrassBoss', icon, square)
     assert(icon.writes == writes, 'map transition must block outputs')
     root.map_loading = false
     root.runtime_generation = 2
-    native[2](nil, name('GrassBoss'), nil, icon, square)
+    request(native[2], 'GrassBoss', icon, square)
     assert(icon.writes == writes, 'old runtime must block outputs')
 end
 
@@ -132,11 +141,11 @@ do
         if new == false then error('injected output failure') end
         self.value = new
     end
-    native[1](nil, name('GrassBoss'), nil, icon, square)
+    request(native[1], 'GrassBoss', icon, square)
     assert(icon.value == stock and square.value == true, 'partial output failure did not roll back')
     assert(not root.partner_icon.ready and root.partner_icon.failures == 1)
     local writes = icon.writes
-    native[1](nil, name('GrassBoss'), nil, icon, square)
+    request(native[1], 'GrassBoss', icon, square)
     assert(icon.writes == writes and root.partner_icon.failures == 1, 'failed hook kept retrying')
 end
 
@@ -146,7 +155,7 @@ do
     assert(not service:clear('map_pre').ok and hooks:count() == 1)
     assert(service.soft_icon == nil and not root.partner_icon.ready)
     local icon, square = param('stock'), param(true)
-    native[1](nil, name('GrassBoss'), nil, icon, square)
+    request(native[1], 'GrassBoss', icon, square)
     assert(icon.writes == 0 and square.writes == 0, 'failed native unregister retained behavior')
 end
 
@@ -200,13 +209,13 @@ do
     prepare()
     local late = mock.hooks[HOOK].before
     local icon, square = param('stock'), param(true)
-    late(nil, name('GrassBoss'), nil, icon, square)
+    request(late, 'GrassBoss', icon, square)
     assert(icon.value.soft_path == ICON)
     mock:invoke_load_map_pre()
     assert(root.map_loading and not root.partner_icon.ready and root.partner_icon_service.soft_icon == nil)
     assert(mock.hooks[HOOK] == nil and root.actions.entries.zsf_partner_icon_prepare == nil)
     local writes = icon.writes
-    late(nil, name('GrassBoss'), nil, icon, square)
+    request(late, 'GrassBoss', icon, square)
     assert(icon.writes == writes)
     mock:invoke_load_map_post()
     assert(not root.map_loading)

@@ -92,91 +92,30 @@ assert_equal(root.missile_salvo.missile_cooldown_remaining_seconds, 0,
 assert_equal(reservations, 1,
     "expired interval did not reserve the missile salvo")
 
-local function projectile_hook_retry_scenario(visible_on_call)
-    local calls = 0
-    local registrations = 0
-    local schedules = 0
-    local pending = nil
-    local retry_root = {
-        actions = {},
-        active = true,
-        actor_generation = 1,
-        deployment_serial = 1,
-        runtime_generation = 1,
-        zoe = {
-            actor_address = "9001",
-            context_authorized = true,
-            deployment_active = true,
-        },
-    }
-    local sequence = 0
-    function retry_root:next_action_id()
-        sequence = sequence + 1
-        return sequence
-    end
-    function retry_root:make_actor_token(action_id)
-        return {
-            action_id = action_id,
-            actor_generation = self.actor_generation,
-            deployment_serial = self.deployment_serial,
-            runtime_generation = self.runtime_generation,
-        }
-    end
-    function retry_root.actions:schedule(_, delay_ms, _, callback)
-        schedules = schedules + 1
-        assert_equal(delay_ms, 200, "projectile retry cadence")
-        pending = callback
-        return Result.ok(true, "scheduled", "test")
-    end
-    local retry_ue = {}
-    function retry_ue:static_find()
-        calls = calls + 1
-        if visible_on_call ~= nil and calls >= visible_on_call then
-            return Result.ok({}, "visible", "test")
-        end
-        return Result.err("not_found", "not visible", "test")
-    end
-    local hooks = {}
-    function hooks:register_hook()
-        registrations = registrations + 1
-        return Result.ok(true, "registered", "test")
-    end
-    local retry = MissileSalvo.new(
-        retry_root,
-        retry_ue,
-        logger,
-        function() return now end,
-        hooks
+-- The damage option goes onto the missiles in the air (tests/p2_actual_missile_salvo_test.lua plays it).
+do
+    local warnings = {}
+    local searches = 0
+    local salvo = MissileSalvo.new(
+        { actor_generation = 1 },
+        require("zsf.ue").new({
+            FindAllOf = function() searches = searches + 1 end,
+        }),
+        setmetatable({
+            emit = function(_, level, event, fields)
+                warnings[#warnings + 1] = level .. " " .. event .. " " .. tostring(fields.damage)
+            end,
+        }, { __index = logger }),
+        function() return now end
     )
-    retry.active = true
-    retry:ensure_projectile_damage_hook(true)
-    local fired = 0
-    while pending ~= nil do
-        local callback = pending
-        pending = nil
-        callback()
-        fired = fired + 1
-        assert_true(fired <= 8, "projectile retry is bounded")
-    end
-    return calls, registrations, schedules
+    salvo:apply_missile_damage()
+    assert_equal(searches, 0, "without the option the missiles are left alone")
+    assert_equal(salvo:set_missile_damage("much"), false, "the option is a number")
+    assert_equal(salvo:set_missile_damage(3200.4), true, "a number is accepted")
+    salvo:apply_missile_damage()
+    assert_equal(warnings[1], "WARN missile_damage_not_applied 3200",
+        "an option that reaches no missile is reported")
 end
 
-local visible_calls, visible_registrations, visible_schedules =
-    projectile_hook_retry_scenario(3)
-assert_equal(visible_calls, 3,
-    "projectile hook recovers after the class becomes visible")
-assert_equal(visible_registrations, 1,
-    "late projectile hook registers once")
-assert_equal(visible_schedules, 2,
-    "late projectile hook uses only the retries it needs")
-local missing_calls, missing_registrations, missing_schedules =
-    projectile_hook_retry_scenario(nil)
-assert_equal(missing_calls, 9,
-    "initial probe plus eight bounded retries are attempted")
-assert_equal(missing_registrations, 0,
-    "an unavailable projectile class is never hooked")
-assert_equal(missing_schedules, 8,
-    "projectile hook retry never becomes an unbounded loop")
-
 io.write("P2_AUTOMATIC_MISSILE_INTERVAL_TEST PASS interval_seconds=15 ",
-    "projectile_hook_retry=bounded\n")
+    "missile_damage=on_missiles\n")

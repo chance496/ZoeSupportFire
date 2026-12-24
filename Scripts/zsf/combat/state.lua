@@ -218,15 +218,6 @@ function CombatState:clear_target(reason)
             )
         end
     end
-    -- 표적 해제 = 전투 종료 순간. 홀스터 뒤에도 슈터 트리거가 걸린
-    -- 채 남으면 맨손 사격(주먹 꼬리)이 이어지므로, 살보 서비스의
-    -- 고아 트리거 청소를 이벤트 구동으로 예약한다(0ms/1200ms 일회쌍).
-    local salvo = self.root.missile_salvo_service
-    if type(salvo) == "table"
-        and type(salvo.schedule_orphan_trigger_sweep) == "function"
-    then
-        salvo:schedule_orphan_trigger_sweep(reason or "target_cleared")
-    end
     return Result.ok(true, "target_cleared", "combat_clear_target")
 end
 

@@ -83,15 +83,16 @@ $uassetWriter = Join-Path $projectRoot `
     'Tools\UAssetWriter\bin\Release\net8.0\UAssetWriter.exe'
 $uassetMappings = & (Join-Path $PSScriptRoot 'Get-AssetValidationMapping.ps1') `
     -SourcePath (Join-Path $GameRoot 'Mods\Tools\UAssetGUI\Mappings.usmap')
-# The migrated grenade uses the current native property layout. Keep this
-# separate from the established mapping used for the older custom BPs below.
-& (Join-Path $PSScriptRoot 'Test-Palworld104Projectile.ps1') `
+# Checks every packaged asset against the installed game with the current
+# mapping. The established mapping above stays for the older custom BPs below.
+& (Join-Path $PSScriptRoot 'Test-GameAssetCompatibility.ps1') `
     -LogicPak $sourceLogicPak -GameRoot $GameRoot | Write-Verbose
 $voiceWarmupProvenancePath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\PROVENANCE.json'
 $voiceWarmupIntrospectionPath = Join-Path $projectRoot `
     'NativeAssets\VoiceWarmupAB\INTROSPECTION.json'
-$luaSource = Join-Path $projectRoot 'Scripts\zsf\helicopter\service.lua'
+$helicopterRoot = Join-Path $projectRoot 'Scripts\zsf\helicopter'
+$luaSource = Join-Path $helicopterRoot 'service.lua'
 $asyncRegistryPath = Join-Path $projectRoot 'Scripts\zsf\async_registry.lua'
 $apiPath = Join-Path $projectRoot 'Scripts\zsf\api.lua'
 $palSchemaPath = Join-Path $projectRoot 'PalSchema\raw\partner_skill.json'
@@ -669,93 +670,35 @@ try {
 } catch {
     Add-Failure "partner_text_route_invalid error=$($_.Exception.Message)"
 }
-$luaText = Get-Content -Raw -Encoding UTF8 $luaSource
+$luaText = @(Get-ChildItem -LiteralPath $helicopterRoot -Filter '*.lua' -File |
+    Sort-Object Name |
+    ForEach-Object { Get-Content -Raw -Encoding UTF8 $_.FullName }) -join "`n"
+# What the code does is checked by the Lua tests below. These lists hold only
+# what a test without the game cannot see: names of the game and of the
+# packaged assets, and the values the author decided on.
 foreach ($requiredMachineGunToken in @(
     'MACHINEGUN_FIXED_DAMAGE = 48',
+    'machinegun_shoot_interval = 0.05',
+    'machinegun_bullet_speed = 30000.0',
+    'machinegun_bullet_angle = 5.0',
+    'bonus_rocket_trial_interval = 0.1',
+    'bonus_rocket_chance = 0.10',
     '/Game/Mods/ZoeSupportFire/Helicopter/Weapons/',
     '/Script/Engine.StaticMeshComponent',
     '/Game/Pal/Blueprint/Character/Machine/CombatHeli/TestMesh/CombatHeli_HeliMG.CombatHeli_HeliMG',
     'HELICOPTER_MACHINE_GUN_MUZZLE_SOCKET = "Socket_Muzzle"',
-    'HELICOPTER_MACHINE_GUN_MUZZLE_LOCAL_OFFSET',
     '346.2220925094973',
-    '"SetStaticMesh"',
-    '"DoesSocketExist"',
-    'function HelicopterService:verify_machinegun_muzzle_socket',
-    'function HelicopterService:ensure_mounted_machinegun_component',
-    'function HelicopterService:update_mounted_machinegun_input',
-    'function HelicopterService:update_mounted_machinegun_aim',
-    'function HelicopterService:camera_rotation',
-    'function HelicopterService:trace_machinegun_aim_point',
-    'function HelicopterService:start_mounted_machinegun_fire_loop',
-    'function HelicopterService:run_mounted_machinegun_fire_step',
-    'function HelicopterService:run_mounted_machinegun_due_steps',
-    'function HelicopterService:latch_mounted_machinegun_fire_fault',
-    'function HelicopterService:read_mounted_machinegun_shot_count',
-    'function HelicopterService:observe_mounted_machinegun_cadence',
-    'function HelicopterService:component_local_location',
-    'function HelicopterService:machinegun_guide_location',
-    'function HelicopterService:current_rocket_muzzle',
-    'function HelicopterService:advance_rocket_muzzle',
-    'function HelicopterService:stop_mounted_machinegun_fire',
-    'function HelicopterService:queue_mounted_machinegun_shot',
-    '"AddComponentByClass"',
-    'component:SetGunMesh(aim_mesh)',
-    'component:ReleaseTrigger()',
-    'MACHINEGUN_FIRE_KEY',
-    'MACHINEGUN_FIRE_POLL_MS = 20',
-    'MACHINEGUN_FIRE_CATCHUP_LIMIT = 2',
-    'self.ue:method(component, "ShootBullet", nil)',
-    'mod_local_blueprint_shootbullet_loop',
-    'MACHINEGUN_FIRE_INPUT_ACTIONS = { "WeaponUse" }',
-    '"GetActionMappingByName"',
-    'function HelicopterService:refresh_mounted_machinegun_fire_mapping',
-    'function HelicopterService:mounted_machinegun_fire_input_down',
-    'mapped_weapon_use_release',
-    'machinegun_shoot_interval = 0.05',
-    'bonus_rocket_trial_interval = 0.1',
-    'helicopter_machinegun_dispatch_cadence_observed',
-    'blueprint_cdo_fixed',
-    'machinegun_damage_option = "removed"',
-    'machinegun_bullet_speed = 30000.0',
-    'machinegun_bullet_angle = 5.0',
-    'manager:GetCameraRotation()',
-    'system:LineTraceSingle(',
-    'camera_visibility_trace_hit',
-    'local aim_ready = self:update_mounted_machinegun_aim()',
-    'CombatHeli_Gun_GEN_VARIABLE',
     '240.5333727394957',
     '59.38558602521957',
     'Mzl1_L',
     'Mzl1_R',
-    'component_unlimited_no_magazine',
-    'ground_weapon_equipment_preserved = true',
     'ZSFHelicopterMountedBaseWeapon',
-    'function HelicopterService:quiesce_zoe_shooter_trigger',
-    'function HelicopterService:quiesce_all_zoe_shooter_triggers',
-    'shooter:ChangeIsShooting(false, false)',
-    'landing_assist_ai_restore',
-    'helicopter_post_dismount_idle_shooter_reset',
-    'function HelicopterService:refresh_mounted_zoe_shoot_block',
-    'function HelicopterService:release_mounted_zoe_shoot_blocks',
     'AKE_GatlingGun_MiniGun_ShotLoop',
-    'AKE_GatlingGun_MiniGun_ShotEnd',
-    'bonus_rocket_chance = 0.10'
+    'AKE_GatlingGun_MiniGun_ShotEnd'
 )) {
     if ($luaText -notmatch [regex]::Escape($requiredMachineGunToken)) {
         Add-Failure "mounted_machinegun_contract_missing token=$requiredMachineGunToken"
     }
-}
-$zoeShooterQuiesceMatch = [regex]::Match(
-    $luaText,
-    '(?s)function HelicopterService:quiesce_zoe_shooter_trigger\b' +
-        '(.*?)\r?\nend'
-)
-if (-not $zoeShooterQuiesceMatch.Success -or
-    $zoeShooterQuiesceMatch.Groups[1].Value -notmatch
-        'shooter:ReleaseTrigger\s*\(\s*\)' -or
-    $zoeShooterQuiesceMatch.Groups[1].Value -notmatch
-        'shooter:ChangeIsShooting\s*\(\s*false\s*,\s*false\s*\)') {
-    Add-Failure 'zoe_shooter_trigger_pair_missing'
 }
 foreach ($forbiddenMachineGunToken in @(
     'ExecuteUbergraph_BP_CombatHeliRpidWeaponComponent',
@@ -785,10 +728,10 @@ foreach ($forbiddenMachineGunPattern in @(
     'get_property\s*\(\s*weapon\s*,\s*["'']ownWeaponDynamicData["'']',
     '\.ownWeaponDynamicData\s*=',
     '\.RemainingBullets\s*=',
-    'Const_WeaponDamage\s*=',
-    'Const_ShootInterval\s*=',
-    'Const_BulletSpeed\s*=',
-    'Const_BulletAngle\s*='
+    '\.Const_WeaponDamage\s*=',
+    '\.Const_ShootInterval\s*=',
+    '\.Const_BulletSpeed\s*=',
+    '\.Const_BulletAngle\s*='
 )) {
     if ($luaText -match $forbiddenMachineGunPattern) {
         Add-Failure "mounted_machinegun_dynamic_ammo_path_present pattern=$forbiddenMachineGunPattern"
@@ -808,6 +751,10 @@ $userConfigText = Get-Content -Raw -Encoding UTF8 $userConfigPath
 $modOptionsBridgeText = Get-Content -Raw -Encoding UTF8 $modOptionsBridgePath
 $shotObserverText = Get-Content -Raw -Encoding UTF8 $shotObserverPath
 $missileSalvoText = Get-Content -Raw -Encoding UTF8 $missileSalvoPath
+$stillnessText = Get-Content -Raw -Encoding UTF8 (
+    Join-Path (Split-Path -Parent $missileSalvoPath) 'salvo_stillness.lua')
+$shootingEndText = Get-Content -Raw -Encoding UTF8 (
+    Join-Path (Split-Path -Parent $missileSalvoPath) 'shooting_end.lua')
 $voiceCatalogText = Get-Content -Raw -Encoding UTF8 $voiceCatalogPath
 $voiceDirectorText = Get-Content -Raw -Encoding UTF8 $voiceDirectorPath
 $voiceProductionText = $voiceCatalogText + "`n" + $voiceDirectorText +
@@ -1096,7 +1043,6 @@ foreach ($forbidden in @(
     'OnLongPressedCoopButton',
     'on_coop_long_press',
     'native_coop_long_press'
-    'SetActiveAI'
     'MAP_ICON_PACKAGE'
     'try_install_map_icon_hook'
     'function HelicopterService:update_non_aim_machinegun_input()'
@@ -1140,149 +1086,37 @@ foreach ($forbidden in @(
         Add-Failure "lua_retired_controller_path_present token=$forbidden"
     }
 }
-foreach ($requiredInputGuard in @(
+foreach ($requiredGameName in @(
     '/Script/Pal.PalInteractComponent:StartTriggerInteract',
-    'GetInputKeyTimeDown',
-    'MAP_HEADING_VELOCITY_ENTER',
-    'mounted_map_heading_regime',
-    'helicopter_map_info_heading_probe',
-    'helicopter_map_icon_widget_hook_silent',
-    'helicopter_mounted_interact_still_disabled',
-    'helicopter_mounted_interact_census',
-    'emit_mounted_interact_census',
-    'comparable_text',
-    'create_session_ride_interact_component',
-    'helicopter_ride_interact_component_ready',
-    'ensure_ride_interact_enabled',
-    'zoe_interact_candidates',
-    'dispatch_target',
-    'mounted_interact_sphere_radius',
-    'create_session_player_interact_sphere',
-    'helicopter_player_interact_sphere_ready',
-    'destroy_session_player_interact_sphere',
-    'partner_skill_texts',
-    'GetCurrentLanguage',
-    'helicopter_partner_text_language',
-    'sync_mounted_pawn_heading',
-    'helicopter_pawn_heading_sync',
-    'helicopter_pawn_heading_sync_disabled',
-    'pawn_vs_zoe_delta',
-    'zoe_root_yaw',
-    'partner_hold_seconds = 0.65',
     'OnStartCoopRequest',
-    'PRIMARY_INTERACT_ACTION_TYPE = 1',
-    'PRIMARY_INTERACT_INPUT_ACTIONS = { "Coop", "ReloadAndCoop" }',
-    'function HelicopterService:primary_interact_keys',
     'GetActionMappingByName',
-    'partner_interaction_latched',
-    'self.actions:schedule_unique(',
-    'self.actions:schedule_loop(',
-    'suppress_mounted_ai_action_component_tick',
-    'restore_mounted_ai_action_component_tick',
-    'landing_assist_active',
-    'helicopter_post_dismount_landing_assist_coalesced',
-    'ai_reassertions',
-    '"GetAIActionComponent"',
-    'ai_action_component_tick_isolated',
+    'PRIMARY_INTERACT_ACTION_TYPE = 1',
+    'GetInputKeyTimeDown',
+    'partner_hold_seconds = 0.65',
+    'GetCurrentLanguage',
+    'WBP_PalSkillEntry_Aim',
     'CallOnToggleExecute_ToAll',
     'self.partner_component.bIsExecuting = false',
     'return_value_parameter:set(false)',
     'parameter.bIsInfinitySP = true',
-    'DISMOUNTING = "DISMOUNTING"',
-    'confirm_boarding',
-    'mounted_combat_context_attempt_limit = 20',
-    'mounted_combat_context_timeout_seconds = 2.0',
-    'try_prepare_mounted_combat_context',
-    'native_ride_preserved = true',
-    'rider_marker_state',
-    'dismount_rider_observation',
-    'dismount_rider_state',
-    'native_getoff_transaction',
-    'confirmation_eligible_tick = tick + 1',
-    'transaction.stock_state == "UNAVAILABLE"',
-    'map_session_retirement_epoch',
-    'contain_unconfirmed_dismount',
-    'visual_restore_retry_limit = 20',
-    'character_visual_matches',
-    'proxy_cleanup_identity',
-    'proxy_cleanup_transaction',
-    'complete_proxy_cleanup(expected_id)',
-    'update_proxy_cleanup',
-    'DESTROY_DISPATCH_AMBIGUOUS',
-    'retire_proxy_cleanup_for_clear',
-    'proxy_cleanup_release_tick',
-    'retire_proxy_actors',
-    'quiesce_proxy_actor',
-    'post_dismount_reboard_lease',
-    'eligible_tick = (self.tick_serial or 0) + 1',
-    'capture_view_snapshot',
-    'refresh_mounted_machinegun_text',
-    'WBP_PalSkillEntry_Aim',
-    'entry:SetSkillText(text_value)',
-    'shooter:ReleaseTrigger()',
-    'ground_weapon_untouched = true',
-    'RIDE_MARKER_COMPONENT_CLASS',
+    '"GetAIActionComponent"',
+    'ZSFHelicopterMounted',
+    'SetDisableShootFlag',
     '/Script/Pal.PalRideMarkerComponent',
-    'AddComponentByClass',
     'marker.RidePositionType = 2',
     'marker:K2_DestroyComponent(marker)',
-    'self.ride_marker_created = true',
-    'capture_native_ride_target_override',
-    'clear_native_ride_target_override',
-    'is_map_loading_retirement',
-    'helicopter_ride_target_override_retired',
-    'helicopter_zoe_ai_action_tick_retired',
-    'helicopter_transient_ride_marker_ready',
-    'helicopter_ride_marker_create_failed',
-    'current ~= snapshot.disabled_written',
-    'mounted_ride_loss_timeout_seconds = 0.3',
-    'PLAYER_SHOOT_DISABLE_FLAG = "ZSFHelicopterMounted"',
-    'mounted_machinegun_component',
-    'SetDisableShootFlag',
-    'queue_mounted_machinegun_shot',
-    'restore_native_zoe_dismount_collision',
     '"SetOtomoCollisionProfile",',
-    'zsf_helicopter_zoe_visual_restore',
-    'native_stop_called = false'
-    '/Game/Pal/Sound/Events/SE/MapObject/OilRig/Helicopter/'
-    'PROPELLER_EVENT_NAME = "AKE_Helicopter_Propeller_Loop"'
-    'start_propeller_sound'
-    'stop_propeller_sound'
+    'mounted_ride_loss_timeout_seconds = 0.3',
+    '/Game/Pal/Sound/Events/SE/MapObject/OilRig/Helicopter/',
+    'AKE_Helicopter_Propeller_Loop'
 )) {
-    if ($luaText -notmatch [regex]::Escape($requiredInputGuard)) {
-        Add-Failure "lua_partner_input_recovery_guard_missing token=$requiredInputGuard"
+    if ($luaText -notmatch [regex]::Escape($requiredGameName)) {
+        Add-Failure "lua_game_name_missing token=$requiredGameName"
     }
 }
 if ($luaText -match [regex]::Escape(
         'returned == true or riding_after == false')) {
     Add-Failure 'lua_getoff_return_value_used_as_completion_proof'
-}
-$postDismountProbeStart = $luaText.IndexOf(
-    'function HelicopterService:schedule_post_dismount_probe_chain(reason)'
-)
-$postDismountProbeEnd = $luaText.IndexOf(
-    'function HelicopterService:force_teardown(reason)',
-    $postDismountProbeStart + 1
-)
-if ($postDismountProbeStart -lt 0 -or $postDismountProbeEnd -lt 0) {
-    Add-Failure 'lua_post_dismount_probe_boundary_missing'
-} else {
-    $postDismountProbeText = $luaText.Substring(
-        $postDismountProbeStart,
-        $postDismountProbeEnd - $postDismountProbeStart
-    )
-    if ($postDismountProbeText -match [regex]::Escape('K2_DestroyActor')) {
-        Add-Failure 'lua_post_dismount_probe_direct_destroy_present'
-    }
-    foreach ($requiredProbeFence in @(
-        'probe_superseded_identity',
-        'movement_base_actor_observed'
-    )) {
-        if ($postDismountProbeText -notmatch [regex]::Escape(
-                $requiredProbeFence)) {
-            Add-Failure "lua_post_dismount_probe_fence_missing token=$requiredProbeFence"
-        }
-    }
 }
 if ($asyncRegistryText -notmatch [regex]::Escape(
         'function AsyncRegistry:schedule_loop')) {
@@ -1345,7 +1179,6 @@ foreach ($requiredMissileSalvoToken in @(
     'restore_verify',
     'rifle_class_stable',
     'restore_retry',
-    'nudge_native_engagement',
     'missile_salvo_roll_deferred',
     'is_protection_window',
     'SetBlowVelocityDisableFlag',
@@ -1378,10 +1211,10 @@ foreach ($requiredMissileSalvoToken in @(
     'restore_route',
     'target_in_combat_with_us',
     'missile_salvo_ghost_target_cleared',
-    'restart_zoe_ai_actions',
-    'AllCancelAction_Logic_HardScript_Reaction',
-    'ai_actions_restarted',
-    'missile_salvo_stillness_released_early',
+    'pause_zoe_ai',
+    'end_current_action',
+    'CancelAllAction',
+    'SetOverrideTargetLocation',
     'ZoeAssaultRifle_NPC',
     'SetOverrideWeaponType',
     'ResetOverrideWeaponType',
@@ -1389,14 +1222,10 @@ foreach ($requiredMissileSalvoToken in @(
     'pose_override_reset',
     'release_trigger_chain',
     'missile_salvo_trigger_released',
-    'trigger_repair',
-    'schedule_orphan_trigger_sweep',
-    'missile_salvo_orphan_trigger_swept',
-    'stall_ai_restarted',
-    'missile_salvo_ghost_check_deferred',
+    'former_weapon_address',
+    'settle_deployment',
+    'missile_salvo_rifle_returned',
     'missile_salvo_target_retargeted',
-    'GHOST_GRACE_AFTER_RESTART_S',
-    'zoe_ai_tick_reenabled',
     'missile_salvo_action_engagement',
     'action_retarget',
     'arm_ghost_probe_retry',
@@ -1455,30 +1284,44 @@ foreach ($forbiddenMissileSalvoToken in @(
         Add-Failure "lua_missile_salvo_weapon_mutation_present token=$forbiddenMissileSalvoToken"
     }
 }
-# UNKNOWN/recall dirty-lease recovery may re-enable the exact ActionsComp only
-# when the same component address is still disabled and no helicopter session
-# owns that state.  Keep that one repair call structural and unique; any second
-# tick setter in missile_salvo.lua is an unreviewed AI ownership mutation.
-foreach ($requiredStillnessRepairToken in @(
-    'lease.stillness_owned and not helicopter_owned',
-    '== lease.actions_comp_address',
-    'actions_comp:IsComponentTickEnabled()) == false',
-    'actions_comp:SetComponentTickEnabled(true)'
+# salvo_stillness.lua alone pauses and wakes her AI. bCanEverTick is what makes the pause hold: the
+# engine starts the component again with every event. The way back must open the lock first.
+if ($missileSalvoText -match 'SetComponentTickEnabled|bCanEverTick') {
+    Add-Failure 'lua_missile_tick_setter_outside_stillness'
+}
+foreach ($requiredStillnessToken in @(
+    'component.PrimaryComponentTick.bCanEverTick = true',
+    'component.PrimaryComponentTick.bCanEverTick = false',
+    'component:SetComponentTickEnabled(running)'
 )) {
-    if ($missileSalvoText -notmatch
-        [regex]::Escape($requiredStillnessRepairToken)) {
-        Add-Failure (
-            'lua_missile_stillness_dirty_lease_missing token=' +
-            $requiredStillnessRepairToken
-        )
+    if ($stillnessText -notmatch [regex]::Escape($requiredStillnessToken)) {
+        Add-Failure "lua_missile_stillness_missing token=$requiredStillnessToken"
     }
 }
-$tickSetterCount = [regex]::Matches(
-    $missileSalvoText,
-    'SetComponentTickEnabled\s*\('
-).Count
-if ($tickSetterCount -ne 1) {
-    Add-Failure "lua_missile_tick_setter_count expected=1 actual=$tickSetterCount"
+# shooting_end.lua: the game's shooting action forgets its own timers; without this Zoe punches with an
+# empty hand. All earlier steps have to go, for Zoe only, and the end of a reload when the end of the
+# whole action is already set. The trigger is pulled without a look at her hand: an empty one lets go.
+# A rifle that comes into her hand lets go as well: otherwise she goes on with her fists while she holds it.
+foreach ($requiredShootingEndToken in @(
+    'after(ACTION, "RequestEndAction", function(zoe, action)',
+    'after(ACTION, "StartShoot", let_go_of_nothing)',
+    'after(RIFLE, "OnAttachWeapon", let_go)',
+    '        let_go_of_nothing(zoe)',
+    'class = "BP_NPCAction_WeaponUse_C"',
+    'class = "BP_AssaultRifleBase_C"',
+    'hooked.code ~= "duplicate_registration"',
+    'local EARLIER_STEPS = { "MoveToRange", "StartShoot", "RequestEndAction" }',
+    'root.zoe.actor_address',
+    '"K2_ClearTimer", nil, action, step)',
+    '"K2_IsTimerActive", nil, action, "SetEndAction").value == true',
+    'forget("OnReloadMotionEnd")'
+)) {
+    if ($shootingEndText -notmatch [regex]::Escape($requiredShootingEndToken)) {
+        Add-Failure "lua_shooting_end_missing token=$requiredShootingEndToken"
+    }
+}
+if ($missileSalvoText -notmatch [regex]::Escape('ShootingEnd.watch(self.root, self.ue, self.hooks, function(zoe)')) {
+    Add-Failure 'lua_shooting_end_not_watched'
 }
 foreach ($retiredTogglePath in @(
     'self:schedule_tick(1)',
@@ -1543,9 +1386,7 @@ foreach ($requiredRocketToken in @(
     'helicopter_bonus_rocket_create_started',
     'helicopter_bonus_rocket_dependency_unavailable',
     '"SpawnBullet"',
-    'SetWeaponDamage',
-    'component_address = self.mounted_machinegun_component_address',
-    'session_token = session.token'
+    'SetWeaponDamage'
 )) {
     if ($luaText -notmatch [regex]::Escape($requiredRocketToken)) {
         Add-Failure "lua_stock_bonus_rocket_missing token=$requiredRocketToken"
@@ -1624,7 +1465,14 @@ if ([string]::IsNullOrWhiteSpace($LuaInterpreter) -or
             'p3_helicopter_interop_cost_test.lua',
             'p2_hook_lifetime_test.lua',
             'p2_stillness_failure_test.lua',
-            'p3_helicopter_mesh_tick_test.lua'
+            'p2_salvo_ai_pause_test.lua',
+            'p2_salvo_own_shooting_test.lua',
+            'p3_helicopter_component_tick_test.lua',
+            'p3_helicopter_landing_test.lua',
+            'p3_helicopter_boarding_test.lua',
+            'p3_helicopter_get_off_test.lua',
+            'p3_helicopter_recall_test.lua',
+            'p3_helicopter_departure_test.lua'
         )) {
             $diagnosticOutput = @(
                 & $LuaInterpreter (Join-Path 'tests' $diagnosticTest) 2>&1

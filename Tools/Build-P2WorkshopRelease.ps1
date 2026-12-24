@@ -69,8 +69,8 @@ if ($info.PackageName -ne 'ZoeSupportFire') {
 if ($info.ModName -ne 'ZOE Overhaul') {
     throw "Unexpected ModName: $($info.ModName)"
 }
-if ($info.MinRevision -ne 102642) {
-    throw 'MinRevision must match the audited Palworld 1.0.4.102642 native profile.'
+if ($info.MinRevision -ne 106792) {
+    throw 'MinRevision must match the audited Palworld 1.1.1.106792 native profile.'
 }
 $packageVersion = $null
 if ([string]$info.Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or

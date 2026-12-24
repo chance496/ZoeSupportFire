@@ -3,6 +3,7 @@
 #include "../zoe_damage_bridge.cpp"
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <vector>
 
 static void check(bool value, const char* message)
@@ -31,6 +32,11 @@ static void call(std::size_t rva, std::size_t target)
 {
     check(read<unsigned char>(rva) == 0xE8 && image.relative(rva + 1) == target,
         "native call relationship identifies the intended function");
+}
+static void jump(std::size_t rva, std::size_t target)
+{
+    check(read<unsigned char>(rva) == 0xE9 && image.relative(rva + 1) == target,
+        "native tail jump identifies the intended function");
 }
 static void property(std::size_t record, const char* name, std::uint32_t kind, std::size_t expected)
 {
@@ -95,19 +101,36 @@ int wmain(int argc, wchar_t** argv)
     signature(kAdvanceActionQueueRva, kAdvanceActionQueueSignature); signature(kDamagePopupRva, kDamagePopupSignature);
 
     // FNativeFunctionRegistrar name/exec table, then the exec's actual call.
-    check(name_is(0x72A5A80, "PlayAction") && read<std::uintptr_t>(0x72A5A88) - preferred_base == 0x2810250,
+    check(name_is(0x6EAFEE0, "PlayAction") && read<std::uintptr_t>(0x6EAFEE8) - preferred_base == 0x2813CB0,
         "PlayAction registered exec identity");
-    check(name_is(0x72A5AC0, "PlayActionByType") && read<std::uintptr_t>(0x72A5AC8) - preferred_base == 0x2810320,
+    check(name_is(0x6EAFF20, "PlayActionByType") && read<std::uintptr_t>(0x6EAFF28) - preferred_base == 0x2813D80,
         "PlayActionByType registered exec identity");
-    check(name_is(0x73F7D18, "AddDamagePopUp") && read<std::uintptr_t>(0x73F7D20) - preferred_base == 0x28E0B70,
+    check(name_is(0x70116B8, "AddDamagePopUp") && read<std::uintptr_t>(0x70116C0) - preferred_base == 0x28EE1E0,
         "AddDamagePopUp registered exec identity");
-    call(0x2810304, kPlayActionRva); call(0x28103D5, kPlayActionByTypeRva); call(0x28E0C4F, kDamagePopupRva);
+    call(0x2813D64, kPlayActionRva); call(0x2813E35, kPlayActionByTypeRva);
 
-    // Current 1.0.4 stamina route: registered SetSP exec passes the raw
+    // 1.1 popup contract: the reflected route clears the deferred flag in R9B
+    // and falls into the hooked body. The damage route passes the flag, keeps
+    // the returned id (initially -1) and resolves it after damage is applied,
+    // so a detour that drops R9 or RAX would corrupt the displayed number.
+    constexpr std::size_t popup_thunk_rva = 0x2EE73F0;
+    call(0x28EE2BF, popup_thunk_rva); call(0x2C5562D, popup_thunk_rva);
+    check(image.matches(popup_thunk_rva, zsf_glider::pattern("45 33 C9 ")), "popup thunk clears the deferred flag");
+    jump(popup_thunk_rva + 3, kDamagePopupRva);
+    check(image.matches(0x33F3B66, zsf_glider::pattern("49 C7 C4 FF FF FF FF "))
+        && image.matches(0x33F3CD2, zsf_glider::pattern("45 0F B6 CF "))
+        && image.matches(0x33F3CEA, zsf_glider::pattern("45 84 FF 74 06 48 8B FB 4C 8B E0 ")),
+        "damage route passes R9B and keeps the popup id returned in RAX");
+    call(0x33F3CE5, kDamagePopupRva); call(0x33F3D6A, 0x2C56060); call(0x33F3D7A, 0x2EEBD40);
+    static_assert(std::is_same_v<DamagePopupFunction,
+        std::uint64_t(__fastcall*)(void*, void*, void*, void*)>);
+    static_assert(kNoDamagePopupId == 0xFFFFFFFFFFFFFFFFULL);
+
+    // Current 1.1.1 stamina route: registered SetSP exec passes the raw
     // eight-byte FixedPoint64 in RDX to the native body. The actual mounted
     // PlaySkill caller subtracts before calling this same body directly,
     // bypassing reflected exec hooks and the movement infinity-SP flag.
-    constexpr std::size_t set_sp_rva = 0x2C2C510;
+    constexpr std::size_t set_sp_rva = 0x2C5D060;
     constexpr unsigned char set_sp_prologue[]{
         0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x83,0xEC,0x40,
         0x48,0x83,0xB9,0x78,0x01,0x00,0x00,0x00,
@@ -117,80 +140,95 @@ int wmain(int argc, wchar_t** argv)
     check(std::memcmp(kSetSPSignature, set_sp_prologue, sizeof(set_sp_prologue)) == 0,
         "bridge SetSP displaced bytes equal the audited complete instruction span");
     signature(set_sp_rva, set_sp_prologue);
-    check(name_is(0x73B0E30, "SetSP")
-        && read<std::uintptr_t>(0x73B0E38) - preferred_base == 0x28B7170,
+    check(name_is(0x6FC7470, "SetSP")
+        && read<std::uintptr_t>(0x6FC7478) - preferred_base == 0x28C2D10,
         "SetSP registered exec identity");
-    call(0x28B71E0, set_sp_rva);
-    check(image.matches(0x28B71CB, zsf_glider::pattern("48 8B 54 24 38 "))
-        && image.matches(0x28B71DD, zsf_glider::pattern("48 8B CF ")),
+    call(0x28C2D80, set_sp_rva);
+    check(image.matches(0x28C2D6B, zsf_glider::pattern("48 8B 54 24 38 "))
+        && image.matches(0x28C2D7D, zsf_glider::pattern("48 8B CF ")),
         "SetSP ABI passes this in RCX and raw signed FixedPoint64 in RDX");
-    check(name_is(0x73B0A10, "GetSP")
-        && read<std::uintptr_t>(0x73B0A18) - preferred_base == 0x28B5780,
+    check(name_is(0x6FC6FF0, "GetSP")
+        && read<std::uintptr_t>(0x6FC6FF8) - preferred_base == 0x28C10B0,
         "GetSP registered exec identity");
-    call(0x28B57A3, 0x2C1AF10);
-    check(image.matches(0x2C1AF10, zsf_glider::pattern("48 8B 81 B0 04 00 00 48 89 02 48 8B C2 C3 "))
-        && name_is(0x73AC8B0, "SP") && read<std::uint32_t>(0x73AC8B0 + 24) == 0x19
-        && read<std::uint64_t>(0x73AC8B0 + 16) == 0x0040000000002000ULL
-        && read<std::uint32_t>(0x73AC8B0 + 56) == 0x4B0,
+    call(0x28C10D3, 0x2C4BD50);
+    check(image.matches(0x2C4BD50, zsf_glider::pattern("48 8B 81 B0 04 00 00 48 89 02 48 8B C2 C3 "))
+        && name_is(0x6FC1A40, "SP") && read<std::uint32_t>(0x6FC1A40 + 24) == 0x19
+        && read<std::uint64_t>(0x6FC1A40 + 16) == 0x0040000000002000ULL
+        && read<std::uint32_t>(0x6FC1A40 + 56) == 0x4B0,
         "SP raw eight-byte field agrees between current getter and reflection");
-    check(name_is(0x73AB750, "bIsInfinitySP") && name_is(0x73AB7A0, "IsSPOverheat")
-        && read<std::uint32_t>(0x73AB750 + 24) == 0x4C
-        && read<std::uint32_t>(0x73AB7A0 + 24) == 0x4C
-        && image.matches(read<std::uintptr_t>(0x73AB750 + 72) - preferred_base,
+    check(name_is(0x6FC0890, "bIsInfinitySP") && name_is(0x6FC08E0, "IsSPOverheat")
+        && read<std::uint32_t>(0x6FC0890 + 24) == 0x4C
+        && read<std::uint32_t>(0x6FC08E0 + 24) == 0x4C
+        && image.matches(read<std::uintptr_t>(0x6FC0890 + 72) - preferred_base,
             zsf_glider::pattern("C6 81 C8 00 00 00 01 C3 "))
-        && image.matches(read<std::uintptr_t>(0x73AB7A0 + 72) - preferred_base,
+        && image.matches(read<std::uintptr_t>(0x6FC08E0 + 72) - preferred_base,
             zsf_glider::pattern("C6 81 C9 00 00 00 01 C3 ")),
         "SP infinity and overheat flags corroborated by current generated setters");
-    check(image.matches(0x2C2C584, zsf_glider::pattern("C6 87 C9 00 00 00 01 "))
-        && image.matches(0x2C2C5EE, zsf_glider::pattern("48 8D 8F B0 04 00 00 ")),
+    check(image.matches(set_sp_rva + 0x74, zsf_glider::pattern("C6 87 C9 00 00 00 01 "))
+        && image.matches(set_sp_rva + 0xDE, zsf_glider::pattern("48 8D 8F B0 04 00 00 ")),
         "SetSP body owns overheat and SP writes after interception boundary");
-    check(name_is(0x76BE2C0, "PlaySkill")
-        && read<std::uintptr_t>(0x76BE2C8) - preferred_base == 0x2A7D450,
+    check(name_is(0x72F0470, "PlaySkill")
+        && read<std::uintptr_t>(0x72F0478) - preferred_base == 0x2A98270,
         "mounted PlaySkill registered exec identity");
-    call(0x2A7D4C6, 0x3161B10);
-    check(name_is(0x748A120, "RideWazaStaminaRate")
-        && read<std::uint32_t>(0x748A120 + 24) == 0xA
-        && read<std::uint32_t>(0x748A120 + 56) == 0x3A8
-        && image.matches(0x3161C8A, zsf_glider::pattern("F3 0F 59 B1 A8 03 00 00 ")),
+    call(0x2A982E6, 0x320F8C0);
+    check(name_is(0x709A7C0, "RideWazaStaminaRate")
+        && read<std::uint32_t>(0x709A7C0 + 24) == 0xA
+        && read<std::uint32_t>(0x709A7C0 + 56) == 0x3A8
+        && image.matches(0x320FA3A, zsf_glider::pattern("F3 0F 59 B1 A8 03 00 00 ")),
         "PlaySkill reads current global RideWazaStaminaRate field");
-    call(0x3161CBD, 0x2C1AF10); call(0x3161CD0, 0x337B4C0);
-    check(image.matches(0x337B4CB,
+    call(0x320FA6D, 0x2C4BD50); call(0x320FA80, 0x3468830);
+    check(image.matches(0x346883B,
         zsf_glider::pattern("F3 48 0F 2A 02 F3 0F 5C C2 F3 48 0F 2C C0 48 89 01 ")),
         "skill cost subtracts from signed raw SP before SetSP");
-    call(0x3161CDB, set_sp_rva);
-    call(0x2C2569F, kDamageEntryRva); call(0x2C2542B, kDamageEntryRva);
-    call(kDamageEntryRva + 0x7A, kResolveOwnerRva); call(kDamageEntryRva + 0xD4, kResolveOwnerRva);
-    check(image.matches(kAdvanceActionQueueRva + 0xE2, zsf_glider::pattern(
-        "48 8B 8E 78 01 00 00 48 8B 01 48 89 86 70 01 00 00 8B 86 80 01 00 00 ")),
+    call(0x320FA8B, set_sp_rva);
+    // Every damage route (authority wrapper, interface, multiplayer and the
+    // in-body redirect) still converges on the hooked implementation.
+    call(0x2C55E01, kDamageEntryRva); call(0x2C560E2, kDamageEntryRva); call(0x2C56398, kDamageEntryRva);
+    jump(0x2C55ACA, kDamageEntryRva); jump(0x2C560B6, kDamageEntryRva);
+    call(kDamageEntryRva + 0x8F, kResolveOwnerRva); call(kDamageEntryRva + 0x165, kResolveOwnerRva);
+    check(image.matches(kAdvanceActionQueueRva + 0x141, zsf_glider::pattern(
+        "48 8B 8E 78 01 00 00 0F 29 74 24 30 48 8B 01 48 89 86 70 01 00 00 8B 86 80 01 00 00 ")),
         "stock queue reads pending data, writes current action and reads pending count");
-    check(read<std::uint32_t>(kAdvanceActionQueueRva + 0xE5) == kActionQueueDataOffset
-        && read<std::uint32_t>(kAdvanceActionQueueRva + 0xEF) == kCurrentActionOffset
-        && read<std::uint32_t>(kAdvanceActionQueueRva + 0xF5) == kActionQueueCountOffset,
+    check(read<std::uint32_t>(kAdvanceActionQueueRva + 0x144) == kActionQueueDataOffset
+        && read<std::uint32_t>(kAdvanceActionQueueRva + 0x153) == kCurrentActionOffset
+        && read<std::uint32_t>(kAdvanceActionQueueRva + 0x159) == kActionQueueCountOffset,
         "bridge queue offsets equal stock instruction operands");
+    // The queue body is TickComponent: one vtable slot jumps to it, and it
+    // ticks the running action before touching XMM1. The detour must therefore
+    // declare and forward a float DeltaTime.
+    constexpr std::size_t action_tick_slot = 0x6EAFC00;
+    check(read<std::uintptr_t>(action_tick_slot) - preferred_base == 0x2BF50D0, "action component tick slot");
+    jump(0x2BF50D0, kAdvanceActionQueueRva);
+    check(image.matches(kAdvanceActionQueueRva + 0xC, zsf_glider::pattern("48 8B 89 70 01 00 00 48 85 C9 74 05 E8 "))
+        && image.relative(kAdvanceActionQueueRva + 0x19) == 0x280EF80
+        && image.matches(0x280EF97, zsf_glider::pattern("F3 0F 11 4C 24 38 ")),
+        "queue body ticks the current action with DeltaTime from XMM1");
+    static_assert(std::is_same_v<AdvanceActionQueueFunction,
+        void(__fastcall*)(void*, float, void*, void*)>);
 
-    property(0x73E6260, "NativeDamageValue", 3, kNativeDamageOffset);
-    property(0x73E62A0, "BasePower", 3, kBasePowerOffset);
-    property(0x73E63C0, "IsBlowAttack", 0x4C, kBlowAttackOffset);
-    property(0x73E6410, "IsLeanBack", 0x4C, kLeanBackOffset);
-    property(0x73E6460, "BlowVelocity", 0x19, kBlowVelocityOffset);
-    property(0x73E6680, "Attacker", 0x12, kAttackerOffset);
-    property(0x73E6770, "AttackType", 0x1E, kAttackTypeOffset);
-    property(0x73E6810, "WeaponType", 0x1E, kWeaponTypeOffset);
-    property(0x73E6860, "HitLocation", 0x19, kHitLocationOffset);
-    property(0x73E69D0, "EffectType1", 0x1E, kEffectType1Offset);
-    property(0x73E6AF0, "EffectType2", 0x1E, kEffectType2Offset);
-    property(0x73E6E30, "DamageReactionAnimationType", 0x1E, kDamageReactionOffset);
-    property(0x73E7010, "CameraShake", 0x1E, kCameraShakeOffset);
-    property(0x73E70B0, "ForceRagdollSize", 0x1E, kForceRagdollSizeOffset);
-    property(0x73E7320, "statusID", 0x1E, kStatusIdOffset);
-    property(0x73E74A0, "HumanStunType", 0x1E, kHumanStunOffset);
-    property(0x73E74F0, "bIsExplosionDamage", 0x4C, kExplosionOffset);
-    check(name_is(0x8F04628, "PalDamageInfo") && read<std::uint32_t>(0x8F04630) == 0x130,
+    property(0x6FFF500, "NativeDamageValue", 3, kNativeDamageOffset);
+    property(0x6FFF540, "BasePower", 3, kBasePowerOffset);
+    property(0x6FFF660, "IsBlowAttack", 0x4C, kBlowAttackOffset);
+    property(0x6FFF6B0, "IsLeanBack", 0x4C, kLeanBackOffset);
+    property(0x6FFF700, "BlowVelocity", 0x19, kBlowVelocityOffset);
+    property(0x6FFF920, "Attacker", 0x12, kAttackerOffset);
+    property(0x6FFFA10, "AttackType", 0x1E, kAttackTypeOffset);
+    property(0x6FFFAB0, "WeaponType", 0x1E, kWeaponTypeOffset);
+    property(0x6FFFB00, "HitLocation", 0x19, kHitLocationOffset);
+    property(0x6FFFC70, "EffectType1", 0x1E, kEffectType1Offset);
+    property(0x6FFFD90, "EffectType2", 0x1E, kEffectType2Offset);
+    property(0x70000D0, "DamageReactionAnimationType", 0x1E, kDamageReactionOffset);
+    property(0x70002B0, "CameraShake", 0x1E, kCameraShakeOffset);
+    property(0x7000350, "ForceRagdollSize", 0x1E, kForceRagdollSizeOffset);
+    property(0x70005C0, "statusID", 0x1E, kStatusIdOffset);
+    property(0x7000740, "HumanStunType", 0x1E, kHumanStunOffset);
+    property(0x7000790, "bIsExplosionDamage", 0x4C, kExplosionOffset);
+    check(name_is(0x8B6ABC8, "PalDamageInfo") && read<std::uint32_t>(0x8B6ABD0) == 0x138,
         "current PalDamageInfo registered struct size");
-    check(name_is(0x73E6500, "BodyPartsType") && name_is(0x73E68B0, "FoliageModelId")
-        && read<std::uint32_t>(0x73E6500 + 56) - kBlowVelocityOffset == kBlowVelocitySize
-        && read<std::uint32_t>(0x73E68B0 + 56) - kHitLocationOffset == kHitLocationSize,
+    check(name_is(0x6FFF7A0, "BodyPartsType") && name_is(0x6FFFB50, "FoliageModelId")
+        && read<std::uint32_t>(0x6FFF7A0 + 56) - kBlowVelocityOffset == kBlowVelocitySize
+        && read<std::uint32_t>(0x6FFFB50 + 56) - kHitLocationOffset == kHitLocationSize,
         "vector copy spans end at the next current reflected member");
-    std::printf("NATIVE_GAME_CONTRACT PASS profile=%s entries=7 registered_execs=6 call_edges=13 damage_fields=17 queue_fields=3 stamina_route=true no_game_code_executed=true\n",
+    std::printf("NATIVE_GAME_CONTRACT PASS profile=%s entries=7 registered_execs=6 call_edges=18 tail_jumps=4 damage_fields=17 queue_fields=3 stamina_route=true no_game_code_executed=true\n",
         ZSF_NativeGameProfileV1());
 }

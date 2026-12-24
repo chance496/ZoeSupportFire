@@ -26,6 +26,14 @@ local function fixture()
     function ue:address(object)
         return Result.ok(object.address, "address", "test")
     end
+    function ue:fname(name)
+        return Result.ok(name, "fname", "test")
+    end
+    function ue:method(object, name, _, ...)
+        if not self:is_valid(object).ok then return Result.err("invalid", name, "test") end
+        local called, value = pcall(object[name], object, ...)
+        return called and Result.ok(value, name, "test") or Result.err("failed", name, "test")
+    end
     local logger = { emit = function() end, result = function() end }
     local actions = { cancel = function() return Result.ok(true, "cancel", "test") end }
     local service = HelicopterService.new(root, ue, logger, {}, actions)
@@ -89,21 +97,6 @@ for _, field in ipairs({ "runtime_generation", "actor_generation", "deployment_s
     end)
 end
 
-test("recursive_trigger_release", function()
-    local service, _, shooter, calls = fixture()
-    local nested
-    shooter.ReleaseTrigger = function(self)
-        calls[#calls + 1] = "release"
-        if #calls == 1 then
-            nested = service:quiesce_zoe_shooter_trigger(self, "nested")
-        end
-    end
-    equal(service:quiesce_zoe_shooter_trigger(shooter, "outer"), true,
-        "the outer trigger operation completes")
-    equal(nested, false, "the synchronous nested operation defers")
-    equal(table.concat(calls, ","), "release,reset,observe", "each method runs exactly once")
-end)
-
 test("release_error_preserves_independent_reset", function()
     local service, _, shooter, calls = fixture()
     shooter.ReleaseTrigger = function()
@@ -123,61 +116,132 @@ test("observation_failure_is_not_success", function()
         "unobserved trigger state cannot be reported successfully quiesced")
 end)
 
-local function retiring_shooters()
-    local service, root, shooter = fixture()
+-- Zoe with two weapon components, whose flags are noted by name.
+local function armed_fixture()
+    local service, root, shooter, calls = fixture()
     local second = { valid = true, address = "second", poison_reads = 0 }
-    service.zoe = { valid = true, address = "zoe" }
-    service.get_component = function() return shooter end
-    service.get_components = function() return { shooter, second } end
-    service.write_mounted_zoe_shoot_flag = function() return Result.ok(true, "flag", "test") end
-    shooter.ReleaseTrigger = function(self)
-        root.deployment_serial = root.deployment_serial + 1
-        self.poison = true
-        second.poison = true
+    for _, one in ipairs({ shooter, second }) do
+        one.shoot, one.aim = {}, {}
+        function one:SetDisableShootFlag(flag, disabled) self.shoot[flag] = disabled end
+        function one:SetDisableAimFlag(flag, disabled) self.aim[flag] = disabled end
+        one.ReleaseTrigger = one.ReleaseTrigger or function() end
+        one.ChangeIsShooting = one.ChangeIsShooting or function() end
+        one.IsShooting = one.IsShooting or function() return false end
     end
-    return service, root, shooter, second
+    service.zoe = { valid = true, address = "zoe" }
+    service.player = { valid = true, address = "player" }
+    service.get_components = function() return { shooter, second } end
+    return service, root, shooter, second, calls
 end
 
-for _, route in ipairs({ "aggregate", "raw", "acquire", "refresh", "release" }) do
-    test("caller_retirement_" .. route, function()
-        local service, _, shooter, second = retiring_shooters()
-        local flag_calls = 0
-        service.write_mounted_zoe_shoot_flag = function()
-            flag_calls = flag_calls + 1
-            return Result.ok(true, "flag", "test")
-        end
-        local returned
-        if route == "aggregate" then returned = service:quiesce_all_zoe_shooter_triggers("retired")
-        elseif route == "raw" then returned = service:quiesce_zoe_shooter()
-        elseif route == "acquire" then returned = service:acquire_mounted_zoe_shoot_block(shooter, "retired")
-        elseif route == "refresh" then returned = service:refresh_mounted_zoe_shoot_block("retired")
+local ZOE_FLAG = "ZSFHelicopterMountedBaseWeapon"
+
+test("block_and_release", function()
+    local service, _, shooter, second = armed_fixture()
+    shooter.shoot.Foreign, shooter.aim.Foreign = true, true
+    equal(service:block_weapon("zoe", "test"), true, "her weapon is blocked")
+    for _, one in ipairs({ shooter, second }) do
+        equal(one.shoot[ZOE_FLAG], true, "she cannot shoot")
+        equal(one.aim[ZOE_FLAG], true, "her aim does not slow her down")
+    end
+    service:release_weapon("zoe", "test")
+    for _, one in ipairs({ shooter, second }) do
+        equal(one.shoot[ZOE_FLAG], false, "she can shoot again")
+        equal(one.aim[ZOE_FLAG], false, "she can aim again")
+    end
+    equal(shooter.shoot.Foreign, true, "another block of the same weapon stays")
+    equal(shooter.aim.Foreign, true, "and so does another block of her aim")
+    equal(next(service.blocked_weapons.zoe), nil, "nothing is left to release")
+    shooter.shoot[ZOE_FLAG] = nil
+    service:release_weapon("zoe", "again")
+    equal(shooter.shoot[ZOE_FLAG], nil, "what is not blocked is not touched")
+end)
+
+-- The player's trigger and aim are their own: only shooting is blocked, with a flag of its own.
+test("weapon_of_the_player", function()
+    local service, _, shooter, second = armed_fixture()
+    shooter.ReleaseTrigger = function() error("the trigger is not touched") end
+    shooter.SetDisableAimFlag = function() error("the aim is not touched") end
+    equal(service:block_weapon("player", "test"), true, "the player's weapon is blocked")
+    equal(shooter.shoot.ZSFHelicopterMounted, true, "with a flag of its own")
+    equal(shooter.shoot[ZOE_FLAG], nil, "and not with that of Zoe")
+    -- The game took the flag away or gave the player another weapon component.
+    shooter.shoot.ZSFHelicopterMounted, second.shoot.ZSFHelicopterMounted = false, false
+    service.get_components = function() return { shooter } end
+    equal(service:block_weapon("player", "again"), true, "it is blocked again")
+    equal(shooter.shoot.ZSFHelicopterMounted, true, "half a second later at the latest")
+    second.shoot.ZSFHelicopterMounted = true
+    service:release_weapon("player", "test")
+    equal(shooter.shoot.ZSFHelicopterMounted, false, "the player can shoot again")
+    equal(second.shoot.ZSFHelicopterMounted, false, "with the earlier component as well")
+    equal(service:block_weapon("player", "test"), true, "a second ride blocks it again")
+    service.get_components = function() return {} end
+    equal(service:block_weapon("player", "test"), false, "without a weapon nothing is blocked")
+end)
+
+-- Whatever happens during the call: a weapon that may be blocked is released in the end.
+for _, fault in ipairs({ "recalled_during_block", "failed_release", "recalled_after_failure" }) do
+    test("never_blocked_for_good_" .. fault, function()
+        local service, root, shooter, second = armed_fixture()
+        local set = shooter.SetDisableShootFlag
+        if fault == "recalled_during_block" then
+            shooter.SetDisableShootFlag = function(self, ...)
+                set(self, ...)
+                root.deployment_serial = root.deployment_serial + 1
+            end
+            equal(service:block_weapon("zoe", fault), false, "the caller stops")
+            equal(second.shoot[ZOE_FLAG], nil, "the next weapon is not touched")
+            shooter.SetDisableShootFlag = set
         else
-            service.mounted_zoe_shoot_leases = { shooter = { object = shooter, address = "shooter" } }
-            returned = service:release_mounted_zoe_shoot_blocks("retired")
-            equal(flag_calls, 0, "retired trigger cleanup cannot dispatch a named flag write")
+            equal(service:block_weapon("zoe", fault), true, "her weapon is blocked")
+            shooter.SetDisableShootFlag = function() error("injected") end
+            service:release_weapon("zoe", fault)
+            equal(shooter.shoot[ZOE_FLAG], true, "it could not be released")
+            equal(second.shoot[ZOE_FLAG], false, "the other one is released all the same")
+            shooter.SetDisableShootFlag = set
+            if fault == "recalled_after_failure" then
+                service:empty_deployment_fields()
+                service.zoe = { valid = true, address = "zoe" }
+            end
         end
-        equal(returned, false, "the retired caller stops")
-        equal(shooter.poison_reads, 0, "the caller never reacquires the retired Shooter")
-        equal(second.poison_reads, 0, "the next enumerated Shooter is never inspected")
-        if route == "acquire" or route == "refresh" then
-            equal(service.mounted_zoe_shoot_leases.shooter, nil,
-                "a retired wrapper is never published as a new lease")
+        service:release_weapon("zoe", "next_time")
+        equal(shooter.shoot[ZOE_FLAG], false, "she can shoot again")
+        equal(next(service.blocked_weapons.zoe), nil, "nothing is left to release")
+    end)
+end
+
+-- A call into the game that ends the deployment. What was known before is not looked at again.
+for _, route in ipairs({ "quiesce", "block", "release" }) do
+    test("caller_retirement_" .. route, function()
+        local service, root, shooter, second = armed_fixture()
+        local method = route == "release" and "SetDisableShootFlag" or "ReleaseTrigger"
+        service.blocked_weapons.zoe = route == "release" and { shooter = shooter } or {}
+        shooter[method] = function(self)
+            root.deployment_serial = root.deployment_serial + 1
+            self.poison, second.poison = true, true
         end
+        if route == "quiesce" then
+            equal(service:quiesce_all_zoe_shooter_triggers("retired"), false, "the caller stops")
+        elseif route == "block" then
+            equal(service:block_weapon("zoe", "retired"), false, "the caller stops")
+        else
+            service:release_weapon("zoe", "retired")
+        end
+        equal(shooter.poison_reads, 0, "the weapon is not looked at again")
+        equal(second.poison_reads, 0, "and neither is the next one")
     end)
 end
 
 local function finish_fixture()
     local service, root = fixture()
     root.active = false
-    service.user_enabled = true
     service.zoe = nil
     for _, method in ipairs({
-        "set_partner_toggle_ui_state", "restore_mounted_ai_action_component_tick",
-        "restore_mounted_zoe_mesh_tick", "restore_mounted_partner_component_tick",
+        "set_partner_toggle_ui_state", "start_ride_components",
         "restore_mounted_aim_speed_override", "restore_mounted_camera_framing",
-        "clear_mounted_combat_context", "restore_zoe_camera_collision",
-        "restore_zoe_shooter", "destroy_session_ride_marker", "stop_propeller_sound",
-        "restore_pending_landing_ai", "schedule_post_dismount_probe_chain",
+        "restore_zoe_camera_collision",
+        "destroy_session_ride_marker", "stop_propeller_sound",
+        "watch_weapon_after_ride",
     }) do
         service[method] = function() end
     end
@@ -185,120 +249,6 @@ local function finish_fixture()
     service.zoe_airborne_snapshot = function() return nil end
     return service
 end
-
-local function disable_lease_fixture(original)
-    local service = finish_fixture()
-    local shooter = { valid = true, address = "shooter", poison_reads = 0 }
-    local flag = { value = original, read_failures = 0, write_failures = 0, reads = 0, writes = 0 }
-    setmetatable(shooter, {
-        __index = function(_, name)
-            if name ~= "bIsDisableShootingTemporarily" then return nil end
-            flag.reads = flag.reads + 1
-            if flag.read_failures > 0 then
-                flag.read_failures = flag.read_failures - 1
-                error("injected flag read failure")
-            end
-            return flag.value
-        end,
-        __newindex = function(self, name, value)
-            if name ~= "bIsDisableShootingTemporarily" then rawset(self, name, value); return end
-            flag.writes = flag.writes + 1
-            if flag.write_failures > 0 then
-                flag.write_failures = flag.write_failures - 1
-                error("injected flag write failure")
-            end
-            flag.value = value
-        end,
-    })
-    shooter.ReleaseTrigger = function() end
-    shooter.ChangeIsShooting = function() end
-    shooter.IsShooting = function() return false end
-    service.zoe = { valid = true, address = "zoe" }
-    service.restore_zoe_shooter = nil
-    service.stop_mounted_machinegun_fire = function() end
-    service.movement_component = function() return nil end
-    service.get_component = function(_, _, class)
-        if class:find("Shooter", 1, true) then return shooter end
-    end
-    service.get_components = function(_, _, class)
-        if class:find("Shooter", 1, true) then return { shooter } end
-        return {}
-    end
-    return service, shooter, flag
-end
-
-test("foreign_true_baseline_preserved", function()
-    local service, shooter, flag = disable_lease_fixture(true)
-    equal(service:write_zoe_shooter_disabled(shooter, true), true, "pre-existing block is observed")
-    equal(service.zoe_shooter_snapshot.disabled_owned, false, "ZSF did not write the existing true")
-    equal(service:finish_session("foreign_baseline"), true, "ordinary finish remains available")
-    equal(flag.value, true, "another owner's pre-existing disable is preserved")
-    equal(flag.writes, 0, "cleanup performs no raw false write without ownership")
-end)
-
-test("absent_lease_does_not_clear_foreign_shooter", function()
-    local service, _, flag = disable_lease_fixture(true)
-    equal(service:finish_session("no_lease"), true, "an unowned finish completes")
-    equal(flag.value, true, "a discovered Shooter alone grants no disable-write authority")
-    equal(flag.writes, 0, "no lease means no raw flag write")
-end)
-
-for _, fault in ipairs({ "read", "write" }) do
-    test("disable_" .. fault .. "_failure_retry_and_new_session", function()
-        local service, shooter, flag = disable_lease_fixture(false)
-        equal(service:write_zoe_shooter_disabled(shooter, true), true, "the original session owns its block")
-        flag[fault .. "_failures"] = 1
-        equal(service:finish_session("first_restore"), false, "a failed owned restore keeps cleanup pending")
-        assert(service.zoe_shooter_snapshot ~= nil, "the failed owned lease survives")
-        local reads, writes = flag.reads, flag.writes
-        equal(service:finish_session("same_tick"), false, "same-tick retries are fenced")
-        equal(flag.reads, reads, "same-tick retry reads no retained flag")
-        equal(flag.writes, writes, "same-tick retry repeats no native write")
-        service.tick_serial = service.tick_serial + 1
-        equal(service:finish_session("next_tick"), true, "the next tick restores and finishes")
-        equal(flag.value, false, "ordinary Zoe shooting is restored")
-        equal(service.zoe_shooter_snapshot, nil, "successful restore consumes the lease")
-        service.session_token = "new_session"
-        equal(service:write_zoe_shooter_disabled(shooter, true), true, "resummon can acquire a fresh lease")
-        equal(service:restore_zoe_shooter(), true, "the new session restores independently")
-        equal(flag.value, false, "repeated sessions preserve the enabled baseline")
-    end)
-end
-
-test("disable_retry_is_bounded", function()
-    local service, shooter, flag = disable_lease_fixture(false)
-    equal(service:write_zoe_shooter_disabled(shooter, true), true, "the mod owns the temporary block")
-    flag.write_failures = 1000
-    for _ = 1, 50 do
-        service.tick_serial = service.tick_serial + 1
-        equal(service:restore_zoe_shooter(), false, "permanent failure remains pending")
-    end
-    equal(service.zoe_shooter_snapshot.restore_attempts, 20, "existing dismount retry limit bounds dispatch")
-    equal(flag.writes, 21, "one acquisition plus at most twenty restore writes")
-    equal(flag.value, true, "failure cannot be reported as restored")
-end)
-
-test("retired_disable_lease_is_wrapper_free", function()
-    local service, shooter = disable_lease_fixture(false)
-    equal(service:write_zoe_shooter_disabled(shooter, true), true, "the old lifetime owns a block")
-    service.root.actor_generation = service.root.actor_generation + 1
-    shooter.poison = true
-    equal(service:restore_zoe_shooter(), true, "the old lifetime retires without restoration")
-    equal(shooter.poison_reads, 0, "not even IsValid inspects the retired component")
-    equal(service.zoe_shooter_snapshot, nil, "no retired lease blocks the replacement")
-end)
-
-test("replacement_shooter_keeps_its_own_flag", function()
-    local service, shooter, flag = disable_lease_fixture(false)
-    equal(service:write_zoe_shooter_disabled(shooter, true), true, "the old component is owned")
-    local replacement = { valid = true, address = "replacement", bIsDisableShootingTemporarily = true,
-        ReleaseTrigger = function() end, ChangeIsShooting = function() end, IsShooting = function() return false end }
-    service.get_component = function(_, _, class) if class:find("Shooter", 1, true) then return replacement end end
-    service.get_components = function(_, _, class) if class:find("Shooter", 1, true) then return { replacement } end return {} end
-    equal(service:finish_session("replacement"), true, "replacement discovery does not block cleanup")
-    equal(flag.value, false, "the exact old owned component is restored")
-    equal(replacement.bIsDisableShootingTemporarily, true, "the unowned replacement is not modified")
-end)
 
 test("recursive_finish_cleanup", function()
     local service = finish_fixture()

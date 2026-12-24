@@ -8,6 +8,21 @@ using UAssetAPI.UnrealTypes;
 using UAssetAPI.Unversioned;
 using System.Globalization;
 
+if (args.Length == 4 && args[0] == "check-game-layout")
+{
+    return GameLayout.Check(args[1], args[2], args[3]);
+}
+
+if (args.Length == 5 && args[0] == "tag-properties")
+{
+    return GameLayout.TagProperties(args[1], args[2], args[3], args[4]);
+}
+
+if (args.Length == 6 && args[0] == "rename-reference")
+{
+    return GameLayout.RenameReference(args[1], args[2], args[3], args[4], args[5]);
+}
+
 if (args.Length == 10 && args[0] == "clone-zsf-mounted-minigun-component")
 {
     string inputPath = args[1];
@@ -1330,6 +1345,15 @@ if (args.Length != 3)
     );
     Console.Error.WriteLine(
         "   or: UAssetWriter verify-zsf-salvo-single-pulse <input.uasset> <mappings.usmap>"
+    );
+    Console.Error.WriteLine(
+        "   or: UAssetWriter check-game-layout <mappings.usmap> <assets-root> <game-file-list.txt>"
+    );
+    Console.Error.WriteLine(
+        "   or: UAssetWriter tag-properties <input.uasset> <cook-mappings.usmap> <game-parents-root> <output.uasset>"
+    );
+    Console.Error.WriteLine(
+        "   or: UAssetWriter rename-reference <input.uasset> <mappings.usmap> <output.uasset> <old-text> <new-text>"
     );
     return 2;
 }

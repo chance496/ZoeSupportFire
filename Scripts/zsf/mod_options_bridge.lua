@@ -78,6 +78,7 @@ local PERCENT_KEYS = {
     helicopter_player_damage_reduction = true,
     rocket_chance = true,
     dodge_chance = true,
+    voice_volume = true,
 }
 
 local function choice_number_text(value)
@@ -163,9 +164,9 @@ function ModOptionsBridge:build_schema()
             ru = "Настройки мода Зои: вертолёт, залп,"
                 .. " уклонение, граната, голос.",
         },
-        -- v9 유지: 전체 헬리콥터 on/off 항목은 다시 퇴역했다. 기존 설정
-        -- 파일의 미등록 키는 프레임워크가 무시하며 나머지 값은 보존한다.
-        version = 9,
+        -- v10: 보이스 음량 추가. 기존 저장값은 그대로 유지되고, 설정
+        -- 파일의 미등록 키는 프레임워크가 무시한다.
+        version = 10,
         apply_mode = "event",
         options = options,
     }

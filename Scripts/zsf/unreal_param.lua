@@ -12,6 +12,10 @@ end
 -- UObject:type() returns a literal without reading the engine object. UObject
 -- has no get(): probing it enters FindProperty even when its owner has expired.
 -- Only synchronous Unreal parameter wrappers may enter that getter path.
+-- UE4SS 4.0.0 gave UObject an __eq that reads the other userdata as an object
+-- with a vtable. Parameter wrappers have none, so `inner == wrapper` is a
+-- native access violation that pcall cannot catch. Compare a value with its
+-- wrapper through rawequal only.
 function UnrealParam.unwrap_once(value)
     local kind = type(value)
     if kind == "table" then

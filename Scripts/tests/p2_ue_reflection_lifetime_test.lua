@@ -102,8 +102,7 @@ assert(ue:method({ ToString = function() return "value" end }, "ToString").value
 local Helicopter = require('zsf.helicopter.service')
 local helicopter = Helicopter.new({}, ue, { emit = function() end }, {}, {})
 local invalid_partner, partner_calls = poisoned(false)
-local partner = helicopter:partner_component_snapshot(invalid_partner, nil, 'verify')
-assert(partner_calls.reads == 0, 'helicopter snapshot reflected an expired component')
-assert(partner.skill_name == '<unavailable>')
+assert(helicopter:get_property(invalid_partner, 'SkillName') == nil)
+assert(partner_calls.reads == 0, 'helicopter reflected an expired component')
 
 print("PASS p2_ue_reflection_lifetime_test invalid_owner=true no_native_lookup=true no_validity_cache=true class_guard=true value_compatibility=true")

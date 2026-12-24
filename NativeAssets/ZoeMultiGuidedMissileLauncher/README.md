@@ -55,3 +55,9 @@ mips live in the package rather than arriving later through a separate
 component, flat `M_ZoeMissilePink`, overlay, or Rig is packaged. The built
 asset package is `LogicMods/ZoeSupportFire.pak`; PalSchema supplies the custom
 item mapping and four-round item value.
+
+## Palworld 1.1 migration
+
+`BP_ZoeMultiGuidedMissileProjectile` now stores property names instead of
+indices so a game update cannot shift them. Values are unchanged. See
+`NativeAssets/Compatibility111/README.md`.

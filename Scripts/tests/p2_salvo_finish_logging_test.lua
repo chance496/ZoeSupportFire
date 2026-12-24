@@ -32,6 +32,7 @@ local function run_case(level, fail_cooldown, legacy_logger)
     })
     assert(started.ok, "runtime starts")
     local root, service = started.value, started.value.missile_salvo_service
+    local actions = mock.zoe_controller:GetAIActionComponent()
     local terminal = false
     local snapshot_calls, generator_calls = 0, 0
     local original_snapshot = service.weapon_invariant_snapshot
@@ -71,7 +72,7 @@ local function run_case(level, fail_cooldown, legacy_logger)
             invoke("missile_salvo:equip_step")
         end
     end
-    for _ = 1, 3 do invoke("missile_salvo:next_pulse") end
+    for _ = 1, 4 do invoke("missile_salvo:next_pulse") end
     invoke("missile_salvo:burst_terminal")
     if fail_cooldown then
         service.start_cooldown = function()
@@ -85,8 +86,7 @@ local function run_case(level, fail_cooldown, legacy_logger)
             result = function(_, ...) return logger:result(...) end,
         }
     end
-    local actions = mock.zoe_controller:GetAIActionComponent()
-    actions.tick_enabled = false
+    assert_equal(actions.tick_enabled, false, "AI paused")
     invoke("missile_salvo:restore_step")
     assert_equal(root.missile_salvo.state, "IDLE", "terminal state")
     assert_equal(root.missile_salvo.last_terminal, "COMPLETED", "four-shot terminal")
@@ -97,7 +97,6 @@ local function run_case(level, fail_cooldown, legacy_logger)
     assert_equal(actions.tick_enabled, true, "AI tick restored")
     assert_equal(tostring(mock.shooter_weapon:GetClass():GetFullName()),
         original_rifle_class, "rifle restored by original verification")
-    assert(mock.native_attack_requests >= 1, "AI re-engaged")
     assert_equal(mock.objects.shooter.bIsShooting, false, "trigger latch released")
     if not fail_cooldown then
         assert(root.missile_salvo.missile_ready_at > now, "cooldown starts")
@@ -126,13 +125,6 @@ local function run_case(level, fail_cooldown, legacy_logger)
         assert_equal(snapshot_calls, info_enabled and 1 or 0, "terminal diagnostic snapshots")
         assert_equal(generator_calls, info_enabled and 1 or 0, "terminal diagnostic generator reads")
     end
-    -- The delayed safety repair still executes with INFO disabled.
-    mock.shooter_weapon = nil
-    mock.objects.shooter.bIsShooting = true
-    local repairs_before = mock.change_is_shooting_requests
-    invoke("missile_salvo:post_release_probe")
-    assert_equal(mock.objects.shooter.bIsShooting, false, "post-release unarmed repair")
-    assert(mock.change_is_shooting_requests > repairs_before, "paired trigger repair")
     assert(root:teardown("finish_logging_test").ok)
 end
 

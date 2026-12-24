@@ -43,9 +43,10 @@ namespace zsf_glider
         "90 48 8B 4D 8F 48 85 C9 74 06 E8 ?? ?? ?? ?? 90 "
         "48 8B 9C 24 48 01 00 00 48 81 C4 00 01 00 00 41 "
         "5F 41 5E 5F 5E 5D C3 ");
-    // 1.0.4 adds the actor-created delegate and moves the selected class and
-    // actor fields by 0x10. Keep the entire audited callback layout exact;
-    // the detour still runs before its first write and forwards all new work.
+    // 1.1.1 keeps the audited callback: same weak/class checks, selected class
+    // (+0x130), actor (+0xF0) and actor-created delegate (+0xC0). Only the
+    // trailing component flag moved (+0x140 -> +0x168). Keep the whole layout
+    // exact; the detour still runs before its first write.
     constexpr auto kApplyPattern = pattern(
         "48 85 D2 0F 84 42 01 00 00 48 89 5C 24 08 57 48 "
         "83 EC 20 48 8B FA 48 8B D9 E8 ?? ?? ?? ?? 48 85 "
@@ -66,7 +67,7 @@ namespace zsf_glider
         "B8 02 03 00 00 00 74 1B 45 33 C0 B2 01 48 8B CB "
         "E8 ?? ?? ?? ?? 48 8B 8B F0 00 00 00 E8 ?? ?? ?? "
         "?? EB 0D 45 33 C0 33 D2 48 8B CB E8 ?? ?? ?? ?? "
-        "80 BB 40 01 00 00 00 74 08 48 8B CB E8 ?? ?? ?? "
+        "80 BB 68 01 00 00 00 74 08 48 8B CB E8 ?? ?? ?? "
         "?? 48 8B 5C 24 30 48 83 C4 20 5F C3 ");
     constexpr auto kPathStringPattern = pattern(
         "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 40 33 "

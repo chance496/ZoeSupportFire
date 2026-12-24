@@ -280,6 +280,9 @@ function DeferredBootstrap.start(options, controls)
             local ok, handle = pcall(register_post, function()
                 local current = bridge.controller
                 if type(current) == "table" then
+                    -- Each loaded map gets its own wait for the player; time
+                    -- spent at the title must not use it up.
+                    current.world_wait_attempts = 0
                     current:schedule("load_map_post")
                 end
                 return nil

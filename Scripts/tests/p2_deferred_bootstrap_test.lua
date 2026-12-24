@@ -191,6 +191,24 @@ do
     assert_equal(state.starts, 1, "real world may start after title waits expire")
 end
 
+-- Waiting at the title must not use up the wait of the world loaded next.
+do
+    local environment = new_environment(false)
+    local state = { loads = 0, starts = 0 }
+    DeferredBootstrap.start({}, {
+        bootstrap_loader = new_loader(state), environment = environment,
+    })
+    environment.post_hooks[1]()
+    for index = 1, 4 do environment.delayed[index].callback() end
+    environment.post_hooks[1]()
+    environment.delayed[5].callback()
+    assert_equal(#environment.delayed, 6,
+        "a world whose player is late is checked again")
+    environment.world_ready = true
+    environment.delayed[6].callback()
+    assert_equal(state.starts, 1, "the late player world starts the runtime")
+end
+
 do
     local environment = new_environment(true)
     environment.ExecuteInGameThreadWithDelay = nil

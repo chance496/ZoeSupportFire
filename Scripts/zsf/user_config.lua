@@ -13,7 +13,7 @@ local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 local UserConfig = {}
 UserConfig.__index = UserConfig
 
-UserConfig.SCHEMA_VERSION = 6
+UserConfig.SCHEMA_VERSION = 7
 
 -- 메뉴 표시 순서 = 이 배열 순서. label 은 영문, desc 는 한국어 라벨.
 UserConfig.SCHEMA = {
@@ -150,20 +150,17 @@ UserConfig.SCHEMA = {
         kind = "boolean",
         desc = "조이 AI 보이스 on/off",
     },
+    {
+        -- 모드 음성은 언리얼 기본 오디오로 재생되어 게임(Wwise)의 음량
+        -- 설정을 따르지 않는다. 그래서 별도 음량이 필요하다.
+        key = "voice_volume",
+        i18n = { ja = "ゾーイのAIボイスの音量", zh = "佐伊AI语音音量", ru = "Громкость голоса Зои" },
+        label = "AI Voice Volume",
+        desc = "조이 AI 보이스 음량",
+        kind = "number", default = 1, min = 0, max = 1,
+        choices = { 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1 },
+    },
 }
-
-function UserConfig.schema_entry(name)
-    if type(name) ~= "string" then
-        return nil
-    end
-    local lowered = name:lower()
-    for _, entry in ipairs(UserConfig.SCHEMA) do
-        if entry.key == lowered or entry.alias == lowered then
-            return entry
-        end
-    end
-    return nil
-end
 
 local function clamp(entry, value)
     if entry.kind == "boolean" then
@@ -243,6 +240,11 @@ function UserConfig:apply()
         end
         root.features.voice_enabled =
             self.voice_feature_base and v.voice_enabled == true
+    end)
+    pcall(function()
+        if type(root.voice_director_service) == "table" then
+            root.voice_director_service.volume = v.voice_volume
+        end
     end)
     pcall(function()
         if type(root.missile_salvo_service) == "table" then

@@ -1,6 +1,7 @@
 local Result = require("zsf.result")
 local UnrealParam = require("zsf.unreal_param")
 local SalvoStillness = require("zsf.combat.salvo_stillness")
+local ShootingEnd = require("zsf.combat.shooting_end")
 local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 
 -- 조이 전용 4연장 미사일의 단독 소유자 (E2: 장착 살보 창).
@@ -20,12 +21,12 @@ local TacticalWeaponPolicy = require("zsf.combat.tactical_weapon_policy")
 -- 직선 예약 콜백 사슬로만 진행하며, 모든 실패는 복귀 꼬리로 떨어진다(fail-open,
 -- 어떤 종단도 맨손으로 끝나지 않는다).
 --
--- AI 복귀(1급 요구): 소총 재생성 후 (1) 슈터 재바인드를 클래스 대조로
--- 검증하고(과도기 판독 불가는 대기 - READY 블립 규칙), (2) 검증된
--- 재점화(2026-08-09 PASS: AttackForEnemy + SetTargetAndNextAction +
--- StartNextAction_Event)를 쏘고, (3) +3초 프로브가 실사격을 수치로
--- 판정하며 조준-정체면 1회 재점화한다. 재장전 요청은 어디에도 없다
--- (NPC 탄창 표시는 코스메틱 - 0.6.13 판정 종결).
+-- 앞뒤의 소총 사격: 게임의 사격 액션은 하던 중에 손이 비면 걸어 둔 타이머를
+-- 잊고, 잊힌 것이 살보 중에 런처를 쏘거나 빈손으로 주먹질한다
+-- (zsf/combat/shooting_end.lua). 그래서 살보는 AI 를 멈추고 하던 액션을
+-- 소총을 든 채로 끝낸 뒤에야 무기를 바꾸고, 소총이 손에 돌아온 뒤에야 AI 를
+-- 깨운다. 그러면 조이는 스스로 다시 쏜다.
+-- 재장전 요청은 어디에도 없다(NPC 탄창 표시는 코스메틱 - 0.6.13).
 --
 -- 무기 변이 계약: 변이는 살보 창(missile_salvo_start..finish) 안에서만,
 -- 짝을 맞춰 일어난다. 릴리스 게이트가 창 밖 변이 부재와 짝 맞춤 로그를
@@ -60,13 +61,6 @@ local ROLL_WAIT_KEY = "missile_salvo:roll_wait"
 local DODGE_DEFER_MS = 150
 local MAX_DODGE_DEFERS = 40
 local COOLDOWN_WAKE_KEY = "missile_salvo:cooldown_wake"
--- 전투 종료(표적 해제) 순간의 고아 트리거 청소(0.8.12): 살보 프로브의
--- +3초 창 밖에서 전투가 끝나면 홀스터 뒤에도 슈터가 맨손 사격을
--- 이어가 주먹 꼬리(~3방)가 남았다. 표적 해제 이벤트가 0ms/1200ms 두
--- 번의 일회 실행을 예약해 병리쌍(사격중+무기없음)만 해제한다. 두 번째
--- 실행은 홀스터가 전이보다 늦게 끝나는 경우를 덮는다. 틱 감시 아님.
-local ORPHAN_TRIGGER_SWEEP_KEY = "missile_salvo:orphan_trigger_sweep"
-local ORPHAN_SWEEP_DELAYS_MS = { 0, 1200 }
 -- 장착 사슬: 모든 단계가 예약 콜백에서만 돈다(훅 안 무기 변이 금지).
 -- 검증은 항상 "유계 대기 후 재판독"이며 재디스패치가 아니다(과거 READY
 -- 블립 -> 이중 장착 -> 15초 잠금의 재발 방지 규칙).
@@ -82,6 +76,9 @@ local MISSILE_SHOT_TIMEOUT_KEY = "missile_salvo:shot_timeout"
 local BURST_TERMINAL_KEY = "missile_salvo:burst_terminal"
 local BURST_WATCHDOG_KEY = "missile_salvo:burst_watchdog"
 local BURST_WATCHDOG_MS = 5000
+-- The launcher is seen raised for a moment before its first missile. Until the
+-- weapon change has settled the game refuses a trigger pull without a word.
+local LAUNCHER_RAISE_MS = 450
 local MISSILE_INTER_SHOT_DELAY_MS = 500
 local MISSILE_SHOT_TIMEOUT_MS = 450
 local MISSILE_MAX_RETRIES_PER_SHOT = 3
@@ -98,24 +95,16 @@ local MAX_TARGET_DISTANCE_M = 300
 local BATTLE_FINISH_ESCAPE = 1
 local PAL_UTILITY_CDO = "/Script/Pal.Default__PalUtility"
 local SHOOTER_COMPONENT_CLASS = "/Script/Pal.PalShooterComponent"
--- 살보 종료 뒤 소총 상태 프로브 지연. 복귀 판정(실사격 여부)을 수치로
--- 남기고, 조준-정체를 감지하면 재점화를 1회 더 쏜다.
--- 0.8.26 사용자 지정: 3초는 적 공세 속 테스트가 어려워 1초로 단축.
--- 오판 방지 보강 - 정체 판정에 "소총 확보" 조건(미확보=회복 중이지
--- 정체 아님)을 추가하고, 반복을 2회로 늘려 1/2/3초 삼중 검사로 기존
--- 커버리지를 유지한다.
-local POST_RELEASE_PROBE_DELAY_MS = 1000
--- AllCancel 후 헤이트 재형성 유예(0.8.27). 진짜 전투 종료라면 이
--- 유예가 지난 뒤의 관측이 유령을 청산한다.
-local GHOST_GRACE_AFTER_RESTART_S = 10.0
-local POST_RELEASE_PROBE_KEY = "missile_salvo:post_release_probe"
 -- 초기 정착 5초(사용자 지정): 소환 직후에는 소총 교전이 먼저 보이고,
 -- 첫 살보는 5초 뒤에 온다.
 local INITIAL_SETTLE_SECONDS = 5.0
 -- 살보 보호 창(사용자 지정 설계): 살보 동안 피격 반응을 잠그고(슈퍼
 -- 아머), 회피를 끄고(회피 서비스가 is_protection_window 로 양보), 받는
--- 피해를 50%로 줄인다. 발사 중에는 AI 조준을 켜둔 채 이름 있는 이동
--- 플래그만 유지한다. 별도 stillness lease는 장착 중 AI 평가만 멈춘다.
+-- 피해를 50%로 줄인다. AI 는 소총을 치우기 전부터 소총이 돌아올 때까지
+-- 세워 둔다. 켜 두면 발 사이에 몸을 딴 데로 돌리고, 표적이 죽거나 플레이어가
+-- 멀어지는 순간 전투를 끝내면서 게임이 런처를 거둬 살보가 끊긴다(2026-12-24
+-- 실측: 몸 방향 오차 평균 40~89도, 표적 사망 0.03초 뒤 2발에서 중단).
+-- 표적 추적은 발마다 몸을 돌리는 align_pulse_facing 이 맡는다.
 local SALVO_FIRE_FLAG = "ZSFMissileSalvo"
 local DAMAGE_REACTION_COMPONENT_CLASS =
     "/Script/Pal.PalDamageReactionComponent"
@@ -144,6 +133,7 @@ local LAUNCHER_CLASS_NAME = "BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC_C"
 local LAUNCHER_CLASS_OBJECT =
     LAUNCHER_CLASS_PACKAGE .. "." .. LAUNCHER_CLASS_NAME
 local LAUNCHER_CLASS_FRAGMENT = "ZoeMultiGuidedMissileLauncher_Salvo_NPC"
+local MISSILE_CLASS = "BP_ZoeMultiGuidedMissileProjectile_C"
 local RIFLE_CLASS_FRAGMENT = "AssaultRifle"
 -- 장착 전환 중 핑크 재질을 미리 입혀 스톡 재질 프레임 노출을 막는다
 -- (구세대 HIDE>APPLY>CHANGE>EQUIP>REAPPLY>SHOW 실증 시퀀스).
@@ -289,11 +279,11 @@ function MissileSalvo.new(root, ue, logger, clock, hooks)
         ue = ue,
         aggro_cut_generation = nil,
         aggro_cut_addresses = {},
+        used_weapons = {},
         deployment_serial = tonumber(root.deployment_serial),
         last_recall_serial = nil,
         recall_retired = false,
-        projectile_hook_retry_attempts = 0,
-        projectile_hook_retry_generation = nil,
+        settled_deployment = nil,
     }, MissileSalvo)
 end
 
@@ -844,13 +834,18 @@ end
 -- 전부 "다음 관측이 이어받는다"를 전제하는데, 관측 웨이크는 쿨다운
 -- 사슬에만 있어 그 전제가 공짜가 아니다. 옵저버의 순수 웨이크(쿨다운
 -- 무변이·스트릭 유계·프로브 직접 실행)를 빌려 전제를 보증한다.
-function MissileSalvo:arm_ghost_probe_retry(reason, options)
+function MissileSalvo:arm_ghost_probe_retry(reason)
     local observer = self.root.native_target_observer
     if type(observer) == "table"
         and type(observer.arm_probe_retry) == "function"
     then
-        observer:arm_probe_retry(reason, options)
+        observer:arm_probe_retry(reason)
     end
+end
+
+function MissileSalvo:combat_safety()
+    return type(self.root.combat_observer) == "table"
+        and self.root.combat_observer.safety or nil
 end
 
 -- Safety 평가(0.8.31): accept 를 거치지 않는 유일한 경로(동일 표적
@@ -858,8 +853,7 @@ end
 -- zoe_address 가 없으면 항상 UNKNOWN 을 돌려주므로(0.8.28 재표적
 -- 사문화의 원인) 주소를 반드시 채운다.
 function MissileSalvo:ghost_safety_allows(context, target_object, target_address)
-    local safety = type(self.root.combat_observer) == "table"
-        and self.root.combat_observer.safety or nil
+    local safety = self:combat_safety()
     if safety == nil then
         return false
     end
@@ -884,6 +878,11 @@ function MissileSalvo:ghost_safety_allows(context, target_object, target_address
     return evaluated.ok
         and type(evaluated.value) == "table"
         and evaluated.value.verdict == "ALLOW"
+end
+
+function MissileSalvo:is_zoe_knocked_out(zoe)
+    local safety = self:combat_safety()
+    return safety ~= nil and safety:is_knocked_out(zoe)
 end
 
 function MissileSalvo:reserve_automatic_missile(context)
@@ -955,6 +954,9 @@ function MissileSalvo:reserve_automatic_missile(context)
             "missile_salvo_reserve"
         )
     end
+    if self:is_zoe_knocked_out(context.zoe_actor) then
+        return Result.ok(false, "zoe_knocked_out", "missile_salvo_reserve")
+    end
     self.root.missile_salvo_actor = context.zoe_actor
 
     local target_result = self:target_context()
@@ -1000,8 +1002,7 @@ function MissileSalvo:reserve_automatic_missile(context)
     -- hate 게이트(0.7.6): 표적 캐시는 네이티브 훅이 갱신하는 값이라
     -- 전투가 끝나도 남는다. 2026-08-22 07:2x 실게임: AI 가 Follow/
     -- Standby 로 떠난 뒤에도 쿨다운마다 유령 표적에 살보 발사("허공에
-    -- 발사") + 복원 넛지가 죽은 교전을 되살려 맨손 전투 자세를 고착.
-    -- 재점화 넛지와 같은 hate 검사로 무장 자체를 막고 유령을 청산한다.
+    -- 발사"). 무장 자체를 막고 유령을 청산한다.
     local observer = self.root.native_target_observer
     if type(observer) == "table"
         and type(observer.target_in_combat_with_us) == "function"
@@ -1184,50 +1185,9 @@ function MissileSalvo:reserve_automatic_missile(context)
                     )
                 end
             end
-            -- AllCancel 유예(0.8.27): 복원·정체수리의 AllCancel 은
-            -- 헤이트 상태를 초기화한다. 그 직후의 no_active_hate 는
-            -- "전투 종료"가 아니라 우리 재구축의 잔향이라, 표적을
-            -- 버리면 살보마다 표적 가뭄(실측 24~57초)이 생겨 긴
-            -- 전투에서 런처가 침묵한다. 유예 창 안에서는 표적을
-            -- 유지한 채 무장만 보류한다 - 헤이트가 재형성되는 즉시
-            -- 다음 관측에서 무장한다.
-            if not in_combat
-                and self.last_ai_restart_clock ~= nil
-            then
-                local clock = self:current_time()
-                if clock.ok
-                    and clock.value - self.last_ai_restart_clock
-                        < GHOST_GRACE_AFTER_RESTART_S
-                then
-                    self.logger:emit(
-                        "INFO",
-                        "missile_salvo_ghost_check_deferred",
-                        {
-                            combat_reason = combat_reason,
-                            elapsed = clock.value
-                                - self.last_ai_restart_clock,
-                        }
-                    )
-                    -- 유예는 표적을 유지하고 무장만 보류한다 - 다음
-                    -- 관측이 보장되지 않으면 유예가 곧 사망이므로
-                    -- 재관측 웨이크를 함께 건다(0.8.31). 유예 방문은
-                    -- 예정된 자기 잔향이라 스트릭 예산을 태우지
-                    -- 않는다(감사 HOLE F).
-                    self:arm_ghost_probe_retry(
-                        "hate_grace",
-                        { exempt_streak = true }
-                    )
-                    return Result.ok(
-                        false,
-                        "missile_salvo_hate_grace",
-                        "missile_salvo_reserve"
-                    )
-                end
-            end
             if not in_combat then
-                -- 유령 청산: 표적 캐시를 비워 이 순환(무장 -> 발사 ->
-                -- 넛지)의 연료를 끊는다. 다음 실제 교전은 네이티브
-                -- 훅이 새로 채운다.
+                -- 유령 청산: 표적 캐시를 비운다. 다음 실제 교전은
+                -- 네이티브 훅이 새로 채운다.
                 combat.selected_target_object = nil
                 combat.selected_target_address = nil
                 combat.selected_target_route = nil
@@ -1253,10 +1213,6 @@ function MissileSalvo:reserve_automatic_missile(context)
                 if not peace_action then
                     self:arm_ghost_probe_retry("ghost_cleared_in_combat")
                 end
-                -- 전투 사멸의 실발화 신호(0.8.13): FSM 이 MOVE_OR_AIM
-                -- 에서 동결된 세션에서도 이 청산은 발화했다(20:44:22
-                -- 실증). 고아 트리거 청소를 여기에도 건다.
-                self:schedule_orphan_trigger_sweep("ghost_target_cleared")
                 return Result.ok(
                     false,
                     "missile_salvo_target_not_in_combat",
@@ -1475,6 +1431,9 @@ function MissileSalvo:schedule_equip_step(record, delay_ms, callback)
                     "zoe_actor_invalid"
                 )
             end
+            if self:is_zoe_knocked_out(record.zoe_actor) then
+                return self:finish_salvo(record, "CANCELLED", "zoe_knocked_out")
+            end
             return callback()
         end
     )
@@ -1489,6 +1448,8 @@ function MissileSalvo:step_quiet_gate(record)
     end
     record.shooter = shooter
     self:acquire_protection(record.zoe_actor)
+    self:pause_zoe_ai(record)
+    self:end_current_action(record.zoe_actor)
     local shooting = false
     pcall(function()
         shooting = unwrap(shooter.bIsShooting) == true
@@ -1506,6 +1467,35 @@ function MissileSalvo:step_quiet_gate(record)
         end)
     end
     return self:step_generate(record)
+end
+
+-- 새 액션을 막는다. 소총이 돌아온 뒤 release_protection 이 다시 켠다.
+function MissileSalvo:pause_zoe_ai(record)
+    local state = SalvoStillness.hold(self.ue, record.zoe_actor)
+    if state == record.ai_pause then return end
+    record.ai_pause = state
+    local movement = self:resolve_movement(record.zoe_actor)
+    if movement ~= nil then
+        self.ue:method(movement, "StopMovementImmediately", nil)
+    end
+    self.logger:emit("INFO", "missile_salvo_hold_still", {
+        serial = record.serial,
+        state = state,
+    })
+end
+
+-- 하던 액션을 게임의 정상 경로로 끝낸다. 구르기는 건드리지 않는다.
+function MissileSalvo:end_current_action(zoe_actor)
+    if self:is_dodge_rolling() then return end
+    local read = self.ue:method_object(zoe_actor, "GetActionComponent")
+    if not read.ok then
+        read = self.ue:member(zoe_actor, "ActionComponent", non_nil)
+    end
+    local component = read.ok and unwrap(read.value) or nil
+    local empty = self.ue:method(component, "ActionIsEmpty", nil)
+    if empty.ok and unwrap(empty.value) == false then
+        self.ue:method(component, "CancelAllAction", nil)
+    end
 end
 
 -- 첫 살보 동결 방지: 무기 타입 14 최초 장착이 캐릭터 런처 애니
@@ -1715,162 +1705,33 @@ function MissileSalvo:on_explosion_begin_play(explosion_param)
     return nil
 end
 
--- 미사일 피해 오버라이드(0.9.0): 살보 미사일의 기저 피해는 아이템
--- AttackValue(1600)가 스폰 시 탄에 스탬프된다 - 무기(PalWeaponBase)엔
--- 쓰기 표면이 없고(델리게이트 판독뿐) PalBullet:SetWeaponDamage 가
--- 유일한 실증 쓰기 프리미티브다(보너스 로켓·수류탄과 동일 경로).
--- 투사체 BP_ZoeMultiGuidedMissileProjectile 는 모드 전용 클래스라 우리
--- 런처만 발사한다 - 소유자 필터 없이 BeginPlay(pre) 훅으로 탄을 받아
--- 예약 콜백에서 기입한다(훅 콜스택 무변이 법칙). 레벨 계수는 하류
--- 네이티브 계산이 그대로 적용한다(로켓 실증).
-local PROJECTILE_BEGIN_PLAY_HOOK_KEY = "p2_zoe_missile_projectile_damage"
-local PROJECTILE_HOOK_RETRY_KEY = "missile_salvo:projectile_hook_retry"
-local PROJECTILE_HOOK_RETRY_MS = 200
-local PROJECTILE_HOOK_RETRY_LIMIT = 8
-local PROJECTILE_BEGIN_PLAY_HOOK_PATH =
-    "/Game/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher"
-    .. "/Blueprints/BP_ZoeMultiGuidedMissileProjectile"
-    .. ".BP_ZoeMultiGuidedMissileProjectile_C:ReceiveBeginPlay"
-
+-- The stock launcher gives all its missiles the same damage (its GetNPCWeaponDamage answers 500), no
+-- matter what the item says. So the option is written on the missile itself. When a shot is reported the
+-- missile already exists, and it hands its damage on to the explosion when it hits.
 function MissileSalvo:set_missile_damage(value)
-    local number = tonumber(value)
-    if number == nil then
+    value = tonumber(value)
+    if value == nil then
         return false
     end
-    self.missile_damage_override = math.floor(number + 0.5)
-    self:ensure_projectile_damage_hook()
+    self.missile_damage = math.floor(value + 0.5)
     return true
 end
 
-function MissileSalvo:schedule_projectile_damage_hook_retry()
-    if self.projectile_hook_registered == true
-        or self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return false
-    end
-    -- Retiring a party context advances the actor generation without clearing
-    -- this service. Reset its budget before checking the per-generation cap.
-    local generation = tonumber(self.root.actor_generation)
-    if self.projectile_hook_retry_generation ~= generation then
-        self.projectile_hook_retry_generation = generation
-        self.projectile_hook_retry_attempts = 0
-    end
-    if self.projectile_hook_retry_attempts
-        >= PROJECTILE_HOOK_RETRY_LIMIT
-    then
-        return false
-    end
-    self.projectile_hook_retry_attempts =
-        self.projectile_hook_retry_attempts + 1
-    local token = self.root:make_actor_token(self.root:next_action_id())
-    local scheduled = self.root.actions:schedule(
-        PROJECTILE_HOOK_RETRY_KEY,
-        PROJECTILE_HOOK_RETRY_MS,
-        token,
-        function()
-            self:ensure_projectile_damage_hook(true)
-            return Result.ok(true, "projectile_hook_retry_complete",
-                "missile_salvo_projectile_hook")
-        end
-    )
-    return scheduled.ok == true
-end
-
-function MissileSalvo:ensure_projectile_damage_hook(retry_allowed)
-    if self.active ~= true
-        or self.hooks == nil
-        or self.projectile_hook_registered == true
-    then
+function MissileSalvo:apply_missile_damage()
+    local damage = self.missile_damage
+    if damage == nil then
         return
     end
-    -- 투사체 BP 클래스는 첫 런처 스폰 전엔 로드돼 있지 않다 - 그 상태의
-    -- RegisterHook 은 dispatch_failed ERROR 로 찍힌다(12:30 실측 스팸).
-    -- 클래스가 보일 때까지 조용히 대기하고 프리웜마다 재시도한다
-    -- (native_target ensure_boundary 와 동일 계약).
-    local found = self.ue:static_find(PROJECTILE_BEGIN_PLAY_HOOK_PATH)
-    if not found.ok then
-        if retry_allowed == true then
-            self:schedule_projectile_damage_hook_retry()
+    local missiles = self.ue:find_all(MISSILE_CLASS)
+    local applied = 0
+    for _, missile in ipairs(missiles.ok and missiles.value or {}) do
+        if self.ue:method(missile, "SetWeaponDamage", nil, damage).ok then
+            applied = applied + 1
         end
-        return false
     end
-    local registered = self.hooks:register_hook(
-        PROJECTILE_BEGIN_PLAY_HOOK_KEY,
-        PROJECTILE_BEGIN_PLAY_HOOK_PATH,
-        function(projectile_param)
-            return self:on_projectile_begin_play(projectile_param)
-        end,
-        nil
-    )
-    -- BP 클래스는 팩과 함께 늦게 로드될 수 있다 - 실패는 다음
-    -- 프리웜에서 자가 재시도한다(사운드 훅과 동일 계약).
-    self.projectile_hook_registered = registered.ok
-        or registered.code == "duplicate_registration"
-    if self.projectile_hook_registered == true then
-        self.projectile_hook_retry_attempts = 0
-        return true
+    if applied == 0 then
+        self.logger:emit("WARN", "missile_damage_not_applied", { damage = damage })
     end
-    if retry_allowed == true then
-        self:schedule_projectile_damage_hook_retry()
-    end
-    return false
-end
-
-function MissileSalvo:on_projectile_begin_play(projectile_param)
-    local value = self.missile_damage_override
-    if value == nil then
-        return nil
-    end
-    local projectile = self.ue:unwrap_once(projectile_param)
-    if not projectile.ok or projectile.value == nil then
-        return nil
-    end
-    local actor = projectile.value
-    if self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return nil
-    end
-    local token = self.root:make_actor_token(self.root:next_action_id())
-    local deployment_serial = token.deployment_serial
-    self.root.actions:schedule(
-        "missile_salvo:projectile_damage",
-        0,
-        token,
-        function()
-            if deployment_serial ~= nil
-                and deployment_serial
-                    ~= tonumber(self.root.deployment_serial)
-            then
-                return Result.ok(
-                    false,
-                    "projectile_damage_deployment_stale",
-                    "missile_salvo_projectile_damage"
-                )
-            end
-            if not self.ue:is_valid(actor).ok then
-                return Result.ok(false, "projectile_gone",
-                    "missile_salvo_projectile_damage")
-            end
-            local written = self.ue:method(
-                actor,
-                "SetWeaponDamage",
-                nil,
-                value
-            )
-            if self.missile_damage_logged_value ~= value then
-                self.missile_damage_logged_value = value
-                self.logger:emit("INFO", "missile_damage_override_applied", {
-                    damage = value,
-                    written = written.ok == true,
-                })
-            end
-            return Result.ok(written.ok, "projectile_damage_written",
-                "missile_salvo_projectile_damage")
-        end
-    )
-    return nil
 end
 
 function MissileSalvo:ensure_sound_hooks()
@@ -1897,12 +1758,29 @@ function MissileSalvo:ensure_sound_hooks()
     })
 end
 
+function MissileSalvo:ensure_shooting_end_hook()
+    if self.hooks == nil or self.shooting_end_watched == true then
+        return
+    end
+    local watched = ShootingEnd.watch(self.root, self.ue, self.hooks, function(zoe)
+        local shooter = self:get_shooter(zoe)
+        if shooter ~= nil and not self.ue:method_object(shooter, "GetHasWeapon").ok then
+            self:quiesce_shooter_trigger(shooter)
+        end
+    end, function(zoe)
+        self:quiesce_shooter_trigger(self:get_shooter(zoe))
+    end)
+    self.shooting_end_watched = watched.ok
+    if not watched.ok then
+        self.logger:result("WARN", "zoe_shooting_end_unwatched", watched)
+    end
+end
+
 function MissileSalvo:prewarm_launcher_animations()
     -- 사운드 해석·훅 등록은 캐시/플래그 자가 가드라 세대 가드 밖에서
     -- 매 프리웜마다 재시도한다(초기 월드에서 실패했어도 자가 회복).
     local sounds_ready = self:resolve_salvo_sound_events()
     self:ensure_sound_hooks()
-    self:ensure_projectile_damage_hook()
     if self.anim_prewarm_generation == self.root.actor_generation then
         return
     end
@@ -2157,6 +2035,53 @@ function MissileSalvo:ensure_registration(record)
     return true
 end
 
+-- GenerateWeapn 은 새 무기를 만들 뿐 앞의 무기를 지우지 않는다. 살보마다 런처와 이전
+-- 소총이 하나씩 조이의 손에 숨은 채 남아 월드를 나갈 때까지 늘어나므로 적어 둔다.
+function MissileSalvo:generate_weapon(generator, weapon_type)
+    local former = unwrap(self.ue:member(generator, "WeaponActorBP").value)
+    if former ~= nil then
+        self.used_weapons[#self.used_weapons + 1] = former
+    end
+    return self.ue:method(generator, "GenerateWeapn", nil, weapon_type, false)
+end
+
+-- 지난 살보가 남긴 무기를 치운다. 날아가는 미사일의 주인이 런처라서 쏜 직후가 아니라 다음
+-- 살보를 시작할 때 한다. 생성기가 쥔 무기, 손에 든 무기, 다른 조이의 무기는 그대로 둔다.
+function MissileSalvo:remove_used_weapons(record)
+    local zoe = object_address(self.ue, record.zoe_actor)
+    local generated = object_address(
+        self.ue,
+        unwrap(self.ue:member(record.generator, "WeaponActorBP").value)
+    )
+    local in_hand = object_address(
+        self.ue,
+        self.ue:method_object(record.shooter, "GetHasWeapon").value
+    )
+    local kept, removed = {}, 0
+    for _, weapon in ipairs(self.used_weapons) do
+        if self.ue:is_valid(weapon).ok then
+            local address = object_address(self.ue, weapon)
+            local owner = object_address(
+                self.ue,
+                self.ue:method_object(weapon, "GetOwner").value
+            )
+            if owner ~= zoe or address == generated or address == in_hand then
+                kept[#kept + 1] = weapon
+            else
+                self.ue:method(weapon, "K2_DestroyActor", nil)
+                removed = removed + 1
+            end
+        end
+    end
+    self.used_weapons = kept
+    if removed > 0 then
+        self.logger:emit("INFO", "missile_salvo_used_weapons_removed", {
+            removed = removed,
+            serial = record.serial,
+        })
+    end
+end
+
 -- 2단계: 런처 생성. 생성기가 무기 맵을 통해 아이템 -> BP 클래스를
 -- 해석한다. IsDefaultEquip=false 라 가시적 스왑 애니메이션 경로를 탄다.
 function MissileSalvo:step_generate(record)
@@ -2169,16 +2094,16 @@ function MissileSalvo:step_generate(record)
         return self:finish_salvo(record, "CANCELLED", "generator_unavailable")
     end
     record.generator = generator
+    self:remove_used_weapons(record)
     -- 변이 추적: 여기서부터 무기 시스템을 건드린다. 디스패치 실패도
     -- 보수적으로 변이로 센다.
     record.weapon_mutated = true
-    local generated = self.ue:method(
-        generator,
-        "GenerateWeapn",
-        nil,
-        LAUNCHER_WEAPON_TYPE,
-        false
+    -- 생성은 조금 뒤에 끝난다. 그때까지 생성기는 앞의 무기를 쥐고 있다.
+    record.former_weapon_address = object_address(
+        self.ue,
+        unwrap(self.ue:member(generator, "WeaponActorBP").value)
     )
+    local generated = self:generate_weapon(generator, LAUNCHER_WEAPON_TYPE)
     if not generated.ok then
         return self:finish_salvo(record, "CANCELLED", "generate_dispatch_failed")
     end
@@ -2186,26 +2111,13 @@ function MissileSalvo:step_generate(record)
 end
 
 function MissileSalvo:step_verify_generate(record)
-    local generator = record.generator
-    local weapon = nil
-    pcall(function()
-        weapon = unwrap(generator.WeaponActorBP)
-    end)
-    local class_name = nil
-    if weapon ~= nil and self.ue:is_valid(weapon).ok then
-        local class = self.ue:method_object(weapon, "GetClass")
-        if class.ok then
-            local name = self.ue:method(class.value, "GetFullName", nil)
-            if name.ok then
-                class_name = tostring(unwrap(name.value))
-            end
-        end
-    end
+    local class_name, weapon = self:generator_weapon_class_name(record)
     local launcher_address = weapon ~= nil and self.ue:address(weapon) or nil
     if class_name == nil
         or class_name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil
         or launcher_address == nil
         or not launcher_address.ok
+        or tostring(launcher_address.value) == record.former_weapon_address
     then
         record.generate_samples = record.generate_samples + 1
         if record.generate_samples > GENERATE_MAX_SAMPLES then
@@ -2221,23 +2133,10 @@ function MissileSalvo:step_verify_generate(record)
     end
     record.launcher = weapon
     record.launcher_address = tostring(launcher_address.value)
-    -- The generated launcher is positive evidence that its packaged
-    -- projectile dependency is entering the object system.  Retry only the
-    -- known hook path for a bounded 1.6 seconds; the item AttackValue=1600
-    -- remains the safe damage source if the UFunction is still unavailable.
-    if self.projectile_hook_retry_generation
-        ~= tonumber(self.root.actor_generation)
-    then
-        self.projectile_hook_retry_generation =
-            tonumber(self.root.actor_generation)
-        self.projectile_hook_retry_attempts = 0
-    end
-    self:ensure_projectile_damage_hook(true)
     return self:step_equip(record)
 end
 
--- 3단계: 장착. 액션 슬롯 선점(구르기 중엔 건드리지 않음) + 핑크 재질
--- 선적용 + ChangeWeapon/EquipWeapon + 재적용. 그리고 정지 lease.
+-- 3단계: 장착. 핑크 재질 선적용 + ChangeWeapon/EquipWeapon + 재적용.
 function MissileSalvo:step_equip(record)
     local shooter = record.shooter
     local generator = record.generator
@@ -2247,59 +2146,10 @@ function MissileSalvo:step_equip(record)
     then
         return self:finish_salvo(record, "CANCELLED", "equip_prereq_missing")
     end
-    -- Keep movement held after step_trigger releases AI evaluation for aim.
     -- This scheduled boundary never adds a mutation to the native target hook.
     self:acquire_move_hold(record.zoe_actor)
-    -- 정지 lease: 장착 중 AI 평가를 멈춘다(예약 경로에서만).
-    if self.protection ~= nil and self.protection.stillness == nil then
-        local movement = self.ue:method_object(
-            record.zoe_actor,
-            "GetCharacterMovement"
-        )
-        local lease, lease_reason = SalvoStillness.acquire(
-            self.ue,
-            record.zoe_actor,
-            movement.ok and movement.value or nil
-        )
-        if type(lease) == "table" and lease.actions_comp ~= nil then
-            lease.actions_comp_address = object_address(
-                self.ue,
-                lease.actions_comp
-            )
-        end
-        self.protection.stillness = lease
-        self.logger:emit("INFO", "missile_salvo_hold_still", {
-            acquired = lease ~= nil,
-            at = "equip",
-            reason = lease_reason,
-            serial = record.serial,
-        })
-    end
-    -- 액션 슬롯 선점: 실행 중 근접/스텝이 장착을 무시하던 결함의 방지.
-    if not self:is_dodge_rolling() then
-        pcall(function()
-            local action_component = self.ue:method_object(
-                record.zoe_actor,
-                "GetActionComponent"
-            )
-            local component = action_component.ok
-                and action_component.value or nil
-            if component == nil then
-                local read = self.ue:member(
-                    record.zoe_actor,
-                    "ActionComponent",
-                    non_nil
-                )
-                component = read.ok and unwrap(read.value) or nil
-            end
-            if component ~= nil then
-                local empty = self.ue:method(component, "ActionIsEmpty", nil)
-                if empty.ok and unwrap(empty.value) == false then
-                    self.ue:method(component, "CancelAllAction", nil)
-                end
-            end
-        end)
-    end
+    -- 런처가 만들어지는 사이 시작된 액션이 있으면 장착을 무시한다.
+    self:end_current_action(record.zoe_actor)
     -- 스톡 재질 프레임 노출 방지: 숨김 -> 재질 -> 교체 -> 재적용 -> 표시.
     pcall(function()
         weapon:SetActorHiddenInGame(true)
@@ -2631,7 +2481,7 @@ function MissileSalvo:schedule_shot_timeout(record, expected_shots)
     )
 end
 
-function MissileSalvo:schedule_next_burst_pulse(record)
+function MissileSalvo:schedule_burst_pulse(record, delay_ms, reason)
     if self.root.actions == nil
         or type(self.root.actions.schedule) ~= "function"
     then
@@ -2644,18 +2494,17 @@ function MissileSalvo:schedule_next_burst_pulse(record)
     self.root.actions:cancel(MISSILE_NEXT_PULSE_KEY, "missile_salvo_next_pulse")
     return self.root.actions:schedule(
         MISSILE_NEXT_PULSE_KEY,
-        MISSILE_INTER_SHOT_DELAY_MS,
+        delay_ms,
         self:make_burst_timer_token(),
         function()
-            return self:request_burst_pulse(record, "actual_shot_confirmed")
+            return self:request_burst_pulse(record, reason)
         end
     )
 end
 
 -- Each existing scheduled pulse attempt gets one instantaneous body turn.
 -- No rotation policy or controller state is owned, so there is no old yaw to
--- restore. The first native pull can wait until its 450ms retry; that retry
--- must also observe the current target and any intervening native body turn.
+-- restore. A retried pull observes the current target again, too.
 function MissileSalvo:align_pulse_facing(record)
     record.facing_attempts = (record.facing_attempts or 0) + 1
     local function owner_reason()
@@ -2702,7 +2551,7 @@ function MissileSalvo:align_pulse_facing(record)
         local origin, origin_reason = numeric_fields(self.ue, zoe,
             "K2_GetActorLocation", { "X", "Y" })
         local destination, target_reason = numeric_fields(self.ue,
-            target.value.target, "K2_GetActorLocation", { "X", "Y" })
+            target.value.target, "K2_GetActorLocation", { "X", "Y", "Z" })
         local rotation, rotation_reason = numeric_fields(self.ue, zoe,
             "K2_GetActorRotation", { "Pitch", "Yaw", "Roll" })
         if origin == nil then return false, "origin_" .. origin_reason end
@@ -2739,6 +2588,14 @@ function MissileSalvo:align_pulse_facing(record)
         if not changed.ok or unwrap(changed.value) ~= true then
             return false, "rotation_set_failed", changed.message
         end
+        -- A missile hunts the enemy nearest to this point. Her AI, which
+        -- moves it along with the target, is paused during a salvo.
+        local parameter = self:combat_safety():get_parameter_component(zoe)
+        local aimed = self.ue:method(parameter.value,
+            "SetOverrideTargetLocation", nil, destination)
+        if not aimed.ok then
+            return false, "target_point_failed", aimed.message
+        end
         return true, "aligned"
     end
     local ok, aligned, reason, detail = pcall(align)
@@ -2753,7 +2610,9 @@ function MissileSalvo:align_pulse_facing(record)
         then
             record.facing_warning_count = warnings + 1
             record.facing_warning_reasons[reason] = true
-            self.logger:emit("WARN", "missile_salvo_facing_skipped", {
+            -- The target may die between two shots: nothing to repair.
+            local level = reason == "hostile_target_unavailable" and "INFO" or "WARN"
+            self.logger:emit(level, "missile_salvo_facing_skipped", {
                 serial = record.serial,
                 shot = record.shots_fired + 1,
                 attempt = record.attempts_for_shot,
@@ -2775,6 +2634,9 @@ function MissileSalvo:request_burst_pulse(record, reason)
             "missile_salvo_pulse_stale",
             "missile_salvo_pulse"
         )
+    end
+    if self:is_zoe_knocked_out(record.zoe_actor) then
+        return self:finish_salvo(record, "CANCELLED", "zoe_knocked_out")
     end
     local weapon = record.launcher
     if weapon == nil or not self.ue:is_valid(weapon).ok then
@@ -2879,7 +2741,7 @@ function MissileSalvo:on_burst_shot_timeout(record, expected_shots)
     return self:request_burst_pulse(record, "shot_confirmation_retry")
 end
 
--- 4단계: 관측자를 먼저 열고 5초 전체 제한을 건 뒤 첫 1발을 요청한다.
+-- 4단계: 관측자를 먼저 열고 5초 전체 제한을 건 뒤 첫 1발을 예약한다.
 -- 구르기 중엔 진입만 유계 지연한다. 이후에는 실제 발사 확인만 다음
 -- 펄스를 열며, 표적 캐시 소실만으로 진행 중인 원자적 살보를 취소하지
 -- 않는다.
@@ -2959,34 +2821,18 @@ function MissileSalvo:step_trigger(record)
             "salvo_deadline_timer_failed"
         )
     end
-    -- 조준 추적 복원(0.8.3): 트리거가 당겨진 순간 정지 리스를 조기
-    -- 해제한다. 정지는 장착 창의 액션 경합 방지용인데 버스트까지
-    -- 유지하면 컨트롤러 ActionsComp 틱과 함께 네이티브 조준 갱신도
-    -- 얼어, 표적이 튕겨나가면 조준이 따라가지 못한다(2026-08-22 사용자
-    -- 보고). 슈퍼아머·회피 양보·피해 감산 등 나머지 보호 창은 복원
-    -- 완료까지 유지된다.
-    if self.protection ~= nil and self.protection.stillness ~= nil then
-        local helicopter_owned =
-            type(self.root.is_helicopter_session_active) == "function"
-            and self.root:is_helicopter_session_active() == true
-        local stillness_restored = SalvoStillness.release_and_repair(
-            self.ue,
-            self.protection.stillness,
-            record.zoe_actor,
-            helicopter_owned
-        )
-        self.protection.stillness = nil
-        self.logger:emit("INFO", "missile_salvo_stillness_released_early", {
-            restored = stillness_restored == true,
-            serial = record.serial,
-        })
-    end
     self.logger:emit("INFO", "missile_salvo_triggered", {
         fields_verified = fields_ok,
         serial = record.serial,
         sequencing = "ACTUAL_SHOT_CONFIRMED_FOUR_PULSES",
     })
-    return self:request_burst_pulse(record, "salvo_start")
+    local first = self:schedule_burst_pulse(
+        record, LAUNCHER_RAISE_MS, "salvo_start"
+    )
+    if not first.ok then
+        return self:finish_salvo(record, "CANCELLED", "first_shot_timer_failed")
+    end
+    return first
 end
 
 -- At most four read-only samples per salvo, attached to actual confirmations.
@@ -3141,6 +2987,7 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
         false,
         false
     )
+    self:apply_missile_damage()
     local fire_sound = self:play_fire_sound(record)
     self.logger:emit("INFO", "missile_salvo_shot", {
         action_id = record.action_id,
@@ -3158,7 +3005,9 @@ function MissileSalvo:on_burst_shot(record, _shooter, shooter_address)
             "all_shots_fired"
         )
     else
-        local scheduled = self:schedule_next_burst_pulse(record)
+        local scheduled = self:schedule_burst_pulse(
+            record, MISSILE_INTER_SHOT_DELAY_MS, "actual_shot_confirmed"
+        )
         if not scheduled.ok then
             self:schedule_burst_terminal(
                 record,
@@ -3251,9 +3100,13 @@ function MissileSalvo:finish_salvo(record, status, reason)
     end
     record.terminal_status = status
     record.terminal_reason = reason
+    if reason == "zoe_knocked_out" then
+        -- Her AI plays the fall: it does not wait for the rifle.
+        SalvoStillness.let_go(self.ue, record.zoe_actor)
+    end
     state.state = S.RESTORING
     state.last_terminal = status
-    state.last_failure_reason = status == "COMPLETED" and nil or reason
+    state.last_failure_reason = status ~= "COMPLETED" and reason or nil
     if status == "COMPLETED" then
         state.salvos_completed = state.salvos_completed + 1
     else
@@ -3295,18 +3148,15 @@ function MissileSalvo:restore_begin(record)
     if record.weapon_mutated ~= true then
         return self:restore_end(record, "no_mutation")
     end
-    -- 재생성 확정(0.7.9): 재부착은 3세션 라이브로 폐기됐다 - 원본
-    -- 소총은 런처 생성 시점에 네이티브 정리로 파괴되며(지연 소멸),
-    -- 재부착 검증은 죽어가는 액터를 잡는다(2026-08-22 08:0x: finish
-    -- 판독 정상 -> +3초 프로브 current_weapon=unreadable -> 맨손 질주).
-    -- 재생성의 진짜 결함(신품 소총과 기존 전투 트리의 AI 무기 핸들
-    -- 어긋남 = 조준 정체 룰렛, 0.7.5 serial 3 실증)은 복귀 꼬리의
-    -- AI 액션 재시작이 맡는다.
+    -- 재생성 확정(0.7.9): 원본 소총을 다시 붙이는 방법은 3세션 라이브로
+    -- 폐기됐다(2026-08-22 08:0x: finish 판독 정상 -> +3초 프로브
+    -- current_weapon=unreadable -> 맨손 질주). 쓰던 무기는 게임이 치우지
+    -- 않고 몸에 남긴다. 다음 살보의 remove_used_weapons 가 치운다.
     record.restore_route = "regenerated"
     local generator = record.generator or self:get_generator(record.zoe_actor)
     if generator ~= nil then
         record.generator = generator
-        self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
+        self:generate_weapon(generator, RIFLE_WEAPON_TYPE)
     end
     record.restore_samples = 0
     local scheduled = Result.ok(false)
@@ -3330,86 +3180,14 @@ function MissileSalvo:restore_begin(record)
     return Result.ok(true, "missile_salvo_restoring", "missile_salvo_restore")
 end
 
--- AI 전투 트리 재구축. 두 AllCancel 함수 모두 Instigator(Object) 인자를
--- 요구한다(2026-08-18 실증: 인자 없이 부르면 매 호출 예외). 취소된
--- 트리는 네이티브가 즉시 재구축하며, 그때 무기 핸들이 현재 무기(방금
--- 재생성한 소총)에 새로 물린다.
-function MissileSalvo:restart_zoe_ai_actions(zoe_actor)
-    local restarted = false
-    local clock = self:current_time()
-    if clock.ok then
-        self.last_ai_restart_clock = clock.value
-    end
-    pcall(function()
-        local controller = unwrap(zoe_actor:GetController())
-        if controller == nil or not self.ue:is_valid(controller).ok then
-            return
-        end
-        local component = nil
-        local accessor = self.ue:method_object(
-            controller,
-            "GetAIActionComponent"
-        )
-        if accessor.ok then
-            component = accessor.value
-        else
-            local read = self.ue:member(controller, "ActionsComp", non_nil)
-            component = read.ok and unwrap(read.value) or nil
-        end
-        if component == nil or not self.ue:is_valid(component).ok then
-            return
-        end
-        local dispatched = pcall(function()
-            component:AllCancelAction_Logic_HardScript_Reaction(
-                zoe_actor
-            )
-        end)
-        if not dispatched then
-            dispatched = pcall(function()
-                component:AllCancelActionPriorThanSoftScript(
-                    zoe_actor
-                )
-            end)
-        end
-        restarted = dispatched
-        -- 고아 틱 방지(0.8.32): 방금 AllCancel 이 틱을 꺼둔 리액션을
-        -- 죽였으면 다시 켤 주인이 사라져 조준·회전이 동결된다. 복구
-        -- 의무 승계는 틱 변이 소유 모듈(SalvoStillness)이 수행한다.
-        if dispatched then
-            local reenabled = SalvoStillness.reenable_if_disabled(
-                self.ue,
-                component
-            )
-            if reenabled ~= nil then
-                self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
-                    reenabled = reenabled,
-                    route = "ai_restart_successor_duty",
-                })
-            end
-        end
-    end)
-    return restarted
-end
-
 -- 복귀 검증 표면: 생성기 소유권(WeaponActorBP). 슈터의 GetHasWeapon 은
 -- AI 가 재교전으로 무기를 다시 들 때까지 비어 있어(비조준 운반) 복귀
--- 게이트로 쓰면 구조적으로 타임아웃한다 - 그 값은 +3초 프로브가 잰다.
+-- 게이트로 쓰면 구조적으로 타임아웃한다.
 function MissileSalvo:generator_weapon_class_name(record)
-    local generator = record.generator
-    if generator == nil or not self.ue:is_valid(generator).ok then
-        return nil
-    end
-    local weapon = nil
-    pcall(function()
-        weapon = unwrap(generator.WeaponActorBP)
-    end)
-    if weapon == nil or not self.ue:is_valid(weapon).ok then
-        return nil
-    end
+    local weapon = unwrap(
+        self.ue:member(record.generator, "WeaponActorBP").value
+    )
     local class = self.ue:method_object(weapon, "GetClass")
-    if not class.ok then
-        return nil
-    end
     local name = self.ue:method(class.value, "GetFullName", nil)
     if not name.ok then
         return nil
@@ -3441,21 +3219,23 @@ function MissileSalvo:restore_verify(record)
         -- 바로 손에 되돌린다(2026-08-08 실증 순서: ChangeWeapon ->
         -- EquipWeapon). 네이티브 기본 장착만 기다리면 런처가 장전을
         -- 다 돌 때까지 손에 남는다.
-        if rifle_actor ~= nil and record.shooter ~= nil
-            and self.ue:is_valid(record.shooter).ok
-        then
-            self.ue:method(
-                record.shooter,
-                "ChangeWeapon",
-                nil,
-                rifle_actor,
-                true
-            )
-        end
-        if record.generator ~= nil
-            and self.ue:is_valid(record.generator).ok
-        then
-            self.ue:method(record.generator, "EquipWeapon", nil)
+        if record.unarmed ~= true then
+            if rifle_actor ~= nil and record.shooter ~= nil
+                and self.ue:is_valid(record.shooter).ok
+            then
+                self.ue:method(
+                    record.shooter,
+                    "ChangeWeapon",
+                    nil,
+                    rifle_actor,
+                    true
+                )
+            end
+            if record.generator ~= nil
+                and self.ue:is_valid(record.generator).ok
+            then
+                self.ue:method(record.generator, "EquipWeapon", nil)
+            end
         end
     end
     if rifle_bound then
@@ -3468,13 +3248,7 @@ function MissileSalvo:restore_verify(record)
             record.restore_samples = 0
             local generator = record.generator
             if generator ~= nil then
-                self.ue:method(
-                    generator,
-                    "GenerateWeapn",
-                    nil,
-                    RIFLE_WEAPON_TYPE,
-                    false
-                )
+                self:generate_weapon(generator, RIFLE_WEAPON_TYPE)
             end
         else
             -- 종말 폴백: 어떤 무기든 장착된 채로 끝낸다(맨손 금지).
@@ -3507,7 +3281,7 @@ function MissileSalvo:restore_verify(record)
     return self:restore_end(record, "restore_unscheduled")
 end
 
--- 복귀 꼬리 2: lease 해제 + 재점화 + 프로브 + 종료 로그 + 쿨다운.
+-- 복귀 꼬리 2: lease 해제(AI 도 다시 깬다) + 종료 로그 + 쿨다운.
 function MissileSalvo:restore_end(record, restore_mode)
     if self.record ~= record then
         return Result.ok(
@@ -3518,43 +3292,27 @@ function MissileSalvo:restore_end(record, restore_mode)
     end
     local state = self.root.missile_salvo
     self:release_protection()
-    local status = record.terminal_status or "CANCELLED"
-    -- AI 재점화: 정상 완료·워치독 종단에서만. 회수(헬기)·클리어 계열은
-    -- 그쪽 소유자가 이어받는다.
-    local nudged = false
-    local ai_actions_restarted = false
-    if restore_mode ~= "quiesced"
-        and restore_mode ~= "stale_generation"
-        and restore_mode ~= "actor_invalid"
-    then
-        -- AI 액션 재시작(0.7.9): 재생성된 신품 소총은 기존 Combat_
-        -- Standard 의 무기 핸들과 어긋날 수 있고, 어긋나면 조준만 하고
-        -- 발사가 없는 정체가 세션 끝까지 고착된다(0.7.5 serial 3 실증;
-        -- 소프트 넛지 SetTargetAndNextAction 은 기존 트리를 재사용해
-        -- 무효). 실증된 AllCancel(Instigator=조이) 로 트리를 재구축하면
-        -- 핸들이 새 소총에 다시 물린다(2026-08-18 하차 실증 경로).
-        -- 취소 직후의 재점화 넛지가 새 트리를 표적에 다시 건다.
-        if record.weapon_mutated == true then
-            ai_actions_restarted = self:restart_zoe_ai_actions(record.zoe_actor)
-        end
-        local target_observer = self.root.native_target_observer
-        if type(target_observer) == "table"
-            and type(target_observer.nudge_native_engagement) == "function"
-        then
-            nudged = target_observer:nudge_native_engagement("salvo_restore")
-                == true
-        end
-        self:schedule_post_release_probe()
+    if record.started_at == nil then
+        self.record = nil
+        self.logger:emit("INFO", "missile_salvo_rifle_returned", {
+            deployment_serial = record.deployment_serial,
+            restore_mode = restore_mode,
+            unarmed = record.unarmed,
+        })
+        return Result.ok(
+            true,
+            "missile_salvo_rifle_returned",
+            "missile_salvo_restore"
+        )
     end
-    -- These reads only populate the INFO finish event. Weapon restoration,
-    -- AI repair and the post-release safety probe remain independent of logs.
+    local status = record.terminal_status or "CANCELLED"
+    -- These reads only populate the INFO finish event.
     if log_enabled(self.logger, "INFO") then
         local finish_snapshot = self:weapon_invariant_snapshot(record.zoe_actor)
         local start_snapshot = record.start_snapshot or {}
         local generator_weapon_class = self:generator_weapon_class_name(record)
         -- 판정 표면 분리: 생성기 소유권이 복귀 계약의 주인이고, 슈터
-        -- 스냅샷(current_weapon_*)은 넛지 직후라 비어 있는 게 정상이다
-        -- (AI 가 실제로 다시 들었는지는 +3초 프로브가 잰다).
+        -- 스냅샷(current_weapon_*)은 비어 있을 수 있다.
         local rifle_class_stable
         if restore_mode == "no_mutation" then
             rifle_class_stable =
@@ -3572,10 +3330,8 @@ function MissileSalvo:restore_end(record, restore_mode)
             current_weapon_class = finish_snapshot.current_weapon_class,
             current_weapon_magazine = finish_snapshot.current_weapon_magazine,
             generator_weapon_class = generator_weapon_class or "unreadable",
-            nudged = nudged,
             reason = record.terminal_reason or "unspecified",
             restore_mode = restore_mode,
-            ai_actions_restarted = ai_actions_restarted,
             restore_retry = record.restore_retry,
             restore_route = record.restore_route or "none",
             restore_samples = record.restore_samples,
@@ -3680,6 +3436,13 @@ function MissileSalvo:acquire_protection(zoe)
     end
     local reaction = self:zoe_component(zoe, DAMAGE_REACTION_COMPONENT_CLASS)
     if reaction ~= nil then
+        p.reaction = reaction
+        p.reaction_address = object_address(self.ue, reaction)
+        -- 작은 피격 동작(게임 1.1에 생긴 스위치). 켜 두지 않으면 맞을 때마다
+        -- 견착 자세가 0.2초씩 풀린다.
+        p.small_hit_owned = p.flag ~= nil and self.ue:method(
+            reaction, "SetAddDamageDisableFlag", nil, p.flag, true
+        ).ok
         pcall(function()
             local current = unwrap(reaction.DisableLargeDown)
             if type(current) == "boolean" then
@@ -3688,8 +3451,6 @@ function MissileSalvo:acquire_protection(zoe)
                     reaction.DisableLargeDown = true
                     p.large_down_owned =
                         unwrap(reaction.DisableLargeDown) == true
-                    p.reaction = reaction
-                    p.reaction_address = object_address(self.ue, reaction)
                 end
             end
         end)
@@ -3794,6 +3555,7 @@ function MissileSalvo:acquire_protection(zoe)
         pose_override = p.pose_override_owned == true,
         pose_override_readback = p.pose_override_readback,
         pose_override_verified = p.pose_override_verified == true,
+        small_hits_disabled = p.small_hit_owned == true,
     })
 end
 
@@ -3816,6 +3578,7 @@ function MissileSalvo:capture_protection_dirty_lease(reason)
         reaction_address = p.reaction_address,
         large_down_owned = p.large_down_owned == true,
         large_down_original = p.large_down_original,
+        small_hit_owned = p.small_hit_owned == true,
         ai_reaction_address = p.ai_reaction_address,
         ignore_rolling_owned = p.ignore_rolling_owned == true,
         ignore_rolling_original = p.ignore_rolling_original,
@@ -3824,15 +3587,11 @@ function MissileSalvo:capture_protection_dirty_lease(reason)
         damage_rate_original = p.damage_rate_original,
         shooter_address = p.shooter_address,
         pose_override_owned = p.pose_override_owned == true,
-        actions_comp_address = type(p.stillness) == "table"
-            and p.stillness.actions_comp_address or nil,
-        stillness_owned = type(p.stillness) == "table",
     }
     if lease.movement_address ~= nil or lease.reaction_address ~= nil
         or lease.ai_reaction_address ~= nil
         or lease.parameter_address ~= nil
         or lease.shooter_address ~= nil
-        or lease.actions_comp_address ~= nil
     then
         self.protection_dirty_lease = lease
         return true
@@ -3912,10 +3671,48 @@ function MissileSalvo:resolve_ai_reaction(zoe)
     return component.ok and component.value or nil, controller.value
 end
 
+-- 회수는 조이의 물건을 건드리지 않고 살보를 끝낸다. 그 순간에는 이미 없을 수
+-- 있기 때문이다. 그래서 잠긴 AI 와 런처는 다음에 나왔을 때 정리한다. 그대로 두면
+-- 런처를 든 채 나와 10초 넘게 소총을 쏘지 못한다(2026-12-24 실측).
+function MissileSalvo:settle_deployment(zoe)
+    if self.record ~= nil
+        or self.settled_deployment == self.deployment_serial
+    then
+        return
+    end
+    self.settled_deployment = self.deployment_serial
+    self.root.missile_salvo_actor = zoe
+    self:ensure_shooting_end_hook()
+    local record = {
+        deployment_serial = self.deployment_serial,
+        generator = self:get_generator(zoe),
+        restore_retry = 0,
+        restore_samples = 0,
+        shooter = self:get_shooter(zoe),
+        start_snapshot = {},
+        weapon_mutated = true,
+        zoe_actor = zoe,
+    }
+    local name = record.generator ~= nil
+        and self:generator_weapon_class_name(record) or nil
+    if name == nil or name:find(LAUNCHER_CLASS_FRAGMENT, 1, true) == nil then
+        SalvoStillness.let_go(self.ue, zoe)
+        return
+    end
+    record.token = self.root:make_actor_token(self.root:next_action_id())
+    record.unarmed = self:current_weapon_class_name(record.shooter) == nil
+    self.record = record
+    self:end_current_action(zoe)
+    self:restore_begin(record)
+end
+
 function MissileSalvo:authorize_context(context)
     local lease = self.protection_dirty_lease
     self.deployment_serial = tonumber(self.root.deployment_serial)
     self.recall_retired = false
+    if type(context) == "table" and context.zoe_actor ~= nil then
+        self:settle_deployment(context.zoe_actor)
+    end
     if type(lease) ~= "table" then
         return Result.ok(false, "missile_protection_lease_absent",
             "missile_context_authorize")
@@ -3986,6 +3783,15 @@ function MissileSalvo:authorize_context(context)
         zoe,
         DAMAGE_REACTION_COMPONENT_CLASS
     )
+    if lease.small_hit_owned and reaction ~= nil
+        and object_address(self.ue, reaction) == lease.reaction_address
+    then
+        local flag = self.ue:fname(SALVO_FIRE_FLAG)
+        local result = flag.ok and self.ue:method(
+            reaction, "SetAddDamageDisableFlag", nil, flag.value, false
+        ) or flag
+        restored = restored + (result.ok and 1 or 0)
+    end
     if lease.large_down_owned and reaction ~= nil
         and object_address(self.ue, reaction) == lease.reaction_address
     then
@@ -4000,7 +3806,7 @@ function MissileSalvo:authorize_context(context)
         restored = restored + (changed and 1 or 0)
     end
 
-    local ai_reaction, controller = self:resolve_ai_reaction(zoe)
+    local ai_reaction = self:resolve_ai_reaction(zoe)
     if lease.ignore_rolling_owned and ai_reaction ~= nil
         and object_address(self.ue, ai_reaction)
             == lease.ai_reaction_address
@@ -4061,30 +3867,6 @@ function MissileSalvo:authorize_context(context)
         end
     end
 
-    local helicopter_owned =
-        type(self.root.is_helicopter_session_active) == "function"
-        and self.root:is_helicopter_session_active() == true
-    if lease.stillness_owned and not helicopter_owned
-        and controller ~= nil and lease.actions_comp_address ~= nil
-    then
-        local read = self.ue:member(controller, "ActionsComp", non_nil)
-        local actions_comp = read.ok and unwrap(read.value) or nil
-        if actions_comp ~= nil
-            and object_address(self.ue, actions_comp)
-                == lease.actions_comp_address
-        then
-            local changed = false
-            pcall(function()
-                if unwrap(actions_comp:IsComponentTickEnabled()) == false then
-                    actions_comp:SetComponentTickEnabled(true)
-                    changed = unwrap(
-                        actions_comp:IsComponentTickEnabled()
-                    ) == true
-                end
-            end)
-            restored = restored + (changed and 1 or 0)
-        end
-    end
     self.logger:emit("INFO", "missile_dirty_protection_lease_resolved", {
         move_release_pending = self.protection_dirty_lease ~= nil,
         restored = restored,
@@ -4094,6 +3876,12 @@ function MissileSalvo:authorize_context(context)
 end
 
 function MissileSalvo:release_protection()
+    -- 가장 먼저 AI 를 깨워 나머지 해제와 함께 즉시 이어 가게 한다. 헬기가
+    -- 세워 두려는 것이면 헬기가 다시 세운다.
+    local ai_awake = SalvoStillness.let_go(
+        self.ue,
+        self.root.missile_salvo_actor
+    )
     local p = self.protection
     self.protection = nil
     if p == nil then
@@ -4118,18 +3906,6 @@ function MissileSalvo:release_protection()
             self.protection_dirty_lease = lease
         end
     end
-    -- 정지 lease 를 가장 먼저 복구해 스톡 AI 가 나머지 해제와 함께
-    -- 즉시 소유권을 되찾게 한다. 헬기 세션이 소유한 정지는 존중한다.
-    local helicopter_owned =
-        type(self.root.is_helicopter_session_active) == "function"
-        and self.root:is_helicopter_session_active() == true
-    local stillness_restored, stillness_repaired =
-        SalvoStillness.release_and_repair(
-            self.ue,
-            p.stillness,
-            self.root.missile_salvo_actor,
-            helicopter_owned
-        )
     if p.movement ~= nil and p.flag ~= nil
         and self.ue:is_valid(p.movement).ok
     then
@@ -4151,6 +3927,11 @@ function MissileSalvo:release_protection()
                 false
             )
         end
+    end
+    if p.small_hit_owned and self.ue:is_valid(p.reaction).ok then
+        self.ue:method(
+            p.reaction, "SetAddDamageDisableFlag", nil, p.flag, false
+        )
     end
     if p.large_down_owned and p.reaction ~= nil
         and self.ue:is_valid(p.reaction).ok
@@ -4203,361 +3984,14 @@ function MissileSalvo:release_protection()
         end
     end
     self.logger:emit("INFO", "missile_salvo_protection_released", {
+        ai_awake = ai_awake,
         move_released = move_released,
         move_release_pending = self.protection_dirty_lease ~= nil,
         pose_override_reset = pose_override_reset,
-        stillness_repaired = stillness_repaired,
-        stillness_restored = stillness_restored,
     })
 end
 
--- 살보 종료 +3초 소총 상태 프로브. 복귀 판정(실사격 여부)을 수치로
--- 남기고, 조준-정체를 감지하면 재점화를 1회 더 쏜다.
-function MissileSalvo:schedule_post_release_probe()
-    if self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return
-    end
-    local serial = self.root.missile_salvo.salvo_serial
-    local token = self.root:make_actor_token(self.root:next_action_id())
-    self.root.actions:schedule(
-        POST_RELEASE_PROBE_KEY,
-        POST_RELEASE_PROBE_DELAY_MS,
-        token,
-        function()
-            return self:emit_post_release_probe(serial)
-        end
-    )
-end
-
-function MissileSalvo:schedule_orphan_trigger_sweep(reason)
-    -- 해체 중(active=false)의 표적 해제는 청소 대상이 아니다 -
-    -- 레지스트리가 이미 비워진 뒤라 잔류 액션만 남긴다.
-    if self.root.active ~= true
-        or self.root.actions == nil
-        or type(self.root.actions.schedule) ~= "function"
-    then
-        return
-    end
-    for _, delay in ipairs(ORPHAN_SWEEP_DELAYS_MS) do
-        local token = self.root:make_actor_token(self.root:next_action_id())
-        self.root.actions:schedule(
-            ORPHAN_TRIGGER_SWEEP_KEY .. ":" .. tostring(delay),
-            delay,
-            token,
-            function()
-                return self:sweep_orphan_trigger(reason, delay)
-            end
-        )
-    end
-end
-
-function MissileSalvo:sweep_orphan_trigger(reason, delay)
-    local zoe = self.root.missile_salvo_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
-        return Result.ok(false, "sweep_actor_missing", "missile_salvo_sweep")
-    end
-    local shooter = self:get_shooter(zoe)
-    if shooter == nil then
-        return Result.ok(false, "sweep_shooter_missing", "missile_salvo_sweep")
-    end
-    local shooting = false
-    pcall(function()
-        shooting = unwrap(shooter.bIsShooting) == true
-    end)
-    if not shooting then
-        return Result.ok(false, "sweep_not_shooting", "missile_salvo_sweep")
-    end
-    -- 병리쌍 판정(0.8.13 확장): 무기 부재뿐 아니라 "무기는 있으나 쏠
-    -- 것이 전무"(탄창 0 + 예비 0 - 0.8.12 실게임의 21초 주먹 루프
-    -- 상태)도 병리다. 판독 불가 탄약은 정상 사격 절단을 피해 방치한다.
-    local weapon = self.ue:method_object(shooter, "GetHasWeapon")
-    local weapon_state = "missing"
-    if weapon.ok then
-        local remain, inventory = nil, nil
-        pcall(function()
-            remain = tonumber(unwrap(weapon.value:GetRemainBulletCount()))
-        end)
-        pcall(function()
-            inventory = tonumber(
-                unwrap(weapon.value:GetInventoryBulletCount())
-            )
-        end)
-        if remain == nil or inventory == nil then
-            return Result.ok(
-                false, "sweep_ammo_unreadable", "missile_salvo_sweep"
-            )
-        end
-        if remain > 0 or inventory > 0 then
-            return Result.ok(
-                false, "sweep_weapon_loaded", "missile_salvo_sweep"
-            )
-        end
-        weapon_state = "empty"
-    end
-    local released, state_reset = self:quiesce_shooter_trigger(shooter)
-    self.logger:emit("INFO", "missile_salvo_orphan_trigger_swept", {
-        delay_ms = delay,
-        released = released,
-        route = tostring(reason),
-        state_reset = state_reset,
-        weapon_state = weapon_state,
-    })
-    return Result.ok(true, "sweep_released", "missile_salvo_sweep")
-end
-
-function MissileSalvo:emit_post_release_probe(serial)
-    local zoe = self.root.missile_salvo_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
-        return Result.ok(false, "probe_actor_missing", "missile_salvo_probe")
-    end
-    local snapshot = self:weapon_invariant_snapshot(zoe)
-    local magazine_size = "unreadable"
-    local inventory_bullets = "unreadable"
-    local shooter_is_shooting = "unreadable"
-    local max_walk_speed = "unreadable"
-    local speed_probe_route = "movement_unavailable"
-    pcall(function()
-        local movement = self.ue:method_object(zoe, "GetCharacterMovement")
-        local movement_object = movement.ok and movement.value or nil
-        if movement_object == nil then
-            local member_read = self.ue:member(
-                zoe,
-                "CharacterMovement",
-                non_nil
-            )
-            movement_object = member_read.ok
-                and unwrap(member_read.value) or nil
-        end
-        if movement_object == nil then
-            return
-        end
-        speed_probe_route = "member_max_walk_speed"
-        local read = self.ue:member(movement_object, "MaxWalkSpeed", nil)
-        local speed = read.ok and tonumber(unwrap(read.value)) or nil
-        if speed == nil then
-            speed_probe_route = "get_max_speed"
-            local method_read = self.ue:method(
-                movement_object,
-                "GetMaxSpeed",
-                nil
-            )
-            speed = method_read.ok
-                and tonumber(unwrap(method_read.value)) or nil
-        end
-        if speed == nil then
-            speed_probe_route = "velocity_magnitude"
-            local velocity = self.ue:method(zoe, "GetVelocity", nil)
-            if velocity.ok and velocity.value ~= nil then
-                local ok, magnitude = pcall(function()
-                    local v = velocity.value
-                    return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
-                end)
-                if ok and tonumber(magnitude) ~= nil then
-                    speed = magnitude
-                end
-            end
-        end
-        if speed ~= nil then
-            max_walk_speed = speed
-        end
-    end)
-    pcall(function()
-        local shooter = self:get_shooter(zoe)
-        if shooter == nil then
-            return
-        end
-        pcall(function()
-            local shooting = unwrap(shooter.bIsShooting)
-            if type(shooting) == "boolean" then
-                shooter_is_shooting = shooting
-            end
-        end)
-        local weapon = self.ue:method_object(shooter, "GetHasWeapon")
-        if not weapon.ok then
-            return
-        end
-        local size = self.ue:method(weapon.value, "GetMagazineSize", nil)
-        if size.ok then
-            magazine_size = tonumber(unwrap(size.value)) or "unreadable"
-        end
-        local inventory = self.ue:method(
-            weapon.value,
-            "GetInventoryBulletCount",
-            nil
-        )
-        if inventory.ok then
-            inventory_bullets =
-                tonumber(unwrap(inventory.value)) or "unreadable"
-        end
-    end)
-    local actions_tick = "unavailable"
-    local current_action = "unavailable"
-    pcall(function()
-        local controller = unwrap(zoe:GetController())
-        if controller == nil or not self.ue:is_valid(controller).ok then
-            return
-        end
-        local read = self.ue:member(controller, "ActionsComp", non_nil)
-        local comp = read.ok and unwrap(read.value) or nil
-        if comp ~= nil and self.ue:is_valid(comp).ok then
-            local enabled = unwrap(comp:IsComponentTickEnabled())
-            if type(enabled) == "boolean" then
-                actions_tick = enabled
-            end
-        end
-        local ai_read = self.ue:method_object(
-            controller,
-            "GetAIActionComponent"
-        )
-        if not ai_read.ok then
-            return
-        end
-        local action_read = self.ue:method_object(
-            ai_read.value,
-            "GetCurrentAction_BP"
-        )
-        if not action_read.ok then
-            current_action = "empty"
-            return
-        end
-        local named = pcall(function()
-            current_action = tostring(
-                action_read.value:GetClass():GetFullName()
-            )
-        end)
-        if not named then
-            current_action = "unreadable"
-        end
-    end)
-    -- 사격 잔류의 일회성 수리(0.8.11, 0.8.13 확장): 병리 = 쏘는 중인데
-    -- 쏠 수단이 없음 - 무기 부재(맨손 PullTrigger) 또는 무기는 있으나
-    -- 탄창 0 + 예비 0(빈 소총 방아쇠 걸림 - 0.8.12 실게임 21초 루프).
-    -- 탄약 전무면 먼저 충전을 시도해 사격 재개를 살리고, 충전이 안
-    -- 되면 트리거를 해제한다. +3초 일회 실행이며 정상 사격(탄약 보유)
-    -- 은 건드리지 않는다.
-    -- 0.8.25 정정: 탄약 채움 기계는 전면 은퇴(사용자 정정 채택 -
-    -- NPC 탄창은 코스메틱이고 외부 충전은 전무효, 무한 탄창 플래그는
-    -- 오히려 네이티브 재장전 액션을 봉쇄해 넉백으로도 못 푸는 영구
-    -- 무사격을 만들었다: 0.8.24 실게임 shooting=true 인데 0발 실증).
-    -- 빈 탄창은 신선한 트리의 네이티브 재장전이 스스로 해결한다.
-    local weapon_present = snapshot.current_weapon_class ~= "unreadable"
-    local still_unarmed = not weapon_present
-    local trigger_repair = false
-    if shooter_is_shooting == true and still_unarmed then
-        pcall(function()
-            local shooter = self:get_shooter(zoe)
-            if shooter == nil then
-                return
-            end
-            local released, state_reset =
-                self:quiesce_shooter_trigger(shooter)
-            trigger_repair = released or state_reset
-        end)
-    end
-    -- 조준-정체 대응(0.8.24 개정): 소프트 넛지는 핸들 불일치 정체에
-    -- 무효임이 0.7.9 에 실증됐고, 복원 시점의 AllCancel(소총을 아직
-    -- 안 든 시점)도 7/10 정체를 못 막았다(0.8.22 실게임). 실증된
-    -- 해빙제는 넉백 = "소총을 든 상태에서의 전 액션 강제 취소"다
-    -- (사용자 실측: 강타 피격 후 사격 복귀). 프로브가 정체를 확인한
-    -- 이 시점은 소총 확보 후이므로 여기서 AllCancel 재구축을 걸고
-    -- 넛지로 재표적한다. 정체가 이어지면 +3초 프로브를 1회 더(최대
-    -- 2회) 걸어 같은 대응을 반복한다 - 유계 이벤트 구동.
-    local retry_nudged = false
-    local stall_ai_restarted = false
-    if actions_tick == true
-        and weapon_present
-        and shooter_is_shooting == false
-        and type(current_action) == "string"
-        and current_action:find("PalAIActionCombat", 1, true) ~= nil
-    then
-        stall_ai_restarted = self:restart_zoe_ai_actions(zoe) == true
-        local observer = self.root.native_target_observer
-        if type(observer) == "table"
-            and type(observer.nudge_native_engagement) == "function"
-        then
-            retry_nudged =
-                observer:nudge_native_engagement("post_release_probe_retry")
-        end
-        if serial ~= nil then
-            if self.stall_probe_serial ~= serial then
-                self.stall_probe_serial = serial
-                self.stall_probe_repeats = 0
-            end
-            if (self.stall_probe_repeats or 0) < 2 then
-                self.stall_probe_repeats =
-                    (self.stall_probe_repeats or 0) + 1
-                self:schedule_post_release_probe()
-            end
-        end
-    end
-    -- 고아 틱 수리(0.8.32): 전투 액션이 현재인데 ActionsComp 틱이 꺼져
-    -- 있으면 리액션 종료 복구가 유실된 동결 상태다(08:37:52 실측:
-    -- current_action=Combat + tick=false - 조준·회전이 잠긴 채 사격만
-    -- 지속). 리액션류(Damage/Stun/BlowAway/Down/Reaction)가 현재면
-    -- 네이티브 소유 창이므로 존중하고, 헬기 격리 리스도 존중한다.
-    local tick_repaired = false
-    if actions_tick == false
-        and self.record == nil
-        and type(current_action) == "string"
-        and current_action:find("Combat", 1, true) ~= nil
-        and current_action:find("Reaction", 1, true) == nil
-        and current_action:find("Damage", 1, true) == nil
-        and current_action:find("Stun", 1, true) == nil
-        and current_action:find("BlowAway", 1, true) == nil
-        and current_action:find("Down", 1, true) == nil
-        and (type(self.root.helicopter) ~= "table"
-            or self.root.helicopter.ai_action_component_tick_isolated
-                ~= true)
-    then
-        pcall(function()
-            local controller = unwrap(zoe:GetController())
-            if controller == nil
-                or not self.ue:is_valid(controller).ok
-            then
-                return
-            end
-            local read = self.ue:member(controller, "ActionsComp", non_nil)
-            local comp = read.ok and unwrap(read.value) or nil
-            if comp == nil then
-                return
-            end
-            local reenabled = SalvoStillness.reenable_if_disabled(
-                self.ue,
-                comp
-            )
-            if reenabled ~= nil then
-                tick_repaired = reenabled == true
-                self.logger:emit("INFO", "zoe_ai_tick_reenabled", {
-                    reenabled = tick_repaired,
-                    route = "post_release_probe_orphan_repair",
-                })
-            end
-        end)
-    end
-    self.logger:emit("INFO", "missile_salvo_post_release_probe", {
-        actions_tick_enabled = actions_tick,
-        actions_tick_repaired = tick_repaired,
-        current_action = current_action,
-        current_weapon_class = snapshot.current_weapon_class,
-        current_weapon_magazine = snapshot.current_weapon_magazine,
-        inventory_bullets = inventory_bullets,
-        magazine_size = magazine_size,
-        max_walk_speed = max_walk_speed,
-        protection_outstanding = self.protection ~= nil,
-        retry_nudged = retry_nudged,
-        serial = serial,
-        shooter_is_shooting = shooter_is_shooting,
-        speed_probe_route = speed_probe_route,
-        stall_ai_restarted = stall_ai_restarted,
-        trigger_repair = trigger_repair,
-    })
-    return Result.ok(true, "probe_emitted", "missile_salvo_probe")
-end
-
--- 헬기 세션 시작 시의 정리. 진행 중이던 살보를 회수하고 소총 복귀를
--- 동기 최선으로 시도한다(옵서버 의존 없음 - 순환 대기 방지 규칙).
+-- 헬기를 부르면 진행 중이던 살보를 끝낸다.
 function MissileSalvo:quiesce_for_helicopter(reason)
     local record = self.record
     if record == nil then
@@ -4576,38 +4010,22 @@ function MissileSalvo:quiesce_for_helicopter(reason)
             "missile_salvo_quiesce"
         )
     end
-    record.quiesce = true
-    -- 종단 처리(해제 사슬 포함)를 통과시키되, 복귀 검증 폴링 없이
-    -- 동기 완료한다.
-    if self.root.actions ~= nil
-        and type(self.root.actions.cancel) == "function"
-    then
-        self.root.actions:cancel(EQUIP_STEP_KEY, "missile_salvo_quiesce")
-        self.root.actions:cancel(RESTORE_STEP_KEY, "missile_salvo_quiesce")
+    -- 다른 끝맺음과 같은 길로 끝낸다. 소총이 손에 돌아올 때까지(0.1초) AI 는
+    -- 서 있어야 한다. 빈손으로 깨우면 사격 액션을 시작하고, 그 타이머가 헬기를
+    -- 타고 내린 뒤까지 남는다. 헬기는 2.5초 뒤에나 오니 기다려도 된다.
+    -- 이미 끝나는 중이면 소총은 돌아오고 있다.
+    local finished = Result.ok(
+        false,
+        "missile_salvo_ending",
+        "missile_salvo_quiesce"
+    )
+    if record.started_at ~= nil and record.terminal_status == nil then
+        finished = self:finish_salvo(
+            record,
+            "CANCELLED",
+            reason or "helicopter_session_started"
+        )
     end
-    self:cancel_burst_timers("missile_salvo_quiesce")
-    local observer = self.root.shot_observer_service
-    if observer ~= nil
-        and type(observer.remove_shot_observer) == "function"
-    then
-        observer:remove_shot_observer(SHOT_OBSERVER_KEY)
-    end
-    if record.triggered then
-        record.awaiting_shot = false
-        self:set_burst_blueprint_state(record, false, false, true)
-        self:release_trigger_chain(record)
-    end
-    local generator = record.generator or self:get_generator(record.zoe_actor)
-    if record.weapon_mutated == true and generator ~= nil then
-        self.ue:method(generator, "GenerateWeapn", nil, RIFLE_WEAPON_TYPE, false)
-    end
-    record.terminal_status = "CANCELLED"
-    record.terminal_reason = reason or "helicopter_session_started"
-    local state = self.root.missile_salvo
-    state.salvos_cancelled = state.salvos_cancelled + 1
-    state.last_terminal = "CANCELLED"
-    state.last_failure_reason = record.terminal_reason
-    local finished = self:restore_end(record, "quiesced")
     self.logger:emit("INFO", "missile_salvo_quiesced_for_helicopter", {
         reason = reason or "helicopter_session_started",
         salvo_retired = true,
@@ -4755,8 +4173,6 @@ function MissileSalvo:on_zoe_recalled(event)
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}
     self.roll_wait_tries = 0
-    self.stall_probe_serial = nil
-    self.stall_probe_repeats = 0
     return Result.ok(
         record_was_active,
         "missile_salvo_recalled",
@@ -4782,6 +4198,7 @@ function MissileSalvo:on_context_quarantined(event)
         state.salvos_cancelled = state.salvos_cancelled + 1
         state.last_terminal = "CANCELLED"
         state.last_failure_reason = reason
+        self.settled_deployment = nil
     end
     state.action_id = nil
     state.state = S.IDLE
@@ -4789,8 +4206,6 @@ function MissileSalvo:on_context_quarantined(event)
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}
     self.roll_wait_tries = 0
-    self.stall_probe_serial = nil
-    self.stall_probe_repeats = 0
     return Result.ok(record_was_active, "missile_context_quarantined",
         "missile_context_quarantine")
 end
@@ -4876,14 +4291,6 @@ function MissileSalvo:clear(reason, options)
             operation
         )
         self.root.actions:cancel(ROLL_WAIT_KEY, operation)
-        self.root.actions:cancel(
-            POST_RELEASE_PROBE_KEY,
-            operation
-        )
-        self.root.actions:cancel(
-            PROJECTILE_HOOK_RETRY_KEY,
-            operation
-        )
     end
     self:cancel_burst_timers(operation)
     if not discard_uobjects and observer ~= nil
@@ -4911,13 +4318,7 @@ function MissileSalvo:clear(reason, options)
             if record.weapon_mutated == true
                 and generator ~= nil and self.ue:is_valid(generator).ok
             then
-                self.ue:method(
-                    generator,
-                    "GenerateWeapn",
-                    nil,
-                    RIFLE_WEAPON_TYPE,
-                    false
-                )
+                self:generate_weapon(generator, RIFLE_WEAPON_TYPE)
             end
             self.record = nil
             state.salvos_cancelled = state.salvos_cancelled + 1
@@ -4927,13 +4328,9 @@ function MissileSalvo:clear(reason, options)
         self:release_protection()
     end
     self.protection_dirty_lease = move_release_lease(self.protection_dirty_lease)
-    -- World cleanup unregisters these hooks through the shared registry.
-    -- This instance is reused on reentry, so the next warmup must register
-    -- them again (the registry handles a still-live duplicate on local clear).
-    self.projectile_hook_registered = false
+    -- 두 훅은 다음 월드에서도 이어진다. 레지스트리가 비워졌으면 다음 월드에서 새로 건다.
     self.sound_hooks_registered = false
-    self.projectile_hook_retry_attempts = 0
-    self.projectile_hook_retry_generation = nil
+    self.shooting_end_watched = false
     state.action_id = nil
     state.state = S.IDLE
     state.missile_ready_at = 0
@@ -4942,6 +4339,8 @@ function MissileSalvo:clear(reason, options)
     state.missile_retry_backoff_remaining_seconds = 0
     self.root.missile_salvo_actor = nil
     self.registration = nil
+    self.used_weapons = {}
+    self.settled_deployment = nil
     self.aggro_cut_generation = nil
     self.aggro_cut_addresses = {}
     self.active = false

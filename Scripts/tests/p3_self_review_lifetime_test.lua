@@ -3,11 +3,7 @@ package.path = "./?.lua;./?/init.lua;" .. package.path
 local Async = require("zsf.async_registry")
 local Result = require("zsf.result")
 local H = require("zsf.helicopter.service")
-local file = assert(io.open("tests/p3_helicopter_service_test.lua", "rb"))
-local source = file:read("*a"); file:close()
-local boundary = assert(source:find("local function bind_proxy_cleanup_identity", 1, true))
-local fixture = assert(load(source:sub(1, boundary - 1)
-    .. "\nreturn new_fixture"))()
+local fixture = require("tests.helicopter_fixture").new_fixture
 
 -- A temporary native loop registration failure falls back to a one-shot.
 -- A second lifecycle wake before that action fires must preserve its mode:

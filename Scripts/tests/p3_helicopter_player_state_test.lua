@@ -27,7 +27,7 @@ local function fixture()
         actor_generation = 1, deployment_serial = 1 }
     local service = Helicopter.new(root, UE.new({}),
         { emit = function() end, result = function() end }, {}, {})
-    service.active, service.user_enabled = true, true
+    service.active = true
     service.player_controller = object("controller")
     service.clock_now = function() return 10 end
     service.record_map_icon_probe = function(self, reason) self.probe = reason end
@@ -64,10 +64,8 @@ local function prepare_boarding(service, root)
     }
     -- Keep the real confirmation/name-read function; isolate unrelated Ride,
     -- weapon and visual operations from this PlayerState lifetime regression.
-    for _, name in ipairs({ "mounted_rider_state", "observe_native_ride_target_override",
-        "sync_mounted_pawn_heading", "suspend_mounted_zoe_mesh_tick",
-        "suppress_mounted_ai_action_component_tick", "suppress_mounted_partner_component_tick",
-        "try_prepare_mounted_combat_context", "observe_mounted_control_ownership",
+    for _, name in ipairs({ "mounted_rider_state", "sync_mounted_pawn_heading", "stop_component",
+        "try_prepare_mounted_combat_context",
         "apply_mounted_aim_speed_override", "request_boarding_voice",
         "clear_mounted_interact_disable_flags" }) do
         service[name] = function() return true end

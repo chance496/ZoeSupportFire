@@ -199,14 +199,11 @@ do
     local original_zoe, original_player = service.zoe, service.player
     local original_snapshot, original_lease = session.sp_snapshot, session.sp_native_lease
     local controller = { address = "205", valid = true }
-    service.user_enabled = true
     service.player_controller = controller
     service.player_interact_component = { address = "206", valid = true }
     service.partner_component = { address = "207", valid = true }
     service.partner_component_verified = true
     service.partner_component_deployment_active = true
-    service.proxy_preload_attempt_generation = root.actor_generation
-    function service:sync_recall_recovery_world_fault() return false end
     function service:is_partner_component_retry_deferred() return false end
     function service:can_mutate_partner_component() return true end
     function service:ensure_partner_coop_request_hook() end
@@ -365,8 +362,8 @@ end
 do
     local service, session, parameter, root, native = fixture()
     native.release_throw = true
-    root.map_loading = true
-    service.is_map_loading_retirement = function() return true end
+    root.map_loading, root.map_retirement_active = true, true
+    root.map_retirement_epoch = root.map_transition_serial
     service.map_session_references_retired = true
     service.map_session_retirement_epoch = root.map_retirement_epoch
     local probes = native:probes()
@@ -382,7 +379,7 @@ for _, boundary in ipairs({ "recall", "map", "finish", "force", "clear", "passen
     local service, session, _, root, native = fixture()
     local probes = native:probes()
     if boundary == "recall" then
-        equal(service:retire_recalled_deployment("test"), true)
+        service:on_recall()
     elseif boundary == "map" then
         root.map_loading, root.map_retirement_active = true, true
         root.map_retirement_epoch = root.map_transition_serial

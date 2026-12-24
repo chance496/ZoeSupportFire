@@ -16,6 +16,9 @@ Paks/ZoeSupportFire.overlay-*.pak
 Paks/ZoeSupportFire_Native_P.pak
 vc140.pdb
 
+# Python bytecode
+__pycache__/
+
 # Local validation output
 TestResults/
 .zsf-test/

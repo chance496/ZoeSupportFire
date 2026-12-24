@@ -28,29 +28,37 @@ namespace
 {
     // The public wrapper is bypassed by live combat callers.
     // Hook the shared implementation body identified by 1.0.3 combat stacks.
-    // The corresponding 1.0.4 body, registered action/popup wrappers, member
+    // The corresponding 1.1.1 body, registered action/popup wrappers, member
     // operands and reflection records are checked by native_game_contract
     // against the current executable before building.
-    constexpr std::uintptr_t kDamageEntryRva = 0x2C256B0;
-    constexpr std::uintptr_t kResolveOwnerRva = 0x32D7BD0;
+    constexpr std::uintptr_t kDamageEntryRva = 0x2C56100;
+    constexpr std::uintptr_t kResolveOwnerRva = 0x33C8AC0;
     // PalActionComponent::PlayAction queues a newly-created action. The
     // component normally promotes that queue on its next update, which is too
     // late for a synchronous damage rejection decision. While the Lua damage
     // callback is starting Zoe's roll, hook the two public queueing routes and
     // run the component's normal queue-transition routine immediately.
-    constexpr std::uintptr_t kPlayActionRva = 0x2BCF7A0;
-    constexpr std::uintptr_t kPlayActionByTypeRva = 0x2BCF9F0;
-    constexpr std::uintptr_t kAdvanceActionQueueRva = 0x2BD9000;
+    constexpr std::uintptr_t kPlayActionRva = 0x2BF0D80;
+    constexpr std::uintptr_t kPlayActionByTypeRva = 0x2BF0F70;
+    // The queue transition is the body of UPalActionComponent::TickComponent
+    // (its only caller is that vtable slot). It ticks the running action with
+    // the DeltaTime still held in XMM1, so the second slot is a float.
+    constexpr std::uintptr_t kAdvanceActionQueueRva = 0x2BF5490;
     // PalDamagePopUpManager::AddDamagePopUp. The direct native body is used
     // rather than the reflected exec wrapper so a rejected hit can be stopped
-    // before the multicast delegate copies it into the UI queue.
-    constexpr std::uintptr_t kDamagePopupRva = 0x2E65C10;
+    // before the multicast delegate copies it into the UI queue. Since 1.1
+    // the reflected route enters through a thunk that clears the deferred flag
+    // in R9B, and the body returns the popup id: the damage route keeps that id
+    // and later replaces the pending number with the applied damage.
+    constexpr std::uintptr_t kDamagePopupRva = 0x2EE7400;
+    // The game's own "no popup" id. The display ignores ids it does not hold.
+    constexpr std::uint64_t kNoDamagePopupId = ~std::uint64_t{0};
     // Current registered SetSP exec and the direct riding-skill caller both
     // reach this body. It writes SP/overheat without checking infinity SP.
-    constexpr std::uintptr_t kSetSPRva = 0x2C2C510;
+    constexpr std::uintptr_t kSetSPRva = 0x2C5D060;
     constexpr std::size_t kCurrentSPOffset = 0x4B0;
-    constexpr std::uint32_t kExpectedImageSize = 0x0A011000;
-    constexpr std::uint32_t kExpectedTimestamp = 0x6A97E443;
+    constexpr std::uint32_t kExpectedImageSize = 0x09C95000;
+    constexpr std::uint32_t kExpectedTimestamp = 0x6B20E3DB;
 
     constexpr std::size_t kAttackerOffset = 0x48;
     constexpr std::size_t kNativeDamageOffset = 0x00;
@@ -109,7 +117,7 @@ namespace
 
     constexpr unsigned char kDamageEntrySignature[] = {
         0x48, 0x8B, 0xC4,
-        0x48, 0x89, 0x58, 0x18,
+        0x48, 0x89, 0x58, 0x20,
         0x55,
         0x56,
         0x57,
@@ -127,29 +135,31 @@ namespace
         0x48, 0x85, 0xC9,
     };
     constexpr unsigned char kPlayActionSignature[] = {
-        0x40, 0x55,
-        0x48, 0x8D, 0xAC, 0x24, 0xD0, 0xFE, 0xFF, 0xFF,
-        0x48, 0x81, 0xEC, 0x30, 0x02, 0x00, 0x00,
-    };
-    constexpr unsigned char kPlayActionByTypeSignature[] = {
         0x48, 0x89, 0x5C, 0x24, 0x10,
         0x48, 0x89, 0x7C, 0x24, 0x18,
         0x55,
-        0x48, 0x8D, 0xAC, 0x24, 0xD0, 0xFE, 0xFF, 0xFF,
+        0x48, 0x8D, 0xAC, 0x24, 0xE0, 0xFE, 0xFF, 0xFF,
+    };
+    constexpr unsigned char kPlayActionByTypeSignature[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10,
+        0x48, 0x89, 0x74, 0x24, 0x18,
+        0x48, 0x89, 0x7C, 0x24, 0x20,
+        0x55,
+        0x48, 0x8D, 0xAC, 0x24, 0xE0, 0xFE, 0xFF, 0xFF,
     };
     constexpr unsigned char kAdvanceActionQueueSignature[] = {
         0x40, 0x53,
         0x56,
-        0x57,
         0x41, 0x54,
-        0x48, 0x83, 0xEC, 0x28,
+        0x48, 0x83, 0xEC, 0x50,
         0x48, 0x8B, 0xF1,
     };
     constexpr unsigned char kDamagePopupSignature[] = {
-        0x48, 0x89, 0x5C, 0x24, 0x08,
-        0x48, 0x89, 0x74, 0x24, 0x10,
-        0x57,
-        0x48, 0x81, 0xEC, 0x60, 0x01, 0x00, 0x00,
+        0x4C, 0x8B, 0xDC,
+        0x49, 0x89, 0x5B, 0x10,
+        0x45, 0x88, 0x4B, 0x20,
+        0x49, 0x89, 0x4B, 0x08,
+        0x55,
     };
 
     constexpr std::uint64_t kPopupTokenLifetimeMs = 250;
@@ -207,12 +217,14 @@ namespace
     // 스택에 그대로 남아 있었다. 4-슬롯 선언·원형 전달은 진입 레지스터
     // 보존을 컴파일러가 보장하므로 바닐라와 동일한 상태로 원본이 돈다.
     // (호출자 입장인 ResolveOwner 는 디투어가 아니므로 실제 인자만.)
+    // 부동소수 인자는 XMM 슬롯으로 오므로 정수로 선언하면 보존되지 않는다.
+    // 반환값도 계약이다: 원본이 돌려주는 값은 그대로 호출자에게 넘긴다.
     using DamageEntryFunction = void(__fastcall*)(void*, void*, void*, void*);
-    using DamagePopupFunction = void(__fastcall*)(void*, void*, void*, void*);
+    using DamagePopupFunction = std::uint64_t(__fastcall*)(void*, void*, void*, void*);
     using ResolveOwnerFunction = void*(__fastcall*)(void*);
     using PlayActionFunction = void*(__fastcall*)(void*, void*, void*, void*);
     using PlayActionByTypeFunction = void*(__fastcall*)(void*, void*, void*, void*);
-    using AdvanceActionQueueFunction = void(__fastcall*)(void*, void*, void*, void*);
+    using AdvanceActionQueueFunction = void(__fastcall*)(void*, float, void*, void*);
     using SetSPFunction = void(__fastcall*)(void*, std::int64_t, void*, void*);
 
     using GetLuaStateByModNameFunction = void*(__fastcall*)(const char*);
@@ -1275,9 +1287,9 @@ namespace
             // Keep reentry blocked only around the existing engine call. A C++
             // exception must propagate normally and still release this flag.
             ActionPromotionScope promotion;
-            // 직접 호출자로서는 실인자(component)만 의미가 있다. 나머지
-            // 세 슬롯은 어떤 바닐라 호출자든 남기는 휘발성 잔여값과 같다.
-            g_advance_action_queue(component, nullptr, nullptr, nullptr);
+            // 큐 전환만 앞당기는 호출이라 흐른 시간은 0 이다. 쓰레기
+            // DeltaTime 이 실행 중 액션의 틱으로 들어가지 않게 명시한다.
+            g_advance_action_queue(component, 0.0F, nullptr, nullptr);
         }
 
         // Starting an action can run callbacks that retire its component.
@@ -1776,7 +1788,7 @@ namespace
     // promotion path calls the trampoline directly and never re-enters.
     void __fastcall advance_action_queue_hook(
         void* component,
-        void* rdx_passthrough,
+        float delta_time,
         void* r8_passthrough,
         void* r9_passthrough)
     {
@@ -1801,7 +1813,7 @@ namespace
         }
         g_advance_action_queue(
             component,
-            rdx_passthrough,
+            delta_time,
             r8_passthrough,
             r9_passthrough);
     }
@@ -1846,7 +1858,7 @@ namespace
             sizeof(base_power));
     }
 
-    void __fastcall damage_popup_hook(
+    std::uint64_t __fastcall damage_popup_hook(
         void* popup_manager,
         void* damage_info,
         void* defender,
@@ -1861,17 +1873,15 @@ namespace
             || !is_valid_game_object(popup_manager)
             || !is_valid_game_object(defender))
         {
-            g_damage_popup_original(
+            return g_damage_popup_original(
                 popup_manager, damage_info, defender, r9_passthrough);
-            return;
         }
 
         const auto route = lua_damage_route(defender);
         if (route == DamageRoute::Foreign)
         {
-            g_damage_popup_original(
+            return g_damage_popup_original(
                 popup_manager, damage_info, defender, r9_passthrough);
-            return;
         }
 
         const auto hit = make_damage_hit_key(defender, damage_info);
@@ -1880,9 +1890,8 @@ namespace
             || hit.attacker == defender
             || !is_valid_game_object(hit.attacker))
         {
-            g_damage_popup_original(
+            return g_damage_popup_original(
                 popup_manager, damage_info, defender, r9_passthrough);
-            return;
         }
 
 #if ZSF_NATIVE_DIAGNOSTICS
@@ -1902,11 +1911,10 @@ namespace
                 g_popup_suppressed.fetch_add(1, std::memory_order_relaxed);
 #endif
                 notify_popup_event(PopupEvent::Suppressed);
-                return;
+                return kNoDamagePopupId;
             }
-            g_damage_popup_original(
+            return g_damage_popup_original(
                 popup_manager, damage_info, defender, r9_passthrough);
-            return;
         }
         notify_popup_event(PopupEvent::Expired, expired);
 
@@ -1916,9 +1924,8 @@ namespace
                 hit,
                 DamageDecision::Mounted);
             notify_popup_event(PopupEvent::Expired, replaced);
-            g_damage_popup_original(
+            return g_damage_popup_original(
                 popup_manager, damage_info, defender, r9_passthrough);
-            return;
         }
 
         if (lua_should_reject_v2(
@@ -1938,13 +1945,13 @@ namespace
             g_popup_suppressed.fetch_add(1, std::memory_order_relaxed);
 #endif
             notify_popup_event(PopupEvent::Suppressed);
-            return;
+            return kNoDamagePopupId;
         }
 
         const auto replaced = store_damage_token(hit, DamageDecision::Pass);
         notify_popup_event(PopupEvent::Expired, replaced);
-        g_damage_popup_original(
-                popup_manager, damage_info, defender, r9_passthrough);
+        return g_damage_popup_original(
+            popup_manager, damage_info, defender, r9_passthrough);
     }
 
     void __fastcall damage_entry_hook(
@@ -2595,7 +2602,7 @@ extern "C" __declspec(dllexport) const char* ZSF_NativeGameProfileV1()
 {
     // Packaging checks this alongside the UE4SS ABI contract so an old DLL
     // cannot silently ship after only the game-specific source was updated.
-    return "Palworld_1.0.4_PE_6A97E443_0A011000";
+    return "Palworld_1.1.1_PE_6B20E3DB_09C95000";
 }
 
 extern "C" __declspec(dllexport) void uninstall_mod(void* mod)

@@ -226,7 +226,7 @@ do
     local f = fixture()
     assert(f:acquire())
     f.service.record = { zoe_actor = f.actor, triggered = true,
-        shots_fired = 1, weapon_mutated = false, serial = 1 }
+        shots_fired = 1, started_at = 1, weapon_mutated = false, serial = 1 }
     f.flags.Helicopter = true
     f.service:quiesce_for_helicopter("mid_salvo_handoff")
     eq(f.service.record, nil, "active salvo is retired for helicopter handoff")

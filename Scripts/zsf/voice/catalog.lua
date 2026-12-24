@@ -301,8 +301,4 @@ function Catalog.sound_object(line_id)
     return package .. ".SW_Zoe_" .. tostring(line_id)
 end
 
-function Catalog.sound_filename(line_id)
-    return "SW_Zoe_" .. tostring(line_id) .. ".wav"
-end
-
 return Catalog

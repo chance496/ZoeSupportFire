@@ -93,6 +93,9 @@ end
 function parameter:GetMaxHP()
     return self.max_hp
 end
+function parameter:IsDead()
+    return self.hp_value <= 0
+end
 
 local gameplay = valid_object()
 function gameplay:SpawnSoundAttached(...)
@@ -231,6 +234,7 @@ assert_equal(spawn_calls[1][2], root_component, "voice attaches to Zoe")
 assert_equal(spawn_calls[1][3], "None", "voice uses the root attach point")
 assert_equal(spawn_calls[1][6], 0, "voice keeps a relative offset")
 assert_equal(spawn_calls[1][7], true, "voice stops with destroyed Zoe")
+assert_equal(spawn_calls[1][8], 1.0, "the default volume is unchanged")
 assert_equal(spawn_calls[1][11], attenuation, "3D attenuation is supplied")
 assert_equal(spawn_calls[1][12], nil, "no concurrency override")
 assert_equal(spawn_calls[1][13], true, "audio component auto-destroys")
@@ -238,9 +242,12 @@ assert_equal(facial.start_calls, 1, "summon starts Zoe's talk mouth")
 assert_equal(root.voice.mouth_state, "TALKING", "mouth state is visible")
 
 now = 7.0
+director.volume = 0.3
 root.combat.selected_target_address = "9001"
 assert_true(director:observe(context).ok, "combat start observation")
 assert_equal(#spawn_calls, 2, "combat start speaks")
+assert_equal(spawn_calls[2][8], 0.3, "the next line uses the chosen volume")
+assert_equal(spawn_calls[2][9], 1.0, "the volume does not change the pitch")
 assert_equal(
     spawn_calls[2][1].path,
     Catalog.sound_object("combat_start_01"),
@@ -1070,6 +1077,12 @@ split_director:reset_idle(
 )
 assert_true(split_director:observe_ambient(context).ok,
     "ambient HP baseline succeeds")
+parameter.hp_value = 0
+now = 4021.5
+assert_true(split_director:observe_ambient(context).ok, "a knock-out is observed")
+assert_equal(split_root.voice.last_event, "combat_end", "knocked out, she says nothing")
+parameter.hp_value = 1000000
+assert_true(split_director:observe_ambient(context).ok, "she is back")
 parameter.hp_value = 200000
 now = 4022.0
 assert_true(split_director:observe_ambient(context).ok,
@@ -1080,7 +1093,7 @@ assert_equal(split_root.voice.event_ticks, 2,
     "only exact callbacks count as event ticks")
 assert_equal(split_root.voice.deadline_ticks, 1,
     "only the deadline callback counts as a deadline tick")
-assert_equal(split_root.voice.ambient_ticks, 2,
+assert_equal(split_root.voice.ambient_ticks, 4,
     "only deployed HP/idle callbacks count as ambient ticks")
 assert_true(split_director:clear("split_complete").ok,
     "split voice director clears")

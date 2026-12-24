@@ -40,56 +40,8 @@ local logger = { emit = function(_, _, event, fields)
     logs[event] = fields
 end }
 
--- Exercise the branch that only exists when the real melee asset has loaded.
--- A syntax check does not detect a missing helper hidden by the outer pcall.
 local wrappers_ok, wrappers_failure = pcall(function()
 for _, wrap in ipairs({ function(value) return value end, wrapped, userdata_wrapped }) do
-    local current_name = "AnimMontage /Mock/AM_NPC_Female_Melee"
-    local known, mesh, anim = {}, {}, {}
-    local current = { GetFullName = function() return current_name end }
-    local stopped = 0
-    local is_playing = true
-    local ue = {
-        static_find = function() return Result.ok(known) end,
-        is_valid = function(_, value)
-            return value == known and Result.ok(true)
-                or Result.err("object_invalid")
-        end,
-        method_object = function(_, _, name)
-            if name == "GetMainMesh" then return Result.ok(mesh) end
-            if name == "GetAnimInstance" then return Result.ok(anim) end
-            if name == "GetCurrentActiveMontage" then return Result.ok(current) end
-            error("unexpected object method " .. name)
-        end,
-        method = function(_, _, name)
-            if name == "Montage_IsPlaying" then return Result.ok(wrap(is_playing)) end
-            if name == "Montage_Stop" then
-                stopped = stopped + 1
-                return Result.ok(true)
-            end
-            error("unexpected method " .. name)
-        end,
-    }
-    local observer = setmetatable({
-        ue = ue, logger = logger,
-        root = { actor_generation = 1, combat = {} },
-    }, NativeTargetObserver)
-    observer:suppress_melee_montage({}, true)
-    assert(stopped >= 2, "loaded melee assets and current melee both stopped")
-    equal(observer.montage_class_counts[current_name], 1,
-        "loaded asset did not abort later suppression layers")
-    is_playing = false
-    current_name = "AnimMontage /Mock/AM_NPC_Female_Idle"
-    local stopped_before = stopped
-    observer:suppress_melee_montage({}, true)
-    equal(stopped, stopped_before, "wrapped false does not stop an idle montage")
-    current_name = "AnimMontage /Mock/AM_NPC_Female_Hit"
-    observer.last_observed_montage = current_name
-    observer.same_montage_ticks = 13
-    observer:suppress_melee_montage({}, true)
-    equal(observer.root.combat.stuck_hit_stops, 1,
-        "stuck hit recovery still executes after loaded asset lookup")
-
     for _, flag in ipairs({ true, false }) do
     for _, lease in ipairs({ "none", "helicopter", "salvo" }) do
         local original_flag = wrap(flag)
@@ -140,11 +92,9 @@ local salvo = MissileSalvo.new({ actor_generation = 1 }, {
 for cycle = 1, 2 do
     assert(salvo:start().ok, "salvo starts")
     salvo:ensure_sound_hooks()
-    salvo:ensure_projectile_damage_hook()
-    equal(registrations, cycle * 2, "both hooks registered on each world entry")
+    equal(registrations, cycle, "the sound hook is registered on each world entry")
     salvo:ensure_sound_hooks()
-    salvo:ensure_projectile_damage_hook()
-    equal(registrations, cycle * 2, "warmup does not duplicate registered hooks")
+    equal(registrations, cycle, "warmup does not duplicate a registered hook")
     assert(salvo:clear("map_transition", { discard_uobjects = true }).ok)
 end
 
@@ -229,4 +179,4 @@ do
     assert(root:teardown("review_quarantine_complete").ok)
 end
 
-print("PASS p2_combat_review_regression_test userdata_parameters=true wrapped_false=true loaded_melee=true reaction_probe_read_only=true hooks_reentry=true party_identity=true quarantine_release=true")
+print("PASS p2_combat_review_regression_test userdata_parameters=true wrapped_false=true reaction_probe_read_only=true hooks_reentry=true party_identity=true quarantine_release=true")

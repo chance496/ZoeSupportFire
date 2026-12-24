@@ -7,6 +7,7 @@ param(
     [string]$CookedMountedMinigunDirectory,
     [string]$CookedMissileLauncherDirectory,
     [string]$CookedGrenadeDirectory,
+    [string]$CookedExplosionDirectory,
     [string]$CookedVoiceDirectory,
     [string]$CookedSystemDirectory,
     [string]$CookedModActorDirectory,
@@ -42,10 +43,22 @@ if ([string]::IsNullOrWhiteSpace($CookedGrenadeDirectory)) {
     $CookedGrenadeDirectory = Join-Path $projectRoot `
         'NativeAssets\ZoePinkFragGrenade\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoePinkFragGrenade\Blueprints'
 }
-$grenadeAssetFiles = @(
-    (Join-Path $CookedGrenadeDirectory 'BP_ZoePinkFragGrenade_NPC.uasset')
-    (Join-Path $CookedGrenadeDirectory 'BP_ZoePinkFragGrenade_NPC.uexp')
-)
+if ([string]::IsNullOrWhiteSpace($CookedExplosionDirectory)) {
+    $CookedExplosionDirectory = Join-Path $projectRoot `
+        'NativeAssets\ZoeWazaExplosion\Pal\Content\Mods\ZoeSupportFire\Weapons\ZoeExplosions\Blueprints'
+}
+$grenadeAssetFiles = @(foreach ($assetName in @(
+    'BP_ZoePinkFragGrenadeWeapon_NPC',
+    'BP_ZoePinkFragGrenade',
+    'BP_ZoePinkFragGrenade_NPC'
+)) {
+    foreach ($extension in @('uasset', 'uexp')) {
+        Join-Path $CookedGrenadeDirectory "$assetName.$extension"
+    }
+})
+$explosionAssetFiles = @(foreach ($extension in @('uasset', 'uexp')) {
+    Join-Path $CookedExplosionDirectory "BP_ZoeWazaExplosion.$extension"
+})
 if ([string]::IsNullOrWhiteSpace($CookedSystemDirectory)) {
     $CookedSystemDirectory = Join-Path $projectRoot `
         'NativeAssets\HelicopterPrefetch\Pal\Content\Mods\ZoeSupportFire\System'
@@ -77,7 +90,8 @@ $mountedMinigunPakEntries = @($mountedMinigunAssetNames | ForEach-Object {
     }
 })
 $missileSalvoAssetNames = @(
-    'BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC'
+    'BP_ZoeMultiGuidedMissileLauncher_Salvo_NPC',
+    'BP_ZoeMultiGuidedMissileProjectile'
 )
 $missileSalvoAssetFiles = @($missileSalvoAssetNames | ForEach-Object {
     $assetName = $_
@@ -165,7 +179,7 @@ $animationAssetFiles = @(
 foreach ($required in @($UnrealPak, $Repak, $BaseLogicPak) + $logicAssetFiles +
     $mountedMinigunAssetFiles +
     $missileSalvoAssetFiles +
-    $grenadeAssetFiles +
+    $grenadeAssetFiles + $explosionAssetFiles + $aiHandleFiles +
     @($voiceAssetFiles) + $systemAssetFiles + $modActorFiles +
     $animationAssetFiles) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
@@ -357,15 +371,22 @@ foreach ($missileSalvoAssetFile in $missileSalvoAssetFiles) {
             (Split-Path -Leaf $missileSalvoAssetFile)) -Force
 }
 
-# Palworld 1.0.4 added a PalProjectileMovementComponent property before its
-# inherited movement fields. Always overlay the migrated NPC grenade so an old
-# base PAK cannot restore its invalid unversioned property indices.
+# Palworld 1.0.4 and 1.1 each added native properties to the parents of these
+# Blueprints, which shifts index-based storage and crashes the world load. Always
+# overlay the name-tagged versions so an old base PAK cannot restore the indices.
 $grenadeStage = Join-Path $stageRoot `
     'Mods\ZoeSupportFire\Weapons\ZoePinkFragGrenade\Blueprints'
 New-Item -ItemType Directory -Path $grenadeStage -Force | Out-Null
 foreach ($grenadeAssetFile in $grenadeAssetFiles) {
     Copy-Item -LiteralPath $grenadeAssetFile `
         -Destination (Join-Path $grenadeStage (Split-Path -Leaf $grenadeAssetFile)) -Force
+}
+$explosionStage = Join-Path $stageRoot `
+    'Mods\ZoeSupportFire\Weapons\ZoeExplosions\Blueprints'
+New-Item -ItemType Directory -Path $explosionStage -Force | Out-Null
+foreach ($explosionAssetFile in $explosionAssetFiles) {
+    Copy-Item -LiteralPath $explosionAssetFile `
+        -Destination (Join-Path $explosionStage (Split-Path -Leaf $explosionAssetFile)) -Force
 }
 
 # Voice is an explicit allowlist. Overlay every catalog SoundWave so rebuilding

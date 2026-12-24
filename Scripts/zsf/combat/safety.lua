@@ -120,6 +120,13 @@ function Safety:get_parameter_component(target)
     return component
 end
 
+-- Knocked out, an actor lies where it fell for a few seconds before the game puts it away.
+-- Whatever makes it act during that time stands it up again.
+function Safety:is_knocked_out(actor)
+    local parameter = self:get_parameter_component(actor)
+    return parameter.ok and self.ue:method(parameter.value, "IsDead").value == true
+end
+
 function Safety:get_pal_utility()
     if self.pal_utility ~= nil then
         local valid = self.ue:is_valid(self.pal_utility)

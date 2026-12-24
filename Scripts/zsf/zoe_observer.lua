@@ -454,6 +454,9 @@ function ZoeObserver:accept_lifecycle_context(context, active)
     local actor_address = tostring(address.value)
     if self.root.zoe.actor_address ~= actor_address then
         self.root:advance_actor_generation()
+        -- Another Zoe of the party. The event names her body only, the next scan adds her handle.
+        self.root.zoe.primary_handle = nil
+        self.root.zoe.primary_slot = nil
     end
 
     self.root.zoe.actor_address = actor_address
@@ -793,22 +796,19 @@ function ZoeObserver:commit_observation(seen, probe)
         return left.slot < right.slot
     end)
 
-    local primary = nil
-    for _, observation in ipairs(candidates) do
-        if observation.active_flag == true then
-            primary = observation
-            break
-        end
-    end
-    if primary == nil and self.root.zoe.primary_handle ~= nil then
+    -- With more than one Zoe in the party: the one that is out, else the one that was out last.
+    local function first_with(field, value)
         for _, observation in ipairs(candidates) do
-            if observation.handle_address == self.root.zoe.primary_handle then
-                primary = observation
-                break
+            if value ~= nil and observation[field] == value then
+                return observation
             end
         end
+        return nil
     end
-    primary = primary or candidates[1]
+    local primary = first_with("active_flag", true)
+        or first_with("handle_address", self.root.zoe.primary_handle)
+        or first_with("actor_address", self.root.zoe.actor_address)
+        or candidates[1]
 
     local keys = {}
     for _, observation in ipairs(candidates) do
@@ -910,8 +910,12 @@ function ZoeObserver:commit_observation(seen, probe)
     local actor_address = primary and primary.actor_address or nil
     local previous_handle = self.root.zoe.primary_handle
     local previous_actor = self.root.zoe.actor_address
-    local handle_changed = previous_handle ~= primary_handle
     local actor_changed = previous_actor ~= actor_address
+    -- A summon event is proof enough that its Zoe is out: the first scan after it only adds her
+    -- handle, and nothing starts over.
+    local handle_added = previous_handle == nil and not actor_changed
+        and self.initial_baseline_committed == true
+    local handle_changed = previous_handle ~= primary_handle and not handle_added
     if actor_changed and previous_actor ~= nil and actor_address ~= nil then
         self:queue_context_replacement("actor_identity_changed")
     elseif handle_changed and previous_handle ~= nil

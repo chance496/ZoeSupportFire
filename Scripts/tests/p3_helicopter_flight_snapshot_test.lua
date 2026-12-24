@@ -65,6 +65,7 @@ local function new_service(overrides)
         zoe = { name = "zoe" },
         zoe_movement_snapshot = nil,
         static_parameter = nil,
+        zoe_static_parameter = HelicopterService.zoe_static_parameter,
     }
     function service:is_valid(value)
         return type(value) == "table" and value.valid ~= false
@@ -201,41 +202,40 @@ do
         "the deferral is logged")
 end
 
--- 6. finish_session 배선. 마지막 복원 재시도, MovementType failsafe,
---    보존 스냅샷의 하차 게이트 제외가 소스에 존재해야 한다.
+-- 6. 세션이 끝날 때 조이가 비행 상태로 남아 있으면 지상으로 되돌리고, 아직 못 되돌린
+--    지상 원본은 다음 탑승이 쓰도록 남긴다.
 do
-    local handle = assert(io.open("zsf/helicopter/service.lua", "rb"))
-    local source = handle:read("*a")
-    handle:close()
-    for _, required in ipairs({
-        "helicopter_zoe_movement_type_failsafe_grounded",
-        "helicopter_zoe_flight_snapshot_preserved",
-        "owner_session_token",
-        "local session_flight_snapshot",
-    }) do
-        assert_true(source:find(required, 1, true) ~= nil,
-            "service.lua lost required pattern: " .. required)
-    end
-    assert_true(
-        source:find("zoe_movement_snapshot 은 여기서 지우지 않는다", 1, true)
-            ~= nil,
-        "finish_session must keep the unconsumed flight snapshot")
+    local helicopter_source = require("tests.helicopter_source")
+    local movement = new_movement({ MovementMode = 5 })
+    movement.SetMovementMode = function(self, mode) self.MovementMode = mode end
+    local static_parameter = { MovementType = 1 }
+    local service = new_service({
+        movement_mode = HelicopterService.movement_mode,
+        restore_zoe_flight = HelicopterService.restore_zoe_flight,
+        static_parameter = static_parameter,
+    })
+    function service:movement_component() return movement end
+    HelicopterService.ground_zoe(service, "session_finish")
+    assert_equal(movement.MovementMode, 1, "a flying Zoe walks again")
+    assert_equal(static_parameter.MovementType, 0, "her partner AI does not lift her again")
+
+    local kept = {}
+    service.zoe_movement_snapshot = kept
+    service.view_snapshot = {}
+    HelicopterService.empty_ride_fields(service)
+    assert_equal(service.view_snapshot, nil, "the fields of the ride are emptied")
+    assert_equal(service.zoe_movement_snapshot, kept,
+        "the unconsumed walking values are kept for the next ride")
 
     -- 착지 보조와 하차 프로브 연쇄는 액터 스코프 토큰으로 예약해야 한다.
     -- 전투 타깃 스코프 토큰(make_token)이면 공중 전투 중 타깃이 죽거나
     -- 바뀌는 순간 예약이 조용히 버려져 연쇄가 영구 중단된다 — 정확히 그
     -- 상황을 고치려는 장치가 그 상황에서 죽는다 (2026-08-17 리뷰).
     for _, chain in ipairs({
-        "begin_post_dismount_landing_assist",
-        "schedule_post_dismount_probe_chain",
+        "schedule_landing_step",
+        "watch_weapon_after_ride",
     }) do
-        local body_start = source:find(
-            "function HelicopterService:" .. chain,
-            1,
-            true
-        )
-        assert_true(body_start ~= nil, chain .. " exists")
-        local body = source:sub(body_start, body_start + 4000)
+        local body = helicopter_source.method(chain)
         assert_true(body:find("make_actor_token", 1, true) ~= nil,
             chain .. " schedules with an actor-scoped token")
         assert_true(body:find("root:make_token(", 1, true) == nil,

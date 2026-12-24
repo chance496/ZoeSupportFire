@@ -190,6 +190,18 @@ assert_equal(mock.applicability_invocations, applicability_calls,
     "DoT does not enter the direct-hit boundary")
 assert_equal(sample_index, 0, "DoT does not sample")
 
+-- Knocked out, she lies where she fell and is still hit for a few seconds. A roll would stand her up.
+do
+    local health = mock.objects.parameter_component
+    local alive = health.hp_value
+    local hurt = root.dodge_counter.damage_callbacks
+    health.hp_value = 0
+    assert_equal(mock:invoke_damage().applicable, true, "a hit on her is left to the game")
+    assert_equal(sample_index, 0, "no dodge is drawn for her")
+    assert_equal(root.dodge_counter.damage_callbacks, hurt, "and she does not cry out")
+    health.hp_value = alive
+end
+
 now = 2.0
 local downstream_before = {
     add_hp = mock.add_hp_invocations,

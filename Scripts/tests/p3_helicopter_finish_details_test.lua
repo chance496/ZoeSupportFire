@@ -23,7 +23,8 @@ local function read(path)
     return content
 end
 
-local service_source = read("zsf/helicopter/service.lua")
+local helicopter_source = require("tests.helicopter_source")
+local service_source = helicopter_source.text
 local missile_source = read("zsf/combat/missile_salvo.lua")
 local runtime_source = read("zsf/runtime.lua")
 local hook_source = read("zsf/hook_registry.lua")
@@ -36,31 +37,23 @@ for _, required in ipairs({
     "mounted_combat_context_attempt_limit = 20",
     "mounted_combat_context_timeout_seconds = 2.0",
     "mounted_combat_context_refresh_seconds = 0.5",
-    "function HelicopterService:try_prepare_mounted_combat_context(now, marker)",
-    "function HelicopterService:refresh_mounted_player_shoot_blocks(reason)",
-    "function HelicopterService:release_mounted_player_shoot_blocks(reason)",
-    "mounted_player_shoot_leases = {}",
+    "function HelicopterService:try_prepare_mounted_combat_context(now)",
+    "function HelicopterService:block_weapon(who, reason)",
+    "function HelicopterService:release_weapon(who, reason)",
+    "blocked_weapons = { player = {}, zoe = {} }",
     "function HelicopterService:try_begin_mounted_sp_session(session, now)",
     "native_ride_preserved = true",
     "mounted_ride_loss_timeout_seconds = 0.3",
     "function HelicopterService:update_dismount(now)",
-    "dismount_retry_timeout_seconds = 2.0",
+    "dismount_retry_limit = 20",
     "function HelicopterService:rider_marker_state()",
     "function HelicopterService:dismount_rider_observation()",
-    "function HelicopterService:dismount_rider_state()",
-    "native_getoff_transaction = nil",
-    "confirmation_eligible_tick = tick + 1",
-    'transaction.stock_state == "UNAVAILABLE"',
     "map_session_retirement_epoch",
     "function HelicopterService:contain_unconfirmed_dismount(reason)",
     "visual_restore_retry_limit = 20",
     "function HelicopterService:character_visual_matches(snapshot)",
-    "function HelicopterService:proxy_cleanup_identity(actor, session_token)",
-    "proxy_cleanup_transaction = nil",
-    "function HelicopterService:complete_proxy_cleanup(expected_id)",
-    "function HelicopterService:update_proxy_cleanup(now, expected_id)",
-    "DESTROY_DISPATCH_AMBIGUOUS",
-    "function HelicopterService:retire_proxy_cleanup_for_clear(reason)",
+    "function HelicopterService:is_session_proxy(actor)",
+    "function HelicopterService:update_proxy_cleanup()",
     "self:quiesce_proxy_actor(actor)",
     "function HelicopterService:capture_view_snapshot()",
     "RIDE_MARKER_COMPONENT_CLASS",
@@ -69,15 +62,10 @@ for _, required in ipairs({
     "marker.RidePositionType = 2",
     "marker:K2_DestroyComponent(marker)",
     "self.ride_marker_created = true",
-    "function HelicopterService:capture_native_ride_target_override()",
-    "function HelicopterService:clear_native_ride_target_override()",
-    "current ~= snapshot.disabled_written",
     "function HelicopterService:refresh_mounted_machinegun_text()",
     "entry:SetSkillText(text_value)",
     "function HelicopterService:begin_mounted_sp_session(session)",
     "parameter.bIsInfinitySP = true",
-    "session.combat_context_exhausted = false",
-    "retrying = true",
 }) do
     assert_true(service_source:find(required, 1, true) ~= nil,
         "missing mounted-session contract: " .. required)
@@ -89,64 +77,22 @@ assert_equal(
     "a native return value or same-call observation cannot prove GetOff"
 )
 
-local probe_start = assert(service_source:find(
-    "function HelicopterService:schedule_post_dismount_probe_chain(reason)",
-    1,
-    true
-))
-local probe_finish = assert(service_source:find(
-    "function HelicopterService:force_teardown(reason)",
-    probe_start,
-    true
-))
-local probe_source = service_source:sub(probe_start, probe_finish - 1)
-assert_equal(probe_source:find("K2_DestroyActor", 1, true), nil,
-    "post-dismount diagnostics cannot destroy a movement-base actor")
-assert_true(probe_source:find(
-    "probe_superseded_identity",
-    1,
-    true
-) ~= nil, "post-dismount probes are bound to exact Zoe identity")
-assert_true(probe_source:find(
-    "movement_base_actor_observed",
-    1,
-    true
-) ~= nil, "movement base remains diagnostic-only telemetry")
-
-local confirm_start = assert(service_source:find(
-    "function HelicopterService:confirm_boarding(now)",
-    1,
-    true
-))
-local confirm_finish = assert(service_source:find(
-    "function HelicopterService:restore_passengers(reason)",
-    confirm_start,
-    true
-))
-local confirm_source = service_source:sub(confirm_start, confirm_finish - 1)
+local confirm_source = helicopter_source.method(
+    "confirm_boarding"
+)
 assert_true(confirm_source:find(
     "if not exact_objects or not rider_ready then",
     1,
     true
 ) ~= nil, "native Ride identity is the only boarding authority")
 
-local combat_start = assert(service_source:find(
-    "function HelicopterService:try_prepare_mounted_combat_context(now, marker)",
-    1,
-    true
-))
-local combat_finish = assert(service_source:find(
-    "function HelicopterService:read_hp_raw(parameter)",
-    combat_start,
-    true
-))
-local combat_source = service_source:sub(combat_start, combat_finish - 1)
+local combat_source = helicopter_source.method(
+    "try_prepare_mounted_combat_context"
+)
 for _, forbidden in ipairs({
     "restore_passengers",
     "native_get_off",
     "finish_session",
-    "clear_mounted_combat_context",
-    "combat_context_exhausted == true",
 }) do
     assert_equal(combat_source:find(forbidden, 1, true), nil,
         "combat readiness cannot revoke Ride: " .. forbidden)
@@ -302,121 +248,20 @@ assert_true(
     "map icon alignment must hook the stock widget update, not replace it"
 )
 
-local restore_start = assert(service_source:find(
-    "function HelicopterService:restore_passengers(reason)",
-    1,
-    true
-))
-local restore_finish = assert(service_source:find(
-    "function HelicopterService:start_return_motion(reason)",
-    restore_start,
-    true
-))
-local restore_source = service_source:sub(restore_start, restore_finish - 1)
+local restore_source = helicopter_source.method(
+    "restore_passengers"
+)
 local get_off = assert(restore_source:find("self:native_get_off", 1, true))
 local quiesce_shooter = assert(restore_source:find(
-    "self:quiesce_zoe_shooter()",
+    'self:block_weapon("zoe", "dismount_started")',
     1,
     true
 ))
-local clear_context = assert(restore_source:find(
-    "self:clear_mounted_combat_context()",
-    1,
-    true
-))
-local marker_released = assert(restore_source:find(
-    "self:destroy_session_ride_marker()",
-    1,
-    true
-))
+local put_back = assert(restore_source:find("self:put_passengers_back(", 1, true))
 assert_true(quiesce_shooter < get_off,
     "mounted fire is quiesced before GetOff changes native ownership")
-assert_true(get_off < clear_context,
-    "mounted UObject identities survive until GetOff is confirmed")
-assert_true(clear_context < marker_released,
-    "combat references clear before the cached marker wrapper is released")
-
-local trigger_pair_start = assert(service_source:find(
-    "function HelicopterService:quiesce_zoe_shooter_trigger(shooter, reason)",
-    1,
-    true
-))
-local trigger_pair_finish = assert(service_source:find(
-    "function HelicopterService:quiesce_all_zoe_shooter_triggers(reason, zoe)",
-    trigger_pair_start,
-    true
-))
-local trigger_pair_source = service_source:sub(
-    trigger_pair_start,
-    trigger_pair_finish - 1
-)
-local trigger_release = assert(trigger_pair_source:find(
-    "ReleaseTrigger",
-    1,
-    true
-))
-local trigger_state_reset = assert(trigger_pair_source:find(
-    "ChangeIsShooting",
-    1,
-    true
-))
-assert_true(trigger_release < trigger_state_reset,
-    "stock weapon release precedes the independent PalShooter state reset")
-local trigger_failure_check = assert(trigger_pair_source:find(
-    "if not released",
-    trigger_state_reset,
-    true
-))
-assert_true(trigger_state_reset < trigger_failure_check,
-    "ChangeIsShooting runs before either trigger-reset result is evaluated")
-
-local landing_start = assert(service_source:find(
-    "function HelicopterService:begin_post_dismount_landing_assist(reason)",
-    1,
-    true
-))
-local landing_finish = assert(service_source:find(
-    "function HelicopterService:restore_native_zoe_dismount_collision()",
-    landing_start,
-    true
-))
-local landing_source = service_source:sub(landing_start, landing_finish - 1)
-local landing_restore_start = assert(landing_source:find(
-    "local function restore_ai()",
-    1,
-    true
-))
-local landing_restore_finish = assert(landing_source:find(
-    "assist.restore_ai = restore_ai",
-    landing_restore_start,
-    true
-))
-local landing_restore_source = landing_source:sub(
-    landing_restore_start,
-    landing_restore_finish - 1
-)
-local landing_trigger_reset = assert(landing_restore_source:find(
-    "service:quiesce_all_zoe_shooter_triggers(",
-    1,
-    true
-))
-assert_true(landing_restore_source:find(
-    '"landing_assist_ai_restore"',
-    landing_trigger_reset,
-    true
-) ~= nil, "landing Shooter reset carries an exact diagnostic reason")
-assert_true(landing_restore_source:find(
-    "assist.zoe",
-    landing_trigger_reset,
-    true
-) ~= nil, "landing cleanup targets its captured Zoe generation")
-local landing_ai_enable = assert(landing_restore_source:find(
-    "SetComponentTickEnabled(true)",
-    1,
-    true
-))
-assert_true(landing_trigger_reset < landing_ai_enable,
-    "the stock Shooter latch is cleared immediately before landing AI resumes")
+assert_true(get_off < put_back,
+    "nothing is put back before GetOff is confirmed")
 
 -- The direct mounted component and missile salvo do not borrow a PalShooter
 -- weapon-state lease. The retired GrassBoss Gatling swap route stays absent.
@@ -507,35 +352,23 @@ local finish_actions = {
 }
 local service = HelicopterService.new(
     root,
-    { is_valid = function() return { ok = true } end },
+    { is_valid = function(_, value) return { ok = value ~= nil } end },
     { emit = function() end, result = function() end },
     {},
     finish_actions,
     { random = function() error("entropy unavailable") end }
 )
 service.state = HelicopterService.STATES.MOUNTED
-service.mounted_machinegun_component = {}
-service.mounted_machinegun_component_address = "rapid-component-1"
 service.mounted_session = {
     phase = HelicopterService.STATES.MOUNTED,
     token = "session-1",
     combat_context_ready = true,
-    machinegun_component_address = "unrelated-component",
 }
 assert_equal(service:random_sample(), nil,
     "entropy failure cannot become a guaranteed bonus rocket")
-local rejected = service:queue_mounted_machinegun_shot()
-assert_equal(rejected, false, "an unrelated component is rejected")
-assert_equal(#service.pending_machinegun_shots, 0,
-    "unrelated component cadence is rejected before queueing")
-service.mounted_session.machinegun_component_address = "rapid-component-1"
-local accepted_shot = service:queue_mounted_machinegun_shot()
-assert_true(accepted_shot, "the exact mounted component cadence is queued")
-assert_equal(#service.pending_machinegun_shots, 1,
-    "one exact shot creates one queue record")
-assert_equal(service.pending_machinegun_shots[1].component_address,
-    "rapid-component-1",
-    "the queue record carries the exact mounted component identity")
+service.view_snapshot = {}
+service.spawn_bonus_rocket = function() error("a rocket without a roll") end
+service:try_bonus_rocket()
 
 local getoff_attempts = 0
 service.native_get_off = function()
@@ -556,10 +389,9 @@ assert_equal(service.state, HelicopterService.STATES.DISMOUNTING,
     "failed GetOff enters the retry state")
 assert_equal(service.mounted_session, retained_session,
     "failed GetOff retains exact mounted UObject identities")
+service.dismount_attempts = 20
 assert_equal(service:update_dismount(12.1), false,
-    "the two-second retry deadline enters a terminal error state")
-assert_equal(service.dismount_blocked, true,
-    "the terminal dismount state blocks new boarding and mounted firing")
+    "after two seconds of attempts the get-off is given up")
 assert_equal(service.dismount_contained, true,
     "terminal GetOff failure releases mod-owned visible state")
 assert_equal(contained_reason, "injected_getoff_failure",

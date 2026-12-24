@@ -76,11 +76,11 @@ if (-not $bridgeAscii.Contains('ZSF_NativeLifecycleV1')) {
 if (-not $bridgeAscii.Contains('ZSF_NativeHookLifetimeV1')) {
     throw 'Native bridge DLL predates the process-lifetime hook safety contract'
 }
-$gameProfile = 'Palworld_1.0.4_PE_6A97E443_0A011000'
+$gameProfile = 'Palworld_1.1.1_PE_6B20E3DB_09C95000'
 if (-not $sourceText.Contains($gameProfile) -or
     -not $bridgeAscii.Contains('ZSF_NativeGameProfileV1') -or
     -not $bridgeAscii.Contains($gameProfile)) {
-    throw 'Native bridge DLL is stale or targets an unsupported Palworld game profile; rebuild for 1.0.4.'
+    throw 'Native bridge DLL is stale or targets an unsupported Palworld game profile; rebuild for 1.1.1.'
 }
 foreach ($exportName in $requiredExports) {
     if (-not $bridgeAscii.Contains($exportName)) {

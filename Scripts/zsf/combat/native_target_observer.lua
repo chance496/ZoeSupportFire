@@ -1,5 +1,4 @@
 local Result = require("zsf.result")
-local Profiler = require("zsf.profiler")
 local UnrealParam = require("zsf.unreal_param")
 
 local NativeTargetObserver = {}
@@ -76,7 +75,7 @@ end
 
 local function unwrap_object(ue, value)
     local unwrapped = ue:unwrap_once(value)
-    if unwrapped.ok and unwrapped.value ~= value then
+    if unwrapped.ok and not rawequal(unwrapped.value, value) then
         local valid = ue:is_valid(unwrapped.value)
         if valid.ok then
             return Result.ok(
@@ -133,6 +132,7 @@ function NativeTargetObserver.new(
         last_recall_serial = nil,
         recall_retired = false,
         last_boundary_status = {},
+        hit_samples = 0,
     }, NativeTargetObserver)
 end
 
@@ -294,12 +294,7 @@ function NativeTargetObserver:retire_recalled_deployment(event)
 
     self.context = nil
     self.context_actor_generation = nil
-    self.handle_wire_attempts = 0
-    self.action_class_counts = nil
-    self.montage_class_counts = nil
-    self.last_observed_montage = nil
-    self.same_montage_ticks = nil
-    self:clear_melee_montage_assets()
+    self.hit_samples = 0
     self.root.missile_salvo_actor = nil
 
     local function retire_combat_observer(observer)
@@ -416,14 +411,7 @@ function NativeTargetObserver:on_zoe_lifecycle_event(event)
         end
         self.context = event.context
         self.context_actor_generation = self.root.actor_generation
-        -- 핸들 배선 은퇴(0.8.9): 오토모 조이의 컨트롤러는
-        -- BP_MonsterAIController_Otomo_C 계열이고 WeaponHandleClass
-        -- 프로퍼티가 없다(0.8.8 라이브 실증). 주먹질의 실체도 근접이
-        -- 아니라 맨손 슈터 애니 세트의 PullTrigger 재생으로 판정돼
-        -- (NativeAssets/ZoeShooterAnimeNoPunch/README.md) 배선 대상
-        -- 자체가 소멸했다. 스케줄만 중단하고 본체는 3세션 정리
-        -- 규칙과 함께 제거한다.
-        self:ensure_melee_watchdog(event_serial)
+        self:start_hit_watch(event_serial)
         local hooks = self:ensure_hooks()
         if not hooks.ok then
             self.logger:result(
@@ -869,657 +857,75 @@ function NativeTargetObserver:start()
     return self:ensure_hooks()
 end
 
--- 근접 소스킬(0.8.5): 조이 컨트롤러의 WeaponHandleClass 를 근접 없는
--- 무기 핸들 CDO(15키 전면 MeleeAttackWithGun=false + 근접 전투 트리
--- 클래스 null)로 1회 기입한다. 근접 선택의 유일 소비자
--- (Combat_Gun.IsInMeleeAttackRange = GetIsMeleeAttackWithGun AND 근거리)
--- 와 네이티브 직호출이 전부 이 핸들 데이터를 읽으므로, 게임이 스스로
--- 구성한 핸들이 false 를 돌려주는 순간 두 근접(맨손·개머리판) 모두
--- 결정 데이터에서 죽는다. 감시·폴링 아님 - 훅 밖 예약 콜백에서 로드
--- (0.8.2 교리)·기입·검증뿐이다.
-local MELEE_FREE_HANDLE_PACKAGE =
-    "/Game/Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle"
-local MELEE_FREE_HANDLE_CLASS = "BP_ZoeNPCAIWeaponHandle_C"
-local HANDLE_WIRE_KEY = "zsf_zoe_handle_wire"
-local HANDLE_WIRE_INTERVAL_MS = 500
-local HANDLE_WIRE_MAX_ATTEMPTS = 20
+-- Zoe can get stuck in her hit animation (2026-08-22: AM_NPC_Female_Hit for 33 s on end, where an
+-- ordinary hit takes less than a second). Two seconds of it without a break are ended here.
+local HIT_WATCH_KEY = "zsf_zoe_hit_watch"
+local HIT_WATCH_MS = 150
+local HIT_MONTAGE = "AM_NPC_Female_Hit"
+local STUCK_HIT_SAMPLES = 14
 
-function NativeTargetObserver:schedule_melee_free_handle_wire(
-    zoe_actor,
-    deployment_serial
-)
-    if self.root.actions == nil
-        or type(self.root.actions.schedule_unique) ~= "function"
-    then
-        return
-    end
-    self.handle_wire_attempts = 0
-    local token = self.root:make_actor_token(self.root:next_action_id())
-    local serial = tonumber(deployment_serial) or token.deployment_serial
-    self.root.actions:schedule_unique(
-        HANDLE_WIRE_KEY,
-        0,
-        token,
-        function()
-            if serial ~= nil
-                and serial ~= tonumber(self.root.deployment_serial)
-            then
-                return Result.ok(
-                    false,
-                    "zoe_handle_wire_deployment_stale",
-                    "zoe_handle_wire"
-                )
-            end
-            return self:wire_melee_free_handle(zoe_actor, serial)
-        end
-    )
-end
-
--- 유계 재시도: 배치 직후엔 GetController 가 nil 이라 첫 시도가 실패한다
--- (0.8.5 실게임: wired=false, 전부 unreadable). 컨트롤러가 살고 살아있는
--- 핸들의 근접 플래그가 false 로 읽힐 때까지 500ms 로 재예약하고, 성공
--- 하면 사슬을 멈춘다(감시 아님 - 성공 시 자가 종료). 클래스만 써두면
--- 매 무기 교체 때 게임의 SetupWeaponHandle 이 우리 핸들을 재구성한다.
-function NativeTargetObserver:rearm_handle_wire(zoe_actor, deployment_serial)
-    self.handle_wire_attempts = (self.handle_wire_attempts or 0) + 1
-    if self.handle_wire_attempts >= HANDLE_WIRE_MAX_ATTEMPTS then
-        return
-    end
-    if self.root.actions == nil
-        or type(self.root.actions.schedule_unique) ~= "function"
-    then
-        return
-    end
-    local token = self.root:make_actor_token(self.root:next_action_id())
-    local serial = tonumber(deployment_serial) or token.deployment_serial
-    self.root.actions:schedule_unique(
-        HANDLE_WIRE_KEY,
-        HANDLE_WIRE_INTERVAL_MS,
-        token,
-        function()
-            if serial ~= nil
-                and serial ~= tonumber(self.root.deployment_serial)
-            then
-                return Result.ok(
-                    false,
-                    "zoe_handle_wire_deployment_stale",
-                    "zoe_handle_wire"
-                )
-            end
-            return self:wire_melee_free_handle(zoe_actor, serial)
-        end
-    )
-end
-
-function NativeTargetObserver:wire_melee_free_handle(
-    zoe_actor,
-    deployment_serial
-)
-    if deployment_serial ~= nil
-        and deployment_serial ~= tonumber(self.root.deployment_serial)
-    then
-        return Result.ok(
-            false,
-            "zoe_handle_wire_deployment_stale",
-            "zoe_handle_wire"
-        )
-    end
-    local fields = {
-        class_ok = false,
-        handle_class_before = "unreadable",
-        handle_class_after = "unreadable",
-        melee_flag_live = "unreadable",
-        setup_dispatched = false,
-        wired = false,
-    }
-    -- 침묵 pcall 금지(세 번째 교훈): 0.8.6 실게임에서 20회 전패의
-    -- 원인이 로그에 안 남았다 - 에러 문자열을 반드시 남긴다.
-    local ok, err = pcall(function()
-        -- actor 선별은 정본 주소 대조로(0.8.8): 0.8.7 실게임에서
-        -- missile_salvo_actor 가 이전 세대의 낡은 포인터였고 주소
-        -- 재사용으로 플레이어 폰을 가리켰다(controller_class=
-        -- BP_PalPlayerController_C 자백 - 그래서 WeaponHandleClass 가
-        -- 없어 20회 전패). 런타임이 추적하는 배치 조이 주소
-        -- (root.zoe.actor_address)와 일치하는 후보만 쓴다.
-        local canonical = tostring(
-            type(self.root.zoe) == "table"
-                and self.root.zoe.actor_address or ""
-        )
-        local selected = nil
-        for _, candidate in ipairs({
-            zoe_actor,
-            self.root.missile_salvo_actor,
-        }) do
-            if candidate ~= nil and self.ue:is_valid(candidate).ok then
-                local address = self.ue:address(candidate)
-                if address.ok
-                    and tostring(address.value) == canonical
-                then
-                    selected = candidate
-                    break
-                end
-                if selected == nil then
-                    selected = candidate
-                end
-            end
-        end
-        zoe_actor = selected
-        if zoe_actor == nil then
-            fields.retry = "actor_unavailable"
-            return
-        end
-        local handle_class = self.ue:static_find(
-            MELEE_FREE_HANDLE_PACKAGE .. "." .. MELEE_FREE_HANDLE_CLASS
-        )
-        if not handle_class.ok
-            and type(self.ue.load_packaged_object) == "function"
-        then
-            handle_class = self.ue:load_packaged_object(
-                MELEE_FREE_HANDLE_PACKAGE,
-                MELEE_FREE_HANDLE_CLASS
-            )
-        end
-        fields.class_ok = handle_class.ok == true
-        if not handle_class.ok then
-            return
-        end
-        local controller_read = self.ue:method_object(
-            zoe_actor,
-            "GetController"
-        )
-        local controller = controller_read.ok
-            and controller_read.value or nil
-        if controller == nil or not self.ue:is_valid(controller).ok then
-            fields.retry = "controller_unavailable"
-            return
-        end
-        fields.controller_class = "unreadable"
-        pcall(function()
-            fields.controller_class =
-                tostring(controller:GetClass():GetFullName())
-        end)
-        -- 플레이어 컨트롤러로 풀렸다면 낡은/오염 actor 다 - 기입 금지,
-        -- 재시도.
-        if fields.controller_class:find("PlayerController", 1, true) then
-            fields.retry = "player_controller_resolved"
-            return
-        end
-        local function handle_class_name()
-            local name = nil
-            pcall(function()
-                local handle = unwrap(controller.WeaponHandle)
-                if handle ~= nil then
-                    name = tostring(handle:GetClass():GetFullName())
-                end
-            end)
-            return name or "unreadable"
-        end
-        fields.handle_class_before = handle_class_name()
-        local expected = self.ue:address(handle_class.value)
-        local expected_address = expected.ok
-            and tostring(expected.value) or nil
-        local pointer = self.ue:set_member(
-            controller,
-            "WeaponHandleClass",
-            handle_class.value,
-            function(observed)
-                observed = unwrap(observed)
-                local address = self.ue:address(observed)
-                return address.ok and expected_address ~= nil
-                    and tostring(address.value) == expected_address,
-                    "weapon handle class readback differs"
-            end
-        )
-        fields.wired = pointer.ok == true
-        -- 현재 핸들이 우리 클래스가 아니면 게임의 자체 구성 경로를
-        -- 재가동시킨다. SetupWeaponHandle(Weapon) 은 현재 무기를
-        -- 인자로 받는다(덤프 L201017) - 슈터의 현 무기를 넘긴다.
-        if pointer.ok
-            and fields.handle_class_before:find(
-                MELEE_FREE_HANDLE_CLASS, 1, true) == nil
-        then
-            local weapon = nil
-            pcall(function()
-                local shooter_class = self.ue:static_find(
-                    "/Script/Pal.PalShooterComponent"
-                )
-                if shooter_class.ok then
-                    local shooter = self.ue:method_object(
-                        zoe_actor,
-                        "GetComponentByClass",
-                        shooter_class.value
-                    )
-                    if shooter.ok then
-                        local held = self.ue:method_object(
-                            shooter.value,
-                            "GetHasWeapon"
-                        )
-                        if held.ok then
-                            weapon = held.value
-                        end
-                    end
-                end
-            end)
-            fields.setup_dispatched = pcall(function()
-                controller:SetupWeaponHandle(weapon)
-            end)
-        end
-        fields.handle_class_after = handle_class_name()
-        -- P2: 살아있는 핸들에 근접 플래그를 직접 물어본다(직호출이라
-        -- BP post 훅 무발화와 무관).
-        pcall(function()
-            local handle = unwrap(controller.WeaponHandle)
-            if handle ~= nil then
-                local flag = self.ue:method(
-                    handle,
-                    "GetIsMeleeAttackWithGun",
-                    nil
-                )
-                if flag.ok then
-                    fields.melee_flag_live = unwrap(flag.value) == true
-                end
-            end
-        end)
-    end)
-    if not ok then
-        local text = tostring(err or "")
-        if #text > 160 then
-            text = text:sub(1, 160)
-        end
-        fields.error = text
-    end
-    local settled = fields.wired == true
-        and type(fields.handle_class_after) == "string"
-        and fields.handle_class_after:find(
-            MELEE_FREE_HANDLE_CLASS, 1, true) ~= nil
-        and fields.melee_flag_live == false
-    fields.settled = settled
-    fields.attempt = (self.handle_wire_attempts or 0) + 1
-    self.logger:emit("INFO", "zoe_handle_wired", fields)
-    if not settled then
-        self:rearm_handle_wire(zoe_actor, deployment_serial)
-    end
-    return Result.ok(settled, "zoe_handle_wire", "zoe_handle_wire")
-end
-
--- 근접 억제 감시견(0.7.5, 2026-08-19 19:03 실증 구현의 상시판 -
--- 0.8.5부터는 소스킬의 수용 검증 카나리아로 강등: 3세션 무발화 시
--- 삭제 예정). 근접
--- 액션의 진입로는 여러 갈래임이 실측으로 확정됐다(run12~14: 캐릭터 RVA
--- 3곳 훅·AI 틱 정지를 각각 우회하는 개체 존재). 마지막 보장선은 규칙
--- 집행이다 - "조이가 총을 든 채 근접 클래스가 캐릭터의 현재 액션으로
--- 150ms 이상 살아남을 수 없다". 취소는 실증된 CancelAllAction, 구르기
--- 등 다른 클래스는 무접촉. 비용은 150ms 당 판독 한 번.
-local MELEE_WATCHDOG_KEY = "zsf_zoe_melee_suppressor"
-local MELEE_WATCHDOG_MS = 150
-local MELEE_CLASS_FRAGMENT = "BP_Action_NPC_MeleeAttack"
-
-function NativeTargetObserver:ensure_melee_watchdog(deployment_serial)
+function NativeTargetObserver:start_hit_watch(deployment_serial)
+    local root = self.root
     if self.active ~= true
-        or type(self.root.zoe) ~= "table"
-        or self.root.zoe.deployment_active ~= true
-        or self.root.actions == nil
-        or type(self.root.actions.schedule_unique) ~= "function"
+        or type(root.zoe) ~= "table"
+        or root.zoe.deployment_active ~= true
+        or root.actions == nil
+        or type(root.actions.schedule_unique) ~= "function"
     then
         return
     end
-    -- This work dereferences the deployed Zoe every 150ms, so it must be
-    -- deployment-scoped.  Recall advances the scalar serial before vanilla
-    -- can destroy the actor, invalidating the chain without an UObject probe.
-    local token = self.root:make_actor_token(self.root:next_action_id())
+    -- An actor token: a recall ends the watch before the game takes Zoe away.
+    local token = root:make_actor_token(root:next_action_id())
     local serial = tonumber(deployment_serial) or token.deployment_serial
-    self.root.actions:schedule_unique(
-        MELEE_WATCHDOG_KEY,
-        MELEE_WATCHDOG_MS,
-        token,
-        function()
-            return self:melee_watchdog_tick(serial)
-        end
-    )
-end
-
--- 몽타주 층 억제(0.8.1, 0.8.3에서 액션 판독과 분리): 주먹질은 캐릭터
--- 현재 액션에 안 나타난다(인구조사 실증). 액션이 무엇이든 재생 중인
--- 몽타주가 근접 계열이면 그 자리에서 정지한다. GetMainMesh->
--- GetAnimInstance 는 0.6.x 라이브 실증 경로, Montage_Stop·
--- GetCurrentActiveMontage 는 덤프 실증(L22687·L22887).
--- 표적 지목 근접 몽타주(0.8.4): GetCurrentActiveMontage 는 몽타주
--- 하나만 돌려줘 사격 루프(AimFireLoop x47 실측)와 동시에 도는 근접
--- 몽타주를 가린다 - 알려진 자산을 직접 Montage_IsPlaying 으로 묻는다
--- (덤프 L22733, 경로는 덤프 실증).
-local MELEE_MONTAGE_ASSETS = {
-    "/Game/Pal/Animation/Character/NPC/Female/Melee/"
-        .. "AM_NPC_NormalAttack_Melee.AM_NPC_NormalAttack_Melee",
-    "/Game/Pal/Animation/Character/NPC/Female/Melee/"
-        .. "AM_NPC_JumpAttack_Melee.AM_NPC_JumpAttack_Melee",
-}
-local MELEE_ASSET_RETRY_TICKS = 7
-
-function NativeTargetObserver:clear_melee_montage_assets()
-    -- Only retire Lua references here; recall/map pre-hooks must never query
-    -- wrappers belonging to the departing deployment.
-    self.melee_montage_assets = nil
-    self.melee_asset_lifetime = nil
-    self.melee_asset_tick = 0
-end
-
-function NativeTargetObserver:begin_melee_montage_sample()
-    local lifetime = self.melee_asset_lifetime
-    if type(lifetime) ~= "table"
-        or lifetime.runtime_generation ~= self.root.runtime_generation
-        or lifetime.actor_generation ~= self.root.actor_generation
-        or lifetime.deployment_serial ~= self.root.deployment_serial
-    then
-        self:clear_melee_montage_assets()
-        self.melee_asset_lifetime = {
-            runtime_generation = self.root.runtime_generation,
-            actor_generation = self.root.actor_generation,
-            deployment_serial = self.root.deployment_serial,
-        }
-        self.melee_montage_assets = {}
-    end
-    self.melee_asset_tick = (self.melee_asset_tick or 0) + 1
-end
-
-function NativeTargetObserver:get_melee_montage_asset(asset_path)
-    local cache = self.melee_montage_assets
-    local entry = cache[asset_path]
-    if type(entry) == "table" and entry.object ~= nil then
-        -- The lookup result is deployment-scoped, but its validity is not:
-        -- asset unloading invalidates this entry immediately on the next tick.
-        if self.ue:is_valid(entry.object).ok then
-            if Profiler.enabled then Profiler.tally("melee_asset_cache_hit") end
-            return entry.object
-        end
-        cache[asset_path] = nil
-        entry = nil
-    end
-    if type(entry) == "table"
-        and self.melee_asset_tick < entry.retry_tick
-    then
-        return nil
-    end
-    local found = self.ue:static_find(asset_path)
-    if Profiler.enabled then Profiler.tally("melee_asset_lookup") end
-    if found.ok then
-        cache[asset_path] = { object = found.value }
-        return found.value
-    end
-    -- An unloaded asset cannot be playing. Retry discovery in about a second;
-    -- the active-montage and action layers still run on every 150 ms sample.
-    cache[asset_path] = {
-        retry_tick = self.melee_asset_tick + MELEE_ASSET_RETRY_TICKS,
-    }
-    return nil
-end
-
-function NativeTargetObserver:suppress_melee_montage(zoe, collect_census)
-    pcall(function()
-        self:begin_melee_montage_sample()
-        local phase_started = Profiler.enabled and Profiler.begin() or nil
-        local mesh = self.ue:method_object(zoe, "GetMainMesh")
-        if Profiler.enabled then Profiler.finish("melee:mesh", phase_started) end
-        if not mesh.ok then
-            return
-        end
-        phase_started = Profiler.enabled and Profiler.begin() or nil
-        local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
-        if Profiler.enabled then Profiler.finish("melee:anim", phase_started) end
-        if not anim.ok then
-            return
-        end
-        local function stop_montage(montage_object, montage_name, counter)
-            self.ue:method(
-                anim.value,
-                "Montage_Stop",
-                nil,
-                0.1,
-                montage_object
-            )
-            local combat = self.root.combat
-            if type(combat) == "table" then
-                combat[counter] = (combat[counter] or 0) + 1
-            end
-            if self.melee_montage_logged_generation
-                ~= self.root.actor_generation
-            then
-                self.melee_montage_logged_generation =
-                    self.root.actor_generation
-                self.logger:emit("INFO", "zoe_melee_montage_stopped", {
-                    montage = montage_name,
-                    route = counter,
-                })
-            end
-        end
-        -- 1층: 알려진 근접 몽타주 자산을 직접 조회(가림 무관).
-        for _, asset_path in ipairs(MELEE_MONTAGE_ASSETS) do
-            phase_started = Profiler.enabled and Profiler.begin() or nil
-            local asset = self:get_melee_montage_asset(asset_path)
-            if Profiler.enabled then
-                Profiler.finish("melee:asset_lookup", phase_started)
-            end
-            if asset ~= nil then
-                phase_started = Profiler.enabled and Profiler.begin() or nil
-                local playing = self.ue:method(
-                    anim.value,
-                    "Montage_IsPlaying",
-                    nil,
-                    asset
-                )
-                if Profiler.enabled then
-                    Profiler.finish("melee:montage_playing", phase_started)
-                end
-                if playing.ok and unwrap(playing.value) == true then
-                    stop_montage(
-                        asset,
-                        asset_path,
-                        "melee_montage_stops"
-                    )
-                end
-            end
-        end
-        -- 2층(벨트): 현재 활성 몽타주의 _Melee 파편 + 인구조사.
-        phase_started = Profiler.enabled and Profiler.begin() or nil
-        local montage = self.ue:method_object(
-            anim.value,
-            "GetCurrentActiveMontage"
-        )
-        if Profiler.enabled then
-            Profiler.finish("melee:current_montage", phase_started)
-        end
-        if not montage.ok then
-            return
-        end
-        local montage_name = nil
-        phase_started = Profiler.enabled and Profiler.begin() or nil
-        pcall(function()
-            montage_name = tostring(montage.value:GetFullName())
-        end)
-        if Profiler.enabled then
-            Profiler.finish("melee:montage_name", phase_started)
-        end
-        if type(montage_name) ~= "string" then
-            return
-        end
-        if collect_census == true then
-            self.montage_class_counts = self.montage_class_counts or {}
-            self.montage_class_counts[montage_name] =
-                (self.montage_class_counts[montage_name] or 0) + 1
-        end
-        -- 3층: 고착 루프 절단 - 0.8.3 실게임에서 AM_NPC_Female_Hit 이
-        -- 30초 창에 218연속(약 33초 연속 재생) 관측. 정상 피격은 1초
-        -- 미만 단발이므로 같은 몽타주 2초(14틱) 연속이면 병리다.
-        if montage_name == self.last_observed_montage then
-            self.same_montage_ticks = (self.same_montage_ticks or 0) + 1
-        else
-            self.last_observed_montage = montage_name
-            self.same_montage_ticks = 1
-        end
-        local stuck_hit =
-            montage_name:find("AM_NPC_Female_Hit", 1, true) ~= nil
-            and (self.same_montage_ticks or 0) >= 14
-        if stuck_hit then
-            self.same_montage_ticks = 0
-            stop_montage(montage.value, montage_name, "stuck_hit_stops")
-            return
-        end
-        if montage_name:find("_Melee", 1, true) == nil then
-            return
-        end
-        stop_montage(montage.value, montage_name, "melee_montage_stops")
+    root.actions:schedule_unique(HIT_WATCH_KEY, HIT_WATCH_MS, token, function()
+        return self:hit_watch_tick(serial)
     end)
 end
 
-function NativeTargetObserver:melee_watchdog_tick(deployment_serial)
-    if self.active ~= true or self.root.active ~= true then
-        return Result.ok(false, "melee_watchdog_idle", "melee_watchdog")
-    end
-    if deployment_serial ~= nil
-        and deployment_serial ~= tonumber(self.root.deployment_serial)
+function NativeTargetObserver:hit_watch_tick(deployment_serial)
+    local root = self.root
+    if self.active ~= true
+        or root.active ~= true
+        or deployment_serial ~= tonumber(root.deployment_serial)
+        or type(root.zoe) ~= "table"
+        or root.zoe.deployment_active ~= true
     then
-        return Result.ok(
-            false,
-            "melee_watchdog_deployment_stale",
-            "melee_watchdog"
-        )
+        return Result.ok(false, "hit_watch_over", "hit_watch")
     end
-    if type(self.root.zoe) ~= "table"
-        or self.root.zoe.deployment_active ~= true
+    self:start_hit_watch(deployment_serial)
+    -- The option menu has to be asked from an event that exists anyway; this one runs whenever Zoe is
+    -- out. The bridge itself looks at most once a second.
+    local menu = root.mod_options_bridge
+    if type(menu) == "table" and type(menu.sync) == "function" then
+        menu:sync()
+    end
+    if root:is_helicopter_session_active() then
+        -- She is the helicopter now: nobody sees her.
+        self.hit_samples = 0
+        return Result.ok(false, "hit_watch_paused", "hit_watch")
+    end
+    return self:end_stuck_hit(root.missile_salvo_actor)
+end
+
+function NativeTargetObserver:end_stuck_hit(zoe)
+    local mesh = self.ue:method_object(zoe, "GetMainMesh")
+    local anim = self.ue:method_object(mesh.value, "GetAnimInstance")
+    local montage = self.ue:method_object(anim.value, "GetCurrentActiveMontage")
+    local name = self.ue:method(montage.value, "GetFullName", nil)
+    if not name.ok
+        or tostring(unwrap(name.value)):find(HIT_MONTAGE, 1, true) == nil
     then
-        return Result.ok(
-            false,
-            "melee_watchdog_recalled",
-            "melee_watchdog"
-        )
+        self.hit_samples = 0
+        return Result.ok(false, "hit_watch_clear", "hit_watch")
     end
-    -- 사슬을 먼저 잇는다 - 아래 판독이 어떤 이유로 실패해도 감시는
-    -- 계속된다.
-    self:ensure_melee_watchdog(deployment_serial)
-    -- Mod Options 세대 동기화(0.9.1): 계약이 요구하는 "기존 이벤트"가
-    -- 이 상시 사슬이다. 브리지 내부 1초 스로틀 + 공유 변수 1회 판독이
-    -- 전부라 폴링 비용은 사실상 0이다.
-    local mod_options = self.root.mod_options_bridge
-    local phase_started = Profiler.enabled and Profiler.begin() or nil
-    if type(mod_options) == "table"
-        and type(mod_options.sync) == "function"
-    then
-        mod_options:sync()
+    self.hit_samples = self.hit_samples + 1
+    if self.hit_samples < STUCK_HIT_SAMPLES then
+        return Result.ok(false, "hit_watch_counting", "hit_watch")
     end
-    if Profiler.enabled then Profiler.finish("melee:options", phase_started) end
-    local zoe = self.root.missile_salvo_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
-        return Result.ok(false, "melee_watchdog_no_actor", "melee_watchdog")
-    end
-    -- 몽타주 층 억제는 액션 판독과 독립으로 매 틱 실행한다. 종전
-    -- 배치(현재 액션 판독 뒤)는 전투 종료 후 액션 슬롯이 비면 조기
-    -- 반환(no_action)에 잘려 정확히 그 창의 주먹질(2026-08-22 사용자
-    -- 보고 + 인구조사: 관측 자체가 0)을 놓쳤다.
-    -- 운영 배포는 INFO 로그가 꺼져 있다. 그 상태에서 버려질 인구조사
-    -- 카운터·정렬·문자열 조립만 생략하고, 실제 몽타주/근접 판정은
-    -- 아래에서 똑같이 수행한다.
-    local collect_census = self.logger:is_enabled("INFO")
-    self:suppress_melee_montage(zoe, collect_census)
-    phase_started = Profiler.enabled and Profiler.begin() or nil
-    local component = self.ue:method_object(zoe, "GetActionComponent")
-    if Profiler.enabled then
-        Profiler.finish("melee:action_component", phase_started)
-    end
-    if not component.ok then
-        return Result.ok(false, "melee_watchdog_no_component",
-            "melee_watchdog")
-    end
-    phase_started = Profiler.enabled and Profiler.begin() or nil
-    local current = self.ue:method_object(component.value, "GetCurrentAction")
-    if Profiler.enabled then
-        Profiler.finish("melee:current_action", phase_started)
-    end
-    if not current.ok then
-        return Result.ok(false, "melee_watchdog_no_action", "melee_watchdog")
-    end
-    local class_name = nil
-    phase_started = Profiler.enabled and Profiler.begin() or nil
-    pcall(function()
-        local action_class = current.value:GetClass()
-        if action_class ~= nil then
-            class_name = tostring(action_class:GetFullName())
-        end
-    end)
-    if Profiler.enabled then
-        Profiler.finish("melee:action_class", phase_started)
-    end
-    -- 액션 클래스 인구조사(0.7.6): 0.7.5 실게임에서 주먹질이 육안으로
-    -- 계속되는데 preempt 0건 - 이 판독이 근접을 못 본다는 뜻이다(원장
-    -- 08-19 run13: 근접의 실서식지는 컨트롤러 AI 트리일 수 있음). 30초
-    -- 마다 관측된 클래스 분포를 이벤트로 남겨 실제 주먹질 클래스명을
-    -- 다음 세션이 특정하게 한다.
-    if collect_census then
-        if type(class_name) == "string" then
-            self.action_class_counts = self.action_class_counts or {}
-            self.action_class_counts[class_name] =
-                (self.action_class_counts[class_name] or 0) + 1
-        end
-        local census_now = os.time()
-        if census_now >= (self.next_action_census_at or 0)
-            and self.action_class_counts ~= nil
-        then
-            self.next_action_census_at = census_now + 30.0
-            local parts = {}
-            for name, count in pairs(self.action_class_counts) do
-                parts[#parts + 1] = { name = name, count = count }
-            end
-            table.sort(parts, function(a, b)
-                return a.count > b.count
-            end)
-            local top = {}
-            for index = 1, math.min(5, #parts) do
-                top[#top + 1] = parts[index].name
-                    .. " x" .. tostring(parts[index].count)
-            end
-            local montage_parts = {}
-            for name, count in pairs(self.montage_class_counts or {}) do
-                montage_parts[#montage_parts + 1] = {
-                    name = name,
-                    count = count,
-                }
-            end
-            table.sort(montage_parts, function(a, b)
-                return a.count > b.count
-            end)
-            local montage_top = {}
-            for index = 1, math.min(3, #montage_parts) do
-                montage_top[#montage_top + 1] = montage_parts[index].name
-                    .. " x" .. tostring(montage_parts[index].count)
-            end
-            if #top > 0 or #montage_top > 0 then
-                self.logger:emit("INFO", "zoe_action_census", {
-                    top_classes = #top > 0
-                        and table.concat(top, " / ") or "none",
-                    top_montages = #montage_top > 0
-                        and table.concat(montage_top, " / ") or "none",
-                })
-            end
-            self.action_class_counts = {}
-            self.montage_class_counts = {}
-        end
-    end
-    if type(class_name) ~= "string"
-        or class_name:find(MELEE_CLASS_FRAGMENT, 1, true) == nil
-    then
-        return Result.ok(false, "melee_watchdog_clear", "melee_watchdog")
-    end
-    local cancelled = self.ue:method(component.value, "CancelAllAction", nil)
-    local combat = self.root.combat
-    if type(combat) == "table" then
-        combat.melee_preempts = (combat.melee_preempts or 0) + 1
-    end
-    if self.melee_logged_generation ~= self.root.actor_generation then
-        self.melee_logged_generation = self.root.actor_generation
-        self.logger:emit("INFO", "zoe_melee_preempted", {
-            action = class_name,
-            cancelled = cancelled.ok == true,
-        })
-    end
-    return Result.ok(true, "melee_watchdog_preempted", "melee_watchdog")
+    self.hit_samples = 0
+    local ended = self.ue:method(anim.value, "Montage_Stop", nil, 0.1, montage.value)
+    self.logger:result(ended.ok and "INFO" or "WARN", "zoe_stuck_hit_ended", ended)
+    return ended
 end
 
 -- 프로브 재시도(0.8.29→0.8.31): 쿨다운 만료 후 재무장 사슬이 일과성
@@ -1544,7 +950,7 @@ local PROBE_RETRY_WAKE_KEY = "native_target:probe_retry_wake"
 -- 폴백 루프뿐이고 폴백은 네이티브 이벤트에서 정지 후 재기동 없음),
 -- 캐시가 빈 뒤의 재획득은 프로브 직접 호출만이 해낸다. 이어서 서비스
 -- 관측도 1회 예약해 캐시가 살아있는 경우의 reserve 경로도 함께 돈다.
-function NativeTargetObserver:arm_probe_retry(reason, options)
+function NativeTargetObserver:arm_probe_retry(reason)
     local actions = self.root.actions
     if actions == nil
         or type(actions.schedule_unique) ~= "function"
@@ -1555,19 +961,15 @@ function NativeTargetObserver:arm_probe_retry(reason, options)
     if type(salvo) ~= "table" or salvo.missile_ready_at == 0 then
         return
     end
-    local exempt_streak = type(options) == "table"
-        and options.exempt_streak == true
     local streak = self.probe_retry_streak or 0
     if streak >= NativeTargetObserver.PROBE_RETRY_STREAK_LIMIT then
         return
     end
-    if not exempt_streak then
-        self.probe_retry_streak = streak + 1
-    end
+    self.probe_retry_streak = streak + 1
     self.logger:emit("INFO", "probe_retry_armed", {
         delay_ms = NativeTargetObserver.PROBE_RETRY_DELAY_MS,
         reason = tostring(reason),
-        streak = self.probe_retry_streak or 0,
+        streak = self.probe_retry_streak,
     })
     local token = self.root:make_actor_token(self.root:next_action_id())
     local deployment_serial = token.deployment_serial
@@ -1821,94 +1223,6 @@ function NativeTargetObserver:probe_current_action_target(context)
     return reserved
 end
 
--- 살보 창이 닫힌 뒤 네이티브 전투를 재점화한다. NPC 소총에는 소모
--- 탄약 상태가 없어(0/15 표시는 코스메틱 - 발사 중인 일반 NPC 소총도
--- 동일하게 읽힘) 사격 불능의 뿌리는 탄이 아니라 액션 사슬이다: 창이
--- 닫혀도 스톡 무기 사용 액션이 조준 단계에서 맴돌면 사격 몽타주가
--- 시작되지 않는다. ed54601 이전 세대가 실게임 PASS 로 검증한 유일한
--- 재개 경로(2026-08-09 기록 native-owner-action-restore)를 그대로
--- 쓴다: 컨트롤러에 표적을 재주입하고, 살아 있는 전투 부모 액션에
--- 다음(무기 사용) 액션 생성을 요청한다. 무기·탄약·장착 상태는
--- 건드리지 않으며, 예약된 게임 스레드 경로에서만 호출된다.
-function NativeTargetObserver:nudge_native_engagement(reason)
-    local zoe = self.root.missile_salvo_actor
-    if zoe == nil or not self.ue:is_valid(zoe).ok then
-        return false
-    end
-    local combat = self.root.combat
-    local target = type(combat) == "table"
-        and combat.selected_target_object or nil
-    if target == nil or not self.ue:is_valid(target).ok then
-        return false
-    end
-    -- 살아 있는 교전에만 재점화한다. 표적이 이미 우리와 싸우지 않으면
-    -- (전투 종료·이탈) 재주입은 낡은 표적을 향한 전투 보행을 강제해
-    -- "안 뛰고 걸어만 다님"을 만들 수 있다(0.6.15 사용자 보고의 유력
-    -- 기전). 이 경로는 예약된 게임 스레드라 hate 판독이 허용된다.
-    local combat_context = {
-        trainer = type(self.root.observation_context) == "table"
-            and self.root.observation_context.trainer or nil,
-        zoe_actor = zoe,
-    }
-    local in_combat, combat_reason =
-        self:target_in_combat_with_us(target, combat_context)
-    if not in_combat then
-        self.logger:emit("INFO", "native_reengage_skipped", {
-            combat_reason = combat_reason,
-            reason = reason,
-        })
-        return false
-    end
-    local controller = self.ue:method_object(zoe, "GetController")
-    if not controller.ok then
-        return false
-    end
-    local attacked = self.ue:method(
-        controller.value,
-        "AttackForEnemy",
-        nil,
-        target
-    )
-    local next_action_requested = false
-    local action_component = self.ue:method_object(
-        controller.value,
-        "GetAIActionComponent"
-    )
-    if action_component.ok then
-        local action = self.ue:method_object(
-            action_component.value,
-            "GetCurrentAction_BP"
-        )
-        if action.ok then
-            local set_target = self.ue:method(
-                action.value,
-                "SetTargetAndNextAction",
-                nil,
-                target
-            )
-            local actor_actions = self.ue:method_object(
-                action.value,
-                "GetActorActionComponentRef"
-            )
-            if set_target.ok and actor_actions.ok then
-                local started = self.ue:method(
-                    action.value,
-                    "StartNextAction_Event",
-                    nil,
-                    actor_actions.value
-                )
-                next_action_requested = started.ok
-            end
-        end
-    end
-    self.logger:emit("INFO", "native_reengage_nudged", {
-        attacked = attacked.ok,
-        next_action_requested = next_action_requested,
-        reason = reason,
-    })
-    return attacked.ok or next_action_requested
-end
-
 function NativeTargetObserver:observe(context)
     if self.active ~= true then
         return Result.err(
@@ -1921,7 +1235,7 @@ function NativeTargetObserver:observe(context)
         self.context = context
         self.context_actor_generation = self.root.actor_generation
         self.deployment_serial = tonumber(self.root.deployment_serial)
-        self:ensure_melee_watchdog(self.deployment_serial)
+        self:start_hit_watch(self.deployment_serial)
     else
         self.context = nil
         self.context_actor_generation = nil
@@ -1956,7 +1270,6 @@ function NativeTargetObserver:clear(reason)
     self.context = nil
     self.context_actor_generation = nil
     self.last_boundary_status = {}
-    self:clear_melee_montage_assets()
     return Result.combine("native_target_clear", results)
 end
 

@@ -53,15 +53,20 @@ local function fixture()
         token = "test_flight:mount:1", owner_session_token = "test_flight",
         runtime_generation = 1, actor_generation = 2, deployment_serial = 3,
         phase = HelicopterService.STATES.DISMOUNTING,
-        machinegun_component_address = component.address, combat_context_ready = true,
+        combat_context_ready = true,
     }
     service.mounted_machinegun_component = component
-    service.mounted_machinegun_component_address = component.address
-    service.mounted_machinegun_component_created = true
     service.mounted_machinegun_aim_mesh = aim
-    service.mounted_machinegun_aim_mesh_address = aim.address
-    service.mounted_machinegun_aim_mesh_created = true
     return service, root, component, aim, calls
+end
+
+-- What LoadMapPre does: from here on no object of the old world may be touched.
+local function leave_world(service, reason)
+    local root = service.root
+    root.map_loading, root.map_retirement_active = true, true
+    root.map_retirement_epoch = root.map_transition_serial
+    equal(service:retire_map_loading_session_references(reason), true,
+        "the map change drops the session synchronously")
 end
 
 local selected = arg and arg[1]
@@ -84,69 +89,61 @@ test("healthy_component_cleanup", function()
     equal(service.mounted_session.combat_context_ready, false, "combat session closes")
 end)
 
+-- A recall does not destroy anything of ours, so the clean-up that is running goes on.
 test("recall_during_trigger_release", function()
     local service, _, component, aim, calls = fixture()
     function component:ReleaseTrigger()
         calls[#calls + 1] = "release"
-        equal(service:retire_recalled_deployment("release_callback"), true,
-            "native trigger release can synchronously retire this deployment")
-        aim.poison = true
+        service:on_recall()
     end
-    service:release_mounted_machinegun_context("retired_at_release", false)
-    equal(aim.poison_reads, 0, "trigger retirement avoids the stale aim wrapper")
-    equal(table.concat(calls, ","), "release", "retirement suppresses all subsequent destruction")
+    service:release_mounted_machinegun_context("recalled_at_release", false)
+    equal(table.concat(calls, ","), "release,destroy_machinegun,destroy_aim",
+        "both transient components are destroyed exactly once")
+    equal(component.valid or aim.valid, false, "nothing is left on Zoe")
+    equal(service.retiring, true, "the session is ended by the next ticks")
 end)
 
-for _, route in ipairs({ "direct", "combat_context" }) do
-    test("recall_during_component_destroy_" .. route, function()
-        local service, _, component, aim, calls = fixture()
-        component.on_destroy = function()
-            -- The real pre-recall boundary retires the deployment and all
-            -- public aliases. The native teardown then invalidates siblings.
-            equal(service:retire_recalled_deployment("destroy_callback"), true,
-                "production recall retirement runs synchronously")
-            aim.poison = true
-        end
-        local ok, failure = pcall(function()
-            if route == "direct" then
-                service:release_mounted_machinegun_context("retired", false)
-            else
-                service:clear_mounted_combat_context()
-            end
-        end)
-        equal(aim.poison_reads, 0,
-            "after native destruction retires the deployment, the retained sibling is never validated")
-        equal(ok, true, "retirement returns without a stale UObject read: " .. tostring(failure))
-        equal(table.concat(calls, ","), "release,destroy_machinegun",
-            "old cleanup never dispatches another component destruction")
-    end)
-end
+test("map_change_during_trigger_release", function()
+    local service, _, component, aim, calls = fixture()
+    function component:ReleaseTrigger()
+        calls[#calls + 1] = "release"
+        leave_world(service, "release_callback")
+        aim.poison = true
+    end
+    service:release_mounted_machinegun_context("left_at_release", false)
+    equal(aim.poison_reads, 0, "the aim mesh of the old world is not inspected")
+    equal(table.concat(calls, ","), "release", "nothing is destroyed after the map change")
+end)
+
+test("map_change_during_component_destroy", function()
+    local service, _, component, aim, calls = fixture()
+    component.on_destroy = function()
+        leave_world(service, "destroy_callback")
+        aim.poison = true
+    end
+    service:release_mounted_machinegun_context("retired")
+    equal(aim.poison_reads, 0, "the aim mesh of the old world is not looked at")
+    equal(table.concat(calls, ","), "release,destroy_machinegun",
+        "nothing is destroyed after the map change")
+end)
 
 test("replacement_session_during_aim_destroy", function()
     local service, _, _, aim, calls = fixture()
     local replacement = {
-        token = "replacement:mount:2", machinegun_component_address = "new_machinegun",
-        combat_context_ready = true, combat_context_exhausted = true,
+        token = "replacement:mount:2", combat_context_ready = true,
     }
     aim.on_destroy = function()
-        equal(service:retire_recalled_deployment("aim_destroy_callback"), true,
-            "aim destruction retires the original mounted lifetime")
+        leave_world(service, "aim_destroy_callback")
+        service.root.map_loading, service.root.map_retirement_active = false, false
         service.session_token = "replacement"
         service.mounted_session = replacement
         service.state = HelicopterService.STATES.MOUNTED
-        service.root.helicopter.mounted_combat_context_ready = true
     end
-    service:release_mounted_machinegun_context("old_context", false)
+    service:release_mounted_machinegun_context("old_context")
     equal(table.concat(calls, ","), "release,destroy_machinegun,destroy_aim",
         "both original components are destroyed exactly once")
-    equal(replacement.machinegun_component_address, "new_machinegun",
-        "old cleanup cannot remove the replacement session's weapon identity")
     equal(replacement.combat_context_ready, true,
         "old cleanup cannot reset the replacement session's readiness")
-    equal(replacement.combat_context_exhausted, true,
-        "old cleanup cannot rewrite the replacement session's retry status")
-    equal(service.root.helicopter.mounted_combat_context_ready, true,
-        "replacement readiness remains published")
 end)
 
 test("healthy_sp_restore", function()
@@ -198,9 +195,8 @@ test("map_retirement_during_sp_restore", function()
         player.poison = true
     end
     for _, method in ipairs({
-        "restore_mounted_damage_reaction_lease", "restore_mounted_ai_action_component_tick",
-        "restore_mounted_zoe_mesh_tick", "restore_mounted_partner_component_tick",
-        "restore_mounted_aim_speed_override", "clear_mounted_combat_context",
+        "restore_mounted_damage_reaction_lease", "start_ride_components",
+        "restore_mounted_aim_speed_override", "release_mounted_machinegun_context",
         "restore_mounted_camera_framing", "restore_zoe_camera_collision",
     }) do service[method] = function() return true end end
     service.native_get_off = function() return true end
@@ -211,41 +207,44 @@ test("map_retirement_during_sp_restore", function()
     equal(ok, true, "map retirement returns cleanly: " .. tostring(failure))
 end)
 
-test("actor_retirement_during_sp_restore", function()
+test("recall_during_sp_restore", function()
     local service, root = fixture()
     local session, zoe = service.mounted_session, service.zoe
     local parameter = { valid = true, address = "parameter", poison_reads = 0 }
-    local restored_after_retirement = 0
+    local calls = {}
     service.zoe_parameter = parameter
     session.sp_snapshot = {
         owner_root = root, zoe = zoe, parameter = parameter,
         parameter_address = "parameter", map_transition_serial = root.map_transition_serial,
         sp = { Value = 2500 }, infinity = false, overheat = false,
     }
-    function parameter:SetSP()
-        equal(service:retire_recalled_deployment("sp_recall_delegate"), true,
-            "production recall retirement runs during SP restoration")
-        zoe.poison = true
+    function parameter:SetSP(value)
+        self.sp = value.Value
+        root.deployment_serial = root.deployment_serial + 1
+        service:on_recall()
     end
     for _, method in ipairs({
-        "restore_mounted_damage_reaction_lease", "restore_mounted_ai_action_component_tick",
-        "restore_mounted_zoe_mesh_tick", "restore_mounted_partner_component_tick",
-    }) do service[method] = function() return true end end
-    service.native_get_off = function() return true end
-    service.restore_mounted_aim_speed_override = function()
-        restored_after_retirement = restored_after_retirement + 1
-        -- This sentinel is an observation, not another simulated native error.
-        -- A retired passenger operation must not start its next shared restore.
+        "restore_mounted_damage_reaction_lease", "start_ride_components",
+        "release_mounted_machinegun_context", "restore_mounted_camera_framing",
+        "restore_zoe_camera_collision", "destroy_session_ride_marker", "detach",
+        "restore_zoe_flight", "restore_native_zoe_dismount_collision",
+        "normalize_zoe_dismount_physics", "character_hidden", "release_ride_aim",
+        "quiesce_all_zoe_shooter_triggers", "restore_mounted_aim_speed_override",
+    }) do
+        service[method] = function() calls[method] = (calls[method] or 0) + 1 return true end
     end
-    service.clear_mounted_combat_context = function() return true end
-    service.restore_mounted_camera_framing = function() return true end
-    service.restore_zoe_camera_collision = function() return true end
-    local ok, result = pcall(function() return service:restore_passengers("native_off") end)
-    equal(restored_after_retirement, 0,
-        "actor retirement stops the old passenger operation before its next shared restore")
-    equal(zoe.poison_reads, 0, "recall never reacquires the retired Zoe")
-    equal(ok, true, "actor retirement returns without a Lua or UObject failure")
-    equal(result, false, "a retired passenger operation cannot claim successful dismount")
+    local released = {}
+    service.release_weapon = function(_, who) released[who] = (released[who] or 0) + 1 end
+    service.native_get_off = function() return true end
+    service.session_deployment_serial = 3
+    equal(service:restore_passengers("native_off"), true,
+        "a recall does not interrupt putting player and Zoe back")
+    equal(parameter.sp, 2500, "her stamina is restored")
+    equal(parameter.bIsInfinitySP, false, "the endless stamina of the ride is switched off")
+    equal(calls.restore_zoe_flight, 1, "her flight values are restored")
+    equal(released.zoe, 1, "she can shoot again")
+    equal(released.player, 1, "and so can the player")
+    equal(service.mounted_session, nil, "the ride is over")
 end)
 
 test("healthy_getoff_deployment_change", function()
@@ -261,14 +260,12 @@ test("healthy_getoff_deployment_change", function()
         sp = { Value = 2500 }, infinity = false, overheat = false,
     }
     for _, method in ipairs({
-        "restore_mounted_damage_reaction_lease", "restore_mounted_ai_action_component_tick",
-        "restore_mounted_zoe_mesh_tick", "restore_mounted_partner_component_tick",
+        "restore_mounted_damage_reaction_lease", "start_ride_components",
         "restore_mounted_aim_speed_override", "restore_mounted_camera_framing",
         "restore_zoe_camera_collision", "destroy_session_ride_marker", "detach",
         "restore_zoe_flight", "restore_native_zoe_dismount_collision",
-        "normalize_zoe_dismount_physics", "character_hidden", "restore_zoe_shooter",
-        "quiesce_all_zoe_shooter_triggers", "release_mounted_zoe_shoot_blocks",
-        "release_mounted_player_shoot_blocks",
+        "normalize_zoe_dismount_physics", "character_hidden", "release_ride_aim",
+        "quiesce_all_zoe_shooter_triggers",
     }) do service[method] = function() return true end end
     service.native_get_off = function()
         -- Stock GetOff can finish its deployment bookkeeping synchronously.

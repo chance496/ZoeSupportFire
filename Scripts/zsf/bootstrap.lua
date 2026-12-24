@@ -169,8 +169,7 @@ function Bootstrap.start(options)
             return helicopter:on_zoe_lifecycle_changing(event)
         end,
         function(event)
-            helicopter:on_zoe_lifecycle_changed(event)
-            return helicopter:observe_partner_after_lifecycle(event)
+            return helicopter:on_zoe_lifecycle_changed(event)
         end
     )
     lifecycle:add_listener(

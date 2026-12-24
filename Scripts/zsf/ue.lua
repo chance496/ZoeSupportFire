@@ -6,6 +6,9 @@ local ue_helpers_loaded, UEHelpers = pcall(require, "UEHelpers")
 local UE = {}
 UE.__index = UE
 
+local ASSET_REGISTRY_HELPERS =
+    "/Script/AssetRegistry.Default__AssetRegistryHelpers"
+
 local function non_nil(value)
     return value ~= nil, "UE call returned nil"
 end
@@ -81,9 +84,55 @@ function UE:find_first(class_name)
     return found
 end
 
+-- Read-only FAssetData for one object of a content package.
+function UE:asset_data(package_name, asset_name)
+    local package_fname = self:fname(package_name)
+    if not package_fname.ok then
+        return package_fname
+    end
+    local asset_fname = self:fname(asset_name)
+    if not asset_fname.ok then
+        return asset_fname
+    end
+    return Result.ok({
+        PackageName = package_fname.value,
+        AssetName = asset_fname.value,
+    }, "asset_data", "asset_data")
+end
+
+-- StaticFindObject walks every object in the game when a name is not found
+-- (22-39 ms on 1.1.1). The asset registry knows at once whether a content
+-- package is in memory, so only a loaded asset goes on to the real lookup.
+-- True means positively absent; any doubt leaves the answer to the lookup.
+function UE:is_asset_absent(path)
+    if path:sub(1, 8) == "/Script/" then
+        return false
+    end
+    local package_name, asset_name = path:match("^(/[^.:]+)%.([^.:]+)")
+    if package_name == nil then
+        return false
+    end
+    local helpers = self:static_find(ASSET_REGISTRY_HELPERS)
+    local data = helpers.ok and self:asset_data(package_name, asset_name)
+        or helpers
+    if not data.ok then
+        return false
+    end
+    local loaded = self:method(
+        helpers.value,
+        "IsAssetLoaded",
+        nil,
+        data.value
+    )
+    return loaded.ok and loaded.value == false
+end
+
 function UE:static_find(path)
     if type(self.api.StaticFindObject) ~= "function" then
         return Result.err("static_find_unavailable", path, "static_find")
+    end
+    if self:is_asset_absent(path) then
+        return Result.err("object_invalid", path, "static_find:" .. path)
     end
     local found = Result.call(
         "static_find:" .. path,
@@ -152,6 +201,18 @@ function UE:fname(value)
     )
 end
 
+function UE:load_registry_asset(package_name, asset_name)
+    local helpers = self:static_find(ASSET_REGISTRY_HELPERS)
+    if not helpers.ok then
+        return helpers
+    end
+    local data = self:asset_data(package_name, asset_name)
+    if not data.ok then
+        return data
+    end
+    return self:method_object(helpers.value, "GetAsset", data.value)
+end
+
 function UE:load_blueprint_class(package_name, generated_class_name)
     if package_name:match("([^/]+)$") == nil then
         return Result.err(
@@ -161,29 +222,11 @@ function UE:load_blueprint_class(package_name, generated_class_name)
         )
     end
 
-    local helpers = self:static_find(
-        "/Script/AssetRegistry.Default__AssetRegistryHelpers"
-    )
-    if not helpers.ok then
-        return helpers
-    end
-    local package_fname = self:fname(package_name)
-    if not package_fname.ok then
-        return package_fname
-    end
-    local asset_fname = self:fname(generated_class_name)
-    if not asset_fname.ok then
-        return asset_fname
-    end
-
     -- This mirrors the shipping BPModLoaderMod UE5.1 path that is already
     -- proven to load this mod's ModActor. GetAsset receives temporary
     -- read-only FAssetData (PackageName + generated AssetName); it does not
     -- mutate AssetRegistry and never touches a Blueprint CDO.
-    return self:method_object(helpers.value, "GetAsset", {
-        PackageName = package_fname.value,
-        AssetName = asset_fname.value,
-    })
+    return self:load_registry_asset(package_name, generated_class_name)
 end
 
 function UE:load_packaged_object(package_name, asset_name)
@@ -196,24 +239,7 @@ function UE:load_packaged_object(package_name, asset_name)
             "load_packaged_object"
         )
     end
-    local helpers = self:static_find(
-        "/Script/AssetRegistry.Default__AssetRegistryHelpers"
-    )
-    if not helpers.ok then
-        return helpers
-    end
-    local package_fname = self:fname(package_name)
-    if not package_fname.ok then
-        return package_fname
-    end
-    local asset_fname = self:fname(asset_name)
-    if not asset_fname.ok then
-        return asset_fname
-    end
-    return self:method_object(helpers.value, "GetAsset", {
-        PackageName = package_fname.value,
-        AssetName = asset_fname.value,
-    })
+    return self:load_registry_asset(package_name, asset_name)
 end
 
 local reflection_owner_error

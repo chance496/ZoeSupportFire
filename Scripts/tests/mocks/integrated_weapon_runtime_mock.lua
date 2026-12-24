@@ -104,8 +104,15 @@ local function object(fields)
     return value
 end
 
+-- Same contract as mock_ue4ss.lua: never compare a parameter wrapper with ==.
+local PARAMETER_WRAPPER = {
+    __eq = function()
+        error("native equality reached a parameter wrapper", 0)
+    end,
+}
+
 local function parameter(value)
-    local wrapper = object({ current = value })
+    local wrapper = setmetatable(object({ current = value }), PARAMETER_WRAPPER)
     function wrapper:get()
         return self.current
     end
@@ -730,6 +737,15 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function parameter_component:GetHP()
         return { Value = self.hp_value }
     end
+    function parameter_component:IsDead()
+        return self.hp_value <= 0
+    end
+    -- Where her missiles look for a target and fly to at first.
+    function parameter_component:SetOverrideTargetLocation(location)
+        self.OverrideTargetLocation = {
+            X = location.X, Y = location.Y, Z = location.Z,
+        }
+    end
     if settings.lifecycle_hook_loaded == true then
         function parameter_component:GetIndividualParameter()
             return state.objects.parameter
@@ -898,6 +914,10 @@ function IntegratedWeaponRuntimeMock.new(overrides)
         DisableLargeDown = false,
     })
     state.objects.zoe_damage_reaction = zoe_damage_reaction
+    function zoe_damage_reaction:SetAddDamageDisableFlag(flag, value)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.salvo_movement_flags["small_hit:" .. name] = value
+    end
     local ai_damage_reaction = object({
         address = 9943,
         IsIgnoreDamageRolling = false,
@@ -1572,6 +1592,11 @@ function IntegratedWeaponRuntimeMock.new(overrides)
     function shooter:SetDisableShootFlag(flag, blocked)
         local name = flag and (flag.text or tostring(flag)) or "unknown"
         state.shoot_disable_flags[name] = blocked
+    end
+    state.aim_disable_flags = {}
+    function shooter:SetDisableAimFlag(flag, blocked)
+        local name = flag and (flag.text or tostring(flag)) or "unknown"
+        state.aim_disable_flags[name] = blocked
     end
     state.attach_hide_flags = {}
     function shooter:SetHiddenAttachWeapon(flag, hidden)

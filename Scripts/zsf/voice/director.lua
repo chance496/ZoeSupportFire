@@ -6,8 +6,6 @@ local VoiceDirector = {}
 VoiceDirector.__index = VoiceDirector
 
 local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
-local ASSET_REGISTRY_HELPERS =
-    "/Script/AssetRegistry.Default__AssetRegistryHelpers"
 local PAL_FACIAL_COMPONENT_CLASS = "/Script/Pal.PalFacialComponent"
 local NEGATIVE_TIME = -1e9
 local HELICOPTER_BOARDING_EVENT = "helicopter_boarding"
@@ -213,6 +211,7 @@ function VoiceDirector.new(root, ue, logger, options)
         random = settings.random or math.random,
         root = root,
         sound_cache = {},
+        volume = 1.0,
         ue = ue,
         busy_until = NEGATIVE_TIME,
     }, VoiceDirector)
@@ -307,7 +306,7 @@ end
 
 function VoiceDirector:is_helicopter_voice_active()
     local state = self:helicopter_state()
-    return state == "BOARDING" or state == "MOUNTED" or state == "RETURNING"
+    return state == "BOARDING" or state == "MOUNTED"
 end
 
 function VoiceDirector:is_voice_available()
@@ -1638,26 +1637,6 @@ function VoiceDirector:get_attenuation()
     )
 end
 
-function VoiceDirector:load_registry_object(package_path, asset_name)
-    local helpers = self.ue:static_find(ASSET_REGISTRY_HELPERS)
-    if not helpers.ok then
-        return helpers
-    end
-    local package_fname = self.ue:fname(package_path)
-    local asset_fname = self.ue:fname(asset_name)
-    if not package_fname.ok or not asset_fname.ok then
-        return not package_fname.ok and package_fname or asset_fname
-    end
-    return self.ue:method_object(
-        helpers.value,
-        "GetAsset",
-        {
-            PackageName = package_fname.value,
-            AssetName = asset_fname.value,
-        }
-    )
-end
-
 function VoiceDirector:get_sound(line_id)
     local cached = self.sound_cache[line_id]
     if cached ~= nil and self.ue:is_valid(cached).ok then
@@ -1757,7 +1736,7 @@ function VoiceDirector:spawn_line(actor, line)
         { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 },
         0,
         true,
-        1.0,
+        self.volume,
         1.0,
         0.0,
         attenuation.value,
@@ -1854,6 +1833,11 @@ function VoiceDirector:event_still_relevant(candidate, context)
         return false
     end
 
+    local parameter = type(context) == "table" and context.zoe_parameter or nil
+    if self.ue:method(parameter, "IsDead").value == true then
+        return false
+    end
+
     local target = type(self.root.combat) == "table"
         and self.root.combat.selected_target_address or nil
     if candidate.event == "combat_start"
@@ -1866,8 +1850,6 @@ function VoiceDirector:event_still_relevant(candidate, context)
         return target == nil
     end
     if candidate.event == "low_hp" then
-        local parameter = type(context) == "table"
-            and context.zoe_parameter or nil
         local ratio = self:read_hp_ratio(parameter)
         return ratio.ok and ratio.value
             <= (self.catalog.low_hp_threshold or 0.30)

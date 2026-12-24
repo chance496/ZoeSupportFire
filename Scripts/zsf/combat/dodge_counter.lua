@@ -125,8 +125,6 @@ local GRENADE_FUSE_MS = 3000
 local GRENADE_MIN_FLIGHT_SECONDS = 0.55
 local GRENADE_MAX_FLIGHT_SECONDS = 1.20
 local GRENADE_MAX_SPAWN_POSITION_ERROR = 100.0
-local STATIC_MESH_COMPONENT_CLASS = "/Script/Engine.StaticMeshComponent"
-local NIAGARA_COMPONENT_CLASS = "/Script/Niagara.NiagaraComponent"
 local GAMEPLAY_STATICS_DEFAULT = "/Script/Engine.Default__GameplayStatics"
 local GRENADE_PVP_WEAPON_DAMAGE = 0.1
 local GRENADE_PVP_BUILDING_DAMAGE = 1.0
@@ -210,40 +208,6 @@ local function optional_hook_uobject(ue, value, operation)
         return Result.ok(value, "optional_direct_uobject", operation)
     end
     return Result.ok(nil, "optional_uobject_unavailable", operation)
-end
-
-local function description_text(description)
-    return string.lower(
-        tostring(description.class or "")
-            .. "|"
-            .. tostring(description.full_name or "")
-    )
-end
-
-local function looks_like_combat_character(description)
-    local text = description_text(description)
-    return text:find("palcharacter", 1, true) ~= nil
-        or text:find("playercharacter", 1, true) ~= nil
-        or text:find("bp_npc_", 1, true) ~= nil
-        or text:find("palmonster", 1, true) ~= nil
-end
-
-local function looks_like_direct_attack_source(description)
-    local text = description_text(description)
-    if text:find("status", 1, true) ~= nil
-        or text:find("condition", 1, true) ~= nil
-        or text:find("environment", 1, true) ~= nil
-        or text:find("fall", 1, true) ~= nil
-    then
-        return false
-    end
-    return text:find("bullet", 1, true) ~= nil
-        or text:find("projectile", 1, true) ~= nil
-        or text:find("damagearea", 1, true) ~= nil
-        or text:find("attack", 1, true) ~= nil
-        or text:find("weapon", 1, true) ~= nil
-        or text:find("explosion", 1, true) ~= nil
-        or text:find("grenade", 1, true) ~= nil
 end
 
 function DodgeCounter.new(root, ue, logger, hooks, actions, options)
@@ -2797,7 +2761,6 @@ function DodgeCounter:spawn_grenade(
     end
     local dx = target.values[1] - origin.values[1]
     local dy = target.values[2] - origin.values[2]
-    local dz = target.values[3] - origin.values[3]
     local horizontal_from_actor = math.sqrt(dx * dx + dy * dy)
     if horizontal_from_actor <= 0.001 then
         return Result.err(
@@ -4387,6 +4350,11 @@ function DodgeCounter:handle_direct_hit(
         and self.root.missile_salvo_service:is_protection_window()
     then
         state.last_reason = "MISSILE_SALVO_PROTECTION_PASSTHROUGH"
+        self:bump_boundary_metric(boundary, "pass_through")
+        return false
+    end
+    if self.safety ~= nil and self.safety:is_knocked_out(receiver) then
+        state.last_reason = "ZOE_KNOCKED_OUT_PASSTHROUGH"
         self:bump_boundary_metric(boundary, "pass_through")
         return false
     end

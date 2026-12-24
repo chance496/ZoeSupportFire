@@ -47,7 +47,7 @@ foreach ($file in $auditTests) {
     Invoke-AuditLua -Name "standalone:$($file.Name)" -Path $file.FullName -WorkingDirectory $working
 }
 if ($IncludeNative) {
-    foreach ($case in @('lifecycle_contract', 'hardening_contract', 'promotion_contract', 'glider_contract', 'glider_trace_contract', 'native_game_contract', 'stamina_contract')) {
+    foreach ($case in @('lifecycle_contract', 'hardening_contract', 'promotion_contract', 'glider_contract', 'glider_trace_contract', 'native_game_contract', 'stamina_contract', 'hook_abi_contract')) {
         try {
             $output = @(& (Join-Path $PSScriptRoot 'Test-NativeBridgeLifecycle.ps1') -Case $case)
             $auditResults.Add([pscustomobject]@{ Name = "native:$case"; Passed = $true; Output = ($output -join "`n") })

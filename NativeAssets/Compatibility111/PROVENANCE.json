@@ -1,0 +1,140 @@
+{
+  "game_version": "1.1.1.106792",
+  "steam_buildid": "27405241",
+  "executable_sha256": "5b9238f4d504d15d8906fa4834fc33c6347d868013c66de0ac839111370b13d8",
+  "mapping_sha256": "f5fce6367b249bdfbff876e844443126013f5d21048edfc132dded4989f06ca0",
+  "mapping_tool": "Tools/GameLayout/make_usmap.py",
+  "logic_pak_sha256": "aa32147d526f183a504ab3d22e0124e8bf7edb3c1dcc4b0b06d2a3c0169a9802",
+  "previous_logic_pak_sha256": "cf3061662bc9e79f3acd8268390ecb7cd474b4c666cfaefdf33ad84a83331d17",
+  "native_pak_sha256": "1ef9ac1853e301e630c98f4b0805bd4fdf8464046ad87c222148183729473016",
+  "native_pak_changed": false,
+  "reason": "PalWeaponBase gained 8 properties in 1.1; index-stored properties of inherited game classes shifted. Two AI state blueprints moved from Combat/StateMachine to Combat/State.",
+  "validation": "Tools/Test-GameAssetCompatibility.ps1: 72 assets, 67 name-tagged, 5 engine-only, 38 game packages present, 3 projectile components decoded. The previous PAK is rejected with 19 failures.",
+  "changed_files": [
+    {
+      "file": "NativeAssets/ZoeMeleeFreeWeaponHandle/Pal/Content/Mods/ZoeSupportFire/AI/BP_ZoeNPCAIWeaponHandle.uasset",
+      "previous_sha256": "b3c41c8df8785fed6f04299d690f8be3aebef376a37ec9d65537a107b6835257",
+      "sha256": "1643eb5055331df1fd2dd295edff84803f22184e6b624cad678b2111e28fabef"
+    },
+    {
+      "file": "NativeAssets/ZoeMultiGuidedMissileLauncher/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile.uasset",
+      "previous_sha256": "87822ff8fcf27741e3b25f98689e62aa9da092d98c18201eb921ebb7ebd6e41d",
+      "sha256": "cfd54b2c972b54dcf67d74dab2e644afa19accd864858947c99c5dc7915dfd03"
+    },
+    {
+      "file": "NativeAssets/ZoeMultiGuidedMissileLauncher/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeMultiGuidedMissileLauncher/Blueprints/BP_ZoeMultiGuidedMissileProjectile.uexp",
+      "previous_sha256": "5a9520b6f3cd224c4cec8a5e65bcaccb3b3ab8a65cd43e8912cc97a7428c5a5b",
+      "sha256": "345972d3e091c54a0b8a225bd42d3fdb75a754a11711db2eee969b25fadb2382"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade.uasset",
+      "previous_sha256": "eec767c2d8c661d3bf3bef2cca8e2e437803b2be60d8d4a6e5c2d3bce307a84c",
+      "sha256": "79513b303badcefccc12c01d48a052500e3f295e6baec72464519807fa9a5f13"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade.uexp",
+      "previous_sha256": "fdd3c9a69c17536d655e0d998b5416772e57a3d0a648c5552d24de1c6219248c",
+      "sha256": "c0840e28e60a9cc938c352b925f53f5249a2a1d00456e3ee344f4bba09001cef"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenadeWeapon_NPC.uasset",
+      "previous_sha256": "3e71ad7fb308d51cb909c59f1b095067d83fb7f8efc5607421af7feea2a7a80d",
+      "sha256": "dfcf49fd40ab195d84e75935cd051800db6f79bda35b8dba27aed03e1bf2536b"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenadeWeapon_NPC.uexp",
+      "previous_sha256": "bffeb3d5c1e8d9a680149368bc59744f3c5ed97f3aec59a5365c060c6a9225c5",
+      "sha256": "4e02c3bf24569d17b3c9861ec6cede2775a2a6451d5c427adf1057dd286531e0"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade_NPC.uasset",
+      "previous_sha256": "468b55e1fdfbee7f1ba05ccf5baf5d4b228890626d35b619c0d5d85b194ccc40",
+      "sha256": "99fccb9701c83e1c91165182251a06861f3e10e671c37ca668fdb1bdcf6e5dca"
+    },
+    {
+      "file": "NativeAssets/ZoePinkFragGrenade/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoePinkFragGrenade/Blueprints/BP_ZoePinkFragGrenade_NPC.uexp",
+      "previous_sha256": "c6377b557f39e949c208130385845e4a1e48274edf48eb5ab5a03368412fe2fc",
+      "sha256": "ba87dd2d4ec0bcbdf4a33ac5724e948b687e4ff467f065a935224dc1458eb65e"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoDraw.uasset",
+      "previous_sha256": "3cb018ca113a8ceb2073489265de1fccf7ab7d2dc5469b1ecd0d5d3d3f998640",
+      "sha256": "7377e5e0684b1b41ac5ffe1c456c10daf72f28fa09d822237299b62e2f7531a9"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoDraw.uexp",
+      "previous_sha256": "6f897f720c7a420176dfc3a308e9e8ead2b034debe83326c4b7282055d92eaa8",
+      "sha256": "d51e84180d3666bd73a4db26a2a86199b8557e929c4aba1a2410dbd36a90def0"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoFire.uasset",
+      "previous_sha256": "94f9dfcfcc0616a4523c09812ea007d2aab2dd7b3a9ef9b0812192d2fddd13d2",
+      "sha256": "d8d812e7d3d2923d343bced2070c5cf22e2e220daee3e4e7f8cdbb094b04ebce"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoFire.uexp",
+      "previous_sha256": "6a8b68f7087992f51b90bd5637a6af675e6e5c614d79d0b96d717feef29a81ce",
+      "sha256": "d3960ce3aac76d7dd077c1a2884f8a847f7b0325920bc5c5313d76e0fdd0081e"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoFireFull.uasset",
+      "previous_sha256": "6b1c11559831bf1a7db75f00ce57214b4a9452619b89144025d4d475d586400f",
+      "sha256": "de9a5e2f4dbb8351b6298f02c41091dcbf5cef1583bfe6db761bef439c42d758"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoFireFull.uexp",
+      "previous_sha256": "2230825addb772e1de5b0013498d2e3fd4663c88bd4e7f4624233b690f1a52a0",
+      "sha256": "fe12adacf7886b4e82598c5110f21b5842c7bc8d56e5d2b5a5168ca5e6452ae8"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoHold.uasset",
+      "previous_sha256": "b45ba4ce37a80d6301a49f30b63d725b4fbddfcdcc15a49c9dce59ebb80be9cd",
+      "sha256": "65a3c6a9b944e098ffdfd06a50717d99819f538f4aec4ea5e214528f3d4b1369"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoHold.uexp",
+      "previous_sha256": "a752d593a8ca944933bf30e5e343fe26d950fe6a70a6aa9a66df413ad9f376ef",
+      "sha256": "be1f354ba4b04dc5d1a5725e9c3eb2d323c9f37d19fd7b1466acbf6b52a35b2a"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoHoldFull.uasset",
+      "previous_sha256": "d6319f63f2d75bfb30df298241d43c3f1a4a0e5f98dc434fb20d0dd121ee23ba",
+      "sha256": "319ff00ce5a7bd497da935cea6a6cc00141d1ad97c2816cce1ccba56f1130422"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoHoldFull.uexp",
+      "previous_sha256": "a752d593a8ca944933bf30e5e343fe26d950fe6a70a6aa9a66df413ad9f376ef",
+      "sha256": "be1f354ba4b04dc5d1a5725e9c3eb2d323c9f37d19fd7b1466acbf6b52a35b2a"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoPump.uasset",
+      "previous_sha256": "a34363ba923279cb2d815fcfbea610c22d3336d5f40aeea31d968aeb1bbefb33",
+      "sha256": "aa1664deeba53362f7c94af53fc682a32525b348b9c7de0624b805b17a1c2269"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoPump.uexp",
+      "previous_sha256": "8b00d1abadaf7100a625eba5759f9c203d117cedd80d467752611c613619284b",
+      "sha256": "7880e60f6a7885ee27c4ea92d0d85397c50c3aaf92b8717ab79e63549ce61f78"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoStow.uasset",
+      "previous_sha256": "c9abc26185e46480fd68c75d230cdb85776136f7b4c93619108ed1c5f2776cee",
+      "sha256": "50de0ec52a5d00f21cb402b1b60bb8d22629012aa8b7ea42f08a939f3d10a1ed"
+    },
+    {
+      "file": "NativeAssets/ZoeSalvoAnimations/AM_ZoeSalvoStow.uexp",
+      "previous_sha256": "1b108c3b41fac9dc039e42f348f9d8846c4a204a78773ef57f9b2d3743c655dd",
+      "sha256": "5247ddc418eee99c1e0cf52efe59453bdce9cb2468fa0e3618e3ba47c6e3e711"
+    },
+    {
+      "file": "NativeAssets/ZoeWazaExplosion/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/BP_ZoeWazaExplosion.uasset",
+      "previous_sha256": "033a91dd62401ab3bfbbadda2f129c31da53f20d930d8dd436156c01845e25cb",
+      "sha256": "a67f8284ece4dc35c45c2aad98b3edc814301db10b166c61767250c9761de6a6"
+    },
+    {
+      "file": "NativeAssets/ZoeWazaExplosion/Pal/Content/Mods/ZoeSupportFire/Weapons/ZoeExplosions/Blueprints/BP_ZoeWazaExplosion.uexp",
+      "previous_sha256": "b120e6104a0ce050ac0794b4f9b8206b6c41db1ba7f393a727483f956614308d",
+      "sha256": "795ff4793603a3aa6754b7aff8141eeae7477ef33167a33422412d955b326a71"
+    }
+  ]
+}

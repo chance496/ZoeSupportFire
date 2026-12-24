@@ -43,8 +43,17 @@ local function ufunction_proxy(callback)
     })
 end
 
+-- A real parameter wrapper has no object vtable: on UE4SS 4.0.0 comparing it
+-- with == is a native access violation (live crash 2026-12-23, first re-engage
+-- after a salvo). The mock turns that comparison into a Lua error.
+local PARAMETER_WRAPPER = {
+    __eq = function()
+        error("native equality reached a parameter wrapper", 0)
+    end,
+}
+
 local function wrapped_parameter(value)
-    local wrapper = object()
+    local wrapper = setmetatable(object(), PARAMETER_WRAPPER)
     function wrapper:get()
         return value
     end
@@ -133,6 +142,7 @@ function MockUE4SS.new(options)
         weapon_reload_completions = 0,
         weapon_reload_requests = 0,
         missile_actual_shots = 0,
+        missiles = {},
         missile_cooldown_reset_requests = 0,
         missile_pull_requests = 0,
         missile_release_requests = 0,
@@ -243,9 +253,15 @@ function MockUE4SS.new(options)
             state.missile_visual_visibility[#state.missile_visual_visibility + 1] =
                 self.bHidden
         end
+        state.weapons = state.weapons or {}
+        state.weapons[#state.weapons + 1] = weapon
+        function weapon:GetOwner()
+            return state.zoe_actor
+        end
         function weapon:K2_DestroyActor()
+            assert(self.destroyed ~= true, "a weapon is destroyed twice")
             self.destroyed = true
-            state.destroyed_weapons = (state.destroyed_weapons or 0) + 1
+            self.valid = false
         end
         weapon.visual_mesh = visual_mesh
         weapon.IsOverrideTargetRayCastMaxDegree = false
@@ -361,6 +377,14 @@ function MockUE4SS.new(options)
                     }
                     state.missile_actual_shots =
                         state.missile_actual_shots + 1
+                    local missile = object({
+                        address = 91000 + state.missile_actual_shots,
+                        WeaponDamage = 500,
+                    })
+                    function missile:SetWeaponDamage(damage)
+                        self.WeaponDamage = damage
+                    end
+                    state.missiles[#state.missiles + 1] = missile
                     -- 실게임처럼 발마다 OnShootBullet 경계가 발화하되,
                     -- 관측자가 없는 구성(경계 미등록)도 허용한다.
                     local shoot_boundary = state.hooks[
@@ -671,6 +695,7 @@ function MockUE4SS.new(options)
         return actor
     end
     local actor = make_actor(settings.actor_address or 9001)
+    state.zoe_actor = actor
 
     local parameter = object({ address = 8201 })
     function parameter:GetAddress()
@@ -1312,14 +1337,16 @@ function MockUE4SS.new(options)
                 (state.ai_all_cancel_requests or 0) + 1
             state.last_ai_all_cancel_instigator = instigator
         end
-        -- 고아 틱 계약(0.8.32): 네이티브 리액션이 꺼둔 ActionsComp
-        -- 틱을 AllCancel 승계 의무가 되살리는지 검증하는 표면.
         component.tick_enabled = true
+        component.PrimaryComponentTick = { bCanEverTick = true }
         function component:IsComponentTickEnabled()
             return self.tick_enabled
         end
+        -- As in the engine: a component that may not tick at all cannot be switched on or off.
         function component:SetComponentTickEnabled(value)
-            self.tick_enabled = value
+            if self.PrimaryComponentTick.bCanEverTick then
+                self.tick_enabled = value
+            end
         end
         owner_actions[source] = {
             current_action = current,
@@ -1344,6 +1371,7 @@ function MockUE4SS.new(options)
     function zoe_controller:GetAIActionComponent()
         return zoe_action_component
     end
+    zoe_controller.ActionsComp = zoe_action_component
     zoe_controller.R1AttackTarget = nil
     state.zoe_controller = zoe_controller
     owner_controllers.zoe_native_action = zoe_controller
@@ -1820,6 +1848,12 @@ function MockUE4SS.new(options)
     function api.CancelDelayedAction(action_handle)
         state.delayed[action_handle] = nil
         return true
+    end
+    function api.FindAllOf(class_name)
+        if class_name == "BP_ZoeMultiGuidedMissileProjectile_C" and #state.missiles > 0 then
+            return state.missiles
+        end
+        return nil
     end
     function api.FindFirstOf(class_name)
         if state.world_ready and class_name == "PalGameStateInGame" then

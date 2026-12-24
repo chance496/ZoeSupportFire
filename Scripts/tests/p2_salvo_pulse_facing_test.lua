@@ -59,12 +59,17 @@ local function fixture(sequence)
         return true
     end
     function mock.objects.target:K2_GetActorLocation() return f.target end
+    -- A missile hunts the enemy nearest to this point. Her AI would move it along; it is paused.
+    f.parameter = mock.objects.parameter_component
+    f.parameter.OverrideTargetLocation = { X = -5000, Y = -5000, Z = -5000 }
+    f.points = {}
     local original_hook = mock.invoke_hook
     function mock:invoke_hook(path, boundary, ...)
         local shot_callback = path == SHOT and boundary == "after"
         if shot_callback then
             f.native_callback = true
             f.actual_yaws[#f.actual_yaws + 1] = f.rotation.Yaw
+            f.points[#f.points + 1] = f.parameter.OverrideTargetLocation
         end
         local result = original_hook(self, path, boundary, ...)
         if shot_callback then f.native_callback = false end
@@ -84,6 +89,7 @@ end
 do
     local f = fixture({ false, true, true, true, true })
     f:invoke(EQUIP)
+    f:invoke(NEXT)
     near(f.rotation.Yaw, 0, "initial pulse faces the east target")
     local equip_stops = f.stops
     eq(#f.actual_yaws, 0, "the first native pull has not fired yet")
@@ -92,8 +98,8 @@ do
     f:invoke(TIMEOUT)
     near(f.actual_yaws[1], 90, "retry corrects a native overwrite and moving target")
     local positions = {
-        { X = 0, Y = 200, Z = 300, yaw = 180 },
-        { X = 100, Y = 0, Z = 300, yaw = -90 },
+        { X = 0, Y = 200, Z = 900, yaw = 180 },
+        { X = 100, Y = 0, Z = -50, yaw = -90 },
         { X = 200, Y = 200, Z = 300, yaw = 0 },
     }
     for index, target in ipairs(positions) do
@@ -101,6 +107,9 @@ do
         f.rotation.Yaw = 47
         f:invoke(NEXT)
         near(f.actual_yaws[index + 1], target.yaw, "each actual shot follows current target")
+        for _, axis in ipairs({ "X", "Y", "Z" }) do
+            near(f.points[index + 1][axis], target[axis], "the missile is sent to where it is now")
+        end
     end
     eq(#f.writes, 5, "one write per bounded pulse attempt includes the first retry")
     eq(f.stops, equip_stops, "firing attempts never clear movement or knockback velocity")
@@ -121,6 +130,7 @@ end
 for _, mode in ipairs({ "recall", "helicopter", "actor_identity" }) do
     local f = fixture()
     f:invoke(EQUIP)
+    f:invoke(NEXT)
     local before, pulls = #f.writes, f.mock.missile_pull_requests
     function f.actor:K2_GetActorRotation()
         if mode == "recall" then
@@ -145,7 +155,9 @@ end
 for _, mode in ipairs({ "friendly", "missing", "wrong_target", "nonfinite", "rotation_read" }) do
     local f = fixture()
     f:invoke(EQUIP)
+    f:invoke(NEXT)
     local before = #f.writes
+    f.parameter.OverrideTargetLocation = nil
     if mode == "friendly" then f.root.combat.target_verdict = "DENY"
     elseif mode == "missing" then f.root.combat.selected_target_object = nil
     elseif mode == "wrong_target" then f.root.combat.selected_target_address = "999999"
@@ -153,6 +165,7 @@ for _, mode in ipairs({ "friendly", "missing", "wrong_target", "nonfinite", "rot
     else f.fail_read = true end
     for _ = 1, 3 do f:invoke(NEXT) end
     eq(#f.writes, before, mode .. " does not write body rotation")
+    eq(f.parameter.OverrideTargetLocation, nil, mode .. " sends no missile there")
     f:invoke(TERMINAL)
     f:invoke(RESTORE)
     eq(f.root.missile_salvo.shots_fired_total, 4, mode .. " preserves four actual confirmations")
@@ -169,6 +182,7 @@ end
 for _, mode in ipairs({ "wrong_actor", "stale_token", "quarantine", "dodge", "helicopter", "recall" }) do
     local f = fixture()
     f:invoke(EQUIP)
+    f:invoke(NEXT)
     local record = f.root.missile_salvo_service.record
     local before = #f.writes
     if mode == "wrong_actor" then
@@ -196,6 +210,7 @@ do
     for attempt = 1, 16 do sequence[attempt] = attempt % 4 == 0 end
     local f = fixture(sequence)
     f:invoke(EQUIP)
+    f:invoke(NEXT)
     for shot = 1, 4 do
         for _ = 1, 3 do f:invoke(TIMEOUT) end
         if shot < 4 then f:invoke(NEXT) end
@@ -207,6 +222,6 @@ do
     assert(f.root:teardown("facing_bounded_retries").ok)
 end
 
-print("P2_SALVO_PULSE_FACING_TEST PASS moving_target=true first_retry=true "
+print("P2_SALVO_PULSE_FACING_TEST PASS moving_target=true target_point=true first_retry=true "
     .. "identity_guards=true native_hook_writes=0 read_failure_atomic=true "
     .. "recall_helicopter_guards=true max_attempts=16")

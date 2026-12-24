@@ -1,10 +1,8 @@
 package.path = './?.lua;./?/init.lua;' .. package.path
 local H = require('zsf.helicopter.service')
 local Result = require('zsf.result')
-local f=assert(io.open('tests/p3_helicopter_service_test.lua','rb'))
-local source=f:read('*a'); f:close()
-local boundary=assert(source:find('local function bind_proxy_cleanup_identity',1,true))
-local fixture,obj=assert(load(source:sub(1,boundary-1)..'\nreturn new_fixture, object'))()
+local Fixture=require('tests.helicopter_fixture')
+local fixture,obj=Fixture.new_fixture,Fixture.object
 local function setup()
     local s,root=fixture()
     s.active=true; s.state=H.STATES.MOUNTED; s.session_token='teleport-mount'
@@ -46,8 +44,6 @@ do
     local s,root,t,calls=setup(); t.SyncTeleportState=1
     s.pending_native_partner_request={}; s.resummon_request={}
     s.clock_now=function() return 1 end
-    s.retain_stale_native_getoff_lifetime=function() end
-    s.retire_stale_partner_preparation=function() end
     s.needs_tick_driver=function() return true end
     s.is_native_ride_active=function() error('mounted renewal ran during teleport') end
     s.tick_driver='test-loop'
@@ -60,7 +56,6 @@ local function homeward(s)
     local player,component,action,class=obj('original-player'),obj('actions'),obj('homeward'),obj('homeward-class')
     s.player=player
     player.GetActionComponent=function() return component end
-    component.GetOwner=function() return player end
     component.GetCurrentAction=function() return action end
     action.IsA=function(_,candidate) return candidate==class end
     action.GetActionCharacter=function() return player end
@@ -82,13 +77,12 @@ do
     assert(s:update_teleport_guard(.1) and calls.dismount==1)
     assert(not s:update_teleport_guard(.2),'completed action guard ran while absent')
 end
-for _,guard in ipairs({'ended','other_action','foreign_action','foreign_component','missing_class','invalid','no_current'}) do
+for _,guard in ipairs({'ended','other_action','foreign_action','missing_class','invalid','no_current'}) do
     local s,_,_,calls=setup()
     local _,component,action=homeward(s)
     if guard=='ended' then action.bIsEndAction=true
     elseif guard=='other_action' then action.IsA=function() return false end
     elseif guard=='foreign_action' then action.GetActionCharacter=function() return obj('other-player') end
-    elseif guard=='foreign_component' then component.GetOwner=function() return obj('other-player') end
     elseif guard=='missing_class' then s.ue.static_find=function() return Result.err('missing') end
     elseif guard=='invalid' then action.valid=false
     elseif guard=='no_current' then component.GetCurrentAction=function() return nil end end
@@ -108,7 +102,7 @@ for _,mode in ipairs({'homeward','ordinary','ended','fallback','fallback_ended'}
     s.player_controller=controller; s.rider_component=rider; s.ride_marker=marker; s.pal_utility=utility
     controller.GetRiderCharacter=function() return player end
     controller.IsRiding=function() return riding end
-    rider.GetRideMarker=function() return riding and marker or nil end
+    rider.GetRideMarker=function() return riding and marker or Fixture.nothing() end
     rider.IsRiding=function() return riding end
     local function off(skip,preserve)
         assert(skip==true)

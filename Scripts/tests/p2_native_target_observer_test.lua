@@ -186,6 +186,10 @@ assert_true(mock.release_requests > release_before,
 equip_entry = root.actions.entries["missile_salvo:equip_step"]
 assert_true(equip_entry ~= nil, "the quiet gate rescheduled itself")
 assert_true(mock:invoke(equip_entry.handle).ok, "the equip chain runs")
+local first_pulse = root.actions.entries["missile_salvo:next_pulse"]
+assert_true(first_pulse ~= nil and first_pulse.delay_ms == 450,
+    "the raised launcher is seen before its first missile")
+assert_true(mock:invoke(first_pulse.handle).ok, "the first pulse runs")
 assert_equal(mock.missile_pull_requests, 1,
     "the first pulse requests exactly one cooked parent shot")
 for shot = 2, 4 do
@@ -282,121 +286,13 @@ assert_equal(
     "expired cooldown treats an invalid current-action target as absent"
 )
 
--- 근접 억제 감시견(0.7.5): 총 든 채 근접 액션이 캐릭터의 현재 액션이면
--- 150ms 사슬이 실증된 CancelAllAction 으로 제거하고, 다른 클래스는
--- 건드리지 않는다.
-local suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
-assert_true(suppressor ~= nil, "the melee suppressor chain is armed")
-assert_equal(suppressor.delay_ms, 150,
-    "the suppressor holds the proven 150ms cadence")
-local melee_class_name =
-    "BlueprintGeneratedClass /Game/Pal/Blueprint/Action/NPC/"
-        .. "BP_Action_NPC_MeleeAttackWithGun."
-        .. "BP_Action_NPC_MeleeAttackWithGun_C"
-local montage_name =
-    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
-        .. "Melee/AM_NPC_NormalAttack_Melee."
-        .. "AM_NPC_NormalAttack_Melee"
-local census_montage = { address = 9957, valid = true }
-function census_montage:IsValid()
-    return self.valid == true
-end
-function census_montage:GetAddress()
-    return self.address
-end
-function census_montage:GetFullName()
-    return montage_name
-end
-function mock.objects.zoe_anim_instance:GetCurrentActiveMontage()
-    return census_montage
-end
-
--- Shipping uses log_level=OFF. Diagnostic census tables and their 30-second
--- sort/string pass must stay absent without changing the actual suppressor.
+-- The watch over a stuck hit animation runs whenever Zoe is out (p2_mounted_lookup_cost_test.lua plays it).
 local native_target = root.native_target_observer
-native_target.logger.minimum_level = "OFF"
-mock:force_current_action(melee_class_name)
-mock.playing_montages[census_montage] = true
-local preempts_before = mock.owner_action_preempt_requests
-assert_true(mock:invoke(suppressor.handle).ok, "the suppressor tick runs")
-assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
-    "a gun-holding melee action is cancelled")
-assert_equal(root.combat.melee_preempts, 1, "the preempt is counted")
-assert_equal(native_target.action_class_counts, nil,
-    "log OFF skips action census allocation")
-assert_equal(native_target.montage_class_counts, nil,
-    "log OFF skips montage census allocation")
-assert_equal(native_target.next_action_census_at, nil,
-    "log OFF skips the census clock")
-assert_equal(native_target.same_montage_ticks, 1,
-    "log OFF preserves functional montage tracking")
-assert_equal(mock.playing_montages[census_montage], nil,
-    "log OFF still stops an active melee montage")
-suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
-assert_true(suppressor ~= nil, "the suppressor chain re-arms itself")
-
--- The 14-tick pathological hit guard also remains functional while census
--- work is disabled.
-montage_name =
-    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
-        .. "AM_NPC_Female_Hit.AM_NPC_Female_Hit"
-local ordinary_class_name =
-    "BlueprintGeneratedClass /Game/Pal/Blueprint/Action/NPC/"
-        .. "BP_Action_NPC_Wait.BP_Action_NPC_Wait_C"
-mock:force_current_action(ordinary_class_name)
-mock.playing_montages[census_montage] = true
-for _ = 1, 14 do
-    suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
-    assert_true(suppressor ~= nil, "the hit guard chain stays armed")
-    assert_true(mock:invoke(suppressor.handle).ok,
-        "the hit guard tick runs")
-end
-assert_equal(mock.playing_montages[census_montage], nil,
-    "log OFF still stops a 14-tick stuck hit montage")
-assert_equal(root.combat.stuck_hit_stops, 1,
-    "the stuck hit stop is counted")
-assert_equal(native_target.action_class_counts, nil,
-    "repeated log OFF ticks keep action census absent")
-assert_equal(native_target.montage_class_counts, nil,
-    "repeated log OFF ticks keep montage census absent")
-
--- INFO sessions keep the existing census for diagnosis.
-native_target.logger.minimum_level = "INFO"
-native_target.next_action_census_at = os.time() + 30
-montage_name =
-    "AnimMontage /Game/Pal/Animation/Character/NPC/Female/"
-        .. "AM_NPC_Female_Standby.AM_NPC_Female_Standby"
-mock:force_current_action(ordinary_class_name)
-suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
-assert_true(mock:invoke(suppressor.handle).ok, "a clear tick passes")
-assert_equal(mock.owner_action_preempt_requests, preempts_before + 1,
-    "non-melee actions are untouched")
-assert_equal(native_target.action_class_counts[ordinary_class_name], 1,
-    "INFO keeps the action census")
-assert_equal(native_target.montage_class_counts[montage_name], 1,
-    "INFO keeps the montage census")
-local census_logs_before = 0
-for _, line in ipairs(structured_logs) do
-    if line:find("event=zoe_action_census", 1, true) ~= nil then
-        census_logs_before = census_logs_before + 1
-    end
-end
-native_target.next_action_census_at = 0
-suppressor = root.actions.entries["zsf_zoe_melee_suppressor"]
-assert_true(mock:invoke(suppressor.handle).ok,
-    "an expired INFO census tick passes")
-local census_logs_after = 0
-for _, line in ipairs(structured_logs) do
-    if line:find("event=zoe_action_census", 1, true) ~= nil then
-        census_logs_after = census_logs_after + 1
-    end
-end
-assert_equal(census_logs_after, census_logs_before + 1,
-    "INFO emits the existing 30-second census event")
-assert_equal(next(native_target.action_class_counts), nil,
-    "INFO clears action census after emission")
-assert_equal(next(native_target.montage_class_counts), nil,
-    "INFO clears montage census after emission")
+local hit_watch = root.actions.entries["zsf_zoe_hit_watch"]
+assert_true(hit_watch ~= nil, "the hit watch is armed")
+assert_equal(hit_watch.delay_ms, 150, "it looks every 150 ms")
+assert_true(mock:invoke(hit_watch.handle).ok, "the hit watch looks")
+assert_true(root.actions.entries["zsf_zoe_hit_watch"] ~= nil, "and goes on")
 
 -- Recall is a destruction boundary. Poison every raw UObject-bearing cache,
 -- advance only the scalar deployment serial, and prove cleanup plus late
@@ -424,7 +320,6 @@ do
         movement = poison,
         parameter = poison,
         shooter = poison,
-        stillness = { actions_comp = poison },
     }
     root.missile_salvo.action_id = salvo_record.action_id
     root.missile_salvo.state = "ARMED"
@@ -476,10 +371,10 @@ do
         .. tostring(dodge_action_id)
     local grenade_entry = root.actions.entries[grenade_key]
     local late_grenade = mock.delayed[grenade_entry.handle].callback
-    local watchdog_entry = root.actions.entries[
-        "zsf_zoe_melee_suppressor"
+    local hit_watch_entry = root.actions.entries[
+        "zsf_zoe_hit_watch"
     ]
-    local late_watchdog = mock.delayed[watchdog_entry.handle].callback
+    local late_hit_watch = mock.delayed[hit_watch_entry.handle].callback
 
     native_target.context = { zoe_actor = poison, trainer = poison }
     root.combat_observer.last_context = native_target.context
@@ -531,8 +426,8 @@ do
         "old dodge callback is a scalar-token no-op")
     assert_equal(late_grenade(), nil,
         "old grenade callback is a scalar-token no-op")
-    assert_equal(late_watchdog(), nil,
-        "old melee watchdog is a scalar-token no-op")
+    assert_equal(late_hit_watch(), nil,
+        "old hit watch is a scalar-token no-op")
     local late_salvo_observation = salvo:observe({ zoe_actor = poison })
     assert_true(late_salvo_observation.ok
             and late_salvo_observation.value == false,
@@ -708,11 +603,8 @@ do
         "a rejection is observe-only and never writes a hook parameter")
 end
 
--- 살보 정지 lease: 첫 발사 직전(예약 경로)이 조이 controller 의
--- ActionsComp Tick 을 소유 규칙대로 멈추고(켜져 있던 것만), 해제가
--- 다른 복구보다 먼저 되돌린다. 잔여 속도는 StopMovementImmediately
--- 한 번으로 지운다. 획득이 acquire_protection(훅 스택 안에서 동기
--- 실행될 수 있음)에 있지 않은 것 자체가 크래시 대응 계약이다.
+-- 보호 창은 네이티브 훅 안에서도 열릴 수 있으므로 AI 를 건드리지 않는다. 닫을 때는
+-- 다른 무엇보다 먼저 AI 를 깨운다. 세우는 규칙은 p2_stillness_failure_test 가 본다.
 do
     local MissileSalvo = require("zsf.combat.missile_salvo")
     local SalvoStillness = require("zsf.combat.salvo_stillness")
@@ -720,107 +612,48 @@ do
     local logger = { emit = function() end, result = function() end }
     local salvo = MissileSalvo.new(root, ue, logger, function() return now end)
     local calls = {}
+    local function object(address, fields)
+        fields.GetAddress = function() return address end
+        fields.IsValid = function() return true end
+        return fields
+    end
     local tick_enabled = true
-    local actions_comp = {
-        GetAddress = function() return "salvo_actions_comp" end,
-        IsValid = function() return true end,
+    local actions_comp = object("salvo_actions_comp", {
+        PrimaryComponentTick = { bCanEverTick = true },
         IsComponentTickEnabled = function() return tick_enabled end,
         SetComponentTickEnabled = function(_, enabled)
             tick_enabled = enabled
             calls[#calls + 1] = "actions_tick_" .. tostring(enabled)
         end,
-    }
-    local controller = {
-        GetAddress = function() return "salvo_controller" end,
-        IsValid = function() return true end,
-        ActionsComp = actions_comp,
-    }
-    local movement = {
-        GetAddress = function() return "salvo_movement" end,
-        IsValid = function() return true end,
+    })
+    local controller = object("salvo_controller", { ActionsComp = actions_comp })
+    local movement = object("salvo_movement", {
         SetBlowVelocityDisableFlag = function(_, _, enabled)
             calls[#calls + 1] = "blow_" .. tostring(enabled)
         end,
         SetLeanBackDisableFlag = function() end,
-        StopMovementImmediately = function()
-            calls[#calls + 1] = "stop_movement"
-        end,
-    }
-    local zoe = {
-        GetAddress = function() return "salvo_zoe" end,
-        IsValid = function() return true end,
+        StopMovementImmediately = function() end,
+    })
+    local zoe = object("salvo_zoe", {
         GetCharacterMovement = function() return movement end,
         GetController = function() return controller end,
-    }
+    })
     root.zoe.context_authorized = true
     root.zoe.context_quarantined = false
+    root.missile_salvo_actor = zoe
 
-    -- acquire_protection 은 더 이상 정지 lease 를 만들지 않는다.
     salvo:acquire_protection(zoe)
     assert_equal(tick_enabled, true,
-        "the protection acquire never touches the ActionsComp tick")
-    assert_true(salvo.protection.stillness == nil,
-        "the hook-reachable acquire path owns no stillness lease")
-
-    -- 첫 발사 직전 경로가 소유한다.
-    local lease = SalvoStillness.acquire(ue, zoe, movement)
-    assert_true(lease ~= nil, "an enabled tick is owned by the lease")
-    assert_equal(tick_enabled, false,
-        "the lease suspends the enabled ActionsComp tick")
-    local stopped = false
-    for _, entry in ipairs(calls) do
-        if entry == "stop_movement" then
-            stopped = true
-        end
-    end
-    assert_true(stopped, "residual velocity is cleared once at acquire")
-    salvo.protection.stillness = lease
+        "the protection acquire never touches the AI")
+    assert_equal(SalvoStillness.hold(ue, zoe), "held", "the salvo pauses it")
+    assert_equal(tick_enabled, false, "it stands still")
 
     calls = {}
     salvo:release_protection()
-    assert_equal(tick_enabled, true,
-        "the release returns the ActionsComp tick to the stock AI")
+    assert_equal(tick_enabled, true, "the release wakes the AI")
     assert_equal(calls[1], "actions_tick_true",
-        "the stillness lease is restored before the other releases")
-
-    -- 이미 꺼져 있던 Tick(예: 헬기 lease)은 소유하지 않는다.
-    tick_enabled = false
-    assert_true(SalvoStillness.acquire(ue, zoe, nil) == nil,
-        "an already-disabled tick is never owned")
-    assert_equal(SalvoStillness.release(ue, nil), false,
-        "an unowned lease is never restored")
-    assert_equal(tick_enabled, false,
-        "an unowned tick is never re-enabled by the release")
-
-    -- 해제 검증·수리: lease 대상이 무효화돼 복구가 현재 컴포넌트에 닿지
-    -- 못하면(실게임: 해제 후에도 tick=false 로 떨며 정지) 소유했던 창에
-    -- 한해 현재 컴포넌트를 직접 되살린다. 외부 소유(헬기)면 무접촉.
-    tick_enabled = false
-    local dead_comp = {
-        GetAddress = function() return "dead_actions_comp" end,
-        IsValid = function() return false end,
-    }
-    local restored, repaired = SalvoStillness.release_and_repair(
-        ue, { actions_comp = dead_comp }, zoe, false)
-    assert_equal(restored, false,
-        "a dead lease target cannot be restored directly")
-    assert_equal(repaired, true,
-        "the repair revives the current component's disabled tick")
-    assert_equal(tick_enabled, true,
-        "the current ActionsComp tick is running again after repair")
-
-    tick_enabled = false
-    restored, repaired = SalvoStillness.release_and_repair(
-        ue, { actions_comp = dead_comp }, zoe, true)
-    assert_equal(repaired, false,
-        "a helicopter-owned stillness is never repaired over")
-    assert_equal(tick_enabled, false,
-        "the external owner keeps the tick suspended")
-
-    restored, repaired = SalvoStillness.release_and_repair(
-        ue, nil, zoe, false)
-    assert_equal(repaired, false,
-        "an unowned window never repairs anything")
+        "before the other releases")
+    root.missile_salvo_actor = nil
 end
 
 io.write(

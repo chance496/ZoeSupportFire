@@ -108,7 +108,6 @@ local function seed_stale_service_uobjects(root, label)
         pose_override_owned = true,
         reaction = poison("missile_reaction"),
         shooter = poison("missile_protection_shooter"),
-        stillness = { actions_comp = poison("missile_actions_comp") },
     }
     missile.protection_dirty_lease = {
         actor_address = label .. ":old_missile_lease",

@@ -26,10 +26,10 @@ if (Get-Process 'Palworld-Win64-Shipping', 'Palworld' -ErrorAction SilentlyConti
 $stageInfo = Get-Content -LiteralPath (Join-Path $StageRoot 'Info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $sourceInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'Info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($stageInfo.PackageName -ne 'ZoeSupportFire' -or
-    $stageInfo.MinRevision -ne 102642 -or
+    $stageInfo.MinRevision -ne 106792 -or
     $stageInfo.MinRevision -ne $sourceInfo.MinRevision -or
     $stageInfo.Version -ne $sourceInfo.Version) {
-    throw 'Stage metadata is stale or does not match the audited Palworld 1.0.4.102642 source release.'
+    throw 'Stage metadata is stale or does not match the audited Palworld 1.1.1.106792 source release.'
 }
 if ($GliderIsolation -and $LogLevel -notin @('INFO', 'DEBUG')) {
     throw 'GliderIsolation requires INFO or DEBUG for its bounded diagnostic evidence.'

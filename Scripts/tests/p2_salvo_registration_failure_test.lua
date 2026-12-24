@@ -31,6 +31,10 @@ end
 
 local function complete_confirmed_salvo(root_value, mock_value, invoke_value,
         label)
+    local first_pulse = root_value.actions.entries[NEXT_PULSE_KEY]
+    assert_true(first_pulse ~= nil and first_pulse.delay_ms == 450,
+        label .. ": the raised launcher is seen before its first missile")
+    invoke_value(NEXT_PULSE_KEY)
     for shot = 2, 4 do
         assert_true(root_value.actions.entries[SHOT_TIMEOUT_KEY] == nil,
             label .. ": confirmed shot " .. tostring(shot - 1)
@@ -139,8 +143,8 @@ assert_true(contains_log("rifle_class_stable=true"),
     "the untouched rifle counts as stable")
 assert_equal(root.missile_salvo_service:is_protection_window(), false,
     "the protection window closes with the immediate finish")
-assert_true(mock.native_attack_requests >= 1,
-    "the finish tail still re-engages the native attack chain")
+assert_equal(mock.zoe_controller:GetAIActionComponent().tick_enabled, true,
+    "her AI is awake again")
 assert_true(root.missile_salvo.missile_ready_at > now,
     "the cancel starts the cooldown")
 
@@ -337,6 +341,7 @@ run_shape_leg("fourth_shot_timeout", {
     },
 }, function(root_n, mock_n, invoke_n)
     local launcher = mock_n.shooter_weapon
+    invoke_n(NEXT_PULSE_KEY)
     for shot = 2, 3 do
         local next_pulse = root_n.actions.entries[NEXT_PULSE_KEY]
         assert_true(next_pulse ~= nil,
@@ -422,8 +427,8 @@ run_shape_leg("fourth_shot_timeout", {
         "fourth timeout: failed salvo restoration releases movement")
     assert_true(contains_log("restore_route=regenerated"),
         "fourth timeout: the restore regenerates the rifle")
-    assert_true(contains_log("ai_actions_restarted=true"),
-        "fourth timeout: the AI tree is rebuilt for the fresh rifle handle")
+    assert_equal(mock_n.zoe_controller.ActionsComp.tick_enabled, true,
+        "fourth timeout: her AI is awake again")
     local restored = mock_n.shooter_weapon:GetClass():GetFullName()
     assert_true(tostring(restored):find("AssaultRifle", 1, true) ~= nil,
         "fourth timeout: the rifle is back in the shooter slot")

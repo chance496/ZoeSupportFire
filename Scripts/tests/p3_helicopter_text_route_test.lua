@@ -12,7 +12,6 @@ rawset(_G, "FText", setmetatable({}, {
 }))
 
 local language = "en"
-local table_queries = 0
 local root = { helicopter = {
     partner_ui_name_overrides = 0, partner_ui_name_failures = 0,
     partner_ui_description_overrides = 0, partner_ui_description_failures = 0,
@@ -36,13 +35,9 @@ function ue:is_valid(value)
     return value ~= nil and Result.ok(true) or Result.err("invalid_object")
 end
 local service = setmetatable({
-    active = true, user_enabled = true, root = root, ue = ue,
+    active = true, root = root, ue = ue,
     logger = { emit = function() end },
 }, HelicopterService)
-function service:pal_master_data_tables_default()
-    table_queries = table_queries + 1
-    error("UI text must not consult or register shared DataTables")
-end
 local function param(value)
     return { value = value, writes = 0,
         get = function(self) return self.value end,
@@ -81,15 +76,13 @@ for _, expected in ipairs(cases) do
     check(machine_gun:ToString() == expected[4] and source == "localized_literal",
         "mounted label uses the same current language directly")
 end
-check(table_queries == 0, "all locales must avoid shared text table lookup")
 
 -- A UI refresh observes a changed language rather than retaining a first-use value.
 language = "ko"
 check(service:mounted_machine_gun_text({}):ToString() == "기관총 사격", "language changes apply immediately")
 
-for _, mode in ipairs({ "foreign", "disabled", "inactive" }) do
+for _, mode in ipairs({ "foreign", "inactive" }) do
     service.active = mode ~= "inactive"
-    service.user_enabled = mode ~= "disabled"
     local id = mode == "foreign" and "Lily" or "GrassBoss"
     local name, description = param("stock name"), param("stock description")
     local before = constructed
@@ -98,7 +91,7 @@ for _, mode in ipairs({ "foreign", "disabled", "inactive" }) do
     check(name.writes == 0 and description.writes == 0, mode .. " preserves stock UI")
     check(constructed == before, mode .. " does not construct replacement text")
 end
-service.active, service.user_enabled = true, true
+service.active = true
 
 -- The mounted presenter modifies only the existing Aim label, never other skills.
 local aim_writes, scans = 0, 0
@@ -120,7 +113,6 @@ service.state = HelicopterService.STATES.ABSENT
 check(service:refresh_mounted_machinegun_text().ok and scans == 0, "unmounted UI is untouched")
 service.state = HelicopterService.STATES.MOUNTED
 check(service:refresh_mounted_machinegun_text().ok and aim_writes == 1, "only mounted Aim label changes")
-check(table_queries == 0, "mounted presenter must not consult shared text tables")
 
 -- Fresh stock BP calls: (Self, World, PalInstanceID, OutText) and
 -- (Self, World, CharacterID, Rank, OutText), with no ReturnValue slot.
@@ -170,21 +162,19 @@ for _, mode in ipairs({ "foreign", "missing_resolver", "invalid_parameter", "rea
 end
 check(lookup_warnings == 1, "repeated resolver failures emit only one warning")
 lookup_mode = "zoe"
-for _, mode in ipairs({ "disabled", "inactive", "invalid_world", "invalid_instance" }) do
+for _, mode in ipairs({ "inactive", "invalid_world", "invalid_instance" }) do
     local before = lookups
     local output = param("stock body")
     service.active = mode ~= "inactive"
-    service.user_enabled = mode ~= "disabled"
     service:on_partner_formatted_description(nil,
         param(mode ~= "invalid_world" and world or nil),
         param(mode ~= "invalid_instance" and { id = "selected" } or nil), output)
     check(lookups == before and output.writes == 0, mode .. " performs no resolver call or write")
 end
-service.active, service.user_enabled = true, true
+service.active = true
 local foreign_ranked = param("other character body")
 service:on_partner_fixed_rank_description(nil, param(world), character("Lily"), param(5), foreign_ranked)
 check(foreign_ranked.writes == 0, "fixed-rank route is also restricted to Zoe")
-root.helicopter.partner_ui_description_failures = 0
 
 -- Missing text support leaves stock outputs intact and reports a cosmetic failure.
 rawset(_G, "FText", nil)
@@ -193,8 +183,8 @@ service:on_partner_skill_name(nil, nil, character("GrassBoss"), name)
 service:on_partner_skill_description(nil, nil, character("GrassBoss"), description)
 local value, reason = service:mounted_machine_gun_text({})
 check(name.writes == 0 and description.writes == 0, "unavailable FText keeps stock outputs")
-check(root.helicopter.partner_ui_name_failures == 1 and root.helicopter.partner_ui_description_failures == 1,
-    "both getter failures are recorded")
+check(service.partner_ui_name_failure_logged and service.partner_ui_description_failure_logged,
+    "both failures are reported")
 check(value == nil and reason == "text_unavailable", "mounted label reports unavailable text")
 rawset(_G, "FText", previous_ftext)
 print("PASS p3_helicopter_text_route_test locales=5 global_and_unreadable_fallbacks=2")

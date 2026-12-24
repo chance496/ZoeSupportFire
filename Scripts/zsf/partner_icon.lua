@@ -44,7 +44,12 @@ function PartnerIcon:unavailable(result)
     return Result.ok(false, "partner_icon_unavailable", "partner_icon_prepare")
 end
 
-function PartnerIcon:on_icon(_context, character_id, _world_context, soft_icon, is_square)
+-- Positional: (PalName, IsSubCoop, __WorldContext, SoftIconTexture, IsSquare).
+-- 1.1 inserted IsSubCoop, the second partner skill some Pals have. Zoe has only
+-- one, so her icon does not depend on it.
+function PartnerIcon:on_icon(
+    _context, character_id, _is_sub_coop, _world_context, soft_icon, is_square
+)
     if not self.active or not self.root.active or self.root.map_loading
         or not self.root.partner_icon.ready or self.soft_icon == nil
     then return nil end
