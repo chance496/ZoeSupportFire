@@ -65,11 +65,3 @@ Mod Options·Logic PAK·빌드 stage에도 포함하지 않는다. 관련 검사
 `E:\SteamLibrary\steamapps\common\Palworld\Mods\ModBackups\ZoeMotorcycleGlider-20260827-194220`
 에 보존하며, 과거 조사 문서와 실패 기록은 역사 자료로 유지한다.
 
-## Voice Framework 선택 연동
-
-`VoiceFramework`에서 `palworld.zoe` 더빙팩을 활성화하면 미사일 일제사격,
-회피 반격, 헬리콥터 탑승 이벤트만 프레임워크에 전달하고 이 모드의 내장
-45개 음성은 재생하지 않는다. 외부 팩에 빠진 이벤트도 내장 음성으로
-대체하지 않는다. 프레임워크가 없거나 활성 팩이 `None`이면 기존 음성과
-`voice_enabled` 설정이 그대로 동작한다. `voice_enabled`는 내장 음성만
-제어하므로 외부 팩의 활성화·볼륨은 Voice Framework에서 따로 설정한다.
