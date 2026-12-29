@@ -57,11 +57,3 @@ Local/RemoteUnrealParam만 읽도록 변경했고, 일반 게임 객체에는 �
 
 `NativeAssets` 아래 README는 해당 자산의 현재 구조를 설명한다. `Knowledge`와 `dist`는 과거 기록 또는 배포 산출물이며 현재 개발 지시문이 아니다.
 
-글라이더 대체 이동수단은 형제 저장소 `../ZoeMotocycle`에 남아 있는 미완성
-로컬 프로토타입이다. 완성·배포한 모드가 아니며 현재 배포 계획도 없다. 이
-저장소는 해당 기능의 구현·재통합 소스·설정·자산을 소유하지 않고, 현재 런타임·
-Mod Options·Logic PAK·빌드 stage에도 포함하지 않는다. 관련 검사는 배포물 혼입을
-막는 부재 게이트뿐이다. 과거 원본과 SHA-256 manifest는 게임 로더가 스캔하지 않는
-`E:\SteamLibrary\steamapps\common\Palworld\Mods\ModBackups\ZoeMotorcycleGlider-20260827-194220`
-에 보존하며, 과거 조사 문서와 실패 기록은 역사 자료로 유지한다.
-
